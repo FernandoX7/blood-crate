@@ -8,6 +8,8 @@ __pycache__/
 *.a
 *.dylib
 *.so
+*.dmg
+*.app/
 
 # Local VM images, kernels, initramfs, and musl sysroots (never committed)
 .vm-cache/

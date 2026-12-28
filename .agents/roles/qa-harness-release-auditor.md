@@ -10,6 +10,7 @@ owns:
   - LICENSE-APACHE
   - README.md
   - docs/
+  - packaging/
   - scripts/gate.sh
   - scripts/check-harness.py
   - scripts/audit-l10n.py
@@ -19,6 +20,7 @@ owns:
   - scripts/verify-e2e-machines.sh
   - scripts/verify-e2e-gui.sh
   - scripts/profile-perf.sh
+  - scripts/package-macos.sh
 reads:
   - workspace.blood
   - package.lock

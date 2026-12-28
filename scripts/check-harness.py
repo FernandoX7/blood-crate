@@ -56,7 +56,7 @@ NATIVE_FFI_PREFIXES = ("pkg/vz_mac/", "pkg/sys_darwin/", "pkg/sys_linux/")
 NATIVE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".s", ".S"}
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
 SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
-FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi")
+FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi", ".dmg")
 
 EM_DASH = "\u2014"
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))

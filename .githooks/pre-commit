@@ -57,7 +57,7 @@ KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
 SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
 SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
-BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi")
+BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi", ".dmg")
 LINE_SOFT_LIMIT = 500
 LINE_HARD_LIMIT = 650
 

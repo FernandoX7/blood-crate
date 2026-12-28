@@ -28,12 +28,16 @@ docker run --rm alpine echo hello
 ./dist/bcrate stop
 ```
 
-To run the full end-to-end verification suites:
+To run the full end-to-end verification, performance profiling, and macOS packaging suites:
 
 ```sh
 ./scripts/run-spike-proofs.sh
 ./scripts/verify-e2e.sh
+./scripts/profile-perf.sh
+./scripts/package-macos.sh
 ```
+
+See [docs/release.md](docs/release.md) for Developer ID signing, Apple notarization, Homebrew Cask publishing, and the public-repository CI checklist.
 
 ## License
 

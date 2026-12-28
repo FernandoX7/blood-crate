@@ -82,6 +82,10 @@ priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.s
                 if (try std.sys.Fs.exists(cand)).ok() ?? false {
                     return Option<str>.Some(cand)
                 }
+                let res_cand = std.path.join(std.path.join(d2, "Resources"), direct)
+                if (try std.sys.Fs.exists(res_cand)).ok() ?? false {
+                    return Option<str>.Some(res_cand)
+                }
             }
         }
     }
