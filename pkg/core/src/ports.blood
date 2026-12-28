@@ -2,7 +2,9 @@
 namespace bloodcrate_core
 
 pub const IPV4_LOOPBACK_BE: u32 = 0x7F000001u32
+priv const IPV6_ANY_HEX: str = "00000000000000000000000000000000"
 priv const IPV6_LOOPBACK_HEX: str = "00000000000000000000000001000000"
+priv const IPV6_V4MAPPED_PFX: str = "0000000000000000FFFF0000"
 
 @derive(Copy, std.Eq, std.Show)
 pub struct PortTarget {
@@ -34,6 +36,27 @@ priv fn parse_hex_u16(s: str) -> Option<u16> {
         val = (val << 4u32) | d
     }
     Option<u16>.Some(val.to_u16())
+}
+
+/// Parses an 8-hex-digit little-endian Linux `/proc/net/tcp` IPv4 address into big-endian `u32`.
+priv fn parse_proc_ipv4_le_to_be(hex8: str) -> Option<u32> {
+    if hex8.len() != 8u64 {
+        return Option<u32>.None
+    }
+    let le: u32 = 0u32
+    for i in 0u64..8u64 {
+        let .Some(d) = hex_val(hex8.byte(i)) else { return Option<u32>.None }
+        le = (le << 4u32) | d
+    }
+    let b0 = le & 0xFFu32
+    let b1 = (le >> 8u32) & 0xFFu32
+    let b2 = (le >> 16u32) & 0xFFu32
+    let b3 = (le >> 24u32) & 0xFFu32
+    Option<u32>.Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}
+
+priv fn is_ipv4_loopback_subnet(ipv4_be: u32) -> bool {
+    (ipv4_be >> 24u32) == 127u32
 }
 
 priv fn split_ws_fields(line: str, max_fields: u64) -> Vec<str> {
@@ -79,7 +102,9 @@ priv fn insert_sorted_unique_u16(mut list: Vec<u16>, v: u16) {
 }
 
 /// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` and extracts all sorted, unique `TCP_LISTEN` (`0A`) ports.
-/// Also returns any port bound specifically to IPv6 loopback (`::1`) in `v6_loopback_out` when `is_v6` is true.
+/// For `/proc/net/tcp6`, wildcard (`::`) and loopback (`::1`) listeners go into `v6_lo_ports` so both
+/// `IPV6_V6ONLY=0` and `IPV6_V6ONLY=1` listeners can be dialed via `AF_INET6 ::1`, while IPv4-mapped
+/// entries (`::ffff:...`) stay in `all_ports`.
 pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<u16>) {
     let all_ports: Vec<u16> = []
     let v6_lo_ports: Vec<u16> = []
@@ -114,8 +139,12 @@ pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<
         if port == 0u16 {
             continue
         }
-        if is_v6 && addr_hex.eq_ignore_ascii_case(IPV6_LOOPBACK_HEX) {
-            insert_sorted_unique_u16(mut v6_lo_ports, port)
+        if is_v6 {
+            if addr_hex.len() == 32u64 && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
+                insert_sorted_unique_u16(mut all_ports, port)
+            } else if addr_hex.eq_ignore_ascii_case(IPV6_ANY_HEX) || addr_hex.eq_ignore_ascii_case(IPV6_LOOPBACK_HEX) {
+                insert_sorted_unique_u16(mut v6_lo_ports, port)
+            }
         } else {
             insert_sorted_unique_u16(mut all_ports, port)
         }
@@ -123,15 +152,15 @@ pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<
     (move all_ports, move v6_lo_ports)
 }
 
-/// Merges `/proc/net/tcp` and `/proc/net/tcp6` listen scans into `(ipv4_or_dual_ports, ipv6_loopback_only_ports)`.
+/// Merges `/proc/net/tcp` and `/proc/net/tcp6` listen scans into `(ipv4_ports, ipv6_only_ports)`.
 pub fn merge_guest_listen_ports(tcp_text: str, tcp6_text: str) -> (Vec<u16>, Vec<u16>) {
     let (v4, _) = parse_proc_net_tcp_listen(tcp_text, false)
-    let (v6_any, v6_lo) = parse_proc_net_tcp_listen(tcp6_text, true)
+    let (v6_mapped, v6_lo) = parse_proc_net_tcp_listen(tcp6_text, true)
     let merged_v4: Vec<u16> = []
     for p in v4 {
         insert_sorted_unique_u16(mut merged_v4, p)
     }
-    for p in v6_any {
+    for p in v6_mapped {
         insert_sorted_unique_u16(mut merged_v4, p)
     }
     let only_v6_lo: Vec<u16> = []
@@ -141,6 +170,87 @@ pub fn merge_guest_listen_ports(tcp_text: str, tcp6_text: str) -> (Vec<u16>, Vec
         }
     }
     (move merged_v4, move only_v6_lo)
+}
+
+/// Extracts the first non-loopback `/32 host LOCAL` IPv4 address from Linux `/proc/<pid>/net/fib_trie`.
+pub fn parse_proc_fib_trie_local_ipv4(fib_text: str) -> Option<u32> {
+    let last_ip = ""
+    for raw_line in fib_text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("|-- ") {
+            last_ip = line[4u64..line.len()].trim().clone()
+        } else if line.starts_with("+-- ") || line == "Main:" || line == "Local:" {
+            last_ip = ""
+        } else if line.starts_with("/32 host LOCAL") && !last_ip.is_empty() {
+            if parse_ipv4_be(last_ip) is .Some(ip_be) {
+                if ip_be != 0u32 && !is_ipv4_loopback_subnet(ip_be) {
+                    return Option<u32>.Some(ip_be)
+                }
+            }
+        }
+    }
+    Option<u32>.None
+}
+
+/// Parses a container network namespace's `/proc/<pid>/net/tcp` and `/proc/<pid>/net/tcp6`
+/// for `TCP_LISTEN` (`0A`) ports reachable via `container_ipv4_be` (wildcard `0.0.0.0`/`::` or
+/// `container_ipv4_be`), explicitly skipping loopback sockets such as Docker's `127.0.0.11:53`.
+pub fn parse_container_netns_listen_ports(
+    tcp_text: str,
+    tcp6_text: str,
+    container_ipv4_be: u32,
+) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if container_ipv4_be == 0u32 || is_ipv4_loopback_subnet(container_ipv4_be) {
+        return out
+    }
+    for is_v6 in [false, true] {
+        let src = if is_v6 { tcp6_text } else { tcp_text }
+        let first = true
+        for raw_line in src.lines() {
+            let line = raw_line.trim()
+            if first {
+                first = false
+                if line.starts_with("sl") {
+                    continue
+                }
+            }
+            if line.is_empty() {
+                continue
+            }
+            let fields = split_ws_fields(line, 5u64)
+            if fields.len() < 4u64 || !fields[3u64].eq_ignore_ascii_case("0A") {
+                continue
+            }
+            let local = fields[1u64]
+            let colon = try { local.find(":")? } catch { std.NotFound => continue }
+            if colon == 0u64 || colon + 1u64 >= local.len() {
+                continue
+            }
+            let addr_hex = local[0u64..colon]
+            let port_hex = local[(colon + 1u64)..local.len()].clone()
+            let .Some(port) = parse_hex_u16(port_hex) else { continue }
+            if port == 0u16 {
+                continue
+            }
+            if !is_v6 {
+                let .Some(ip_be) = parse_proc_ipv4_le_to_be(addr_hex) else { continue }
+                if ip_be == 0u32 || ip_be == container_ipv4_be {
+                    insert_sorted_unique_u16(mut out, port)
+                }
+            } else if addr_hex.eq_ignore_ascii_case(IPV6_ANY_HEX) {
+                insert_sorted_unique_u16(mut out, port)
+            } else if addr_hex.len() == 32u64 && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
+                let tail = addr_hex[24u64..32u64]
+                if parse_proc_ipv4_le_to_be(tail) is .Some(ip_be) {
+                    if ip_be == 0u32 || ip_be == container_ipv4_be {
+                        insert_sorted_unique_u16(mut out, port)
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 priv fn has_host_port(targets: [PortTarget], host_port: u16) -> bool {

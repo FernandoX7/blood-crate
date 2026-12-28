@@ -197,8 +197,9 @@ pub fn resolve_bloodcrate_dns(q: DnsQuery, zone: DnsZoneSnapshot) -> DnsLookup {
         target_ip = Option<u32>.Some(ip)
     } else if q.qname.ends_with(suffix) && q.qname.len() > suffix.len() {
         let host_part = q.qname[0u64..(q.qname.len() - suffix.len())]
+        let norm_part = if !host_part.contains(".") { sanitize_dns_label(host_part) } else { "" }
         for rec in zone.containers {
-            if !rec.label.is_empty() && rec.label == host_part {
+            if !rec.label.is_empty() && (rec.label == host_part || (!norm_part.is_empty() && rec.label == norm_part)) {
                 let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
                 target_ip = Option<u32>.Some(ip)
                 break

@@ -41,7 +41,11 @@ test "response_roundtrip_all_variants" {
             mem_available_kb: 1600000u64,
             mem_cached_kb: 128000u64,
         },
-        GuestResponse.PortList { tcp_ports: [80u16, 18080u16], tcp6_loopback_ports: [8090u16] },
+        GuestResponse.PortList {
+            tcp_ports: [80u16, 18080u16],
+            tcp6_loopback_ports: [8090u16],
+            container_ports: [ContainerPortEntry { ipv4_be: 0xAC110003u32, port: 18092u16 }],
+        },
         GuestResponse.Ack,
         GuestResponse.Error { code: 22i32, message: "invalid" },
     ]

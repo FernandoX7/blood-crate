@@ -148,6 +148,12 @@ int32_t bc_linux_pty_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols
     return -ENOSYS;
 }
 
+int64_t bc_linux_list_netns_pids(uint8_t *buf, size_t cap) {
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
 int32_t bc_linux_reap_one(int32_t *exit_code_out) {
     if (exit_code_out != NULL) {
         *exit_code_out = 0;

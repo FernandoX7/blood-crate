@@ -90,9 +90,12 @@ pub fn step_balloon_policy(
     let total_mib = sample.mem_total_kb / 1024u64
     let avail_mib = sample.mem_available_kb / 1024u64
     let cached_mib = sample.mem_cached_kb / 1024u64
-    // On Linux 6.12 virtio_balloon, inflated balloon pages remain in MemTotal but are
-    // subtracted from MemAvailable. Subtract inflated_mib so balloon pages are never
-    // double-counted as active workload memory.
+    // On Linux 6.12 virtio_balloon:
+    // - MemTotal excludes fixed kernel overhead (~4% of configured RAM: kernel image + mem_map).
+    // - Inflated balloon pages stay in MemTotal but are subtracted from MemAvailable.
+    // Account for both kernel_overhead_mib and inflated_mib so the VMM target always leaves
+    // guest MemAvailable >= headroom_mib without oscillating or risking OOM on 4-16 GiB VMs.
+    let kernel_overhead_mib = if config.memory_mib > total_mib { config.memory_mib - total_mib } else { 0u64 }
     let inflated_mib = if config.memory_mib > cur { config.memory_mib - cur } else { 0u64 }
     let effective_total_mib = if total_mib > inflated_mib { total_mib - inflated_mib } else { 0u64 }
     let used_mib = if effective_total_mib > avail_mib { effective_total_mib - avail_mib } else { 0u64 }
@@ -120,7 +123,7 @@ pub fn step_balloon_policy(
         return Option<u64>.None
     }
 
-    let desired_raw = used_mib + headroom_mib
+    let desired_raw = kernel_overhead_mib + used_mib + headroom_mib
     let desired = clamp_u64(round_up_step(desired_raw, BALLOON_STEP_MIB), config.balloon_min_mib, config.memory_mib)
 
     // Expansion when active workload grew above current target minus headroom.
@@ -132,7 +135,9 @@ pub fn step_balloon_policy(
 
     // Smooth contraction with hysteresis & consecutive idle tick confirmation.
     if cur > desired && (cur - desired) >= BALLOON_HYSTERESIS_MIB {
-        st.idle_shrink_ticks = st.idle_shrink_ticks + 1u32
+        if st.idle_shrink_ticks < required_ticks {
+            st.idle_shrink_ticks = st.idle_shrink_ticks + 1u32
+        }
         if st.idle_shrink_ticks < required_ticks {
             return Option<u64>.None
         }

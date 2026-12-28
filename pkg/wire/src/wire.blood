@@ -26,6 +26,12 @@ pub enum GuestRequest {
     Shutdown,
 }
 
+@derive(Copy, bind.Pack, std.Eq, std.Show)
+pub struct ContainerPortEntry {
+    pub ipv4_be: u32,
+    pub port: u16,
+}
+
 @derive(bind.Pack, std.Eq, std.Show)
 pub enum GuestResponse {
     Pong { seq: u64, echo: str, guest_uptime_ms: u64 },
@@ -43,7 +49,11 @@ pub enum GuestResponse {
         mem_available_kb: u64,
         mem_cached_kb: u64,
     },
-    PortList { tcp_ports: Vec<u16>, tcp6_loopback_ports: Vec<u16> },
+    PortList {
+        tcp_ports: Vec<u16>,
+        tcp6_loopback_ports: Vec<u16>,
+        container_ports: Vec<ContainerPortEntry>,
+    },
     Ack,
     Error { code: i32, message: str },
 }

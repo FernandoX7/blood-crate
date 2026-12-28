@@ -39,6 +39,10 @@ pub fn DnsZoneStore.port(s: DnsZoneStore) -> u16 {
     std.sync.Shared.with_mutex(s.state, |mut st| st.active_port)
 }
 
+pub fn DnsZoneStore.guest_ipv4_be(s: DnsZoneStore) -> u32 {
+    std.sync.Shared.with_mutex(s.state, |mut st| st.guest_ipv4_be)
+}
+
 pub fn DnsZoneStore.update_zone(
     s: DnsZoneStore,
     guest_ipv4_be: u32,

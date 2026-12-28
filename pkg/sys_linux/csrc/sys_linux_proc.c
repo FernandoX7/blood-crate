@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -14,6 +15,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <linux/reboot.h>
@@ -207,6 +209,76 @@ int32_t bc_linux_tcp_connect_nonblock(uint8_t family, uint32_t ipv4_be, uint16_t
         }
     }
     return fd;
+}
+
+int64_t bc_linux_list_netns_pids(uint8_t *buf, size_t cap) {
+    if (buf == NULL || cap == 0) {
+        return 0;
+    }
+    struct stat root_st;
+    if (stat("/proc/1/ns/net", &root_st) != 0) {
+        return 0;
+    }
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) {
+        return 0;
+    }
+    dev_t seen_dev[64];
+    ino_t seen_ino[64];
+    size_t seen_n = 0;
+    size_t pos = 0;
+
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL && seen_n < 64) {
+        const char *name = ent->d_name;
+        if (name[0] < '1' || name[0] > '9') {
+            continue;
+        }
+        int all_digits = 1;
+        for (size_t i = 0; name[i] != '\0'; i++) {
+            if (name[i] < '0' || name[i] > '9') {
+                all_digits = 0;
+                break;
+            }
+        }
+        if (!all_digits) {
+            continue;
+        }
+        char ns_path[64];
+        int pn = snprintf(ns_path, sizeof(ns_path), "/proc/%s/ns/net", name);
+        if (pn <= 0 || (size_t)pn >= sizeof(ns_path)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(ns_path, &st) != 0) {
+            continue;
+        }
+        if (st.st_dev == root_st.st_dev && st.st_ino == root_st.st_ino) {
+            continue;
+        }
+        int dup = 0;
+        for (size_t k = 0; k < seen_n; k++) {
+            if (seen_dev[k] == st.st_dev && seen_ino[k] == st.st_ino) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        size_t nlen = strlen(name);
+        if (pos + nlen + 1u > cap) {
+            break;
+        }
+        memcpy(buf + pos, name, nlen);
+        pos += nlen;
+        buf[pos++] = (uint8_t)'\n';
+        seen_dev[seen_n] = st.st_dev;
+        seen_ino[seen_n] = st.st_ino;
+        seen_n++;
+    }
+    closedir(dir);
+    return (int64_t)pos;
 }
 
 int32_t bc_linux_reap_one(int32_t *exit_code_out) {

@@ -133,7 +133,23 @@ priv fn handle_rpc_request(
             let tcp4 = read_proc_text("/proc/net/tcp")
             let tcp6 = read_proc_text("/proc/net/tcp6")
             let (v4, v6_lo) = bloodcrate_core.merge_guest_listen_ports(tcp4, tcp6)
-            bloodcrate_wire.GuestResponse.PortList { tcp_ports: move v4, tcp6_loopback_ports: move v6_lo }
+            let c_entries: Vec<bloodcrate_wire.ContainerPortEntry> = []
+            let pids = bloodcrate_sys_linux.list_container_netns_pids()
+            for pid_str in pids {
+                let fib = read_proc_text("/proc/$pid_str/net/fib_trie")
+                let .Some(c_ip) = bloodcrate_core.parse_proc_fib_trie_local_ipv4(fib) else { continue }
+                let c_tcp4 = read_proc_text("/proc/$pid_str/net/tcp")
+                let c_tcp6 = read_proc_text("/proc/$pid_str/net/tcp6")
+                let c_ports = bloodcrate_core.parse_container_netns_listen_ports(c_tcp4, c_tcp6, c_ip)
+                for p in c_ports {
+                    c_entries.push(bloodcrate_wire.ContainerPortEntry { ipv4_be: c_ip, port: p })
+                }
+            }
+            bloodcrate_wire.GuestResponse.PortList {
+                tcp_ports: move v4,
+                tcp6_loopback_ports: move v6_lo,
+                container_ports: move c_entries,
+            }
         },
         .Shutdown => {
             should_shutdown = true

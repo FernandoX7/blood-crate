@@ -47,6 +47,7 @@ priv fn extract_first_container_ip(el: std.json.Cursor) -> u32 fails { std.json.
 /// Parses Docker `GET /containers/json` output into DNS host records + explicit/auto TCP port targets.
 pub fn parse_containers_net_json(body: [u8]) -> ParsedContainersNet {
     let explicit: Vec<bloodcrate_core.PortTarget> = []
+    let explicit_v6: Vec<bloodcrate_core.PortTarget> = []
     let auto_c: Vec<bloodcrate_core.PortTarget> = []
     let dns: Vec<bloodcrate_core.DnsContainerRecord> = []
     if body.is_empty() {
@@ -100,15 +101,29 @@ pub fn parse_containers_net_json(body: [u8]) -> ParsedContainersNet {
                         if !ptype.eq_ignore_ascii_case("tcp") {
                             continue
                         }
+                        let ip_str = pe.str_or("IP", "")?
                         let pub_p = pe.u64_or("PublicPort", 0u64)?
                         let priv_p = pe.u64_or("PrivatePort", 0u64)?
                         if pub_p > 0u64 && pub_p <= 65535u64 {
-                            explicit.push(bloodcrate_core.PortTarget {
-                                host_port: pub_p.to_u16(),
-                                guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE,
-                                guest_port: pub_p.to_u16(),
-                                ipv6_loopback: false,
-                            })
+                            if ip_str == "::1" || ip_str == "::" {
+                                explicit_v6.push(bloodcrate_core.PortTarget {
+                                    host_port: pub_p.to_u16(),
+                                    guest_ipv4_be: 0u32,
+                                    guest_port: pub_p.to_u16(),
+                                    ipv6_loopback: true,
+                                })
+                            } else {
+                                let dst_ip = match bloodcrate_core.parse_ipv4_be(ip_str) {
+                                    .Some(v) => if v != 0u32 { v } else { bloodcrate_core.IPV4_LOOPBACK_BE },
+                                    .None => bloodcrate_core.IPV4_LOOPBACK_BE,
+                                }
+                                explicit.push(bloodcrate_core.PortTarget {
+                                    host_port: pub_p.to_u16(),
+                                    guest_ipv4_be: dst_ip,
+                                    guest_port: pub_p.to_u16(),
+                                    ipv6_loopback: false,
+                                })
+                            }
                         } else if priv_p > 0u64 && priv_p <= 65535u64 && c_ip != 0u32 {
                             auto_c.push(bloodcrate_core.PortTarget {
                                 host_port: priv_p.to_u16(),
@@ -124,6 +139,11 @@ pub fn parse_containers_net_json(body: [u8]) -> ParsedContainersNet {
         true
     } catch {
         std.json.Bad { .. } => false
+    }
+    // Append IPv6-only explicit mappings after IPv4 so dual-stack bindings prefer IPv4
+    // while explicit `-p [::1]:host:container` dials AF_INET6 ::1 cleanly.
+    for v6_t in explicit_v6 {
+        explicit.push(v6_t)
     }
     ParsedContainersNet {
         explicit_ports: move explicit,
@@ -167,20 +187,31 @@ pub fn sync_network_once(
     if !cfg.enabled {
         return
     }
-    let (guest_v4, guest_v6_lo): (Vec<u16>, Vec<u16>) = match vmm_cli.list_guest_ports() {
-        .Ok((a, b)) => (move a, move b),
-        .Err(_) => ([], []),
+    let port_snap = match vmm_cli.list_guest_ports() {
+        .Ok(snap) => move snap,
+        .Err(_) => GuestPortSnapshot {},
     }
     let parsed = match fetch_running_containers_json(vmm_cli) {
         .Some(raw) => parse_containers_net_json(raw.view_of()),
         .None => ParsedContainersNet { explicit_ports: [], auto_ports: [], dns_records: [] },
     }
+    let auto_all = move parsed.auto_ports
+    for ce in port_snap.container_ports {
+        if ce.ipv4_be != 0u32 && ce.port != 0u16 {
+            auto_all.push(bloodcrate_core.PortTarget {
+                host_port: ce.port,
+                guest_ipv4_be: ce.ipv4_be,
+                guest_port: ce.port,
+                ipv6_loopback: false,
+            })
+        }
+    }
     let reserved_dns = dns_store.port()
     let desired = bloodcrate_core.reconcile_port_targets(
         parsed.explicit_ports.view_of(),
-        guest_v4.view_of(),
-        guest_v6_lo.view_of(),
-        parsed.auto_ports.view_of(),
+        port_snap.tcp_ports.view_of(),
+        port_snap.tcp6_loopback_ports.view_of(),
+        auto_all.view_of(),
         reserved_dns,
     )
     ports_store.set_desired(move desired)
@@ -211,7 +242,9 @@ pub fn run_net_sync_loop(
         let cur_gen = ports_store.sync_generation()
         let due = last_sync_ns == 0u64 || cur_gen != last_gen || (now >= last_sync_ns && (now - last_sync_ns) >= 500000000u64)
         if due {
-            let need_ip = last_ip_ns == 0u64 || (now >= last_ip_ns && (now - last_ip_ns) >= 10000000000u64)
+            let cur_ip = dns_store.guest_ipv4_be()
+            let missing_ip = cur_ip == 0u32 || cur_ip == bloodcrate_core.IPV4_LOOPBACK_BE
+            let need_ip = last_ip_ns == 0u64 || missing_ip || (now >= last_ip_ns && (now - last_ip_ns) >= 10000000000u64)
             last_gen = cur_gen
             last_sync_ns = now
             if need_ip {

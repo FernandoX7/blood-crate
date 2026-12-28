@@ -42,12 +42,14 @@ int32_t bc_darwin_tty_set_raw(int32_t fd) {
     if (!isatty((int)fd)) {
         return -ENOTTY;
     }
-    struct termios orig;
-    if (tcgetattr((int)fd, &orig) != 0) {
-        return -errno;
-    }
 
     pthread_mutex_lock(&g_tty_mu);
+    struct termios orig;
+    if (tcgetattr((int)fd, &orig) != 0) {
+        int saved_err = errno;
+        pthread_mutex_unlock(&g_tty_mu);
+        return -saved_err;
+    }
     int slot = -1;
     int already_saved = 0;
     for (int i = 0; i < BC_TTY_SLOTS; i++) {
@@ -69,28 +71,25 @@ int32_t bc_darwin_tty_set_raw(int32_t fd) {
         g_tty_slots[slot].fd = (int)fd;
         g_tty_slots[slot].saved = orig;
     }
-    pthread_mutex_unlock(&g_tty_mu);
 
     struct termios raw = orig;
     cfmakeraw(&raw);
     if (tcsetattr((int)fd, TCSANOW, &raw) != 0) {
         int saved_err = errno;
         if (!already_saved) {
-            pthread_mutex_lock(&g_tty_mu);
-            if (g_tty_slots[slot].valid && g_tty_slots[slot].fd == (int)fd) {
-                g_tty_slots[slot].valid = 0;
-            }
-            pthread_mutex_unlock(&g_tty_mu);
+            g_tty_slots[slot].valid = 0;
         }
+        pthread_mutex_unlock(&g_tty_mu);
         return -saved_err;
     }
+    pthread_mutex_unlock(&g_tty_mu);
     return 0;
 }
 
 int32_t bc_darwin_tty_restore(int32_t fd) {
+    pthread_mutex_lock(&g_tty_mu);
     struct termios saved;
     int found = 0;
-    pthread_mutex_lock(&g_tty_mu);
     for (int i = 0; i < BC_TTY_SLOTS; i++) {
         if (g_tty_slots[i].valid && g_tty_slots[i].fd == (int)fd) {
             saved = g_tty_slots[i].saved;
@@ -99,15 +98,16 @@ int32_t bc_darwin_tty_restore(int32_t fd) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_tty_mu);
-
     if (!found || !isatty((int)fd)) {
+        pthread_mutex_unlock(&g_tty_mu);
         return 0;
     }
+    int rc = 0;
     if (tcsetattr((int)fd, TCSANOW, &saved) != 0) {
-        return -errno;
+        rc = -errno;
     }
-    return 0;
+    pthread_mutex_unlock(&g_tty_mu);
+    return rc;
 }
 
 int32_t bc_darwin_tty_get_winsize(int32_t fd, uint16_t *rows_out, uint16_t *cols_out) {
@@ -247,8 +247,10 @@ int32_t bc_darwin_mempressure_level(void) {
 void bc_darwin_mempressure_stop(void) {
     pthread_mutex_lock(&g_mp_mu);
     if (g_mp_source != NULL) {
-        dispatch_source_cancel(g_mp_source);
+        dispatch_source_t src = g_mp_source;
         g_mp_source = NULL;
+        dispatch_source_cancel(src);
+        dispatch_release(src);
     }
     atomic_store_explicit(&g_mp_level, 0, memory_order_release);
     pthread_mutex_unlock(&g_mp_mu);

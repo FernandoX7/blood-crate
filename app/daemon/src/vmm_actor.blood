@@ -13,10 +13,16 @@ pub enum VmmActorOp {
     Status,
 }
 
+pub struct GuestPortSnapshot {
+    pub tcp_ports: Vec<u16> = [],
+    pub tcp6_loopback_ports: Vec<u16> = [],
+    pub container_ports: Vec<bloodcrate_wire.ContainerPortEntry> = [],
+}
+
 pub enum VmmActorReply {
     Connected { raw_fd: i32 },
     Status { info: DaemonStatusInfo },
-    Ports { tcp_ports: Vec<u16>, tcp6_loopback_ports: Vec<u16> },
+    Ports { snap: GuestPortSnapshot },
     Ok,
     TrimOk { bytes: u64 },
     Err { message: str },
@@ -160,11 +166,11 @@ pub fn VmmClient.run_trim(c: VmmClient) -> Result<u64, str> needs { std.sys.Net 
     }
 }
 
-pub fn VmmClient.list_guest_ports(c: VmmClient) -> Result<(Vec<u16>, Vec<u16>), str> needs { std.sys.Net } {
+pub fn VmmClient.list_guest_ports(c: VmmClient) -> Result<GuestPortSnapshot, str> needs { std.sys.Net } {
     match c.call(VmmActorOp.ListPorts) {
-        .Ports { tcp_ports, tcp6_loopback_ports } => Result<(Vec<u16>, Vec<u16>), str>.Ok((move tcp_ports, move tcp6_loopback_ports)),
-        .Err { message } => Result<(Vec<u16>, Vec<u16>), str>.Err(message),
-        _ => Result<(Vec<u16>, Vec<u16>), str>.Err("unexpected_reply"),
+        .Ports { snap } => Result<GuestPortSnapshot, str>.Ok(move snap),
+        .Err { message } => Result<GuestPortSnapshot, str>.Err(message),
+        _ => Result<GuestPortSnapshot, str>.Err("unexpected_reply"),
     }
 }
 
@@ -231,7 +237,7 @@ pub fn run_vmm_actor(
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .ListPorts => match sup.list_guest_ports() {
-                        .Ok((tcp_ports, tcp6_loopback_ports)) => VmmActorReply.Ports { tcp_ports: move tcp_ports, tcp6_loopback_ports: move tcp6_loopback_ports },
+                        .Ok(snap) => VmmActorReply.Ports { snap: move snap },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Status => VmmActorReply.Status { info: sup.status() },

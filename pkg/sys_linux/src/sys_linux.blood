@@ -24,6 +24,7 @@ pub extern service LinuxNative {
     fn run_shell_wait(cmd: std.ffi.CStr, timeout_ms: u32) -> i32 = "bc_linux_run_shell_wait"
     fn open_pty_shell(mut child_pid: i32) -> i32 = "bc_linux_open_pty_shell"
     fn pty_set_winsize(master_fd: i32, rows: u16, cols: u16) -> i32 = "bc_linux_pty_set_winsize"
+    fn list_netns_pids(mut buf: [u8]) -> i64 = "bc_linux_list_netns_pids"
     fn reap_one(mut exit_code: i32) -> i32 = "bc_linux_reap_one"
     fn kill_pid(pid: i32, sig: i32) -> i32 = "bc_linux_kill_pid"
     fn write_console(buf: [u8]) -> i64 = "bc_linux_write_console"
@@ -263,6 +264,25 @@ pub fn open_pty_shell() -> Result<(std.os.Fd, i32), i32> needs { LinuxNative } {
 
 pub fn pty_set_winsize(master_raw_fd: i32, rows: u16, cols: u16) -> i32 needs { LinuxNative } {
     LinuxNative.pty_set_winsize(master_raw_fd, rows, cols)
+}
+
+pub fn list_container_netns_pids() -> Vec<str> needs { LinuxNative } {
+    let buf = std.bytes.Bytes.zeroed(1024u64)
+    let rc = LinuxNative.list_netns_pids(mut buf.slice_mut(0u64, 1024u64))
+    let out: Vec<str> = []
+    if rc <= 0i64 {
+        return out
+    }
+    let n = rc.to_u64()
+    let capped = if n > 1024u64 { 1024u64 } else { n }
+    let text = std.text.from_utf8_lossy(buf.view_range(0u64, capped))
+    for raw_line in text.lines() {
+        let p = raw_line.trim()
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
 }
 
 pub fn reap_one() -> i32 needs { LinuxNative } {

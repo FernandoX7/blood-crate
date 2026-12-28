@@ -3,6 +3,13 @@ namespace bloodcrate_daemon
 
 priv const MAX_FWD_LISTENERS: u64 = 64u64
 priv const FWD_TOKEN_BASE: u64 = 300u64
+priv const CONFLICT_RETRY_INTERVAL_NS: u64 = 1000000000u64
+
+@derive(Copy)
+priv struct ConflictEntry {
+    port: u16,
+    next_retry_ns: u64,
+}
 
 pub linear struct FwdAcceptJob {
     pub client_fd: std.os.Fd,
@@ -110,13 +117,23 @@ priv fn find_target_by_host_port(targets: [bloodcrate_core.PortTarget], port: u1
     Option<bloodcrate_core.PortTarget>.None
 }
 
-priv fn contains_port_u16(ports: [u16], port: u16) -> bool {
-    for p in ports {
-        if p == port {
-            return true
+priv fn find_conflict_idx(conflicts: [ConflictEntry], port: u16) -> Option<u64> {
+    for i in 0u64..conflicts.len() {
+        if conflicts[i].port == port {
+            return Option<u64>.Some(i)
         }
     }
-    false
+    Option<u64>.None
+}
+
+priv fn remove_conflict_port(mut conflicts: Vec<ConflictEntry>, port: u16) {
+    let next: Vec<ConflictEntry> = []
+    for c in conflicts {
+        if c.port != port {
+            next.push(c)
+        }
+    }
+    conflicts = move next
 }
 
 priv fn close_listener_slot(mut poller: std.sys.Poller, mut slot: BoundListenerSlot) needs { std.sys.Net, std.sys.Poll } {
@@ -192,10 +209,11 @@ pub fn run_port_forwarder(
     for _i in 0u64..MAX_FWD_LISTENERS {
         slots.push(BoundListenerSlot {})
     }
-    let conflicts: Vec<u16> = []
+    let conflicts: Vec<ConflictEntry> = []
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let now_ns = std.perf.now_ns()
         let desired = store.desired_snapshot()
 
         // 1. Unbind listeners whose host_port disappeared, or refresh updated guest target metadata.
@@ -210,15 +228,15 @@ pub fn run_port_forwarder(
         }
 
         // 2. Drop conflicts for ports no longer requested so future containers can retry cleanly.
-        let next_conflicts: Vec<u16> = []
+        let next_conflicts: Vec<ConflictEntry> = []
         for cp in conflicts {
-            if find_target_by_host_port(desired.view_of(), cp) is .Some(_) {
+            if find_target_by_host_port(desired.view_of(), cp.port) is .Some(_) {
                 next_conflicts.push(cp)
             }
         }
         conflicts = move next_conflicts
 
-        // 3. Bind newly requested ports (skipping already-bound and known-conflicted ports).
+        // 3. Bind newly requested ports and retry previously conflicted ports once backoff expires.
         for t in desired {
             let already = for i in 0u64..slots.len() {
                 if slots[i].active && slots[i].target.host_port == t.host_port {
@@ -227,8 +245,14 @@ pub fn run_port_forwarder(
             } else {
                 false
             }
-            if already || contains_port_u16(conflicts.view_of(), t.host_port) {
+            if already {
                 continue
+            }
+            let conf_idx = find_conflict_idx(conflicts.view_of(), t.host_port)
+            if conf_idx is .Some(ci) {
+                if now_ns < conflicts[ci].next_retry_ns {
+                    continue
+                }
             }
             let free_idx: u64 = slots.len()
             for i in 0u64..slots.len() {
@@ -260,15 +284,25 @@ pub fn run_port_forwarder(
                         slots[free_idx].active = true
                         slots[free_idx].fd = std.os.into_raw(move lfd)
                         slots[free_idx].target = t
+                        if conf_idx is .Some(_) {
+                            remove_conflict_port(mut conflicts, t.host_port)
+                        }
                     } else {
                         std.sys.Net.close_quiet(move lfd)
                     }
                 },
                 .Err(_) => {
-                    conflicts.push(t.host_port)
-                    if log_conflicts {
-                        let p = t.host_port
-                        write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                    if conf_idx is .Some(ci) {
+                        conflicts[ci].next_retry_ns = now_ns + CONFLICT_RETRY_INTERVAL_NS
+                    } else {
+                        conflicts.push(ConflictEntry {
+                            port: t.host_port,
+                            next_retry_ns: now_ns + CONFLICT_RETRY_INTERVAL_NS,
+                        })
+                        if log_conflicts {
+                            let p = t.host_port
+                            write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                        }
                     }
                 },
             }
@@ -283,7 +317,7 @@ pub fn run_port_forwarder(
         }
         let conflict_out: Vec<u16> = []
         for cp in conflicts {
-            conflict_out.push(cp)
+            conflict_out.push(cp.port)
         }
         store.set_bound_state(move active_out, move conflict_out)
 

@@ -27,6 +27,7 @@ int32_t bc_linux_spawn_shell_bg(const char *cmd, const char *log_path);
 int32_t bc_linux_run_shell_wait(const char *cmd, uint32_t timeout_ms);
 int32_t bc_linux_open_pty_shell(int32_t *child_pid_out);
 int32_t bc_linux_pty_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols);
+int64_t bc_linux_list_netns_pids(uint8_t *buf, size_t cap);
 int32_t bc_linux_reap_one(int32_t *exit_code_out);
 int32_t bc_linux_kill_pid(int32_t pid, int32_t sig);
 int64_t bc_linux_write_console(const uint8_t *buf, size_t len);

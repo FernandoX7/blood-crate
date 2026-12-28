@@ -43,14 +43,27 @@ test "proc_net_tcp_listen_parser_and_reconcile" {
     let tcp6 = "  sl  local_address                         remote_address                        st\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A\n   1: 00000000000000000000000001000000:1F9A 00000000000000000000000000000000:0000 0A\n   2: 00000000000000000000000001000000:46A0 00000000000000000000000000000000:0000 0A\n"
 
     let (v4, v6_lo) = merge_guest_listen_ports(tcp4, tcp6)
-    // 0x0050 = 80, 0x1F90 = 8080, 0x46A0 = 18080; 0x9999 is state 01 (ESTABLISHED, ignored).
-    assert v4.len() == 3u64
+    // 0x0050 = 80, 0x46A0 = 18080 from /proc/net/tcp; 0x9999 is state 01 (ESTABLISHED, ignored).
+    assert v4.len() == 2u64
     assert v4[0u64] == 80u16
-    assert v4[1u64] == 8080u16
-    assert v4[2u64] == 18080u16
-    // 0x1F9A = 8090 is IPv6-loopback-only; 0x46A0 already present in v4 so not duplicated.
-    assert v6_lo.len() == 1u64
-    assert v6_lo[0u64] == 8090u16
+    assert v4[1u64] == 18080u16
+    // 0x1F90 = 8080 (::) and 0x1F9A = 8090 (::1) appear only in /proc/net/tcp6 so dialing ::1 handles
+    // both IPV6_V6ONLY=0 and IPV6_V6ONLY=1; 0x46A0 is already in v4 so not duplicated.
+    assert v6_lo.len() == 2u64
+    assert v6_lo[0u64] == 8080u16
+    assert v6_lo[1u64] == 8090u16
+
+    // Container netns fib_trie + /proc/<pid>/net/tcp* discovery (skips 127.0.0.11:53 Docker DNS).
+    let fib = "Main:\n  +-- 127.0.0.0/8 2 0 2\n     |-- 127.0.0.1\n        /32 host LOCAL\n  +-- 172.17.0.0/16 2 0 2\n     |-- 172.17.0.3\n        /32 host LOCAL\n"
+    let .Some(c_ip) = parse_proc_fib_trie_local_ipv4(fib) else { assert false; return }
+    assert c_ip == 0xAC110003u32
+    let c_tcp4 = "sl local_address rem_address st\n0: 0B00007F:0035 00000000:0000 0A\n1: 0100007F:1111 00000000:0000 0A\n2: 030011AC:2328 00000000:0000 0A\n"
+    let c_tcp6 = "sl local_address rem_address st\n0: 00000000000000000000000000000000:46AC 00000000000000000000000000000000:0000 0A\n1: 00000000000000000000000001000000:2222 00000000000000000000000000000000:0000 0A\n"
+    let c_ports = parse_container_netns_listen_ports(c_tcp4, c_tcp6, c_ip)
+    // Expect 9000 (0x2328 on 172.17.0.3) and 18092 (0x46AC on ::); 53 (127.0.0.11), 4369 (127.0.0.1), 8738 (::1) excluded.
+    assert c_ports.len() == 2u64
+    assert c_ports[0u64] == 9000u16
+    assert c_ports[1u64] == 18092u16
 
     // Empty and malformed inputs return empty without trapping.
     let (e4, e6) = merge_guest_listen_ports("", "garbage line without colons\n0: bad:ZZZZ 0:0 0A\n")
@@ -65,9 +78,11 @@ test "proc_net_tcp_listen_parser_and_reconcile" {
         PortTarget { host_port: 10053u16, guest_ipv4_be: 0xAC110002u32, guest_port: 10053u16, ipv6_loopback: false },
     ]
     let merged = reconcile_port_targets(explicit.view_of(), v4.view_of(), v6_lo.view_of(), auto_c.view_of(), 10053u16)
-    // Expect 18080 (explicit), 80, 8080, 8090 (v6 lo), 3000 (auto container); 10053 excluded!
+    // Expect 18080 (explicit), 80 (v4), 8080 (v6), 8090 (v6), 3000 (auto container); 10053 excluded!
     assert merged.len() == 5u64
     assert merged[0u64].host_port == 18080u16
+    assert merged[2u64].host_port == 8080u16
+    assert merged[2u64].ipv6_loopback
     assert merged[3u64].host_port == 8090u16
     assert merged[3u64].ipv6_loopback
     assert merged[4u64].host_port == 3000u16
@@ -90,12 +105,16 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
         ],
     }
 
-    // Case-insensitive container lookup -> 127.0.0.1
+    // Case-insensitive container lookup -> 127.0.0.1 (both hyphenated and underscore queries work).
     let raw_api = build_test_dns_query(0x1234u16, "API-WEB.BloodCrate.Local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_api) = parse_dns_query(raw_api.view_of()) else { assert false; return }
     assert q_api.qname == "api-web.bloodcrate.local"
     let lu_api = resolve_bloodcrate_dns(q_api, zone)
     assert lu_api == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
+
+    let raw_under = build_test_dns_query(0x1235u16, "api_web.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
+    let .Some(q_under) = parse_dns_query(raw_under.view_of()) else { assert false; return }
+    assert resolve_bloodcrate_dns(q_under, zone) == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
     let resp_api = build_dns_response(q_api, lu_api)
     assert resp_api.len() >= 12u64 + q_api.question_wire.len() + 16u64
     // Transaction ID echoed, ANCOUNT == 1, last 4 bytes == 127.0.0.1
@@ -205,6 +224,39 @@ test "adaptive_balloon_policy_hysteresis_expansion_and_pressure" {
     assert crit_step == Option<u64>.Some(1024u64)
     assert host_mem_pressure_from_code(2i32) == HostMemPressure.Critical
     assert host_mem_pressure_str(HostMemPressure.Warn) == "warn"
+}
+
+test "adaptive_balloon_8gib_kernel_overhead_zero_oscillation" {
+    // Regression test for real Apple Silicon 8 GiB Linux 6.12 VM telemetry:
+    // memory_mib=8192, MemTotal=7937 MiB (kernel_overhead=255 MiB), used=316 MiB, cached=0 MiB.
+    let cfg = BalloonPolicyConfig { memory_mib: 8192u64, balloon_min_mib: 256u64 }
+    let st = BalloonPolicyState { current_target_mib: 8192u64, idle_shrink_ticks: 0u32 }
+    let mem_total_mib = 7937u64
+    let active_used_mib = 316u64
+    let expansions: u64 = 0u64
+
+    for _tick in 0u64..40u64 {
+        let prev = st.current_target_mib
+        let inflated = cfg.memory_mib - prev
+        let eff_total = if mem_total_mib > inflated { mem_total_mib - inflated } else { 0u64 }
+        let avail_mib = if eff_total > active_used_mib { eff_total - active_used_mib } else { 0u64 }
+        // Must NEVER starve guest MemAvailable below expand floor (192 MiB) during idle contraction.
+        assert avail_mib >= 192u64
+        let sample = BalloonSample {
+            mem_total_kb: mem_total_mib * 1024u64,
+            mem_available_kb: avail_mib * 1024u64,
+            mem_cached_kb: 0u64,
+            host_pressure: HostMemPressure.Normal,
+        }
+        if step_balloon_policy(cfg, mut st, sample) is .Some(next) {
+            if next > prev {
+                expansions = expansions + 1u64
+            }
+        }
+    }
+    assert expansions == 0u64
+    // Settled cleanly at kernel_overhead(255) + used(316) + headroom(256) = 827 -> 832 MiB.
+    assert st.current_target_mib == 832u64
 }
 
 test "normalize_posix_path_and_spaces_bind_translation" {

@@ -355,7 +355,7 @@ pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs {
     }
 }
 
-pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<(Vec<u16>, Vec<u16>), str> needs {
+pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<GuestPortSnapshot, str> needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -365,8 +365,12 @@ pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<(Vec<u16>, V
 } {
     let fd = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)?
     match guest_rpc_call(move fd, bloodcrate_wire.GuestRequest.ListPorts, 2500u64)? {
-        .PortList { tcp_ports, tcp6_loopback_ports } => Result<(Vec<u16>, Vec<u16>), str>.Ok((move tcp_ports, move tcp6_loopback_ports)),
-        _ => Result<(Vec<u16>, Vec<u16>), str>.Err("ports_unexpected_reply"),
+        .PortList { tcp_ports, tcp6_loopback_ports, container_ports } => Result<GuestPortSnapshot, str>.Ok(GuestPortSnapshot {
+            tcp_ports: move tcp_ports,
+            tcp6_loopback_ports: move tcp6_loopback_ports,
+            container_ports: move container_ports,
+        }),
+        _ => Result<GuestPortSnapshot, str>.Err("ports_unexpected_reply"),
     }
 }
 
