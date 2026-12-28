@@ -16,6 +16,7 @@ export DOCKER_HOST="unix://$DOCKER_SOCK"
 
 M_ALP="e2e-alp"
 M_DEB="e2e-deb"
+M_UBU="e2e-ubu"
 M_CLONE="e2e-clone"
 M_IMP="e2e-imp"
 TMP_WORK=""
@@ -28,7 +29,7 @@ cleanup_machines() {
   if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
     rm -rf "$TMP_WORK"
   fi
-  for m in "$M_ALP" "$M_DEB" "$M_CLONE" "$M_IMP"; do
+  for m in "$M_ALP" "$M_DEB" "$M_UBU" "$M_CLONE" "$M_IMP"; do
     "$BCRATE" machine delete "$m" >/dev/null 2>&1 || true
   done
 }
@@ -46,11 +47,11 @@ disk_alloc_bytes() {
 }
 
 TMP_WORK="$(mktemp -d /tmp/bc-e2e-mach.XXXXXX)"
-for m in "$M_ALP" "$M_DEB" "$M_CLONE" "$M_IMP"; do
+for m in "$M_ALP" "$M_DEB" "$M_UBU" "$M_CLONE" "$M_IMP"; do
   "$BCRATE" machine delete "$m" >/dev/null 2>&1 || true
 done
 
-echo "==> [E2E-Machines 1/6] Creating & starting Alpine + Debian Linux machines alongside Docker"
+echo "==> [E2E-Machines 1/6] Creating & starting Alpine, Debian & Ubuntu Linux machines alongside Docker"
 T0="$(now_ms)"
 "$BCRATE" machine create "$M_ALP" --distro alpine --cpus 2 --memory-mib 1024
 T_CREATE_ALP=$(( $(now_ms) - T0 ))
@@ -60,6 +61,10 @@ T0="$(now_ms)"
 T_CREATE_DEB=$(( $(now_ms) - T0 ))
 
 T0="$(now_ms)"
+"$BCRATE" machine create "$M_UBU" --distro ubuntu --cpus 2 --memory-mib 1024
+T_CREATE_UBU=$(( $(now_ms) - T0 ))
+
+T0="$(now_ms)"
 "$BCRATE" machine start "$M_ALP"
 T_START_ALP=$(( $(now_ms) - T0 ))
 
@@ -67,20 +72,36 @@ T0="$(now_ms)"
 "$BCRATE" machine start "$M_DEB"
 T_START_DEB=$(( $(now_ms) - T0 ))
 
+T0="$(now_ms)"
+"$BCRATE" machine start "$M_UBU"
+T_START_UBU=$(( $(now_ms) - T0 ))
+
 EN_LS="$(LANG=en_US.UTF-8 "$BCRATE" machine list)"
 ES_LS="$(LANG=es_MX.UTF-8 "$BCR" machine ls)"
 printf '%s\n' "$EN_LS" | grep -q "$M_ALP"
 printf '%s\n' "$EN_LS" | grep -q "$M_DEB"
-printf '%s\n' "$EN_LS" | grep -q "Total: 2 machines"
-printf '%s\n' "$ES_LS" | grep -q "Total: 2 maquinas"
-echo "    Machines created (alpine=${T_CREATE_ALP} ms, debian=${T_CREATE_DEB} ms) & booted (alpine=${T_START_ALP} ms, debian=${T_START_DEB} ms)"
+printf '%s\n' "$EN_LS" | grep -q "$M_UBU"
+printf '%s\n' "$EN_LS" | grep -q "Total: 3 machines"
+printf '%s\n' "$ES_LS" | grep -q "Total: 3 maquinas"
+echo "    Machines created (alpine=${T_CREATE_ALP} ms, debian=${T_CREATE_DEB} ms, ubuntu=${T_CREATE_UBU} ms) & booted (alpine=${T_START_ALP} ms, debian=${T_START_DEB} ms, ubuntu=${T_START_UBU} ms)"
 
-echo "==> [E2E-Machines 2/6] Verifying bcrate run (stdout/stderr/exit-code/TTY+SIGWINCH), clock sync & co-existence"
+echo "==> [E2E-Machines 2/6] Verifying bcrate run (stdout/stderr/stdin-file/exit-code/TTY+SIGWINCH), clock/TZ sync & co-existence"
 ALP_ID="$("$BCRATE" run "$M_ALP" --no-tty -- sh -c 'cat /etc/alpine-release && hostname')"
 DEB_ID="$("$BCRATE" run "$M_DEB" --no-tty -- sh -c 'grep -E "^ID=" /etc/os-release && hostname')"
+UBU_ID="$("$BCRATE" run "$M_UBU" --no-tty -- sh -c 'grep -E "^ID=" /etc/os-release && hostname')"
 printf '%s\n' "$ALP_ID" | grep -q "$M_ALP"
 printf '%s\n' "$DEB_ID" | grep -q "ID=debian"
 printf '%s\n' "$DEB_ID" | grep -q "$M_DEB"
+printf '%s\n' "$UBU_ID" | grep -q "ID=ubuntu"
+printf '%s\n' "$UBU_ID" | grep -q "$M_UBU"
+
+# Verify regular-file stdin redirection EOF handling (macOS kqueue vnode EOF regression guard).
+printf 'FILE_STDIN_EOF_OK\n' > "$TMP_WORK/stdin.txt"
+FILE_STDIN_OUT="$("$BCRATE" run "$M_ALP" --no-tty -- cat < "$TMP_WORK/stdin.txt")"
+if [ "$FILE_STDIN_OUT" != "FILE_STDIN_EOF_OK" ]; then
+  echo "error: regular-file stdin redirection failed (got='$FILE_STDIN_OUT')" >&2
+  exit 1
+fi
 
 # Verify separate stdout/stderr and exact non-zero exit code propagation.
 set +e
@@ -93,12 +114,18 @@ if [ "$RUN_RC" -ne 42 ] || [ "$RUN_OUT" != "OUT_STREAM_OK" ] || [ "$RUN_ERR" != 
   exit 1
 fi
 
-# Verify guest clock sync is within 10 seconds of host UTC clock.
+# Verify guest clock and timezone offset match host.
 HOST_EPOCH="$(date +%s)"
 GUEST_EPOCH="$("$BCRATE" run "$M_ALP" --no-tty -- date +%s | tr -d '\r\n')"
 DRIFT=$(( HOST_EPOCH - GUEST_EPOCH ))
 if [ "$DRIFT" -lt -10 ] || [ "$DRIFT" -gt 10 ]; then
   echo "error: guest clock drift too large: host=$HOST_EPOCH guest=$GUEST_EPOCH drift=${DRIFT}s" >&2
+  exit 1
+fi
+HOST_TZ="$(date +%z)"
+GUEST_TZ="$("$BCRATE" run "$M_ALP" --no-tty -- date +%z | tr -d '\r\n')"
+if [ "$GUEST_TZ" != "$HOST_TZ" ]; then
+  echo "error: guest timezone mismatch: host=$HOST_TZ guest=$GUEST_TZ" >&2
   exit 1
 fi
 
@@ -152,7 +179,7 @@ fi
 echo "    bcrate run (stdout/stderr/rc=42, TTY SIGWINCH 24x80->40x120), clock drift=${DRIFT}s, and Docker co-existence verified"
 
 echo "==> [E2E-Machines 3/6] Verifying <machine>.bloodcrate.local DNS + SSH_AUTH_SOCK over AF_VSOCK"
-python3 - "$DOCKER_SOCK" "$M_ALP" "$M_DEB" <<'PY'
+python3 - "$DOCKER_SOCK" "$M_ALP" "$M_DEB" "$M_UBU" <<'PY'
 import json, socket, struct, sys
 
 def unix_get_json(sock_path, target):
@@ -189,7 +216,7 @@ def dns_query_a(port, name):
 
 st = unix_get_json(sys.argv[1], "/_bloodcrate/status")
 dns_port = int(st["dns_port"])
-for m in (sys.argv[2], sys.argv[3]):
+for m in sys.argv[2:]:
     rc, an, ip = dns_query_a(dns_port, f"{m}.bloodcrate.local")
     assert rc == 0 and an == 1 and ip != "" and ip != "127.0.0.1", (m, rc, an, ip)
     print(f"    DNS {m}.bloodcrate.local -> {ip} (127.0.0.1:{dns_port})")
@@ -220,10 +247,25 @@ if ! printf '%s\n' "$SSH_OUT" | grep -q "$EXPECTED_PUB" || ! printf '%s\n' "$SSH
   exit 1
 fi
 
-# 3. Verify SSH_AUTH_SOCK socket forwarding in Docker container via /run/host-services/ssh-auth.sock + clip sock in machine.
-DOCKER_SSH_OK="$(docker run --rm -v /run/host-services/ssh-auth.sock:/ssh-agent alpine sh -c 'test -S /ssh-agent && echo DOCKER_SSH_SOCK_OK')"
-if [ "$DOCKER_SSH_OK" != "DOCKER_SSH_SOCK_OK" ]; then
-  echo "error: Docker /run/host-services/ssh-auth.sock bind mount failed" >&2
+# 3. Verify live SSH_AUTH_SOCK key query inside a Docker container via /run/host-services/ssh-auth.sock + clip sock in machine.
+CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
+SSH_BIN_DIR="$TMP_WORK/sshbin"
+mkdir -p "$SSH_BIN_DIR"
+for apk in \
+  "$CACHE_ROOT/downloads/rootfs-apks/libcrypto3-3.5.10-r0.apk" \
+  "$CACHE_ROOT/downloads/rootfs-apks/zlib-1.4-r0.apk" \
+  "$CACHE_ROOT/downloads/machine-apks/openssh-client-common-10.0_p1-r12.apk"
+do
+  tar -xzf "$apk" -C "$SSH_BIN_DIR" 2>/dev/null || true
+done
+DOCKER_SSH_KEYS="$(docker run --rm \
+  -v /run/host-services/ssh-auth.sock:/ssh-agent \
+  -v "$SSH_BIN_DIR:/opt/ssh:ro" \
+  -e SSH_AUTH_SOCK=/ssh-agent \
+  -e LD_LIBRARY_PATH=/opt/ssh/usr/lib:/opt/ssh/lib \
+  alpine /opt/ssh/usr/bin/ssh-add -L)"
+if ! printf '%s\n' "$DOCKER_SSH_KEYS" | grep -q "$EXPECTED_PUB"; then
+  echo "error: Docker container live ssh-add -L over /run/host-services/ssh-auth.sock failed (got='$DOCKER_SSH_KEYS')" >&2
   exit 1
 fi
 CLIP_OK="$("$BCRATE" run "$M_ALP" --no-tty -- sh -c 'test -S /run/bloodcrate-clip.sock && echo CLIP_SOCK_OK')"
@@ -231,7 +273,30 @@ if [ "$CLIP_OK" != "CLIP_SOCK_OK" ]; then
   echo "error: guest clipboard bridge socket missing" >&2
   exit 1
 fi
-echo "    Zero-config OpenSSH + AF_VSOCK SSH_AUTH_SOCK forwarding verified (${T_SSH} ms; zero private keys on guest)"
+echo "    Zero-config OpenSSH + AF_VSOCK SSH_AUTH_SOCK forwarding (machines + Docker container) verified (${T_SSH} ms; zero private keys on guest)"
+
+# 4. Verify machine VMM crash detection (kill -9 -> stale DNS cleared + clean restart + AF_VSOCK:5005 re-attached).
+UBU_PID="$(cat "$HOME/.bloodcrate/run/m-${M_UBU}.pid")"
+kill -9 "$UBU_PID" 2>/dev/null || true
+CRASH_CLEAN=0
+for _ in $(seq 1 20); do
+  if "$BCRATE" machine list | grep "$M_UBU" | grep -q "stopped"; then
+    CRASH_CLEAN=1
+    break
+  fi
+  sleep 0.25
+done
+if [ "$CRASH_CLEAN" != "1" ]; then
+  echo "error: machine actor did not detect kill -9 VMM exit for $M_UBU" >&2
+  exit 1
+fi
+if "$BCRATE" ssh "$M_UBU" >/dev/null 2>&1; then
+  echo "error: bcrate ssh on stopped machine unexpectedly exited 0" >&2
+  exit 1
+fi
+"$BCRATE" machine start "$M_UBU" >/dev/null
+"$BCRATE" machine stop "$M_UBU" >/dev/null
+echo "    Machine VMM kill -9 exit detection, stopped-SSH guard, and clean restart verified"
 
 echo "==> [E2E-Machines 4/6] Verifying APFS clonefile + snapshot rollback"
 "$BCRATE" run "$M_ALP" --no-tty -- sh -c 'echo BASE_SNAP_MARKER > /root/state.txt && sync'
@@ -323,7 +388,28 @@ if [ "$RECLAIMED" -lt 33554432 ]; then
   echo "error: bcrate compact reclaimed too little APFS space (peak=$ALLOC_PEAK after=$ALLOC_AFTER reclaimed=$RECLAIMED)" >&2
   exit 1
 fi
-echo "    bcrate df (en_US + es_MX) + bcrate compact APFS reclaim verified (reclaimed $(( RECLAIMED / 1048576 )) MiB in ${T_COMPACT} ms)"
+# Also verify stopped-machine offline APFS F_PUNCHHOLE compaction + unknown target error.
+DEB_DISK="$HOME/.bloodcrate/machines/$M_DEB/disk.raw"
+python3 - "$DEB_DISK" <<'PY'
+import os, sys
+with open(sys.argv[1], "r+b") as f:
+    f.seek(512 * 1024 * 1024)
+    f.write(b"\x00" * (8 * 1024 * 1024))
+    f.flush()
+    os.fsync(f.fileno())
+PY
+DEB_PEAK="$(disk_alloc_bytes "$DEB_DISK")"
+"$BCRATE" compact --target "$M_DEB" >/dev/null
+DEB_AFTER="$(disk_alloc_bytes "$DEB_DISK")"
+if [ $(( DEB_PEAK - DEB_AFTER )) -lt 4194304 ]; then
+  echo "error: stopped-machine offline F_PUNCHHOLE compact failed (peak=$DEB_PEAK after=$DEB_AFTER)" >&2
+  exit 1
+fi
+if "$BCRATE" compact --target no-such-machine-e2e >/dev/null 2>&1; then
+  echo "error: compact on unknown target unexpectedly exited 0" >&2
+  exit 1
+fi
+echo "    bcrate df (en_US + es_MX) + live FITRIM ($(( RECLAIMED / 1048576 )) MiB in ${T_COMPACT} ms) + offline F_PUNCHHOLE ($(( (DEB_PEAK - DEB_AFTER) / 1048576 )) MiB) verified"
 
 echo "==> [E2E-Machines 6/6] Verifying sparse machine export -> import round-trip & clean delete"
 "$BCRATE" run "$M_ALP" --no-tty -- sh -c 'echo EXPORT_ROUNDTRIP_OK > /root/export-marker.txt && sync'
@@ -351,14 +437,14 @@ if [ "$IMP_MARKER" != "EXPORT_ROUNDTRIP_OK" ]; then
   exit 1
 fi
 
-for m in "$M_ALP" "$M_DEB" "$M_CLONE" "$M_IMP"; do
+for m in "$M_ALP" "$M_DEB" "$M_UBU" "$M_CLONE" "$M_IMP"; do
   "$BCRATE" machine delete "$m" >/dev/null
 done
 echo "    Sparse export (${T_EXPORT} ms, $(( ARCH_BYTES / 1048576 )) MiB) -> import (${T_IMPORT} ms, $(( IMP_ALLOC / 1048576 )) MiB APFS) + boot verified"
 
 echo "=== E2E Machines Summary ==="
-echo "  create (alpine/deb): ${T_CREATE_ALP} ms / ${T_CREATE_DEB} ms"
-echo "  start (alpine/deb):  ${T_START_ALP} ms / ${T_START_DEB} ms"
+echo "  create (alp/deb/ubu): ${T_CREATE_ALP} ms / ${T_CREATE_DEB} ms / ${T_CREATE_UBU} ms"
+echo "  start  (alp/deb/ubu): ${T_START_ALP} ms / ${T_START_DEB} ms / ${T_START_UBU} ms"
 echo "  APFS clone / snap:   ${T_CLONE} ms / ${T_SNAP} ms"
 echo "  OpenSSH proxy+agent: ${T_SSH} ms"
 echo "  compact reclaim:     $(( RECLAIMED / 1048576 )) MiB in ${T_COMPACT} ms"

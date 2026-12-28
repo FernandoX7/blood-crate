@@ -99,8 +99,12 @@ pub fn unix_http_upgrade_exec(
         | bloodcrate_wire.WireError.Malformed => return Result<u8, str>.Err("encode"),
     }
 
+    let norm_machine = match bloodcrate_core.validate_machine_name(machine) {
+        .Ok(n) => n,
+        .Err(_) => return Result<u8, str>.Err("http_400"),
+    }
     let ssh_sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
-    let path = "/_bloodcrate/machines/$machine/exec"
+    let path = "/_bloodcrate/machines/$norm_machine/exec"
     let opened = match unix_http_upgrade_open(sock_path, path, ssh_sock) {
         .Ok(u) => move u,
         .Err(e) => return Result<u8, str>.Err(e),
@@ -136,7 +140,8 @@ pub fn unix_http_upgrade_exec(
         std.sys.IoError { .. } => return Result<u8, str>.Err("poll_add_sock"),
     }
 
-    let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+    let stdin_is_reg = !term_is_tty && bloodcrate_sys_darwin.is_regular_file_fd(0i32)
+    let stdin_open = if stdin_is_reg { true } else { register_raw_fd(mut poller, 0i32, TOK_STDIN) }
     let stdin_paused = false
     let winch_reg = if winch_fd >= 0i32 { register_raw_fd(mut poller, winch_fd, TOK_WINCH) } else { false }
     defer {
@@ -164,7 +169,9 @@ pub fn unix_http_upgrade_exec(
 
     while running {
         if stdin_open {
-            if !stdin_paused && to_sock.len() >= 65536u64 {
+            if stdin_is_reg {
+                drain_reg_stdin(mut scratch, mut to_sock, 2u8, mut stdin_open)
+            } else if !stdin_paused && to_sock.len() >= 65536u64 {
                 deregister_raw_fd(mut poller, 0i32)
                 stdin_paused = true
             } else if stdin_paused && to_sock.len() < 32768u64 {
@@ -279,8 +286,12 @@ pub fn unix_http_upgrade_proxy(sock_path: str, machine: str) -> Result<(), str> 
     std.sys.Poll,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let norm_machine = match bloodcrate_core.validate_machine_name(machine) {
+        .Ok(n) => n,
+        .Err(_) => return Result<(), str>.Err("http_400"),
+    }
     let ssh_sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
-    let opened = match unix_http_upgrade_open(sock_path, "/_bloodcrate/machines/$machine/proxy", ssh_sock) {
+    let opened = match unix_http_upgrade_open(sock_path, "/_bloodcrate/machines/$norm_machine/proxy", ssh_sock) {
         .Ok(u) => move u,
         .Err(e) => return Result<(), str>.Err(e),
     }
@@ -302,7 +313,8 @@ pub fn unix_http_upgrade_proxy(sock_path: str, machine: str) -> Result<(), str> 
     } catch {
         std.sys.IoError { .. } => return Result<(), str>.Err("poll_add_sock"),
     }
-    let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+    let stdin_is_reg = bloodcrate_sys_darwin.is_regular_file_fd(0i32)
+    let stdin_open = if stdin_is_reg { true } else { register_raw_fd(mut poller, 0i32, TOK_STDIN) }
     let stdin_paused = false
     let to_sock = std.bytes.Bytes.new()
     let scratch = std.bytes.Bytes.zeroed(8192u64)
@@ -314,7 +326,9 @@ pub fn unix_http_upgrade_proxy(sock_path: str, machine: str) -> Result<(), str> 
 
     while running {
         if stdin_open {
-            if !stdin_paused && to_sock.len() >= 65536u64 {
+            if stdin_is_reg {
+                drain_reg_stdin(mut scratch, mut to_sock, 0u8, mut stdin_open)
+            } else if !stdin_paused && to_sock.len() >= 65536u64 {
                 deregister_raw_fd(mut poller, 0i32)
                 stdin_paused = true
             } else if stdin_paused && to_sock.len() < 32768u64 {

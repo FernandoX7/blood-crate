@@ -116,6 +116,9 @@ priv fn format_start_ready(locale: bloodcrate_l10n.Locale, ms: u64, socket: str)
 }
 
 pub fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail.starts_with("msg:") && detail.len() > 4u64 {
+        return detail[4u64..detail.len()].clone()
+    }
     if detail == "connect" {
         return bloodcrate_l10n.t(locale, "cli.err_shell_connect")
     }

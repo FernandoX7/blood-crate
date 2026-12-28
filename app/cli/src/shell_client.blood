@@ -85,6 +85,34 @@ pub fn drain_winch_pipe(winch_fd: i32) needs { bloodcrate_sys_darwin.DarwinNativ
     }
 }
 
+pub fn drain_reg_stdin(
+    mut scratch: std.bytes.Bytes,
+    mut to_sock: std.bytes.Bytes,
+    frame_mode: u8,
+    mut stdin_open: bool,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    while stdin_open && to_sock.len() < 65536u64 {
+        match bloodcrate_sys_darwin.try_read_raw(0i32, mut scratch.slice_mut(0u64, 4096u64)) {
+            .Bytes(n) => {
+                let chunk = scratch.view_range(0u64, n)
+                if frame_mode == 1u8 {
+                    bloodcrate_wire.encode_shell_data(chunk, mut to_sock)
+                } else if frame_mode == 2u8 {
+                    bloodcrate_wire.encode_exec_client_data(chunk, mut to_sock)
+                } else {
+                    to_sock.push_bytes(chunk)
+                }
+            },
+            .Eof | .Error { .. } => {
+                stdin_open = false
+                break
+            },
+            .Interrupted => continue,
+            .WouldBlock => break,
+        }
+    }
+}
+
 pub fn unix_http_upgrade_open(
     sock_path: str,
     path: str,
@@ -170,7 +198,19 @@ pub fn unix_http_upgrade_open(
         break
     }
     if status != 101u16 {
+        let err_body = std.bytes.Bytes.new()
+        if hend + 4u64 < head_buf.len() {
+            err_body.push_bytes(head_buf.view_range(hend + 4u64, head_buf.len()))
+        }
+        if err_body.is_empty() && poll_fd_wait_ns(conn, true, false, 200000000u64) {
+            let _ = try { let _ = std.sys.Net.recv_upto(conn, mut err_body, 1024u64)?; true } catch { std.sys.IoError { .. } => false }
+        }
         std.sys.Net.close_quiet(move conn)
+        let cur = std.json.Cursor.new(err_body.view_of())
+        let msg = (try cur.str_or("message", "")).ok() ?? ""
+        if !msg.is_empty() {
+            return Result<UpgradeOpen, str>.Err("msg:$msg")
+        }
         return Result<UpgradeOpen, str>.Err("http_$status")
     }
     let trail = std.bytes.Bytes.new()
@@ -232,7 +272,8 @@ pub fn unix_http_upgrade_shell_path(sock_path: str, path: str) -> Result<(), str
     } catch {
         std.sys.IoError { .. } => return Result<(), str>.Err("poll_add_sock")
     }
-    let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+    let stdin_is_reg = !raw_tty && bloodcrate_sys_darwin.is_regular_file_fd(0i32)
+    let stdin_open = if stdin_is_reg { true } else { register_raw_fd(mut poller, 0i32, TOK_STDIN) }
     let stdin_paused = false
     let winch_reg = if winch_fd >= 0i32 { register_raw_fd(mut poller, winch_fd, TOK_WINCH) } else { false }
     defer {
@@ -256,7 +297,9 @@ pub fn unix_http_upgrade_shell_path(sock_path: str, path: str) -> Result<(), str
 
     while running {
         if stdin_open {
-            if !stdin_paused && to_sock.len() >= 65536u64 {
+            if stdin_is_reg {
+                drain_reg_stdin(mut scratch, mut to_sock, 1u8, mut stdin_open)
+            } else if !stdin_paused && to_sock.len() >= 65536u64 {
                 deregister_raw_fd(mut poller, 0i32)
                 stdin_paused = true
             } else if stdin_paused && to_sock.len() < 32768u64 {

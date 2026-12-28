@@ -46,6 +46,16 @@ priv fn print_daemon_unreachable(locale: bloodcrate_l10n.Locale, sock: str) need
     write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", sock))
 }
 
+pub fn normalize_cli_machine_name(raw: str, locale: bloodcrate_l10n.Locale) -> Option<str> needs { std.sys.Stdio } {
+    match bloodcrate_core.validate_machine_name(raw) {
+        .Ok(n) => Option<str>.Some(n),
+        .Err(_) => {
+            print_machine_err(locale, bloodcrate_l10n.t(locale, "daemon.err_machine_invalid"))
+            Option<str>.None
+        },
+    }
+}
+
 pub fn cmd_machine_create(
     name: str,
     distro: str,
@@ -116,15 +126,16 @@ pub fn cmd_machine_list(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -
 pub fn cmd_machine_start(name: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
-    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$name/start", b"", 35000u64) {
+    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$norm/start", b"", 35000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
                 let cur = std.json.Cursor.new(resp.body.view_of())
                 let gip = (try cur.str_or("guest_ip", "")).ok() ?? ""
                 let ip_disp = if gip.is_empty() { "-" } else { gip }
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("name", name),
+                    bloodcrate_l10n.arg("name", norm),
                     bloodcrate_l10n.arg("ip", ip_disp),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.machine_started", args.view_of()))
@@ -144,11 +155,12 @@ pub fn cmd_machine_start(name: str, data_dir: Option<str>, locale: bloodcrate_l1
 pub fn cmd_machine_stop(name: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
-    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$name/stop", b"", 25000u64) {
+    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$norm/stop", b"", 25000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
-                write_line(bloodcrate_l10n.t1(locale, "cli.machine_stopped", "name", name))
+                write_line(bloodcrate_l10n.t1(locale, "cli.machine_stopped", "name", norm))
                 0u8
             } else {
                 print_machine_err(locale, extract_daemon_err(resp, locale))
@@ -165,18 +177,20 @@ pub fn cmd_machine_stop(name: str, data_dir: Option<str>, locale: bloodcrate_l10
 pub fn cmd_machine_clone(source: str, target: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
+    let .Some(src_norm) = normalize_cli_machine_name(source, locale) else { return 2u8 }
+    let .Some(dst_norm) = normalize_cli_machine_name(target, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("target", target)
+    w.field_str("target", dst_norm)
     w.end_object()
     let body = w.finish_bytes()
-    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$source/clone", body.view_of(), 30000u64) {
+    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$src_norm/clone", body.view_of(), 30000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("source", source),
-                    bloodcrate_l10n.arg("target", target),
+                    bloodcrate_l10n.arg("source", src_norm),
+                    bloodcrate_l10n.arg("target", dst_norm),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.machine_cloned", args.view_of()))
                 0u8
@@ -197,10 +211,11 @@ pub fn cmd_machine_snapshot(
     opts: MachineSnapOpts,
     locale: bloodcrate_l10n.Locale,
 ) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(opts.data_dir)
-    let snap_name = opts.snapshot ?? ""
-    if opts.list || (snap_name.is_empty() && !opts.restore && !opts.delete_snap) {
-        return match unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/machines/$name/snapshots", b"", 15000u64) {
+    let snap_raw = opts.snapshot ?? ""
+    if opts.list || (snap_raw.is_empty() && !opts.restore && !opts.delete_snap) {
+        return match unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/machines/$norm/snapshots", b"", 15000u64) {
             .Ok(resp) => {
                 if resp.status != 200u16 {
                     print_machine_err(locale, extract_daemon_err(resp, locale))
@@ -210,7 +225,7 @@ pub fn cmd_machine_snapshot(
                     write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
                     return 1u8
                 }
-                write_lines(format_snapshots_lines(name, rows.view_of(), locale))
+                write_lines(format_snapshots_lines(norm, rows.view_of(), locale))
                 0u8
             },
             .Err(_) => {
@@ -219,12 +234,19 @@ pub fn cmd_machine_snapshot(
             },
         }
     }
+    let snap_name = match bloodcrate_core.validate_snapshot_name(snap_raw) {
+        .Ok(s) => s,
+        .Err(_) => {
+            print_machine_err(locale, bloodcrate_l10n.t(locale, "daemon.err_machine_invalid"))
+            return 2u8
+        },
+    }
     if opts.delete_snap {
-        return match unix_http_request(paths.docker_sock, "DELETE", "/_bloodcrate/machines/$name/snapshots/$snap_name", b"", 15000u64) {
+        return match unix_http_request(paths.docker_sock, "DELETE", "/_bloodcrate/machines/$norm/snapshots/$snap_name", b"", 15000u64) {
             .Ok(resp) => {
                 if resp.status == 200u16 {
                     let args: Vec<bloodcrate_l10n.L10nArg> = [
-                        bloodcrate_l10n.arg("name", name),
+                        bloodcrate_l10n.arg("name", norm),
                         bloodcrate_l10n.arg("snapshot", snap_name),
                     ]
                     write_line(bloodcrate_l10n.t_args(locale, "cli.machine_snapshot_deleted", args.view_of()))
@@ -246,16 +268,16 @@ pub fn cmd_machine_snapshot(
     w.end_object()
     let body = w.finish_bytes()
     let path = if opts.restore {
-        "/_bloodcrate/machines/$name/snapshots/restore"
+        "/_bloodcrate/machines/$norm/snapshots/restore"
     } else {
-        "/_bloodcrate/machines/$name/snapshots"
+        "/_bloodcrate/machines/$norm/snapshots"
     }
     let ok_key = if opts.restore { "cli.machine_snapshot_restored" } else { "cli.machine_snapshot_created" }
     match unix_http_request(paths.docker_sock, "POST", path, body.view_of(), 30000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("name", name),
+                    bloodcrate_l10n.arg("name", norm),
                     bloodcrate_l10n.arg("snapshot", snap_name),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, ok_key, args.view_of()))
@@ -275,11 +297,12 @@ pub fn cmd_machine_snapshot(
 pub fn cmd_machine_delete(name: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
-    match unix_http_request(paths.docker_sock, "DELETE", "/_bloodcrate/machines/$name", b"", 25000u64) {
+    match unix_http_request(paths.docker_sock, "DELETE", "/_bloodcrate/machines/$norm", b"", 25000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
-                write_line(bloodcrate_l10n.t1(locale, "cli.machine_deleted", "name", name))
+                write_line(bloodcrate_l10n.t1(locale, "cli.machine_deleted", "name", norm))
                 0u8
             } else {
                 print_machine_err(locale, extract_daemon_err(resp, locale))
@@ -296,6 +319,7 @@ pub fn cmd_machine_delete(name: str, data_dir: Option<str>, locale: bloodcrate_l
 pub fn cmd_machine_export(name: str, output: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
     let abs_out = resolve_abs_user_path(output)
     let w = std.json.Writer.new()
@@ -303,13 +327,13 @@ pub fn cmd_machine_export(name: str, output: str, data_dir: Option<str>, locale:
     w.field_str("output", abs_out)
     w.end_object()
     let body = w.finish_bytes()
-    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$name/export", body.view_of(), 180000u64) {
+    match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/machines/$norm/export", body.view_of(), 180000u64) {
         .Ok(resp) => {
             if resp.status == 200u16 {
                 let cur = std.json.Cursor.new(resp.body.view_of())
                 let sz = try { cur.u64_or("bytes", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("name", name),
+                    bloodcrate_l10n.arg("name", norm),
                     bloodcrate_l10n.arg("path", abs_out),
                     bloodcrate_l10n.arg("size", bloodcrate_l10n.format_bytes(locale, sz)),
                 ]
@@ -362,9 +386,10 @@ pub fn cmd_machine_import(name: str, input: str, data_dir: Option<str>, locale: 
 pub fn cmd_machine_shell(name: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     let paths = resolve_paths(data_dir)
-    write_line(bloodcrate_l10n.t1(locale, "cli.machine_shell_connecting", "name", name))
-    match unix_http_upgrade_shell_path(paths.docker_sock, "/_bloodcrate/machines/$name/shell") {
+    write_line(bloodcrate_l10n.t1(locale, "cli.machine_shell_connecting", "name", norm))
+    match unix_http_upgrade_shell_path(paths.docker_sock, "/_bloodcrate/machines/$norm/shell") {
         .Ok(()) => {
             write_line(bloodcrate_l10n.t(locale, "cli.machine_shell_closed"))
             0u8
@@ -384,6 +409,7 @@ pub fn cmd_machine_run(
 ) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative,
 } {
+    let .Some(norm) = normalize_cli_machine_name(name, locale) else { return 2u8 }
     if cmd.is_empty() {
         write_line(bloodcrate_l10n.t(locale, "cli.run_cmd_required"))
         return 2u8
@@ -396,10 +422,10 @@ pub fn cmd_machine_run(
     } else {
         bloodcrate_sys_darwin.is_tty_fd(0i32) && bloodcrate_sys_darwin.is_tty_fd(1i32)
     }
-    match unix_http_upgrade_exec(paths.docker_sock, name, cmd, opts.cwd ?? "", use_tty) {
+    match unix_http_upgrade_exec(paths.docker_sock, norm, cmd, opts.cwd ?? "", use_tty) {
         .Ok(code) => code,
         .Err(detail) => {
-            let loc = if detail == "connect" || detail == "send" || detail == "recv" || detail == "eof" || detail == "timeout" || detail.starts_with("http_") {
+            let loc = if detail.starts_with("msg:") || detail == "connect" || detail == "send" || detail == "recv" || detail == "eof" || detail == "timeout" || detail.starts_with("http_") {
                 localize_shell_err(locale, detail)
             } else {
                 detail

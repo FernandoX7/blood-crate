@@ -56,16 +56,18 @@ priv fn ensure_managed_ssh_config(
     let _ = try { std.sys.Fs.make_dir_all(ssh_dir)?; true } catch { std.sys.IoError { .. } => false }
 
     let names: Vec<str> = []
+    let fetched_ok = false
     if unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/machines", b"", 3000u64) is .Ok(resp) {
         if resp.status == 200u16 {
             if parse_machines_json(resp.body.view_of()) is .Some(rows) {
+                fetched_ok = true
                 for r in rows {
                     names.push(r.name.clone())
                 }
             }
         }
     }
-    if !file_exists(cfg_path) || !names.is_empty() {
+    if !file_exists(cfg_path) || fetched_ok {
         let data_arg = if is_default_root { "" } else { paths.root_dir }
         let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bcrate" }
         let content = bloodcrate_core.format_ssh_config_entries(names.view_of(), self_bin, data_arg)
@@ -148,14 +150,15 @@ pub fn cmd_ssh(
         return 0u8
     }
 
-    let .Some(mname) = opts.machine else {
+    let .Some(mname_raw) = opts.machine else {
         write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
         return 2u8
     }
-    if mname.is_empty() {
+    if mname_raw.is_empty() {
         write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
         return 2u8
     }
+    let .Some(mname) = normalize_cli_machine_name(mname_raw, locale) else { return 2u8 }
     if !cmd.is_empty() {
         return cmd_machine_run(mname, MachineRunOpts { data_dir: opts.data_dir.clone() }, cmd, locale)
     }
