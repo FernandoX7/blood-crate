@@ -128,6 +128,7 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `term_char_advance_pt` | `7.2` | Monospace terminal glyph advance width at 12 pt (`SF Mono`) |
 | `term_chrome_overhead_pt` | `132.0` | Combined terminal drawer header, hint, command bar, padding, and gaps |
 | `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
+| `snap_list_max_h` | `148.0` | Maximum vertical height of inline machine snapshot list before scrolling |
 <!-- TOKENS:METRICS:END -->
 
 ## Elevation, Opacity & Meter Thresholds

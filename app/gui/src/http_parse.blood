@@ -235,6 +235,9 @@ priv fn parse_status_code(line: str) -> u16 {
     if sp >= line.len() { return 0u16 }
     let rest = line[(sp + 1u64)..line.len()].trim()
     if rest.len() < 3u64 { return 0u16 }
+    if rest.len() > 3u64 && rest.byte(3u64) != 32u8 && rest.byte(3u64) != 9u8 {
+        return 0u16
+    }
     let b0 = rest.byte(0u64)
     let b1 = rest.byte(1u64)
     let b2 = rest.byte(2u64)

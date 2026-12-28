@@ -185,7 +185,13 @@ pub fn update_app(
         s.toast.visible = false
     }
     match move msg {
-        .SelectTab(t) => s.tab = t,
+        .SelectTab(t) => {
+            let changed = t != s.tab
+            s.tab = t
+            if changed && t == GuiTab.Storage {
+                out_cmds.push(BackendCmd.RefreshAll)
+            }
+        },
         .SelectContainer(cid) => s.selected_container_id = cid,
         .SelectMachine(name) => s.selected_machine_name = name,
         .SelectStorageSub(ix) => s.storage_sub_tab = ix,

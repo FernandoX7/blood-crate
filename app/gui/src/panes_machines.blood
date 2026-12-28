@@ -85,7 +85,7 @@ priv fn draw_selected_machine_inspector(
             v.text("sempty", bloodcrate_l10n.t(loc, "gui.machine_snaps_empty"), muted_st)
         } else {
             let srow_st = list_row_style(mut v, pal, false)
-            v.col("slist", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+            v.scroll("slist", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, max_h: TOK_SNAP_LIST_MAX_H, gap: TOK_SPACE_XS }) { mut v =>
                 for si in 0u64..m.snapshots.len() {
                     let sn = m.snapshots[si]
                     let sn_meta = bloodcrate_l10n.t_args(loc, "gui.machine_snap_meta", [

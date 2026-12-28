@@ -60,9 +60,12 @@ test "fuzz_gui_chunk_demux_http_and_json_parsers" (_seed: u64, mut t: std.Tape) 
 }
 
 test "regression_utf8_http_status_line_short_id_and_oversized_chunk_line" {
-    // 1. Regression for VM fuzzer finding: multi-byte UTF-8 status line straddling byte 3 must not trap.
+    // 1. Regression for VM fuzzer finding: multi-byte UTF-8 status line straddling byte 3 must not trap,
+    //    and non-3-digit status codes (e.g. 2000) must be rejected cleanly.
     let (st, chkd) = parse_http_head(b"HTTP/1.1 \xc3\xa9\xc3\xa9\r\nTransfer-Encoding: chunked\r\n")
     assert st == 0u16 && chkd
+    let (st4, _) = parse_http_head(b"HTTP/1.1 2000 OK\r\n")
+    assert st4 == 0u16
 
     // 2. short_hex_id with multi-byte UTF-8 straddling byte 12 must not trap.
     let s = short_hex_id("01234567890\u{00E9}\u{00E9}")
@@ -75,4 +78,11 @@ test "regression_utf8_http_status_line_short_id_and_oversized_chunk_line" {
     for _i in 0u64..5000u64 { junk.push_byte(48u8) }
     dec.feed(junk.view_of(), mut out)
     assert dec.failed
+
+    // 4. LogViewerState caps newline-less partial lines on a valid UTF-8 boundary.
+    let lv = LogViewerState {}
+    let long_utf8 = std.bytes.Bytes.with_capacity(6000u64)
+    for _i in 0u64..3000u64 { long_utf8.push_str("\u{00E9}") }
+    lv.push_chunk((try long_utf8.to_str()).ok() ?? "")
+    assert lv.partial.len() <= 4096u64 && !lv.partial.is_empty()
 }

@@ -192,6 +192,7 @@ pub const TOK_COL_W_SIZE: f32 = 110.0
 pub const TOK_TERM_CHAR_ADVANCE_PT: f32 = 7.2
 pub const TOK_TERM_CHROME_OVERHEAD_PT: f32 = 132.0
 pub const TOK_TERM_HEIGHT_RATIO: f32 = 0.38
+pub const TOK_SNAP_LIST_MAX_H: f32 = 148.0
 pub const TOK_SHADOW_CARD_BLUR: f32 = 10.0
 pub const TOK_SHADOW_CARD_DY: f32 = 2.0
 pub const TOK_SHADOW_CARD_ALPHA: f32 = 0.16

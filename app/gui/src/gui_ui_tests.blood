@@ -352,4 +352,40 @@ test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
     // 3. Semantic meter thresholds come from DESIGN.md (strictly ordered in (0, 1)).
     assert TOK_METER_WARN_RATIO > 0.0 && TOK_METER_WARN_RATIO < TOK_METER_DANGER_RATIO
     assert TOK_METER_DANGER_RATIO < 1.0
+
+    // 4. Switching to Storage tab requests an immediate asset refresh (idempotent when already on Storage).
+    let st_tab = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    let cmds2 = ui.Cmds.new<GuiMsg>()
+    let out2: Vec<BackendCmd> = []
+    update_app(mut st_tab, GuiMsg.SelectTab(GuiTab.Storage), mut cmds2, mut out2)
+    assert out2.len() == 1u64
+    let is_ref = match out2[0u64] { .RefreshAll => true, _ => false }
+    assert is_ref
+    out2.clear()
+    update_app(mut st_tab, GuiMsg.SelectTab(GuiTab.Storage), mut cmds2, mut out2)
+    assert out2.is_empty()
+
+    // 5. Many snapshots + open terminal on minimum 880x580 window keeps snapshot list bounded by TOK_SNAP_LIST_MAX_H.
+    let sc_min = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)
+    let sh_min = ui.FakeShell {}
+    let hm = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    hm.state.snap = sample_snapshot()
+    hm.state.tab = GuiTab.Machines
+    hm.state.selected_machine_name = "dev-deb"
+    hm.state.detail_mode = ContainerDetailMode.Terminal
+    hm.state.term_state.open = true
+    let many: Vec<MachineSnapshotItem> = []
+    for k in 0u64..8u64 {
+        many.push(MachineSnapshotItem { name: "snap-$k", logical_bytes: 1024u64, allocated_bytes: 512u64 })
+    }
+    hm.state.snap.machines[1u64].snapshot_count = 8u64
+    hm.state.snap.machines[1u64].snapshots = move many
+    let _ = sc_min.step_outline_with(hm, mut sh_min, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let slist_rect = sc_min.rect_of(
+        ui.Id.root().child("root").child("main").child("body").child("m_insp").child("slist")
+    )
+    assert slist_rect is .Some(_)
+    if slist_rect is .Some(sr) {
+        assert sr.h <= TOK_SNAP_LIST_MAX_H + 1.0
+    }
 }

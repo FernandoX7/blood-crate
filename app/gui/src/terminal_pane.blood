@@ -2,6 +2,7 @@
 namespace bloodcrate_gui
 
 priv const MAX_LOG_LINES: u64 = 400u64
+priv const MAX_LOG_PARTIAL_BYTES: u64 = 4096u64
 priv const MIN_TERM_ROWS: u64 = 6u64
 priv const MAX_TERM_ROWS: u64 = 60u64
 priv const MIN_TERM_COLS: u64 = 40u64
@@ -131,7 +132,16 @@ pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
         }
     }
     if start < n {
-        lv.partial = combined[start..n].clone()
+        let rem = n - start
+        if rem > MAX_LOG_PARTIAL_BYTES {
+            let keep_start = n - MAX_LOG_PARTIAL_BYTES
+            while keep_start < n && (combined.byte(keep_start) & 0xC0u8) == 0x80u8 {
+                keep_start = keep_start + 1u64
+            }
+            lv.partial = combined[keep_start..n].clone()
+        } else {
+            lv.partial = combined[start..n].clone()
+        }
     }
     if lv.lines.len() > MAX_LOG_LINES {
         let drop_n = lv.lines.len() - MAX_LOG_LINES

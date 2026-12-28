@@ -71,8 +71,8 @@ pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
     let title = bloodcrate_l10n.t(state.locale, "gui.app_title")
     sh.window_with(ui.app.MAIN, title, build_window_spec(state))
     sh.on_change(|info| GuiMsg.WindowResized {
-        w: if std.f32.is_finite(info.w) && info.w > 0.0 { info.w.to_u64() } else { 0u64 },
-        h: if std.f32.is_finite(info.h) && info.h > 0.0 { info.h.to_u64() } else { 0u64 },
+        w: if std.f32.is_finite(info.w) && info.w > 0.0 && info.w <= 32768.0 { info.w.to_u64() } else { 0u64 },
+        h: if std.f32.is_finite(info.h) && info.h > 0.0 && info.h <= 32768.0 { info.h.to_u64() } else { 0u64 },
     })
     sh.on_close(GuiMsg.WindowCloseReq)
     sh.on_quit(GuiMsg.QuitApp)
