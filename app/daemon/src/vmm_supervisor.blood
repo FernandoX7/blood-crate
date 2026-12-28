@@ -25,6 +25,7 @@ pub struct VmmSupervisorConfig {
 priv struct VmmSupervisorState {
     cfg: VmmSupervisorConfig,
     desired_running: bool = false,
+    booted_rosetta: bool = true,
     vmm_pid: i32 = -1i32,
     generation: u64 = 0u64,
     last_recover_ns: u64 = 0u64,
@@ -36,9 +37,11 @@ pub struct VmmSupervisor {
 }
 
 pub fn VmmSupervisor.new(cfg: VmmSupervisorConfig) -> VmmSupervisor {
+    let init_ros = cfg.enable_rosetta
     VmmSupervisor {
         state: std.sync.Shared.new_mutex<VmmSupervisorState>(VmmSupervisorState {
             cfg: cfg.clone(),
+            booted_rosetta: init_ros,
         }),
     }
 }
@@ -218,6 +221,7 @@ pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
     let pid = spawn_vmm_process(cfg)?
     std.sync.Shared.with_mutex(sup.state, |mut st| {
         st.desired_running = true
+        st.booted_rosetta = st.cfg.enable_rosetta
         st.vmm_pid = pid
         st.generation = st.generation + 1u64
         st.last_recover_ns = std.perf.now_ns()
@@ -429,7 +433,7 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
     bloodcrate_sys_darwin.DarwinNative,
 } {
     let cfg = sup.config()
-    let cached_mem = std.sync.Shared.with_mutex(sup.state, |mut st| st.mem)
+    let (cached_mem, booted_ros) = std.sync.Shared.with_mutex(sup.state, |mut st| (st.mem, st.booted_rosetta))
     let pressure_code = bloodcrate_sys_darwin.mempressure_level()
     let dpid = bloodcrate_sys_darwin.current_pid()
     let info = DaemonStatusInfo {
@@ -446,6 +450,7 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
         disk_path: cfg.disk_path.clone(),
         dns_port: cfg.dns_port,
         rosetta_enabled: cfg.enable_rosetta,
+        rosetta_configured: cfg.enable_rosetta,
     }
     if !cfg.enabled || cfg.vmm_sock.is_empty() {
         return info
@@ -467,19 +472,11 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
         .Err(_) => (),
     }
     if info.vm_running {
-        let vfd_res = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)
-        match move vfd_res {
+        match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT) {
             .Ok(vfd) => {
                 if guest_rpc_call(move vfd, bloodcrate_wire.GuestRequest.RuntimeStatus, 2000u64) is .Ok(.RuntimeInfo {
-                    disk_mounted,
-                    net_up,
-                    docker_ready,
-                    rosetta_ready,
-                    ip_addr,
-                    mem_total_kb,
-                    mem_available_kb,
-                    mem_cached_kb,
-                    ..
+                    disk_mounted, net_up, docker_ready, rosetta_ready, ip_addr,
+                    mem_total_kb, mem_available_kb, mem_cached_kb, ..
                 }) {
                     info.disk_mounted = disk_mounted
                     info.net_up = net_up
@@ -495,6 +492,7 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
             },
             .Err(_) => (),
         }
+        info.rosetta_restart_required = info.rosetta_configured != booted_ros
     }
     info
 }

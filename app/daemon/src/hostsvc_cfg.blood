@@ -225,25 +225,77 @@ priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sy
     }
 }
 
+priv fn signal_raw_wake(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw_fd)
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(1u8)
+    let _ = try { let _ = std.sys.Net.send_from(fd, one, 0u64)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+}
+
+pub fn drain_raw_wake(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd < 0i32 {
+        return
+    }
+    let fd = std.os.from_raw(raw_fd)
+    let tmp = std.bytes.Bytes.with_capacity(64u64)
+    for _i in 0u64..16u64 {
+        tmp.clear()
+        let step = try {
+            Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut tmp, 64u64)?)
+        } catch {
+            std.sys.IoError { .. } => Result<u64, u8>.Err(1u8),
+        }
+        match step {
+            .Ok(n) => if n == 0u64 { break },
+            .Err(_) => break,
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
 /// Dedicated off-loop clipboard worker so slow or hung macOS pasteboard calls never stall
 /// concurrent `SSH_AUTH_SOCK` agent traffic on the `AF_VSOCK:5005` poll reactor.
 pub fn run_clipboard_worker(
     req_ch: std.sync.Channel<ClipWorkerReq>,
     resp_sink: std.sync.Sink<ClipWorkerResp>,
+    wake_tx_raw: i32,
     cfg: HostSvcConfig,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         match req_ch.recv_timeout(100000000u64) {
             .Ok(req) => match req {
                 .Get { tun_idx, tun_gen, conn_id } => {
                     let data = exec_clip_get(cfg)
-                    let _ = resp_sink.try_send(ClipWorkerResp {
+                    let pending = Option<ClipWorkerResp>.Some(ClipWorkerResp {
                         tun_idx,
                         tun_gen,
                         conn_id,
                         data: move data,
                     })
+                    while !stop_flag.load(std.sync.Ordering.Acquire) {
+                        let .Some(msg) = move pending else { break }
+                        match resp_sink.try_send(move msg) {
+                            .Ok(()) => {
+                                signal_raw_wake(wake_tx_raw)
+                                pending = Option<ClipWorkerResp>.None
+                                break
+                            },
+                            .Err(.Full { item }) => {
+                                pending = Option<ClipWorkerResp>.Some(move item)
+                                signal_raw_wake(wake_tx_raw)
+                                poll_sleep_ms(2u64)
+                            },
+                            .Err(.Closed { .. }) => {
+                                pending = Option<ClipWorkerResp>.None
+                                break
+                            },
+                        }
+                    }
                 },
                 .Set { data } => {
                     exec_clip_set(cfg, data.view_of())

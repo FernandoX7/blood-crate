@@ -39,6 +39,8 @@ pub fn encode_status_json(info: DaemonStatusInfo) -> Vec<u8> {
     w.field_bool("net_up", info.net_up)
     w.field_bool("docker_ready", info.docker_ready)
     w.field_bool("rosetta_enabled", info.rosetta_enabled)
+    w.field_bool("rosetta_configured", info.rosetta_configured)
+    w.field_bool("rosetta_restart_required", info.rosetta_restart_required)
     w.field_bool("clipboard_enabled", info.clipboard_enabled)
     w.field_bool("ssh_agent_configured", info.ssh_agent_configured)
     w.field_str("guest_ip", info.guest_ip)
@@ -105,7 +107,14 @@ pub fn handle_bloodcrate_control(
         return http.Outcome.Reply(http.Response.bytes(200u16, encode_dns_json(dns_store)).with_content_type("application/json"))
     }
     if route_id == RT_BC_CLIPBOARD {
-        let enabled = extract_json_bool(req.body_bytes(), "enabled")
+        let enabled_opt = try {
+            std.json.Cursor.new(req.body_bytes()).opt_bool("enabled")?
+        } catch {
+            std.json.Bad { .. } => Option<bool>.None,
+        }
+        let .Some(enabled) = enabled_opt else {
+            return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_bad_request"))
+        }
         hostsvc_cfg.set_clipboard_enabled(enabled)
         let w = std.json.Writer.new()
         w.begin_object()
@@ -116,7 +125,14 @@ pub fn handle_bloodcrate_control(
     }
     if route_id == RT_BC_ROSETTA {
         let body = req.body_bytes()
-        let enabled = extract_json_bool(body, "enabled")
+        let enabled_opt = try {
+            std.json.Cursor.new(body).opt_bool("enabled")?
+        } catch {
+            std.json.Bad { .. } => Option<bool>.None,
+        }
+        let .Some(enabled) = enabled_opt else {
+            return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_bad_request"))
+        }
         let restart = extract_json_bool(body, "restart")
         return match sup.set_rosetta(RosettaToggleReq { enabled, restart }) {
             .Ok(restart_req) => {
@@ -127,6 +143,7 @@ pub fn handle_bloodcrate_control(
                 w.begin_object()
                 w.field_bool("ok", true)
                 w.field_bool("rosetta_enabled", enabled)
+                w.field_bool("rosetta_configured", enabled)
                 w.field_bool("restart_required", restart_req)
                 w.end_object()
                 http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))

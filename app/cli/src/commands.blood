@@ -168,6 +168,9 @@ pub fn cmd_start(
 } {
     let paths = resolve_paths(opts.data_dir)
     if query_status(paths.docker_sock, 1500u64) is .Some(st) {
+        if opts.no_clipboard && st.clipboard_enabled {
+            let _ = unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/clipboard", b"{\"enabled\":false}", 3000u64)
+        }
         if st.vm_running && st.docker_ready {
             if opts.symlink_docker_sock {
                 let _ = apply_cli_docker_sock_symlink(paths.docker_sock, opts.docker_sock_link, locale)

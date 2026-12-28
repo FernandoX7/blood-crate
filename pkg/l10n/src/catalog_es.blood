@@ -5,7 +5,7 @@ pub const CATALOG_ES_JSON: str = r#"{
   "daemon": {
     "ready": "Servicio BloodCrate listo",
     "listening": "Servicio BloodCrate escuchando en {$socket}",
-    "usage": "Uso: bloodcrate-daemon [--listen RUTA] [--data-dir DIR] [--no-vmm] [--no-rosetta] [--dns-port PUERTO] [--symlink-docker-sock]",
+    "usage": "Uso: bloodcrate-daemon [--listen RUTA] [--data-dir DIR] [--no-vmm] [--no-rosetta] [--no-clipboard] [--dns-port PUERTO] [--symlink-docker-sock]",
     "dns_listening": "Resolvedor DNS local escuchando en 127.0.0.1:{$port} (*.bloodcrate.local)",
     "port_conflict": "El puerto 127.0.0.1:{$port} ya esta ocupado en macOS; omitiendo reenvio automatico",
     "err_listen_arg": "La opcion --listen requiere una sola ruta de socket",

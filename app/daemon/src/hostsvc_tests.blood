@@ -192,3 +192,78 @@ test "daemon_args_support_no_clipboard_and_clipboard_file" {
         .Err(_) => assert false,
     }
 }
+
+test "hostsvc_clipboard_wake_pipe_handles_24_burst_without_drop" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bc-cburst-")?
+        let base = dir.path().clone()
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let clip_file = std.path.join(base, "clip.dat")
+        std.sys.write_text(clip_file, "BURST_OK")?
+        let (tun_host, tun_guest) = std.sys.Unix.pair_nonblocking()?
+        let cfg = HostSvcConfig.with_backend("", true, ClipBackend.IsolatedFile { path: clip_file, delay_ms: 0u64 })
+        defer cfg.release()
+        let ch = std.sync.Channel.new<HostSvcTunnelJob>(4u64)
+        defer std.sync.Channel.close_drain(move ch) { move j => close_hostsvc_tunnel_job(move j) }
+        let stop = std.sync.Atomic.new<bool>(false)
+        scope {
+            let bridge_t = fork {
+                let c = cfg.share()
+                defer c.release()
+                run_hostsvc_bridge(ch, c, stop)
+            }
+            let ok = try {
+                let sink = ch.sink()
+                match sink.try_send(HostSvcTunnelJob { vm_key: "m:b", vsock_fd: move tun_host }) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_hostsvc_tunnel_job(move item),
+                }
+                std.sync.Sink.release(move sink)
+                let out = std.bytes.Bytes.new()
+                for i in 0u64..24u64 {
+                    bloodcrate_wire.encode_hostsvc_open(100u32 + i.to_u32(), bloodcrate_wire.HOSTSVC_KIND_CLIP_GET, mut out)
+                }
+                send_all_blocking(tun_guest, out.view_of())?
+                let rx = std.bytes.Bytes.new()
+                let got_data: u64 = 0u64
+                let got_close: u64 = 0u64
+                for _step in 0u64..64u64 {
+                    if got_close >= 24u64 { break }
+                    let .Some(fr) = read_hostsvc_frame_wait(tun_guest, mut rx, 2000u64) else { break }
+                    match move fr {
+                        .Data { payload, .. } => if std.text.from_utf8_lossy(payload.view_of()) == "BURST_OK" { got_data = got_data + 1u64 },
+                        .Close { .. } => got_close = got_close + 1u64,
+                        _ => (),
+                    }
+                }
+                got_data == 24u64 && got_close == 24u64
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.Net.close_quiet(move tun_guest)
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move bridge_t)
+            assert ok
+        }
+    }
+}
+
+test "status_json_includes_rosetta_configured_and_restart_required_flags" {
+    let info = DaemonStatusInfo {
+        vm_running: true,
+        rosetta_enabled: true,
+        rosetta_configured: false,
+        rosetta_restart_required: true,
+        clipboard_enabled: false,
+        ssh_agent_configured: true,
+    }
+    let raw = encode_status_json(info)
+    let cur = std.json.Cursor.new(raw.view_of())
+    assert cur.bool_or("rosetta_enabled", false)?
+    assert !(cur.bool_or("rosetta_configured", true)?)
+    assert cur.bool_or("rosetta_restart_required", false)?
+    assert !(cur.bool_or("clipboard_enabled", true)?)
+    assert cur.bool_or("ssh_agent_configured", false)?
+}
