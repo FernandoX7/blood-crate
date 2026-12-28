@@ -12,6 +12,7 @@ pub shareable extern service DarwinNative {
     fn recv_fd(sock_fd: i32, mut meta: [u8], mut out_fd: i32) -> i64 = "bc_darwin_recv_fd"
     fn open_log_append(path: std.ffi.CStr) -> i32 = "bc_darwin_open_log_append"
     fn isatty(fd: i32) -> i32 = "bc_darwin_isatty"
+    fn fd_is_reg(fd: i32) -> i32 = "bc_darwin_fd_is_reg"
     fn tty_set_raw(fd: i32) -> i32 = "bc_darwin_tty_set_raw"
     fn tty_restore(fd: i32) -> i32 = "bc_darwin_tty_restore"
     fn tty_get_winsize(fd: i32, mut rows: u16, mut cols: u16) -> i32 = "bc_darwin_tty_get_winsize"
@@ -179,6 +180,10 @@ pub fn open_log_append(path: str) -> Result<std.os.Fd, i32> needs { DarwinNative
 
 pub fn is_tty_fd(raw_fd: i32) -> bool needs { DarwinNative } {
     DarwinNative.isatty(raw_fd) != 0i32
+}
+
+pub fn is_regular_file_fd(raw_fd: i32) -> bool needs { DarwinNative } {
+    DarwinNative.fd_is_reg(raw_fd) != 0i32
 }
 
 pub fn enter_raw_tty(raw_fd: i32) -> i32 needs { DarwinNative } {

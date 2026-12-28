@@ -231,5 +231,75 @@ test "apfs_clonefile_stat_punch_holes_and_sparse_archive_roundtrip" {
         let bad_out = std.path.join(base, "corrupt.raw")
         assert import_sparse_archive(bad_arch, bad_out).is_err()
         assert !std.sys.Fs.exists(bad_out)?
+
+        // Verify is_regular_file_fd distinguishes regular files from sockets/invalid fds.
+        {
+            let rfd = std.sys.Fs.open(archive, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move rfd)
+            assert is_regular_file_fd(rfd.borrow().raw_fd())
+        }
+        assert !is_regular_file_fd(-1i32)
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_bytes(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in data {
+        h = h ^ b.to_u64()
+        h = h * 1099511628211u64
+    }
+    h
+}
+
+priv fn build_test_bcma1(logical: u64, extents: [(u64, u64)], trailing: [u8]) -> Vec<u8> {
+    let meta = r#"{"name":"adv","distro":"alpine"}"#
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+    out.push_u32_be(meta.len().to_u32())
+    out.push_u64_be(logical)
+    out.push_str(meta)
+    for ext in extents {
+        out.push_u64_be(ext.0)
+        out.push_u64_be(ext.1)
+        for _k in 0u64..ext.1 {
+            out.push_byte(0x5Au8)
+        }
+    }
+    out.push_u64_be(0u64)
+    out.push_u64_be(0u64)
+    let h = fnv1a_64_bytes(out.view_of())
+    out.push_u64_be(h)
+    if !trailing.is_empty() {
+        out.push_bytes(trailing)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "import_sparse_archive_rejects_adversarial_bcma1_inputs" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-adv-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let cases: Vec<(str, Vec<u8>)> = [
+            ("ooo", build_test_bcma1(65536u64, [(8192u64, 4096u64), (0u64, 4096u64)], b"")),
+            ("overlap", build_test_bcma1(65536u64, [(0u64, 8192u64), (4096u64, 4096u64)], b"")),
+            ("zerolen", build_test_bcma1(65536u64, [(4096u64, 0u64)], b"")),
+            ("trailing", build_test_bcma1(65536u64, [(0u64, 4096u64)], "EXTRA")),
+            ("huge", build_test_bcma1(2199023255552u64, [], b"")),
+            ("trunc", [66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8]),
+        ]
+        for pair in cases {
+            let ap = std.path.join(base, "${pair.0}.bcimg")
+            let dp = std.path.join(base, "${pair.0}.raw")
+            std.sys.Fs.write(ap, pair.1)?
+            assert import_sparse_archive(ap, dp).is_err()
+            assert !std.sys.Fs.exists(dp)?
+        }
     }
 }

@@ -182,6 +182,37 @@ static int bc_parse_dhcp_reply(
     return out->msg_type != 0u && out->yiaddr_be != 0u;
 }
 
+static uint64_t bc_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int bc_dhcp_wait_reply(
+    int pfd,
+    uint32_t xid_be,
+    const uint8_t mac[6],
+    uint8_t want_msg_type,
+    uint64_t timeout_ms,
+    struct bc_dhcp_reply *out
+) {
+    uint8_t rx[1500];
+    uint64_t deadline = bc_mono_ms() + timeout_ms;
+    for (;;) {
+        uint64_t now = bc_mono_ms();
+        if (now >= deadline) return 0;
+        int wait_ms = (int)(deadline - now);
+        if (wait_ms > 100) wait_ms = 100;
+        struct pollfd pf = { .fd = pfd, .events = POLLIN, .revents = 0 };
+        if (poll(&pf, 1, wait_ms) > 0) {
+            ssize_t n = recv(pfd, rx, sizeof(rx), 0);
+            if (n > 0 && bc_parse_dhcp_reply(rx, (size_t)n, xid_be, mac, out) && out->msg_type == want_msg_type) {
+                return 1;
+            }
+        }
+    }
+}
+
 int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap) {
     int ifd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (ifd < 0) return -errno;
@@ -231,7 +262,6 @@ int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap) {
 
     uint32_t xid_be = htonl(0x42435233u ^ ((uint32_t)mac[4] << 8) ^ (uint32_t)mac[5]);
     uint8_t tx[548];
-    uint8_t rx[1500];
     struct bc_dhcp_reply offer;
     struct bc_dhcp_reply ack;
     memset(&offer, 0, sizeof(offer));
@@ -241,15 +271,7 @@ int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap) {
     for (int attempt = 0; attempt < 3 && !got_offer; attempt++) {
         size_t len = bc_build_dhcp_pkt(tx, mac, xid_be, 1u, 0u, 0u);
         (void)sendto(pfd, tx, len, 0, (const struct sockaddr *)&sll, sizeof(sll));
-        for (int wait_i = 0; wait_i < 10 && !got_offer; wait_i++) {
-            struct pollfd pf = { .fd = pfd, .events = POLLIN, .revents = 0 };
-            if (poll(&pf, 1, 60) > 0) {
-                ssize_t n = recv(pfd, rx, sizeof(rx), 0);
-                if (n > 0 && bc_parse_dhcp_reply(rx, (size_t)n, xid_be, mac, &offer) && offer.msg_type == 2u) {
-                    got_offer = 1;
-                }
-            }
-        }
+        got_offer = bc_dhcp_wait_reply(pfd, xid_be, mac, 2u, 600ULL, &offer);
     }
     if (!got_offer) {
         close(pfd);
@@ -261,15 +283,7 @@ int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap) {
     for (int attempt = 0; attempt < 3 && !got_ack; attempt++) {
         size_t len = bc_build_dhcp_pkt(tx, mac, xid_be, 3u, offer.yiaddr_be, offer.srv_id_be);
         (void)sendto(pfd, tx, len, 0, (const struct sockaddr *)&sll, sizeof(sll));
-        for (int wait_i = 0; wait_i < 10 && !got_ack; wait_i++) {
-            struct pollfd pf = { .fd = pfd, .events = POLLIN, .revents = 0 };
-            if (poll(&pf, 1, 60) > 0) {
-                ssize_t n = recv(pfd, rx, sizeof(rx), 0);
-                if (n > 0 && bc_parse_dhcp_reply(rx, (size_t)n, xid_be, mac, &ack) && ack.msg_type == 5u) {
-                    got_ack = 1;
-                }
-            }
-        }
+        got_ack = bc_dhcp_wait_reply(pfd, xid_be, mac, 5u, 600ULL, &ack);
     }
     close(pfd);
     if (!got_ack) {

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -36,6 +37,13 @@ static _Atomic int32_t g_mp_level = 0;
 
 int32_t bc_darwin_isatty(int32_t fd) {
     return isatty((int)fd) ? 1 : 0;
+}
+
+int32_t bc_darwin_fd_is_reg(int32_t fd) {
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
 }
 
 int32_t bc_darwin_tty_set_raw(int32_t fd) {

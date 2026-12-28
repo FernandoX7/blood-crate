@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,14 @@ static const uint8_t BC_ARCHIVE_MAGIC[BC_ARCHIVE_MAGIC_LEN] = { 'B', 'C', 'M', '
 #define BC_MAX_DISK_BYTES (1099511627776ULL) /* 1 TiB */
 #define BC_IO_BUF_BYTES 65536u
 #define BC_MAX_EXTENT_CHUNK (4u * 1024u * 1024u)
+
+static _Atomic uint64_t g_tmp_seq = 0;
+
+static int bc_format_tmp_path(char *dst, size_t cap, const char *base) {
+    uint64_t seq = atomic_fetch_add_explicit(&g_tmp_seq, 1ULL, memory_order_relaxed) + 1ULL;
+    int pn = snprintf(dst, cap, "%s.tmp.%d.%llu", base, (int)getpid(), (unsigned long long)seq);
+    return (pn <= 0 || (size_t)pn >= cap) ? -ENAMETOOLONG : 0;
+}
 
 static uint64_t bc_fnv1a_update(uint64_t h, const uint8_t *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
@@ -169,8 +178,9 @@ int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_o
         return -ENOMEM;
     }
 
+    int io_rc = 0;
     uint64_t pos = 0;
-    while (pos < file_size) {
+    while (io_rc == 0 && pos < file_size) {
         off_t data_off = lseek(fd, (off_t)pos, SEEK_DATA);
         if (data_off < 0) {
             if (errno == ENXIO) break;
@@ -187,7 +197,8 @@ int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_o
         while (cur < ext_end) {
             uint64_t rem = ext_end - cur;
             size_t want = rem > BC_IO_BUF_BYTES ? BC_IO_BUF_BYTES : (size_t)rem;
-            if (bc_pread_exact(fd, buf, want, cur) != 0) {
+            io_rc = bc_pread_exact(fd, buf, want, cur);
+            if (io_rc != 0) {
                 zero_start = UINT64_MAX;
                 break;
             }
@@ -196,23 +207,22 @@ int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_o
                 size_t step = (want - sub) >= (size_t)blk ? (size_t)blk : (want - sub);
                 if (step == (size_t)blk && bc_is_all_zero(buf + sub, step)) {
                     if (zero_start == UINT64_MAX) zero_start = cur + sub;
-                } else {
-                    if (zero_start != UINT64_MAX) {
-                        bc_try_punch_range(fd, zero_start, cur + sub, blk);
-                        zero_start = UINT64_MAX;
-                    }
+                } else if (zero_start != UINT64_MAX) {
+                    bc_try_punch_range(fd, zero_start, cur + sub, blk);
+                    zero_start = UINT64_MAX;
                 }
                 sub += step;
             }
             cur += (uint64_t)want;
         }
-        if (zero_start != UINT64_MAX) {
+        if (io_rc == 0 && zero_start != UINT64_MAX) {
             bc_try_punch_range(fd, zero_start, ext_end, blk);
         }
         pos = ext_end;
     }
 
     free(buf);
+    if (io_rc != 0) { close(fd); return io_rc; }
     (void)fsync(fd);
     struct stat st1;
     if (fstat(fd, &st1) == 0 && reclaimed_bytes_out != NULL) {
@@ -246,8 +256,7 @@ int32_t bc_darwin_export_sparse_archive(
     uint64_t logical_size = st.st_size > 0 ? (uint64_t)st.st_size : 0ULL;
 
     char tmp_path[1024];
-    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", out_path, (int)getpid());
-    if (pn <= 0 || (size_t)pn >= sizeof(tmp_path)) {
+    if (bc_format_tmp_path(tmp_path, sizeof(tmp_path), out_path) != 0) {
         close(src);
         return -ENAMETOOLONG;
     }
@@ -392,8 +401,7 @@ int32_t bc_darwin_import_sparse_archive(
     }
 
     char tmp_path[1024];
-    int pn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", disk_out_path, (int)getpid());
-    if (pn <= 0 || (size_t)pn >= sizeof(tmp_path)) {
+    if (bc_format_tmp_path(tmp_path, sizeof(tmp_path), disk_out_path) != 0) {
         close(src);
         return -ENAMETOOLONG;
     }
@@ -430,7 +438,7 @@ int32_t bc_darwin_import_sparse_archive(
         if (off == 0ULL && len == 0ULL) {
             break;
         }
-        if (len > BC_MAX_EXTENT_CHUNK || off > logical_size || len > logical_size - off) {
+        if (len == 0ULL || len > BC_MAX_EXTENT_CHUNK || off < prev_end || off > logical_size || len > logical_size - off) {
             rc = -EINVAL;
             break;
         }
@@ -462,6 +470,11 @@ int32_t bc_darwin_import_sparse_archive(
             uint64_t want_hash = bc_get_be64(trailer);
             if (want_hash != hash) {
                 rc = -EILSEQ;
+            } else {
+                uint8_t extra = 0;
+                ssize_t tr;
+                do { tr = read(src, &extra, 1u); } while (tr < 0 && errno == EINTR);
+                if (tr != 0) rc = -EINVAL;
             }
         }
     }

@@ -51,6 +51,16 @@ test "machine_meta_json_roundtrip" {
         return
     }
     assert parsed == meta
+
+    // Out-of-range memory_mib in meta.json must clamp safely while preserving balloon_min_mib <= memory_mib.
+    let bad_mem = parse_machine_meta_json(r#"{"name":"badmem","distro":"alpine","cpus":999,"memory_mib":10,"balloon_min_mib":512}"#)
+    let .Some(clamped) = bad_mem else {
+        assert false
+        return
+    }
+    assert clamped.cpus == DEFAULT_MACHINE_CPUS
+    assert clamped.memory_mib == DEFAULT_MACHINE_MEMORY_MIB
+    assert clamped.balloon_min_mib <= clamped.memory_mib
 }
 
 test "timezone_and_ssh_config_and_machine_dns" {

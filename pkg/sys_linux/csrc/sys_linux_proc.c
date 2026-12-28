@@ -25,13 +25,20 @@
 
 #include "sys_linux.h"
 
-static char *const BC_DEFAULT_ENVP[] = {
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME=/root",
-    "TERM=xterm-256color",
-    "SSH_AUTH_SOCK=/run/bloodcrate-ssh-agent.sock",
-    NULL
-};
+static void bc_apply_base_env(void) {
+    (void)setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    (void)setenv("HOME", "/root", 1);
+    (void)setenv("TERM", "xterm-256color", 1);
+    (void)setenv("SSH_AUTH_SOCK", "/run/bloodcrate-ssh-agent.sock", 1);
+    uint8_t tz[64];
+    int64_t n = bc_linux_read_file("/run/bloodcrate-tz", tz, sizeof(tz) - 1u);
+    if (n > 0) {
+        size_t len = (size_t)n;
+        while (len > 0 && (tz[len - 1u] == '\n' || tz[len - 1u] == '\r' || tz[len - 1u] == ' ')) len--;
+        tz[len] = '\0';
+        if (len > 0) (void)setenv("TZ", (const char *)tz, 1);
+    }
+}
 
 int32_t bc_linux_spawn_shell_bg(const char *cmd, const char *log_path) {
     if (cmd == NULL || cmd[0] == '\0') {
@@ -56,8 +63,9 @@ int32_t bc_linux_spawn_shell_bg(const char *cmd, const char *log_path) {
                 if (lf > 2) close(lf);
             }
         }
+        bc_apply_base_env();
         char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        execv("/bin/sh", argv);
         _exit(127);
     }
     return (int32_t)pid;
@@ -72,8 +80,9 @@ int32_t bc_linux_run_shell_wait(const char *cmd, uint32_t timeout_ms) {
         return -errno;
     }
     if (pid == 0) {
+        bc_apply_base_env();
         char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        execv("/bin/sh", argv);
         _exit(127);
     }
     uint32_t waited = 0;
@@ -143,8 +152,9 @@ int32_t bc_linux_open_pty_shell(int32_t *child_pid_out) {
         if (slave > 2) {
             close(slave);
         }
+        bc_apply_base_env();
         char *argv[] = { "-sh", NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        execv("/bin/sh", argv);
         _exit(127);
     }
     if (child_pid_out != NULL) {
@@ -315,10 +325,7 @@ static void bc_child_exec_with_env(
     const char *cwd
 ) {
     if (cwd != NULL && cwd[0] != '\0') (void)chdir(cwd);
-    (void)setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
-    (void)setenv("HOME", "/root", 1);
-    (void)setenv("TERM", "xterm-256color", 1);
-    (void)setenv("SSH_AUTH_SOCK", "/run/bloodcrate-ssh-agent.sock", 1);
+    bc_apply_base_env();
     for (size_t k = 0; k < extra_envc; k++) {
         char *eq = strchr(extra_env[k], '=');
         if (eq != NULL && eq != extra_env[k]) {
@@ -357,14 +364,13 @@ int32_t bc_linux_spawn_exec(
 
     char *argv[128];
     size_t argc = 0;
-    for (size_t pos = 0; pos < argv_len && argc < 127u; pos += strlen(argv_copy + pos) + 1u) {
+    size_t pos = 0;
+    for (; pos < argv_len && argc < 127u; pos += strlen(argv_copy + pos) + 1u) {
         argv[argc++] = argv_copy + pos;
     }
     argv[argc] = NULL;
-    if (argc == 0 || argv[0][0] == '\0') {
-        free(argv_copy);
-        return -EINVAL;
-    }
+    if (pos < argv_len) { free(argv_copy); return -E2BIG; }
+    if (argc == 0 || argv[0][0] == '\0') { free(argv_copy); return -EINVAL; }
 
     char *env_copy = NULL;
     char *extra_env[64];

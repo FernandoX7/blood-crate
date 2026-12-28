@@ -16,6 +16,7 @@ int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32
 int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes);
 int32_t bc_darwin_open_log_append(const char *path);
 int32_t bc_darwin_isatty(int32_t fd);
+int32_t bc_darwin_fd_is_reg(int32_t fd);
 int32_t bc_darwin_tty_set_raw(int32_t fd);
 int32_t bc_darwin_tty_restore(int32_t fd);
 int32_t bc_darwin_tty_get_winsize(int32_t fd, uint16_t *rows_out, uint16_t *cols_out);

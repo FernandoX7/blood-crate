@@ -71,6 +71,11 @@ int32_t bc_darwin_isatty(int32_t fd) {
     return 0;
 }
 
+int32_t bc_darwin_fd_is_reg(int32_t fd) {
+    (void)fd;
+    return 0;
+}
+
 int32_t bc_darwin_tty_set_raw(int32_t fd) {
     (void)fd;
     return -ENOSYS;

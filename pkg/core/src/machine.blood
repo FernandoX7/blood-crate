@@ -201,7 +201,8 @@ pub fn parse_machine_meta_json(raw: [u8]) -> Option<MachineMeta> {
         let distro = cur.str_or("distro", "alpine")?
         let cpus_u64 = cur.u64_or("cpus", DEFAULT_MACHINE_CPUS.to_u64())?
         let cpus = if cpus_u64 >= MIN_CPUS.to_u64() && cpus_u64 <= MAX_CPUS.to_u64() { cpus_u64.to_u32() } else { DEFAULT_MACHINE_CPUS }
-        let mem = cur.u64_or("memory_mib", DEFAULT_MACHINE_MEMORY_MIB)?
+        let mem_raw = cur.u64_or("memory_mib", DEFAULT_MACHINE_MEMORY_MIB)?
+        let mem = if mem_raw >= MIN_MEMORY_MIB && mem_raw <= MAX_MEMORY_MIB { mem_raw } else { DEFAULT_MACHINE_MEMORY_MIB }
         let bal_min = cur.u64_or("balloon_min_mib", DEFAULT_MACHINE_BALLOON_MIN_MIB)?
         let created = cur.u64_or("created_epoch_s", 0u64)?
         let ssh_user = cur.str_or("ssh_user", "root")?
