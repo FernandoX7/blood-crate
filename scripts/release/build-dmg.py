@@ -278,19 +278,28 @@ def verify_mounted_dmg(
         "Contents/MacOS/bloodcrate-daemon",
         "Contents/MacOS/bloodcrate-vmm",
         "Contents/MacOS/bcrate",
+        "Contents/Resources/guest/guest_init",
+        "Contents/Resources/scripts/vm/fetch-kernel.sh",
+        "Contents/Resources/scripts/vm/pack-initramfs.sh",
+        "Contents/Resources/scripts/vm/build-rootfs.sh",
+        "Contents/Resources/scripts/vm/fetch-distro-rootfs.sh",
     ):
         bin_p = app_dir / rel_exec
-        if not bin_p.is_file():
-            raise DmgBuildError(f"mounted DMG missing binary {rel_exec}")
+        if not bin_p.is_file() or bin_p.stat().st_size == 0:
+            raise DmgBuildError(f"mounted DMG missing executable {rel_exec}")
         mode = stat.S_IMODE(os.lstat(bin_p).st_mode)
         if (mode & 0o555) != 0o555:
-            raise DmgBuildError(f"mounted DMG binary {rel_exec} not world-executable ({oct(mode)})")
+            raise DmgBuildError(f"mounted DMG executable {rel_exec} not world-executable ({oct(mode)})")
 
     bcr_link = app_dir / "Contents" / "MacOS" / "bcr"
     if not bcr_link.is_symlink() or os.readlink(bcr_link) != "bcrate":
         raise DmgBuildError("mounted DMG missing bcr -> bcrate symlink")
 
-    for rel_res in ("Contents/Resources/Assets.car", "Contents/Resources/AppIcon.icns"):
+    for rel_res in (
+        "Contents/Resources/Assets.car",
+        "Contents/Resources/AppIcon.icns",
+        "Contents/Resources/MenuBarTemplate.pdf",
+    ):
         res_p = app_dir / rel_res
         if not res_p.is_file() or res_p.stat().st_size == 0:
             raise DmgBuildError(f"mounted DMG missing required icon resource {rel_res}")

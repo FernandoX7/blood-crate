@@ -169,15 +169,18 @@ jobs:
           VERIFY_TMP="$(mktemp -d)"
           trap 'rm -rf "$VERIFY_TMP"' EXIT
           ditto -x -k "$ZIP" "$VERIFY_TMP"
+          test -L "$VERIFY_TMP/BloodCrate.app/Contents/MacOS/bcr"
           test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/Assets.car"
           test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/AppIcon.icns"
           test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/MenuBarTemplate.pdf"
+          test -x "$VERIFY_TMP/BloodCrate.app/Contents/Resources/guest/guest_init"
+          for vm_sh in fetch-kernel.sh pack-initramfs.sh build-rootfs.sh fetch-distro-rootfs.sh; do
+            test -x "$VERIFY_TMP/BloodCrate.app/Contents/Resources/scripts/vm/$vm_sh"
+          done
           codesign --verify --deep --strict --verbose=2 "$VERIFY_TMP/BloodCrate.app"
           xcrun stapler validate "$VERIFY_TMP/BloodCrate.app"
           spctl --assess --type execute --verbose=4 "$VERIFY_TMP/BloodCrate.app"
-          if [ -x /usr/bin/syspolicy_check ]; then
-            /usr/bin/syspolicy_check distribution "$VERIFY_TMP/BloodCrate.app"
-          fi
+          /usr/bin/syspolicy_check distribution "$VERIFY_TMP/BloodCrate.app"
 
       - name: Create draft GitHub Release (when publish_release is true)
         if: ${{ inputs.publish_release }}

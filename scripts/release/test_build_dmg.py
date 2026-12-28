@@ -89,8 +89,11 @@ def make_fake_app(parent: Path) -> Path:
     app = parent / "BloodCrate.app"
     macos = app / "Contents" / "MacOS"
     res = app / "Contents" / "Resources"
+    guest = res / "guest"
+    vm_scripts = res / "scripts" / "vm"
     macos.mkdir(parents=True)
-    res.mkdir(parents=True)
+    guest.mkdir(parents=True)
+    vm_scripts.mkdir(parents=True)
     (app / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
     for name in ("bloodcrate-gui", "bloodcrate-daemon", "bloodcrate-vmm", "bcrate"):
         p = macos / name
@@ -103,6 +106,12 @@ def make_fake_app(parent: Path) -> Path:
     os.chmod(res / "AppIcon.icns", 0o600)
     (res / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     os.chmod(res / "MenuBarTemplate.pdf", 0o600)
+    (guest / "guest_init").write_bytes(b"\x7fELF\x02\x01\x01\x00GUEST")
+    os.chmod(guest / "guest_init", 0o700)
+    for sc in ("fetch-kernel.sh", "pack-initramfs.sh", "build-rootfs.sh", "fetch-distro-rootfs.sh"):
+        sp = vm_scripts / sc
+        sp.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        os.chmod(sp, 0o700)
     return app
 
 
@@ -315,10 +324,29 @@ class BuildDmgTests(unittest.TestCase):
             require_ds_store=True,
         )
 
-        # Missing Assets.car must be rejected.
-        car_p = mnt / "BloodCrate.app" / "Contents" / "Resources" / "Assets.car"
-        car_bytes = car_p.read_bytes()
-        car_p.unlink()
+        # Missing Assets.car or MenuBarTemplate.pdf or non-executable VM script must be rejected.
+        for rel_check in (
+            "Contents/Resources/Assets.car",
+            "Contents/Resources/MenuBarTemplate.pdf",
+            "Contents/Resources/guest/guest_init",
+        ):
+            chk_p = mnt / "BloodCrate.app" / rel_check
+            chk_bytes = chk_p.read_bytes()
+            chk_mode = stat.S_IMODE(os.lstat(chk_p).st_mode)
+            chk_p.unlink()
+            with self.assertRaises(BD.DmgBuildError):
+                BD.verify_mounted_dmg(
+                    mnt,
+                    "BloodCrate.app",
+                    BD.sha256_file(self.icon),
+                    BD.sha256_file(self.bg),
+                    require_ds_store=True,
+                )
+            chk_p.write_bytes(chk_bytes)
+            os.chmod(chk_p, chk_mode)
+
+        fk_p = mnt / "BloodCrate.app" / "Contents/Resources/scripts/vm/fetch-kernel.sh"
+        os.chmod(fk_p, 0o644)
         with self.assertRaises(BD.DmgBuildError):
             BD.verify_mounted_dmg(
                 mnt,
@@ -327,8 +355,7 @@ class BuildDmgTests(unittest.TestCase):
                 BD.sha256_file(self.bg),
                 require_ds_store=True,
             )
-        car_p.write_bytes(car_bytes)
-        os.chmod(car_p, 0o644)
+        os.chmod(fk_p, 0o755)
 
         # Restrictive 0700 mode from umask 077 must be rejected.
         os.chmod(mnt / "BloodCrate.app" / "Contents" / "Resources" / "AppIcon.icns", 0o600)

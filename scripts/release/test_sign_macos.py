@@ -331,11 +331,14 @@ class SignMacOSTests(unittest.TestCase):
             self.assertEqual(len(part_cmds), 1)
             self.assertIn("apple-tool:,apple:,codesign:", part_cmds[0])
 
-            # Dual notarytool submit + log cycles executed.
+            # Dual notarytool submit + log cycles executed, and pre-staple zip has 0644 CodeResources.
             submits = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "submit"]
             logs = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "log"]
             self.assertEqual(len(submits), 2)
             self.assertEqual(len(logs), 2)
+            pre_zip_snap = sim.zip_store[submits[0][3]]
+            pre_cr = pre_zip_snap / "BloodCrate.app" / "Contents" / "_CodeSignature" / "CodeResources"
+            self.assertEqual(os.stat(pre_cr).st_mode & 0o777, 0o644)
 
             # Outputs and secret-free result JSON verified.
             sums = (self.out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")

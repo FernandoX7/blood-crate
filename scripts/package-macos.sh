@@ -195,6 +195,12 @@ install -m 755 "$ROOT/dist/bloodcrate-vmm" "$APP_DIR/Contents/MacOS/bloodcrate-v
 install -m 755 "$ROOT/dist/bcrate" "$APP_DIR/Contents/MacOS/bcrate"
 ln -sf bcrate "$APP_DIR/Contents/MacOS/bcr"
 
+# Restore local ad-hoc virtualization entitlement on dist/bloodcrate-vmm after copying
+# the unsigned binary into BloodCrate.app so local ./dist/bcrate start keeps working.
+if [ "$SKIP_BUILD" = "0" ]; then
+  "$ROOT/scripts/codesign-vmm.sh" "$ROOT/dist/bloodcrate-vmm" >/dev/null
+fi
+
 install -m 644 "$ROOT/packaging/macos/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
 install -m 644 "$ROOT/packaging/macos/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 install -m 644 "$ROOT/packaging/macos/MenuBarTemplate.pdf" "$APP_DIR/Contents/Resources/MenuBarTemplate.pdf"

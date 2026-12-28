@@ -194,6 +194,8 @@ def run_signing_pipeline(
             runner=runner,
         ) as kc:
             sign_app_inside_out(staged_app, cfg.identity_sha1, kc.keychain_path, cfg.entitlements_path, runner)
+            # Normalize _CodeSignature/CodeResources created under umask 077 before zipping for notary.
+            build_dmg_mod.normalize_permissions(staged_app)  # type: ignore[attr-defined]
             verify_app_signatures_and_entitlements(staged_app, cfg.team_id, runner)
 
             # Submission 1: Notarize & staple BloodCrate.app before DMG assembly.
