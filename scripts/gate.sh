@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> [1/7] AI harness, package isolation, CI quota, shell syntax & hygiene check"
+python3 scripts/check-harness.py
+for s in scripts/*.sh scripts/vm/*.sh; do
+  if [ -f "$s" ]; then
+    bash -n "$s"
+  fi
+done
+for h in .githooks/*; do
+  if [ -f "$h" ]; then
+    sh -n "$h"
+  fi
+done
+
+if [ -f DESIGN.md ] && [ -f scripts/sync-design-tokens.py ]; then
+  echo "==> [design] Verifying DESIGN.md token sync"
+  python3 scripts/sync-design-tokens.py --check
+fi
+if [ -f scripts/audit-l10n.py ]; then
+  echo "==> [l10n] Verifying blood-i18n zero-hardcoded-string audit"
+  python3 scripts/audit-l10n.py --check
+fi
+
+echo "==> [2/7] blood check"
+blood check
+
+echo "==> [3/7] blood lint --dead"
+blood lint --dead \
+  --entry bloodcrate_vmm.main \
+  --entry bloodcrate_guest_init.main \
+  --entry bloodcrate_daemon.main \
+  pkg/wire pkg/core pkg/l10n pkg/vz_mac pkg/sys_darwin pkg/sys_linux \
+  app/vmm app/guest_init app/daemon
+
+echo "==> [4/7] blood test (dev)"
+blood test
+
+echo "==> [5/7] blood test --release --guard"
+blood test --release --guard
+
+echo "==> [6/7] macOS build + entitlements codesign (app/vmm & app/daemon)"
+mkdir -p dist
+blood build --release --opt 3 bloodcrate_vmm.main -o dist/bloodcrate-vmm
+./scripts/codesign-vmm.sh dist/bloodcrate-vmm
+./dist/bloodcrate-vmm --help >/dev/null
+blood build --release --opt 3 bloodcrate_daemon.main -o dist/bloodcrate-daemon
+./dist/bloodcrate-daemon --help >/dev/null
+
+echo "==> [7/7] aarch64-unknown-linux-musl cross-build (app/guest_init + initramfs)"
+./scripts/vm/build-guest-initramfs.sh
+
+echo "All BloodCrate gates passed."

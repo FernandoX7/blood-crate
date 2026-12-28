@@ -1,0 +1,25 @@
+# Build and local cache artifacts
+.blood/
+dist/
+target/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dylib
+*.so
+
+# Local VM images, kernels, initramfs, and musl sysroots (never committed)
+.vm-cache/
+*.img
+*.raw
+*.qcow2
+*.cpio
+*.cpio.gz
+vmlinuz*
+Image
+
+# macOS Finder / editor noise
+.DS_Store
+*.swp
+*.swo

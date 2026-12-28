@@ -1,0 +1,34 @@
+#!/usr/bin/env sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+set -eu
+
+msg_file="$1"
+first_line=$(head -n 1 "$msg_file")
+
+# Allow automatic merge / revert commit messages.
+case "$first_line" in
+    Merge\ *|Revert\ *) exit 0 ;;
+esac
+
+# Enforce Conventional Commits: type(optional-scope)!?: subject
+if ! printf '%s\n' "$first_line" | grep -Eq '^(feat|fix|perf|refactor|test|docs|build|ci|chore|revert|style)(\([a-z0-9._/-]+\))?!?: .{3,}$'; then
+    echo "[commit-msg] Commit subject must follow Conventional Commits:" >&2
+    echo "  <type>(<scope>): <imperative summary>" >&2
+    echo "  Allowed types: feat, fix, perf, refactor, test, docs, build, ci, chore, revert, style" >&2
+    echo "  Got: $first_line" >&2
+    exit 1
+fi
+
+# Reject em dashes (U+2014) and local home paths in commit messages.
+python3 - "$msg_file" <<'PY'
+import pathlib, sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
+if "\u2014" in text:
+    sys.stderr.write("[commit-msg] Refusing commit: em dash (U+2014) is forbidden in commit messages.\n")
+    sys.exit(1)
+for pfx in (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47)):
+    if pfx in text:
+        sys.stderr.write("[commit-msg] Refusing commit: local home path is forbidden in commit messages.\n")
+        sys.exit(1)
+PY

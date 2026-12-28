@@ -1,0 +1,146 @@
+#!/usr/bin/env sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+set -eu
+
+# 1. Reject staged vendor-specific agent files or directories.
+staged_vendor=$(python3 - <<'PY'
+import subprocess
+
+BAD_NAMES = {
+    "agent.md", "claude.md", "claude.local.md", "gemini.md", "gemini.local.md",
+    "codex.md", "cursor.md", "copilot.md", "opencode.md", "antigravity.md",
+    "windsurf.md", ".cursorrules", ".clinerules", ".windsurfrules", ".roorules",
+    ".aider.conf.yml", "copilot-instructions.md", ".claudeignore", ".cursorignore",
+    ".geminiignore", ".aiderignore",
+}
+BAD_DIRS = {
+    ".claude", ".gemini", ".cursor", ".windsurf", ".cline", ".roo", ".codex",
+    ".opencode", ".agent", "_agent", "_agents", ".antigravity", ".kilocode",
+    ".continue", ".amazonq", ".trae", ".junie", ".kiro", ".augment", ".qoder",
+}
+BAD_PREFIXES = (".github/instructions/", ".github/prompts/", ".github/agents/")
+
+res = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"],
+    capture_output=True,
+    check=False,
+)
+hits = []
+for raw in res.stdout.split(b"\0"):
+    if not raw:
+        continue
+    rel = raw.decode("utf-8", errors="surrogateescape")
+    low = rel.replace("\\", "/").strip("/").lower()
+    parts = low.split("/")
+    if (
+        parts[-1] in BAD_NAMES
+        or parts[-1].endswith(".instructions.md")
+        or low.startswith(BAD_PREFIXES)
+        or any(seg in BAD_DIRS for seg in parts)
+    ):
+        hits.append(rel)
+if hits:
+    print(", ".join(hits))
+PY
+)
+if [ -n "$staged_vendor" ]; then
+    echo "[pre-commit] Refusing commit: vendor-specific agent file(s) forbidden ($staged_vendor)." >&2
+    exit 1
+fi
+
+# 2. Enforce zero em dashes (U+2014), zero local home paths, zero private keys, and <= 650 hard line limit on staged blobs.
+python3 - <<'PY'
+import pathlib, re, subprocess, sys
+
+HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
+KEY_RE = re.compile(r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY")
+CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
+LINE_HARD_LIMIT = 650
+
+res = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"],
+    capture_output=True,
+    check=False,
+)
+em_bad, home_bad, key_bad, size_bad = [], [], [], []
+for raw in res.stdout.split(b"\0"):
+    if not raw:
+        continue
+    rel = raw.decode("utf-8", errors="surrogateescape")
+    blob = subprocess.run(["git", "show", f":{rel}"], capture_output=True)
+    if blob.returncode != 0:
+        continue
+    if b"\x00" in blob.stdout:
+        continue
+    text = blob.stdout.decode("utf-8", errors="ignore")
+    if "\u2014" in text:
+        em_bad.append(rel)
+    for pfx in HOME_PREFIXES:
+        if pfx in text:
+            home_bad.append(rel)
+            break
+    if not rel.startswith(".githooks/") and rel != "scripts/check-harness.py" and KEY_RE.search(text):
+        key_bad.append(rel)
+    if pathlib.Path(rel).suffix in CODE_EXTS or rel.startswith(".githooks/"):
+        nlines = len(text.splitlines())
+        if nlines > LINE_HARD_LIMIT:
+            size_bad.append(f"{rel} ({nlines})")
+
+if em_bad:
+    sys.stderr.write("[pre-commit] Refusing commit: em dash (U+2014) in staged file(s): " + ", ".join(em_bad) + "\n")
+    sys.exit(1)
+if home_bad:
+    sys.stderr.write("[pre-commit] Refusing commit: local home path in staged file(s): " + ", ".join(home_bad) + "\n")
+    sys.exit(1)
+if key_bad:
+    sys.stderr.write("[pre-commit] Refusing commit: private key material in staged file(s): " + ", ".join(key_bad) + "\n")
+    sys.exit(1)
+if size_bad:
+    sys.stderr.write("[pre-commit] Refusing commit: file exceeds 650-line hard limit: " + ", ".join(size_bad) + "\n")
+    sys.exit(1)
+PY
+
+# 3. Optional DESIGN.md token sync once added.
+if [ -f DESIGN.md ] && [ -f scripts/sync-design-tokens.py ]; then
+    echo "[pre-commit] Verifying DESIGN.md token sync..."
+    python3 scripts/sync-design-tokens.py --check
+fi
+
+# 4. Optional blood-i18n zero-hardcoded-string check once added.
+if [ -f scripts/audit-l10n.py ]; then
+    echo "[pre-commit] Verifying blood-i18n zero-hardcoded-string audit..."
+    python3 scripts/audit-l10n.py --check
+fi
+
+# 5. Run full AI harness, role ownership, AGENTS.md budget, and package isolation checks.
+echo "[pre-commit] Running scripts/check-harness.py..."
+python3 scripts/check-harness.py
+
+# 6. Verify hook & script shell syntax.
+for h in .githooks/*; do
+    if [ -f "$h" ]; then
+        sh -n "$h"
+    fi
+done
+for s in scripts/*.sh scripts/vm/*.sh; do
+    if [ -f "$s" ]; then
+        bash -n "$s"
+    fi
+done
+
+# 7. Run Blood check and dead-code lint when Blood/C/ObjC or manifest files change.
+staged_blood=$(git diff --cached --name-only -- '*.blood' '*.c' '*.m' '*.h' 'workspace.blood' || true)
+if [ -n "$staged_blood" ]; then
+    if command -v blood >/dev/null 2>&1; then
+        echo "[pre-commit] Running blood check & blood lint --dead..."
+        blood check
+        blood lint --dead \
+            --entry bloodcrate_vmm.main \
+            --entry bloodcrate_guest_init.main \
+            --entry bloodcrate_daemon.main \
+            pkg/wire pkg/core pkg/l10n pkg/vz_mac pkg/sys_darwin pkg/sys_linux \
+            app/vmm app/guest_init app/daemon
+    else
+        echo "[pre-commit] warning: blood CLI not found in PATH" >&2
+    fi
+fi

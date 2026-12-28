@@ -1,0 +1,5 @@
+# Retired claims that must never reappear in active docs, CI, or hooks.
+# Prefix regex rules with `re:`.
+on: [push]
+on: [pull_request]
+Proprietary Software License
