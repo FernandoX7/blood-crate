@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn resize_container_exec(
+    cfg: BackendConfig,
+    exec_id: str,
+    rows: u16,
+    cols: u16,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if exec_id.is_empty() || rows == 0u16 || cols == 0u16 {
+        return
+    }
+    let _ = gui_http_request(cfg.docker_sock, "POST", "/exec/$exec_id/resize?h=$rows&w=$cols", b"", 3000u64)
+}
+
+priv fn open_container_exec_stream(
+    cfg: BackendConfig,
+    cid: str,
+    rows: u16,
+    cols: u16,
+) -> Result<(GuiStreamConn, str), str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("AttachStdin", true)
+    w.field_bool("AttachStdout", true)
+    w.field_bool("AttachStderr", true)
+    w.field_bool("Tty", true)
+    w.key("Cmd")
+    w.begin_array()
+    w.str("/bin/sh")
+    w.end_array()
+    w.end_object()
+    let create_body = w.finish_bytes()
+    let resp = gui_http_request(cfg.docker_sock, "POST", "/containers/$cid/exec", create_body.view_of(), 8000u64)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result<(GuiStreamConn, str), str>.Err("exec_create_${resp.status}")
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    let exec_id = (try cur.str_or("Id", "")).ok() ?? ""
+    if exec_id.is_empty() {
+        return Result<(GuiStreamConn, str), str>.Err("exec_id_empty")
+    }
+    let sw = std.json.Writer.new()
+    sw.begin_object()
+    sw.field_bool("Detach", false)
+    sw.field_bool("Tty", true)
+    sw.end_object()
+    let start_body = sw.finish_bytes()
+    let sc = gui_open_stream(cfg.docker_sock, "POST", "/exec/$exec_id/start", start_body.view_of(), true, cfg.ssh_auth_sock, 8000u64)?
+    resize_container_exec(cfg, exec_id, rows, cols)
+    Result<(GuiStreamConn, str), str>.Ok((move sc, exec_id))
+}
+
+/// Dedicated persistent-`Poller` worker driving interactive VM, Linux machine, and
+/// Docker container PTY sessions over `101 Switching Protocols` completely off the UI thread.
+pub fn run_term_streamer(
+    cfg: BackendConfig,
+    cmd_ch: std.sync.Channel<TermWorkerCmd>,
+    cmd_wake_rx: i32,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    let wake_reg = Option<std.sys.Interest>.None
+    let active_reg = Option<std.sys.Interest>.None
+    let active_fd: i32 = -1i32
+    let active_session_id: u64 = 0u64
+    let active_exec_id = ""
+    let framed_bsh = false
+    let active_label = ""
+    let tx_buf = std.bytes.Bytes.new()
+    let rx_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    defer {
+        close_stream_sock(mut poller, mut active_fd, mut active_reg)
+        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.None)
+        close_poller_quiet(mut poller)
+    }
+    if cmd_wake_rx >= 0i32 {
+        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.Read)
+    }
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let ch_closed = false
+        while true {
+            match cmd_ch.try_recv() {
+                .Ok(cmd) => match cmd.clone() {
+                    .Close => {
+                        close_stream_sock(mut poller, mut active_fd, mut active_reg)
+                        tx_buf.clear()
+                        active_exec_id = ""
+                        let closed_sid = active_session_id
+                        active_session_id = 0u64
+                        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                            session_id: closed_sid,
+                            open: false,
+                            connected: false,
+                            label: "",
+                        })
+                    },
+                    .Input { data } => {
+                        if active_fd >= 0i32 && !data.is_empty() {
+                            if framed_bsh {
+                                bloodcrate_wire.encode_shell_data(data.view_of(), mut tx_buf)
+                            } else {
+                                tx_buf.push_bytes(data.view_of())
+                            }
+                        }
+                    },
+                    .Resize { rows, cols } => {
+                        if active_fd >= 0i32 && rows > 0u16 && cols > 0u16 {
+                            if framed_bsh {
+                                bloodcrate_wire.encode_shell_resize(rows, cols, mut tx_buf)
+                            } else if !active_exec_id.is_empty() {
+                                resize_container_exec(cfg, active_exec_id, rows, cols)
+                            }
+                        }
+                    },
+                    .Open { session_id, target, rows, cols } => {
+                        close_stream_sock(mut poller, mut active_fd, mut active_reg)
+                        tx_buf.clear()
+                        active_session_id = session_id
+                        active_exec_id = ""
+                        let open_res = match target {
+                            .None => Result<(GuiStreamConn, str), str>.Err("none"),
+                            .VmShell => {
+                                framed_bsh = true
+                                active_label = "vm"
+                                match gui_open_stream(cfg.docker_sock, "POST", "/_bloodcrate/shell", b"", true, cfg.ssh_auth_sock, 8000u64) {
+                                    .Ok(sc) => Result<(GuiStreamConn, str), str>.Ok((move sc, "")),
+                                    .Err(e) => Result<(GuiStreamConn, str), str>.Err(e),
+                                }
+                            },
+                            .MachineShell { name } => {
+                                framed_bsh = true
+                                active_label = name.clone()
+                                match gui_open_stream(cfg.docker_sock, "POST", "/_bloodcrate/machines/$name/shell", b"", true, cfg.ssh_auth_sock, 8000u64) {
+                                    .Ok(sc) => Result<(GuiStreamConn, str), str>.Ok((move sc, "")),
+                                    .Err(e) => Result<(GuiStreamConn, str), str>.Err(e),
+                                }
+                            },
+                            .ContainerShell { id, name } => {
+                                framed_bsh = false
+                                active_label = name.clone()
+                                open_container_exec_stream(cfg, id, rows, cols)
+                            },
+                        }
+                        match move open_res {
+                            .Ok((sc, eid)) => {
+                                let GuiStreamConn { fd, is_chunked: _, trailing } = move sc
+                                active_fd = std.os.into_raw(move fd)
+                                active_exec_id = eid
+                                if framed_bsh {
+                                    tx_buf.push_str(bloodcrate_wire.SHELL_FRAME_MAGIC)
+                                    bloodcrate_wire.encode_shell_resize(rows, cols, mut tx_buf)
+                                }
+                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                                    session_id: active_session_id,
+                                    open: true,
+                                    connected: true,
+                                    label: active_label.clone(),
+                                })
+                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
+                                    session_id: active_session_id,
+                                    reset: true,
+                                    bytes: move trailing,
+                                })
+                            },
+                            .Err(_) => {
+                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                                    session_id: active_session_id,
+                                    open: true,
+                                    connected: false,
+                                    label: active_label.clone(),
+                                })
+                            },
+                        }
+                    },
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { ch_closed = true; break },
+            }
+        }
+        if ch_closed { break }
+
+        if active_fd >= 0i32 {
+            let mode = if !tx_buf.is_empty() { StreamWant.ReadWrite } else { StreamWant.Read }
+            if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, mode) {
+                close_stream_sock(mut poller, mut active_fd, mut active_reg)
+                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                    session_id: active_session_id,
+                    open: true,
+                    connected: false,
+                    label: active_label.clone(),
+                })
+                continue
+            }
+        }
+
+        let wait_ns: u64 = if cmd_wake_rx >= 0i32 { 100000000u64 } else { 20000000u64 }
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n_ev == 0u64 { continue }
+
+        let sock_r = false
+        let sock_w = false
+        for ev in events {
+            if ev.token.raw == STRM_TOK_WAKE {
+                bloodcrate_sys_darwin.drain_wake_pipe(cmd_wake_rx)
+            } else if ev.token.raw == STRM_TOK_SOCK {
+                if ev.readable || ev.hangup || ev.error { sock_r = true }
+                if ev.writable { sock_w = true }
+            }
+        }
+        if active_fd < 0i32 || (!sock_r && !sock_w) { continue }
+
+        let fd = std.os.from_raw(active_fd)
+        let closed = false
+        if sock_w {
+            while !tx_buf.is_empty() && !closed {
+                let wstep = try {
+                    Result<u64, u8>.Ok(std.sys.Net.send_from(fd, tx_buf, 0u64)?)
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                    std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+                    std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+                }
+                match wstep {
+                    .Ok(0u64) => closed = true,
+                    .Ok(n) => tx_buf.consume(n),
+                    .Err(1u8) => break,
+                    .Err(2u8) => continue,
+                    .Err(_) => closed = true,
+                }
+            }
+        }
+        if sock_r && !closed {
+            rx_buf.clear()
+            while !closed && rx_buf.len() < 32768u64 {
+                let rstep = try {
+                    Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut rx_buf, 4096u64)?)
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                    std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+                    std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+                }
+                match rstep {
+                    .Ok(0u64) => { closed = true; break },
+                    .Ok(_) => (),
+                    .Err(1u8) => break,
+                    .Err(2u8) => continue,
+                    .Err(_) => { closed = true; break },
+                }
+            }
+            if !rx_buf.is_empty() {
+                let out = std.bytes.Bytes.with_capacity(rx_buf.len())
+                out.push_bytes(rx_buf.view_of())
+                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
+                    session_id: active_session_id,
+                    reset: false,
+                    bytes: std.bytes.Bytes.into_vec(move out),
+                })
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if closed {
+            close_stream_sock(mut poller, mut active_fd, mut active_reg)
+            tx_buf.clear()
+            active_exec_id = ""
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                session_id: active_session_id,
+                open: true,
+                connected: false,
+                label: active_label.clone(),
+            })
+        }
+    }
+}

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct SceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_scene_and_send(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: SceneHarness,
+    ev: ui.Input,
+) {
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_rect_center(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: SceneHarness,
+    r: ui.Rect,
+) {
+    let cx = r.x + r.w / 2.0
+    let cy = r.y + r.h / 2.0
+    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Down { x: cx, y: cy })
+    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Up { x: cx, y: cy })
+}
+
+test "headless_runner_renders_all_panes_themes_and_en_es_locales_cleanly" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+        defer runner.close()
+        let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        state.snap = sample_snapshot()
+        state.selected_container_id = "abcdef1234567890"
+        state.selected_machine_name = "dev-deb"
+
+        let script: Vec<GuiMsg> = [
+            GuiMsg.OpenContainerLogs("abcdef1234567890"),
+            GuiMsg.OpenContainerTerm { id: "abcdef1234567890", name: "web" },
+            GuiMsg.SelectTab(GuiTab.Machines),
+            GuiMsg.SelectTab(GuiTab.Storage),
+            GuiMsg.SelectStorageSub(1u64),
+            GuiMsg.SelectStorageSub(2u64),
+            GuiMsg.SelectTab(GuiTab.Settings),
+            GuiMsg.SetTheme(ThemeMode.Light),
+            GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es),
+            GuiMsg.SelectTab(GuiTab.Containers),
+        ]
+
+        let keep = runner.next(
+            mut state,
+            |s, mut sh| shell_app(s, mut sh),
+            |_id, s, mut v| draw_app(s, mut v),
+            |mut s, move msg, mut cmds| {
+                let out: Vec<BackendCmd> = []
+                update_app(mut s, move msg, mut cmds, mut out)
+            },
+        )
+        assert keep
+        assert runner.is_open(ui.app.MAIN)
+
+        for m in move script {
+            let emitted: Vec<BackendCmd> = []
+            let delivered = runner.send(mut state, ui.app.MAIN, move m, |mut s, move msg, mut cmds| {
+                update_app(mut s, move msg, mut cmds, mut emitted)
+            })
+            assert delivered
+            let _ = runner.next(
+                mut state,
+                |s, mut sh| shell_app(s, mut sh),
+                |_id, s, mut v| draw_app(s, mut v),
+                |mut s, move msg, mut cmds| {
+                    let out: Vec<BackendCmd> = []
+                    update_app(mut s, move msg, mut cmds, mut out)
+                },
+            )
+        }
+        assert state.theme == ThemeMode.Light
+        assert state.locale == bloodcrate_l10n.Locale.Es
+        assert state.tab == GuiTab.Containers
+    }
+}
+
+test "scene_synthetic_terminal_click_focus_keystrokes_and_enter_submit" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, 1160.0, 740.0)
+    let sh = ui.FakeShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connecting = false
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 1. Click inside the terminal screen_wrap to focus it, then send text + Enter + Ctrl-C.
+    let wrap_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("screen_wrap")
+    let wrap_rect_opt = sc.rect_of(wrap_id)
+    assert wrap_rect_opt is .Some(_)
+    let .Some(wr) = wrap_rect_opt else { return }
+    click_rect_center(mut sc, mut sh, mut h, wr)
+
+    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Commit { text: "ls" })
+    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Enter })
+    step_scene_and_send(
+        mut sc,
+        mut sh,
+        mut h,
+        ui.Input.Key { key: ui.KeyIn.Char { ch: 99u32 }, mods: ui.Mods { ctrl: true } },
+    )
+
+    assert h.out_cmds.len() == 3u64
+    let got_ls = match h.out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "ls",
+        _ => false,
+    }
+    let got_cr = match h.out_cmds[1u64] {
+        .TermInput { data } => data.len() == 1u64 && data[0u64] == 13u8,
+        _ => false,
+    }
+    let got_etx = match h.out_cmds[2u64] {
+        .TermInput { data } => data.len() == 1u64 && data[0u64] == 3u8,
+        _ => false,
+    }
+    assert got_ls && got_cr && got_etx
+
+    // 2. Focus term_cmd field, set text, and press Enter to submit TermCmdSubmit.
+    let field_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("cmdbar").child("term_cmd")
+    let f_rect_opt = sc.rect_of(field_id)
+    assert f_rect_opt is .Some(_)
+    let .Some(fr) = f_rect_opt else { return }
+    h.state.term_state.cmd_input = "uname -a"
+    h.out_cmds.clear()
+    click_rect_center(mut sc, mut sh, mut h, fr)
+    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert h.out_cmds.len() == 1u64
+    let got_cmd = match h.out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "uname -a\r",
+        _ => false,
+    }
+    assert got_cmd && h.state.term_state.cmd_input.is_empty()
+}
+
+test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, 1160.0, 740.0)
+    let sh = ui.FakeShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.snap.telemetry.vm_running = false
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 1. Clicking disabled VM Shell button must emit zero commands and keep detail_mode == None.
+    let vm_btn_id = ui.Id.root().child("root").child("main").child("body").child("c_hdr").child("c_rhs").child("vm_sh")
+    let btn_rect_opt = sc.rect_of(vm_btn_id)
+    assert btn_rect_opt is .Some(_)
+    let .Some(br) = btn_rect_opt else { return }
+    click_rect_center(mut sc, mut sh, mut h, br)
+    assert h.out_cmds.is_empty()
+    assert h.state.detail_mode == ContainerDetailMode.None
+
+    // 1b. Clicking the Logs button inside a clickable container row must trigger OpenContainerLogs (not swallowed by row on_click).
+    let logs_btn_id = ui.Id.root()
+        .child("root")
+        .child("main")
+        .child("body")
+        .child("c_list")
+        .child("crow")
+        .index(0u64)
+        .child("acts")
+        .child("logs")
+    let logs_rect_opt = sc.rect_of(logs_btn_id)
+    assert logs_rect_opt is .Some(_)
+    let .Some(lr) = logs_rect_opt else { return }
+    click_rect_center(mut sc, mut sh, mut h, lr)
+    assert h.state.detail_mode == ContainerDetailMode.Logs
+    assert h.state.logs.container_id == "abcdef1234567890"
+    assert !h.out_cmds.is_empty()
+
+    // 2. Click Settings in sidebar, then click already-active Dark segment (must stay Dark) and Light segment (must switch to Light).
+    let nav_p_id = ui.Id.root().child("root").child("sidebar").child("nav_p")
+    let nav_rect_opt = sc.rect_of(nav_p_id)
+    assert nav_rect_opt is .Some(_)
+    let .Some(nr) = nav_rect_opt else { return }
+    click_rect_center(mut sc, mut sh, mut h, nr)
+    assert h.state.tab == GuiTab.Settings
+    let seg_id = ui.Id.root().child("root").child("main").child("body").child("set_scroll").child("ctrl_card").child("th_r").child("th_seg")
+    let seg_rect_opt = sc.rect_of(seg_id)
+    assert seg_rect_opt is .Some(_)
+    let .Some(sr) = seg_rect_opt else { return }
+    let dark_r = ui.Rect { x: sr.x, y: sr.y, w: sr.w / 2.0, h: sr.h }
+    let light_r = ui.Rect { x: sr.x + sr.w / 2.0, y: sr.y, w: sr.w / 2.0, h: sr.h }
+    click_rect_center(mut sc, mut sh, mut h, dark_r)
+    assert h.state.theme == ThemeMode.Dark
+    click_rect_center(mut sc, mut sh, mut h, light_r)
+    assert h.state.theme == ThemeMode.Light
+    click_rect_center(mut sc, mut sh, mut h, light_r)
+    assert h.state.theme == ThemeMode.Light
+}
+
+test "compact_error_resets_flag_stale_streams_ignored_and_rosetta_persists" {
+    let state = AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark)
+    state.snap = sample_snapshot()
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out: Vec<BackendCmd> = []
+
+    // 1. Compact error resets state.compacting and localizes transport error in Spanish.
+    update_app(mut state, GuiMsg.CompactStorage, mut cmds, mut out)
+    assert state.compacting
+    apply_backend_event(mut state, BackendEvent.CompactDone { ok: false, reclaimed_bytes: 0u64, err_detail: "timeout" })
+    assert !state.compacting
+    assert state.toast.visible && state.toast.is_err
+    assert !state.toast.text.contains("timeout")
+
+    // 2. Rapid terminal switch drops delayed TermStatus(open:false) & TermChunk from prior session.
+    update_app(mut state, GuiMsg.OpenContainerTerm { id: "abcdef1234567890", name: "web" }, mut cmds, mut out)
+    let sid1 = state.term_session_id
+    assert state.term_state.connecting && !state.term_state.connected
+    update_app(mut state, GuiMsg.CloseDetail, mut cmds, mut out)
+    update_app(mut state, GuiMsg.OpenMachineTerm("dev-alp"), mut cmds, mut out)
+    let sid2 = state.term_session_id
+    assert sid2 > sid1
+    apply_backend_event(mut state, BackendEvent.TermStatus { session_id: sid1, open: false, connected: false, label: "" })
+    apply_backend_event(mut state, BackendEvent.TermChunk { session_id: sid1, reset: false, bytes: std.bytes.of_str("STALE_BYTES") })
+    assert state.detail_mode == ContainerDetailMode.Terminal
+    assert state.term_state.label == "dev-alp"
+    assert !state.term_state.visible_lines()[0u64].contains("STALE_BYTES")
+
+    // Active session status & chunk apply cleanly.
+    apply_backend_event(mut state, BackendEvent.TermStatus { session_id: sid2, open: true, connected: true, label: "dev-alp" })
+    apply_backend_event(mut state, BackendEvent.TermChunk { session_id: sid2, reset: true, bytes: std.bytes.of_str("FRESH_OK") })
+    assert !state.term_state.connecting && state.term_state.connected
+    assert state.term_state.visible_lines()[0u64].trim() == "FRESH_OK"
+
+    // 3. Stale log stream chunks from a previous stream_id on the SAME container are dropped.
+    update_app(mut state, GuiMsg.OpenContainerLogs("abcdef1234567890"), mut cmds, mut out)
+    let l1 = state.log_stream_id
+    update_app(mut state, GuiMsg.OpenContainerLogs("abcdef1234567890"), mut cmds, mut out)
+    let l2 = state.log_stream_id
+    assert l2 > l1
+    apply_backend_event(mut state, BackendEvent.LogChunk { stream_id: l1, container_id: "abcdef1234567890", reset: false, text: "OLD_LOG\n" })
+    apply_backend_event(mut state, BackendEvent.LogChunk { stream_id: l2, container_id: "abcdef1234567890", reset: false, text: "NEW_LOG\n" })
+    assert state.logs.lines.len() == 1u64 && state.logs.lines[0u64] == "NEW_LOG"
+
+    // 4. Rosetta toggle flips rosetta_configured + rosetta_restart_required and survives Snapshot refresh.
+    assert state.snap.telemetry.rosetta_configured && !state.snap.telemetry.rosetta_restart_required
+    update_app(mut state, GuiMsg.ToggleRosetta, mut cmds, mut out)
+    assert !state.snap.telemetry.rosetta_configured && state.snap.telemetry.rosetta_restart_required
+    let snap2 = sample_snapshot()
+    snap2.telemetry.rosetta_enabled = true
+    snap2.telemetry.rosetta_configured = false
+    snap2.telemetry.rosetta_restart_required = true
+    apply_backend_event(mut state, BackendEvent.Snapshot(move snap2))
+    assert !state.snap.telemetry.rosetta_configured && state.snap.telemetry.rosetta_restart_required
+}

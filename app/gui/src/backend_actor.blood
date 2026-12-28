@@ -12,12 +12,12 @@ pub struct BackendConfig {
 }
 
 pub enum LogWorkerCmd {
-    Start { container_id: str },
+    Start { stream_id: u64, container_id: str },
     Stop,
 }
 
 pub enum TermWorkerCmd {
-    Open { target: TerminalTarget, rows: u16, cols: u16 },
+    Open { session_id: u64, target: TerminalTarget, rows: u16, cols: u16 },
     Input { data: Vec<u8> },
     Resize { rows: u16, cols: u16 },
     Close,
@@ -329,11 +329,23 @@ priv fn exec_backend_mutation(
                 .Ok(r) => if r.status == 200u16 {
                     let cur = std.json.Cursor.new(r.body.view_of())
                     let rec = (try cur.u64_or("total_reclaimed_bytes", 0u64)).ok() ?? 0u64
-                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone { reclaimed_bytes: rec })
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                        ok: true,
+                        reclaimed_bytes: rec,
+                        err_detail: "",
+                    })
                 } else {
-                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                        ok: false,
+                        reclaimed_bytes: 0u64,
+                        err_detail: extract_err_detail(r),
+                    })
                 },
-                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                    ok: false,
+                    reclaimed_bytes: 0u64,
+                    err_detail: e,
+                }),
             }
         },
         .SetClipboard { enabled } => {
@@ -381,12 +393,11 @@ priv fn exec_backend_mutation(
 }
 
 /// Non-blocking daemon control actor running completely off the Metal render thread.
+/// Coalesces queued periodic `RefreshAll` requests so slow operations never accumulate refresh backlogs.
 pub fn run_daemon_worker(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<BackendCmd>,
     ev_sink: std.sync.Sink<BackendEvent>,
-    log_sink: std.sync.Sink<LogWorkerCmd>,
-    term_sink: std.sync.Sink<TermWorkerCmd>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs {
     std.sys.Fs,
@@ -398,37 +409,40 @@ pub fn run_daemon_worker(
 } {
     emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
     while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let pending_refresh = false
+        let shutdown_now = false
         match cmd_ch.recv_timeout(150000000u64) {
             .Ok(cmd) => match cmd {
                 .Shutdown => break,
-                .RefreshAll => {
-                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
-                },
-                .LogsStart { container_id } => {
-                    let _ = log_sink.try_send(LogWorkerCmd.Start { container_id: container_id.clone() })
-                },
-                .LogsStop => {
-                    let _ = log_sink.try_send(LogWorkerCmd.Stop)
-                },
-                .TermOpen { target, rows, cols } => {
-                    let _ = term_sink.try_send(TermWorkerCmd.Open { target: target.clone(), rows, cols })
-                },
-                .TermInput { data } => {
-                    let _ = term_sink.try_send(TermWorkerCmd.Input { data: data.clone() })
-                },
-                .TermResize { rows, cols } => {
-                    let _ = term_sink.try_send(TermWorkerCmd.Resize { rows, cols })
-                },
-                .TermClose => {
-                    let _ = term_sink.try_send(TermWorkerCmd.Close)
-                },
+                .RefreshAll => pending_refresh = true,
+                .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
                 other => {
                     let _ = exec_backend_mutation(cfg, other, ev_sink)
-                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+                    pending_refresh = true
                 },
             },
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
+        }
+        // Drain any immediately queued commands; coalesce multiple RefreshAll into one snapshot.
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            match cmd_ch.try_recv() {
+                .Ok(next_cmd) => match next_cmd {
+                    .Shutdown => { shutdown_now = true; break },
+                    .RefreshAll => pending_refresh = true,
+                    .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
+                    other => {
+                        let _ = exec_backend_mutation(cfg, other, ev_sink)
+                        pending_refresh = true
+                    },
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { shutdown_now = true; break },
+            }
+        }
+        if shutdown_now { break }
+        if pending_refresh {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
         }
     }
 }

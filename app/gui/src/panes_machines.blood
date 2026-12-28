@@ -48,6 +48,7 @@ priv fn draw_selected_machine_inspector(
                     ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
                     |move s| GuiMsg.CloneTargetInput(move s),
                 )
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CloneMachineSubmit)
                 draw_action_btn(
                     mut v,
                     "clone_btn",
@@ -65,6 +66,7 @@ priv fn draw_selected_machine_inspector(
                     ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
                     |move s| GuiMsg.SnapNameInput(move s),
                 )
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.SnapCreateSubmit)
                 draw_action_btn(
                     mut v,
                     "snap_btn",
@@ -113,6 +115,7 @@ pub fn draw_machines_pane(
             ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_MD }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
             |move s| GuiMsg.CreateNameInput(move s),
         )
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CreateMachineSubmit)
         ui.kit.segments(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, th, |ix| GuiMsg.CreateDistroSelect(ix))
         draw_action_btn(
             mut v,

@@ -8,6 +8,7 @@ priv const MAX_LOG_LINES: u64 = 400u64
 pub struct TerminalSurfaceState {
     pub term: vt.Terminal,
     pub open: bool = false,
+    pub connecting: bool = false,
     pub connected: bool = false,
     pub label: str = "",
     pub cmd_input: str = "",
@@ -22,6 +23,7 @@ pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
 pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
     s.term = vt.Terminal.new(TERM_ROWS, TERM_COLS)
     s.open = true
+    s.connecting = true
     s.connected = false
     s.label = label.clone()
 }
@@ -100,6 +102,9 @@ pub fn encode_ui_input_for_vt(term: vt.Terminal, ev: ui.InputEvent) -> Option<Ve
             }
         },
         .Key { key, .. } => {
+            if ev.mods.cmd {
+                return Option<Vec<u8>>.None
+            }
             let vt_key_opt = match key {
                 .Enter => Option<vt.Key>.Some(vt.Key.Enter),
                 .Tab => Option<vt.Key>.Some(vt.Key.Tab),
@@ -171,10 +176,18 @@ pub fn draw_terminal_pane(
     let heading = bloodcrate_l10n.t1(locale, "gui.term_title", "name", disp_label)
     let status_lbl = if ts.connected {
         bloodcrate_l10n.t(locale, "gui.status_running")
+    } else if ts.connecting {
+        bloodcrate_l10n.t(locale, "gui.term_connecting")
     } else {
         bloodcrate_l10n.t(locale, "gui.term_disconnected")
     }
-    let status_tone = if ts.connected { StatusTone.Running } else { StatusTone.Stopped }
+    let status_tone = if ts.connected {
+        StatusTone.Running
+    } else if ts.connecting {
+        StatusTone.Starting
+    } else {
+        StatusTone.Stopped
+    }
 
     v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_DETAIL_PANEL_H }, gap: TOK_SPACE_SM }) { mut v =>
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
@@ -187,25 +200,38 @@ pub fn draw_terminal_pane(
         v.text("hint", bloodcrate_l10n.t(locale, "gui.term_hint"), muted_st)
         let lines = ts.visible_lines()
         let cur = ts.term.cursor()
-        v.scroll("screen", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-            v.on_input(|move ev| {
-                match encode_ui_input_for_vt(ts.term, ev) {
-                    .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
-                    .None => ui.Reply<GuiMsg>.Pass,
+        // Wrap `scroll` in a `col` and attach `on_input` after it closes (`View.on_input` is a no-op on Scroll or before close).
+        v.col("screen_wrap", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.scroll("screen", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+                for i in 0u64..lines.len() {
+                    let raw_line = lines[i]
+                    let shown = if i == cur.row && ts.connected {
+                        if raw_line.is_empty() { "_" } else { "${raw_line}_" }
+                    } else if raw_line.is_empty() {
+                        " "
+                    } else {
+                        raw_line
+                    }
+                    v.item_styled(i, shown, row_st)
                 }
-            })
-            for i in 0u64..lines.len() {
-                let raw_line = lines[i]
-                let shown = if i == cur.row && ts.connected {
-                    if raw_line.is_empty() { "_" } else { "${raw_line}_" }
-                } else if raw_line.is_empty() {
-                    " "
-                } else {
-                    raw_line
-                }
-                v.item_styled(i, shown, row_st)
             }
         }
+        v.on_input(|move ev| {
+            match ev.kind {
+                .Down { .. } | .Up { .. } => ui.Reply<GuiMsg>.Take,
+                .Key { .. } | .Text { .. } => {
+                    if !ts.connected {
+                        ui.Reply<GuiMsg>.Pass
+                    } else {
+                        match encode_ui_input_for_vt(ts.term, ev) {
+                            .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
+                            .None => ui.Reply<GuiMsg>.Pass,
+                        }
+                    }
+                },
+                _ => ui.Reply<GuiMsg>.Pass,
+            }
+        })
         let in_st = input_style(mut v, pal)
         v.row("cmdbar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
             v.field(
@@ -215,6 +241,7 @@ pub fn draw_terminal_pane(
                 ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
                 |move s| GuiMsg.TermCmdInput(move s),
             )
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.TermCmdSubmit)
             draw_action_btn(
                 mut v,
                 "send",

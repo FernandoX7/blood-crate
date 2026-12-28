@@ -26,9 +26,11 @@ RAW_COLOR_PATTERNS = (
     re.compile(r"\b0x[0-9A-Fa-f]{6,8}u?32\b"),
 )
 RAW_METRIC_PATTERNS = (
-    re.compile(r"\b(?:gap|radius|border_w|size_pt|line_height|shadow_blur|shadow_dy|shadow_alpha)\s*:\s*-?\d+(?:\.\d+)?\b"),
+    re.compile(r"\b(?:gap|radius|border_w|size_pt|line_height|min_w|min_h|opacity|shadow_blur|shadow_dy|shadow_alpha)\s*:\s*-?\d+(?:\.\d+)?\b"),
     re.compile(r"\bui\.Sizing\.Fixed\s*\{\s*pt\s*:\s*\d+(?:\.\d+)?\s*\}"),
+    re.compile(r"\bui\.Insets\.(?:all|xy)\s*\(\s*\d+(?:\.\d+)?"),
     re.compile(r"\bui\.Insets\s*\{[^}]*\b(?:left|top|right|bottom)\s*:\s*\d+(?:\.\d+)?\b"),
+    re.compile(r"\bui\.Font\.sized\s*\(\s*\d+(?:\.\d+)?"),
 )
 
 

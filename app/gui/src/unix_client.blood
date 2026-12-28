@@ -66,62 +66,169 @@ pub fn parse_hex_u64(raw: [u8]) -> Option<u64> {
         } else {
             return Option<u64>.None
         }
-        if val > 0x0FFF_FFFF_FFFF_FFFFu64 { return Option<u64>.None }
+        if val > 0x00FF_FFFF_FFFF_FFFFu64 { return Option<u64>.None }
         val = (val << 4u64) | d
         digits = digits + 1u64
     }
     if digits == 0u64 { Option<u64>.None } else { Option<u64>.Some(val) }
 }
 
-priv fn decode_chunked_full(raw: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    let pos: u64 = 0u64
-    while pos < raw.len() {
-        let .Some(eol) = find_crlf(raw, pos) else { break }
-        let .Some(sz) = parse_hex_u64(raw[pos..eol]) else { break }
-        pos = eol + 2u64
-        if sz == 0u64 { break }
-        if sz > raw.len() - pos {
-            out.push_bytes(raw[pos..raw.len()])
-            break
-        }
-        out.push_bytes(raw[pos..(pos + sz)])
-        pos = pos + sz
-        if pos + 2u64 <= raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
-            pos = pos + 2u64
-        }
-    }
-    std.bytes.Bytes.into_vec(move out)
+/// Stateful incremental HTTP/1.1 chunked transfer decoder handling arbitrarily large chunks
+/// without buffering whole chunks in memory or risking u64 length addition overflow.
+pub struct GuiChunkDecoder {
+    priv state: u8 = 0u8,
+    priv remaining: u64 = 0u64,
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub done: bool = false,
+    pub failed: bool = false,
 }
 
-/// Incrementally decodes completed HTTP/1.1 chunked frames from `buf`, leaving incomplete tails in place.
-pub fn drain_chunked_stream(mut buf: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
-    while !buf.is_empty() {
-        let view = buf.view_of()
-        let .Some(eol) = find_crlf(view, 0u64) else { return false }
-        let .Some(sz) = parse_hex_u64(view[0u64..eol]) else {
-            // Fallback for non-chunked or malformed tail: emit raw bytes and clear.
-            out.push_bytes(view)
-            buf.clear()
-            return false
-        }
-        let body_start = eol + 2u64
-        if sz == 0u64 {
-            if buf.len() >= body_start + 2u64 {
-                buf.consume(body_start + 2u64)
-            } else {
-                buf.clear()
-            }
-            return true
-        }
-        let need = body_start + sz + 2u64
-        if buf.len() < need {
-            return false
-        }
-        out.push_bytes(buf.view_range(body_start, body_start + sz))
-        buf.consume(need)
+pub fn GuiChunkDecoder.new() -> GuiChunkDecoder {
+    GuiChunkDecoder {}
+}
+
+pub fn GuiChunkDecoder.reset(mut dec: GuiChunkDecoder) {
+    dec.state = 0u8
+    dec.remaining = 0u64
+    dec.buf.clear()
+    dec.done = false
+    dec.failed = false
+}
+
+pub fn GuiChunkDecoder.feed(mut dec: GuiChunkDecoder, input: [u8], mut out: std.bytes.Bytes) {
+    if dec.done || dec.failed {
+        return
     }
-    false
+    if !input.is_empty() {
+        dec.buf.push_bytes(input)
+    }
+    while !dec.done && !dec.failed {
+        if dec.state == 0u8 {
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            let .Some(sz) = parse_hex_u64(dec.buf.view_range(0u64, eol)) else {
+                dec.failed = true
+                break
+            }
+            dec.buf.consume(eol + 2u64)
+            if sz == 0u64 {
+                dec.state = 3u8
+            } else {
+                dec.remaining = sz
+                dec.state = 1u8
+            }
+        } else if dec.state == 1u8 {
+            if dec.buf.is_empty() { break }
+            let take = if dec.buf.len() < dec.remaining { dec.buf.len() } else { dec.remaining }
+            out.push_bytes(dec.buf.view_range(0u64, take))
+            dec.buf.consume(take)
+            dec.remaining = dec.remaining - take
+            if dec.remaining == 0u64 {
+                dec.state = 2u8
+            }
+        } else if dec.state == 2u8 {
+            if dec.buf.len() < 2u64 { break }
+            let v = dec.buf.view_of()
+            if v[0u64] != 13u8 || v[1u64] != 10u8 {
+                dec.failed = true
+                break
+            }
+            dec.buf.consume(2u64)
+            dec.state = 0u8
+        } else {
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            dec.buf.consume(eol + 2u64)
+            if eol == 0u64 {
+                dec.done = true
+                break
+            }
+        }
+    }
+}
+
+/// Stateful demultiplexer for Docker's 8-byte multiplexed log framing (`[stream,0,0,0,len_be32]`)
+/// across arbitrary partial read/chunk boundaries, with automatic raw-TTY passthrough.
+pub struct DockerLogDemuxer {
+    priv mode: u8 = 0u8,
+    priv remaining: u64 = 0u64,
+    priv hdr: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn DockerLogDemuxer.new() -> DockerLogDemuxer {
+    DockerLogDemuxer {}
+}
+
+pub fn DockerLogDemuxer.reset(mut d: DockerLogDemuxer) {
+    d.mode = 0u8
+    d.remaining = 0u64
+    d.hdr.clear()
+}
+
+pub fn DockerLogDemuxer.feed(mut d: DockerLogDemuxer, input: [u8]) -> str {
+    if input.is_empty() { return "" }
+    if d.mode == 2u8 {
+        return std.text.from_utf8_lossy(input)
+    }
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < input.len() {
+        if d.mode == 2u8 {
+            out.push_bytes(input[pos..input.len()])
+            break
+        }
+        if d.remaining > 0u64 {
+            let avail = input.len() - pos
+            let take = if avail < d.remaining { avail } else { d.remaining }
+            out.push_bytes(input[pos..(pos + take)])
+            pos = pos + take
+            d.remaining = d.remaining - take
+            continue
+        }
+        let need = 8u64 - d.hdr.len()
+        let avail = input.len() - pos
+        let take = if avail < need { avail } else { need }
+        d.hdr.push_bytes(input[pos..(pos + take)])
+        pos = pos + take
+        if d.hdr.len() < 8u64 {
+            if d.mode == 0u8 {
+                let h = d.hdr.view_of()
+                let bad0 = h[0u64] != 1u8 && h[0u64] != 2u8
+                let bad1 = h.len() > 1u64 && h[1u64] != 0u8
+                let bad2 = h.len() > 2u64 && h[2u64] != 0u8
+                let bad3 = h.len() > 3u64 && h[3u64] != 0u8
+                if bad0 || bad1 || bad2 || bad3 {
+                    d.mode = 2u8
+                    out.push_bytes(h)
+                    d.hdr.clear()
+                }
+            }
+            continue
+        }
+        let h = d.hdr.view_of()
+        let valid_hdr = (h[0u64] == 1u8 || h[0u64] == 2u8)
+            && h[1u64] == 0u8
+            && h[2u64] == 0u8
+            && h[3u64] == 0u8
+        if !valid_hdr {
+            d.mode = 2u8
+            out.push_bytes(h)
+            d.hdr.clear()
+            continue
+        }
+        d.mode = 1u8
+        d.remaining = (h[4u64].to_u64() << 24u64)
+            | (h[5u64].to_u64() << 16u64)
+            | (h[6u64].to_u64() << 8u64)
+            | h[7u64].to_u64()
+        d.hdr.clear()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn decode_chunked_full(raw: [u8]) -> Vec<u8> {
+    let dec = GuiChunkDecoder.new()
+    let out = std.bytes.Bytes.new()
+    dec.feed(raw, mut out)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn parse_status_code(line: str) -> u16 {
@@ -341,7 +448,12 @@ pub fn gui_open_stream(
                 std.sys.Net.close_quiet(move conn)
                 return Result<GuiStreamConn, str>.Err("eof")
             },
-            .Ok(_) => (),
+            .Ok(_) => {
+                if find_header_end(head.view_of()) is .Some(pos) {
+                    hend_opt = Option<u64>.Some(pos)
+                    break
+                }
+            },
             .Err(-3i32) => continue,
             .Err(-1i32) => {
                 let now = std.perf.now_ns()

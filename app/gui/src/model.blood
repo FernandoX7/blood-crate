@@ -114,6 +114,8 @@ pub struct RuntimeTelemetry {
     pub host_mem_pressure: str = "normal",
     pub docker_ready: bool = false,
     pub rosetta_enabled: bool = false,
+    pub rosetta_configured: bool = false,
+    pub rosetta_restart_required: bool = false,
     pub clipboard_enabled: bool = true,
     pub ssh_agent_configured: bool = false,
     pub guest_ip: str = "",
@@ -150,9 +152,9 @@ pub enum BackendCmd {
     SetClipboard { enabled: bool },
     SetRosetta { enabled: bool, restart: bool },
     SetupSshConfig,
-    LogsStart { container_id: str },
+    LogsStart { stream_id: u64, container_id: str },
     LogsStop,
-    TermOpen { target: TerminalTarget, rows: u16, cols: u16 },
+    TermOpen { session_id: u64, target: TerminalTarget, rows: u16, cols: u16 },
     TermInput { data: Vec<u8> },
     TermResize { rows: u16, cols: u16 },
     TermClose,
@@ -162,10 +164,10 @@ pub enum BackendCmd {
 pub enum BackendEvent {
     Snapshot(DashboardSnapshot),
     Toast { is_err: bool, key: str, detail: str },
-    CompactDone { reclaimed_bytes: u64 },
-    LogChunk { container_id: str, reset: bool, text: str },
-    TermChunk { reset: bool, bytes: Vec<u8> },
-    TermStatus { open: bool, connected: bool, label: str },
+    CompactDone { ok: bool, reclaimed_bytes: u64, err_detail: str },
+    LogChunk { stream_id: u64, container_id: str, reset: bool, text: str },
+    TermChunk { session_id: u64, reset: bool, bytes: Vec<u8> },
+    TermStatus { session_id: u64, open: bool, connected: bool, label: str },
 }
 
 @derive(std.Eq, std.Show)
@@ -175,6 +177,7 @@ pub enum GuiMsg {
     SelectMachine(str),
     SelectStorageSub(u64),
     ToggleTheme,
+    SetTheme(ThemeMode),
     SetLocale(bloodcrate_l10n.Locale),
     OpenContainerLogs(str),
     OpenContainerTerm { id: str, name: str },
@@ -241,6 +244,9 @@ priv fn count_json_array(cur: std.json.Cursor, name: str) -> u64 fails { std.jso
 pub fn parse_telemetry_json(body: [u8]) -> Option<RuntimeTelemetry> {
     let cur = std.json.Cursor.new(body)
     try {
+        let ros_en = cur.bool_or("rosetta_enabled", false)?
+        let ros_cfg = cur.bool_or("rosetta_configured", ros_en)?
+        let ros_rst = cur.bool_or("rosetta_restart_required", false)?
         Option<RuntimeTelemetry>.Some(RuntimeTelemetry {
             connected: true,
             version: cur.str_or("version", "")?,
@@ -257,7 +263,9 @@ pub fn parse_telemetry_json(body: [u8]) -> Option<RuntimeTelemetry> {
             guest_mem_cached_mib: cur.u64_or("guest_mem_cached_mib", 0u64)?,
             host_mem_pressure: cur.str_or("host_mem_pressure", "normal")?,
             docker_ready: cur.bool_or("docker_ready", false)?,
-            rosetta_enabled: cur.bool_or("rosetta_enabled", false)?,
+            rosetta_enabled: ros_en,
+            rosetta_configured: ros_cfg,
+            rosetta_restart_required: ros_rst,
             clipboard_enabled: cur.bool_or("clipboard_enabled", true)?,
             ssh_agent_configured: cur.bool_or("ssh_agent_configured", false)?,
             guest_ip: cur.str_or("guest_ip", "")?,
@@ -453,37 +461,4 @@ pub fn parse_storage_summary(body: [u8]) -> StorageSummary {
     } catch {
         std.json.Bad { .. } => StorageSummary {},
     }
-}
-
-/// Demultiplexes Docker's 8-byte multiplexed log frames (`[stream, 0, 0, 0, len_be32]`)
-/// while cleanly passing through raw TTY log streams unchanged.
-pub fn demux_docker_log_bytes(raw: [u8]) -> str {
-    if raw.len() >= 8u64
-        && (raw[0u64] == 1u8 || raw[0u64] == 2u8)
-        && raw[1u64] == 0u8
-        && raw[2u64] == 0u8
-        && raw[3u64] == 0u8
-    {
-        let out = std.bytes.Bytes.new()
-        let pos: u64 = 0u64
-        while pos + 8u64 <= raw.len() {
-            let st = raw[pos]
-            if (st != 1u8 && st != 2u8) || raw[pos + 1u64] != 0u8 || raw[pos + 2u64] != 0u8 || raw[pos + 3u64] != 0u8 {
-                out.push_bytes(raw[pos..raw.len()])
-                break
-            }
-            let sz = (raw[pos + 4u64].to_u64() << 24u64)
-                | (raw[pos + 5u64].to_u64() << 16u64)
-                | (raw[pos + 6u64].to_u64() << 8u64)
-                | raw[pos + 7u64].to_u64()
-            pos = pos + 8u64
-            if sz == 0u64 { continue }
-            let avail = raw.len() - pos
-            let take = if sz <= avail { sz } else { avail }
-            out.push_bytes(raw[pos..(pos + take)])
-            pos = pos + take
-        }
-        return std.text.from_utf8_lossy(out.view_of())
-    }
-    std.text.from_utf8_lossy(raw)
 }

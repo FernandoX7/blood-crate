@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-priv fn sample_snapshot() -> DashboardSnapshot {
+pub fn sample_snapshot() -> DashboardSnapshot {
     DashboardSnapshot {
         telemetry: RuntimeTelemetry {
             connected: true,
@@ -20,6 +20,8 @@ priv fn sample_snapshot() -> DashboardSnapshot {
             host_mem_pressure: "normal",
             docker_ready: true,
             rosetta_enabled: true,
+            rosetta_configured: true,
+            rosetta_restart_required: false,
             clipboard_enabled: true,
             ssh_agent_configured: true,
             guest_ip: "192.168.64.2",
@@ -31,54 +33,12 @@ priv fn sample_snapshot() -> DashboardSnapshot {
             ssh_config_installed: true,
         },
         containers: [
-            ContainerItem {
-                id: "abcdef1234567890",
-                short_id: "abcdef123456",
-                name: "web",
-                image: "nginx:alpine",
-                state: "running",
-                status: "Up 2 minutes",
-                dns_host: "web.bloodcrate.local",
-                ports_text: "8080->80",
-            },
-            ContainerItem {
-                id: "9999888877776666",
-                short_id: "999988887777",
-                name: "batch",
-                image: "alpine:latest",
-                state: "exited",
-                status: "Exited (0)",
-                dns_host: "batch.bloodcrate.local",
-                ports_text: "",
-            },
+            ContainerItem { id: "abcdef1234567890", short_id: "abcdef123456", name: "web", image: "nginx:alpine", state: "running", status: "Up 2 minutes", dns_host: "web.bloodcrate.local", ports_text: "8080->80" },
+            ContainerItem { id: "9999888877776666", short_id: "999988887777", name: "batch", image: "alpine:latest", state: "exited", status: "Exited (0)", dns_host: "batch.bloodcrate.local", ports_text: "" },
         ],
         machines: [
-            MachineItem {
-                name: "dev-alp",
-                distro: "alpine",
-                running: true,
-                cpus: 2u64,
-                memory_mib: 1024u64,
-                guest_ip: "192.168.64.8",
-                dns_host: "dev-alp.bloodcrate.local",
-                disk_logical_bytes: 17179869184u64,
-                disk_allocated_bytes: 67108864u64,
-                snapshot_count: 1u64,
-                snapshots_allocated_bytes: 4096u64,
-            },
-            MachineItem {
-                name: "dev-deb",
-                distro: "debian",
-                running: false,
-                cpus: 2u64,
-                memory_mib: 1024u64,
-                guest_ip: "",
-                dns_host: "dev-deb.bloodcrate.local",
-                disk_logical_bytes: 17179869184u64,
-                disk_allocated_bytes: 134217728u64,
-                snapshot_count: 0u64,
-                snapshots_allocated_bytes: 0u64,
-            },
+            MachineItem { name: "dev-alp", distro: "alpine", running: true, cpus: 2u64, memory_mib: 1024u64, guest_ip: "192.168.64.8", dns_host: "dev-alp.bloodcrate.local", disk_logical_bytes: 17179869184u64, disk_allocated_bytes: 67108864u64, snapshot_count: 1u64, snapshots_allocated_bytes: 4096u64 },
+            MachineItem { name: "dev-deb", distro: "debian", running: false, cpus: 2u64, memory_mib: 1024u64, guest_ip: "", dns_host: "dev-deb.bloodcrate.local", disk_logical_bytes: 17179869184u64, disk_allocated_bytes: 134217728u64, snapshot_count: 0u64, snapshots_allocated_bytes: 0u64 },
         ],
         images: [
             ImageItem { id: "sha256:1122334455667788", short_id: "112233445566", repo: "alpine", tag: "latest", size: 8400000u64 },
@@ -149,18 +109,53 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
     framed.push_str("hello\n")
     framed.push_bytes([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8])
     framed.push_str("err\n")
-    assert demux_docker_log_bytes(framed.view_of()) == "hello\nerr\n"
-    assert demux_docker_log_bytes(b"plain tty line\r\n") == "plain tty line\r\n"
+    let d0 = DockerLogDemuxer.new()
+    assert d0.feed(framed.view_of()) == "hello\nerr\n"
+    let d1 = DockerLogDemuxer.new()
+    assert d1.feed(b"plain tty line\r\n") == "plain tty line\r\n"
 
-    // Incremental HTTP chunk decoding across partial boundaries.
-    let cbuf = std.bytes.Bytes.new()
+    // Incremental HTTP chunk decoding across partial boundaries (GuiChunkDecoder).
+    let cdec = GuiChunkDecoder.new()
     let cout = std.bytes.Bytes.new()
-    cbuf.push_str("5\r\nhel")
-    assert !drain_chunked_stream(mut cbuf, mut cout)
-    assert cout.is_empty()
-    cbuf.push_str("lo\r\n0\r\n\r\n")
-    assert drain_chunked_stream(mut cbuf, mut cout)
+    cdec.feed(b"5\r\nhel", mut cout)
+    assert !cdec.done && !cdec.failed
+    assert std.text.from_utf8_lossy(cout.view_of()) == "hel"
+    cdec.feed(b"lo\r\n0\r\n\r\n", mut cout)
+    assert cdec.done && !cdec.failed
     assert std.text.from_utf8_lossy(cout.view_of()) == "hello"
+
+    // Large >128 KiB single chunk streams incrementally without deadlocking or overflowing u64.
+    let big_dec = GuiChunkDecoder.new()
+    let big_out = std.bytes.Bytes.new()
+    big_dec.feed(b"30000\r\n", mut big_out)
+    let blk = std.bytes.Bytes.zeroed(65536u64)
+    big_dec.feed(blk.view_of(), mut big_out)
+    assert big_out.len() == 65536u64 && !big_dec.done
+    big_dec.feed(blk.view_of(), mut big_out)
+    big_dec.feed(blk.view_of(), mut big_out)
+    big_dec.feed(b"\r\n0\r\n\r\n", mut big_out)
+    assert big_dec.done && !big_dec.failed && big_out.len() == 196608u64
+
+    // Overflowing hex chunk length fails cleanly instead of trapping with exit 101.
+    let bad_dec = GuiChunkDecoder.new()
+    let bad_out = std.bytes.Bytes.new()
+    bad_dec.feed(b"FFFFFFFFFFFFFFFF\r\n", mut bad_out)
+    assert bad_dec.failed
+
+    // Stateful Docker 8-byte multiplexed frame demuxer across 1-byte / partial-header / split-payload boundaries.
+    let dmx = DockerLogDemuxer.new()
+    let f2 = std.bytes.Bytes.new()
+    f2.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8])
+    f2.push_str("SPLIT_1\n")
+    f2.push_bytes([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8])
+    f2.push_str("SPLIT_2\n")
+    let assembled = std.bytes.Bytes.new()
+    let fv = f2.view_of()
+    assembled.push_str(dmx.feed(fv[0u64..3u64]))
+    assembled.push_str(dmx.feed(fv[3u64..11u64]))
+    assembled.push_str(dmx.feed(fv[11u64..21u64]))
+    assembled.push_str(dmx.feed(fv[21u64..fv.len()]))
+    assert ((try assembled.to_str()).ok() ?? "") == "SPLIT_1\nSPLIT_2\n"
 
     // LogViewerState partial line + CRLF assembly.
     let lv = LogViewerState {}
@@ -224,64 +219,6 @@ test "menubar_quick_switcher_en_es_serialization_and_action_routing" {
     assert parse_menubar_action("mach_start:dev-deb") is .MachineStart { name: "dev-deb" }
     assert parse_menubar_action("quit") is .Quit
     assert parse_menubar_action("unknown_xyz") is .Unknown
-}
-
-test "headless_runner_renders_all_panes_themes_and_en_es_locales_cleanly" {
-    provide { ui.WindowHost } {
-        let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
-        defer runner.close()
-        let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
-        state.snap = sample_snapshot()
-        state.selected_container_id = "abcdef1234567890"
-        state.selected_machine_name = "dev-deb"
-
-        // Drive headless frames across Containers (Logs + Terminal), Machines (Debian advisory), Storage (3 sub-tabs), Settings, Light theme, and Spanish locale.
-        let script: Vec<GuiMsg> = [
-            GuiMsg.OpenContainerLogs("abcdef1234567890"),
-            GuiMsg.OpenContainerTerm { id: "abcdef1234567890", name: "web" },
-            GuiMsg.SelectTab(GuiTab.Machines),
-            GuiMsg.SelectTab(GuiTab.Storage),
-            GuiMsg.SelectStorageSub(1u64),
-            GuiMsg.SelectStorageSub(2u64),
-            GuiMsg.SelectTab(GuiTab.Settings),
-            GuiMsg.ToggleTheme,
-            GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es),
-            GuiMsg.SelectTab(GuiTab.Containers),
-        ]
-
-        // Initial headless frame renders the main window.
-        let keep = runner.next(
-            mut state,
-            |s, mut sh| shell_app(s, mut sh),
-            |_id, s, mut v| draw_app(s, mut v),
-            |mut s, move msg, mut cmds| {
-                let out: Vec<BackendCmd> = []
-                update_app(mut s, move msg, mut cmds, mut out)
-            },
-        )
-        assert keep
-        assert runner.is_open(ui.app.MAIN)
-
-        for m in move script {
-            let emitted: Vec<BackendCmd> = []
-            let delivered = runner.send(mut state, ui.app.MAIN, move m, |mut s, move msg, mut cmds| {
-                update_app(mut s, move msg, mut cmds, mut emitted)
-            })
-            assert delivered
-            let _ = runner.next(
-                mut state,
-                |s, mut sh| shell_app(s, mut sh),
-                |_id, s, mut v| draw_app(s, mut v),
-                |mut s, move msg, mut cmds| {
-                    let out: Vec<BackendCmd> = []
-                    update_app(mut s, move msg, mut cmds, mut out)
-                },
-            )
-        }
-        assert state.theme == ThemeMode.Light
-        assert state.locale == bloodcrate_l10n.Locale.Es
-        assert state.tab == GuiTab.Containers
-    }
 }
 
 priv fn mock_write_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } {
@@ -348,6 +285,13 @@ priv fn run_mock_daemon_server(
             mock_write_all(cli, resp.view_of())
         } else if txt.starts_with("POST /_bloodcrate/shell ") {
             mock_write_all(cli, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nWELCOME_PTY\r\n")
+        } else if txt.starts_with("POST /containers/c10000000000/exec ") {
+            let body = r#"{"Id":"exec999"}"#
+            mock_write_all(cli, std.bytes.of_str("HTTP/1.1 201 Created\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body").view_of())
+        } else if txt.starts_with("POST /exec/exec999/start ") {
+            mock_write_all(cli, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nCTR_EXEC_READY\r\n")
+        } else if txt.starts_with("POST /exec/exec999/resize") {
+            mock_write_all(cli, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         } else {
             mock_write_all(cli, b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         }
@@ -370,6 +314,10 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
         assert wp_opt is .Some(_)
         let .Some(wp) = wp_opt else { return }
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let lwp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(lwp)
+        let twp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(twp)
 
         let cfg = BackendConfig {
             root_dir: "/tmp",
@@ -408,30 +356,33 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
 
             let d_t = fork {
                 let es = ev_ch.sink()
-                let ls = log_ch.sink()
-                let ts = term_ch.sink()
                 defer std.sync.Sink.release(move es)
-                defer std.sync.Sink.release(move ls)
-                defer std.sync.Sink.release(move ts)
-                run_daemon_worker(cfg.clone(), cmd_ch, es, ls, ts, stop_bg)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_bg)
             }
             let l_t = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, es, stop_bg)
+                run_log_streamer(cfg.clone(), log_ch, lwp.read_fd, es, stop_bg)
             }
             let t_t = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, es, stop_bg)
+                run_term_streamer(cfg.clone(), term_ch, twp.read_fd, es, stop_bg)
             }
 
             let csink = cmd_ch.sink()
+            let lsink = log_ch.sink()
+            let tsink = term_ch.sink()
             let _ = csink.try_send(BackendCmd.SetClipboard { enabled: false })
-            let _ = csink.try_send(BackendCmd.LogsStart { container_id: "c10000000000" })
-            let _ = csink.try_send(BackendCmd.TermOpen { target: TerminalTarget.VmShell, rows: 14u16, cols: 80u16 })
+            let _ = lsink.try_send(LogWorkerCmd.Start { stream_id: 1u64, container_id: "c10000000000" })
+            bloodcrate_sys_darwin.signal_wake_pipe(lwp.write_fd)
+            let _ = tsink.try_send(TermWorkerCmd.Open { session_id: 1u64, target: TerminalTarget.VmShell, rows: 14u16, cols: 80u16 })
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
 
             let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+            state.log_stream_id = 1u64
+            state.term_session_id = 1u64
+            state.detail_mode = ContainerDetailMode.Terminal
             state.logs.reset("c10000000000", "demo")
             let saw_snap = false
             let saw_toast = false
@@ -454,11 +405,41 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
                     .Err(.Closed) => break,
                 }
             }
+            // Switch active terminal cleanly to ContainerShell (POST /exec -> 101 Upgrade + resize).
+            state.term_session_id = 2u64
+            let _ = tsink.try_send(TermWorkerCmd.Open {
+                session_id: 2u64,
+                target: TerminalTarget.ContainerShell { id: "c10000000000", name: "demo" },
+                rows: 14u16,
+                cols: 96u16,
+            })
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            let saw_ctr_exec = false
+            let dl2 = std.perf.now_ns() + 3000000000u64
+            while std.perf.now_ns() < dl2 && !saw_ctr_exec {
+                match ev_ch.recv_timeout(100000000u64) {
+                    .Ok(ev) => {
+                        if ev is .TermChunk { session_id: 2u64, bytes, .. } {
+                            if std.text.from_utf8_lossy(bytes.view_of()).contains("CTR_EXEC_READY") {
+                                saw_ctr_exec = true
+                            }
+                        }
+                        apply_backend_event(mut state, ev)
+                    },
+                    .Err(.Timeout) => (),
+                    .Err(.Closed) => break,
+                }
+            }
+
             bloodcrate_sys_darwin.drain_wake_pipe(wp.read_fd)
             std.sync.Sink.release(move csink)
+            std.sync.Sink.release(move lsink)
+            std.sync.Sink.release(move tsink)
 
             stop_bg.store(true, std.sync.Ordering.Release)
             stop_srv.store(true, std.sync.Ordering.Release)
+            bloodcrate_sys_darwin.signal_wake_pipe(lwp.write_fd)
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
@@ -471,8 +452,9 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             assert saw_toast
             assert saw_log
             assert saw_term
+            assert saw_ctr_exec
             assert state.logs.lines.len() >= 1u64 && state.logs.lines[0u64] == "STREAM_OK_1"
-            assert state.term_state.visible_lines()[0u64].trim() == "WELCOME_PTY"
+            assert state.term_state.visible_lines()[0u64].trim() == "CTR_EXEC_READY"
         }
     }
 }

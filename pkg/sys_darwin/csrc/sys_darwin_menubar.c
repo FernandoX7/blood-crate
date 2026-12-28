@@ -32,75 +32,48 @@ static int g_mb_initialized = 0;
 
 static id g_status_item = nil;
 static id g_menu_target = nil;
+static int g_menu_open = 0;
+static uint8_t *g_pending_menu = NULL;
+static size_t g_pending_menu_len = 0;
+
+static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len);
 
 static void bc_set_fd_nb_cloexec(int fd) {
     int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0) {
-        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     int fdfl = fcntl(fd, F_GETFD, 0);
-    if (fdfl >= 0) {
-        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
-    }
+    if (fdfl >= 0) (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
 }
 
 int32_t bc_darwin_wake_pipe_open(int32_t *read_fd_out, int32_t *write_fd_out) {
-    if (read_fd_out != NULL) {
-        *read_fd_out = -1;
-    }
-    if (write_fd_out != NULL) {
-        *write_fd_out = -1;
-    }
+    if (read_fd_out != NULL) *read_fd_out = -1;
+    if (write_fd_out != NULL) *write_fd_out = -1;
     int fds[2] = { -1, -1 };
-    if (pipe(fds) != 0) {
-        return -errno;
-    }
+    if (pipe(fds) != 0) return -errno;
     bc_set_fd_nb_cloexec(fds[0]);
     bc_set_fd_nb_cloexec(fds[1]);
-    if (read_fd_out != NULL) {
-        *read_fd_out = (int32_t)fds[0];
-    }
-    if (write_fd_out != NULL) {
-        *write_fd_out = (int32_t)fds[1];
-    }
+    if (read_fd_out != NULL) *read_fd_out = (int32_t)fds[0];
+    if (write_fd_out != NULL) *write_fd_out = (int32_t)fds[1];
     return 0;
 }
 
 int32_t bc_darwin_wake_pipe_signal(int32_t write_fd) {
-    if (write_fd < 0) {
-        return -EBADF;
-    }
+    if (write_fd < 0) return -EBADF;
     uint8_t byte = 1u;
     ssize_t n = write((int)write_fd, &byte, 1);
-    if (n == 1) {
-        return 0;
-    }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        return 0;
-    }
+    if (n == 1 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return 0;
     return -errno;
 }
 
 void bc_darwin_wake_pipe_drain(int32_t read_fd) {
-    if (read_fd < 0) {
-        return;
-    }
+    if (read_fd < 0) return;
     uint8_t buf[64];
-    for (;;) {
-        ssize_t n = read((int)read_fd, buf, sizeof(buf));
-        if (n <= 0) {
-            break;
-        }
-    }
+    while (read((int)read_fd, buf, sizeof(buf)) > 0) {}
 }
 
 void bc_darwin_wake_pipe_close(int32_t read_fd, int32_t write_fd) {
-    if (read_fd >= 0) {
-        close((int)read_fd);
-    }
-    if (write_fd >= 0) {
-        close((int)write_fd);
-    }
+    if (read_fd >= 0) close((int)read_fd);
+    if (write_fd >= 0) close((int)write_fd);
 }
 
 static id bc_nsstring(const char *utf8) {
@@ -153,6 +126,28 @@ static void bc_menu_action_imp(id self, SEL _cmd, id sender) {
     bc_enqueue_action(utf8);
 }
 
+static void bc_menu_will_open_imp(id self, SEL _cmd, id menu) {
+    (void)self;
+    (void)_cmd;
+    (void)menu;
+    g_menu_open = 1;
+}
+
+static void bc_menu_did_close_imp(id self, SEL _cmd, id menu) {
+    (void)self;
+    (void)_cmd;
+    (void)menu;
+    g_menu_open = 0;
+    if (g_pending_menu != NULL && g_pending_menu_len > 0) {
+        uint8_t *buf = g_pending_menu;
+        size_t len = g_pending_menu_len;
+        g_pending_menu = NULL;
+        g_pending_menu_len = 0;
+        bc_apply_menu_main(buf, len);
+        free(buf);
+    }
+}
+
 static id bc_ensure_menu_target(void) {
     if (g_menu_target != nil) {
         return g_menu_target;
@@ -167,8 +162,9 @@ static id bc_ensure_menu_target(void) {
         if (cls == Nil) {
             return nil;
         }
-        SEL sel = sel_registerName("bcMenuAction:");
-        (void)class_addMethod(cls, sel, (IMP)bc_menu_action_imp, "v@:@");
+        (void)class_addMethod(cls, sel_registerName("bcMenuAction:"), (IMP)bc_menu_action_imp, "v@:@");
+        (void)class_addMethod(cls, sel_registerName("menuWillOpen:"), (IMP)bc_menu_will_open_imp, "v@:@");
+        (void)class_addMethod(cls, sel_registerName("menuDidClose:"), (IMP)bc_menu_did_close_imp, "v@:@");
         objc_registerClassPair(cls);
     }
     id alloced = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
@@ -178,6 +174,10 @@ static id bc_ensure_menu_target(void) {
 
 static void bc_setup_status_item_main(const char *title, const char *tooltip) {
     void *pool = objc_autoreleasePoolPush();
+    Class app_cls = objc_getClass("NSApplication");
+    if (app_cls != Nil) {
+        (void)((id (*)(Class, SEL))objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
+    }
     Class sb_cls = objc_getClass("NSStatusBar");
     if (sb_cls == Nil) {
         objc_autoreleasePoolPop(pool);
@@ -198,6 +198,7 @@ static void bc_setup_status_item_main(const char *title, const char *tooltip) {
     if (g_status_item != nil) {
         id btn = ((id (*)(id, SEL))objc_msgSend)(g_status_item, sel_registerName("button"));
         if (btn != nil) {
+            int has_image = 0;
             Class img_cls = objc_getClass("NSImage");
             if (img_cls != Nil) {
                 id sym = bc_nsstring("shippingbox.fill");
@@ -208,11 +209,16 @@ static void bc_setup_status_item_main(const char *title, const char *tooltip) {
                     if (img != nil) {
                         ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
                         ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setImage:"), img);
+                        has_image = 1;
                     }
                 }
             }
-            if (title != NULL) {
-                id ns_t = bc_nsstring(title);
+            const char *eff_title = title;
+            if (!has_image && (eff_title == NULL || eff_title[0] == '\0')) {
+                eff_title = "BC";
+            }
+            if (eff_title != NULL) {
+                id ns_t = bc_nsstring(eff_title);
                 ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setTitle:"), ns_t);
             }
             if (tooltip != NULL && tooltip[0] != '\0') {
@@ -229,6 +235,16 @@ static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len) {
     if (g_status_item == nil) {
         return;
     }
+    if (g_menu_open) {
+        uint8_t *copy = (uint8_t *)malloc(items_len);
+        if (copy != NULL) {
+            memcpy(copy, items_nul, items_len);
+            free(g_pending_menu);
+            g_pending_menu = copy;
+            g_pending_menu_len = items_len;
+        }
+        return;
+    }
     void *pool = objc_autoreleasePoolPush();
     Class menu_cls = objc_getClass("NSMenu");
     Class item_cls = objc_getClass("NSMenuItem");
@@ -240,6 +256,9 @@ static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len) {
     id menu = ((id (*)(Class, SEL))objc_msgSend)(menu_cls, sel_registerName("alloc"));
     menu = ((id (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("initWithTitle:"), bc_nsstring("BloodCrate"));
     ((void (*)(id, SEL, BOOL))objc_msgSend)(menu, sel_registerName("setAutoenablesItems:"), NO);
+    if (target != nil) {
+        ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("setDelegate:"), target);
+    }
 
     size_t pos = 0;
     while (pos < items_len) {
@@ -417,6 +436,10 @@ int32_t bc_darwin_menubar_activate_app(void) {
 
 static void bc_teardown_status_item_main(void) {
     void *pool = objc_autoreleasePoolPush();
+    g_menu_open = 0;
+    free(g_pending_menu);
+    g_pending_menu = NULL;
+    g_pending_menu_len = 0;
     if (g_status_item != nil) {
         Class sb_cls = objc_getClass("NSStatusBar");
         if (sb_cls != Nil) {

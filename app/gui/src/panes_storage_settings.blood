@@ -63,12 +63,13 @@ pub fn draw_storage_pane(
             },
             pal,
         )
+        let dkr_total = sat_add_u64(sat_add_u64(st.images_size, st.containers_size), sat_add_u64(st.volumes_size, st.buildcache_size))
         draw_metric_card(
             mut v,
             "c_dkr",
             MetricCardSpec {
                 title: bloodcrate_l10n.t(loc, "gui.storage_docker_label"),
-                value: bloodcrate_l10n.format_bytes(loc, st.images_size + st.containers_size + st.volumes_size + st.buildcache_size),
+                value: bloodcrate_l10n.format_bytes(loc, dkr_total),
                 subtitle: bloodcrate_l10n.t_args(loc, "gui.storage_docker_summary", d_args.view_of()),
             },
             pal,
@@ -221,7 +222,13 @@ pub fn draw_settings_pane(
         // Integrations & Toggles Card
         v.col("ctrl_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
             v.text("h", bloodcrate_l10n.t(loc, "gui.settings_controls_heading"), head_st)
-            ui.kit.switch(mut v, "sw_rosetta", bloodcrate_l10n.t(loc, "gui.settings_rosetta_label"), tel.rosetta_enabled, GuiMsg.ToggleRosetta, th)
+            ui.kit.switch(mut v, "sw_rosetta", bloodcrate_l10n.t(loc, "gui.settings_rosetta_label"), tel.rosetta_configured, GuiMsg.ToggleRosetta, th)
+            if tel.rosetta_restart_required {
+                v.row("ros_rst", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                    draw_info_banner(mut v, "rb", "", bloodcrate_l10n.t(loc, "gui.settings_rosetta_restart_hint"), StatusTone.Warning, pal)
+                    draw_action_btn(mut v, "rbtn", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.RestartVm)
+                }
+            }
             ui.kit.switch(mut v, "sw_clip", bloodcrate_l10n.t(loc, "gui.settings_clipboard_label"), tel.clipboard_enabled, GuiMsg.ToggleClipboard, th)
             draw_divider(mut v, "d1", pal)
 
@@ -274,7 +281,9 @@ pub fn draw_settings_pane(
             let th_ix: u64 = if state.theme == ThemeMode.Dark { 0u64 } else { 1u64 }
             v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("l", bloodcrate_l10n.t(loc, "gui.settings_appearance_label"), body_st)
-                ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_FIELD_WIDTH_MD, th, |_| GuiMsg.ToggleTheme)
+                ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_FIELD_WIDTH_MD, th, |ix| {
+                    if ix == 0u64 { GuiMsg.SetTheme(ThemeMode.Dark) } else { GuiMsg.SetTheme(ThemeMode.Light) }
+                })
             }
             let lang_labels: Vec<str> = [bloodcrate_l10n.t(loc, "gui.lang_en"), bloodcrate_l10n.t(loc, "gui.lang_es")]
             let lang_ix: u64 = if loc == bloodcrate_l10n.Locale.En { 0u64 } else { 1u64 }

@@ -22,6 +22,8 @@ pub struct AppState {
     pub selected_container_id: str = "",
     pub selected_machine_name: str = "",
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
+    pub log_stream_id: u64 = 0u64,
+    pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
     pub term_state: TerminalSurfaceState = TerminalSurfaceState.new(),
     pub create_name_input: str = "",
@@ -43,18 +45,64 @@ pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppStat
     }
 }
 
+priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail == "connect" { return bloodcrate_l10n.t(loc, "cli.err_shell_connect") }
+    if detail == "send" { return bloodcrate_l10n.t(loc, "cli.err_shell_send") }
+    if detail == "recv" { return bloodcrate_l10n.t(loc, "cli.err_shell_recv") }
+    if detail == "eof" { return bloodcrate_l10n.t(loc, "cli.err_shell_eof") }
+    if detail == "timeout" { return bloodcrate_l10n.t(loc, "cli.err_shell_timeout") }
+    if detail == "http_head" { return bloodcrate_l10n.t(loc, "cli.err_shell_protocol") }
+    if detail.starts_with("http_") && detail.len() > 5u64 {
+        return bloodcrate_l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
+    }
+    detail.clone()
+}
+
+priv fn reconcile_selections(mut s: AppState) {
+    if !s.selected_container_id.is_empty() {
+        let found = for i in 0u64..s.snap.containers.len() {
+            if s.snap.containers[i].id == s.selected_container_id { break true }
+        } else {
+            false
+        }
+        if !found { s.selected_container_id = "" }
+    }
+    let m_found = for i in 0u64..s.snap.machines.len() {
+        if s.snap.machines[i].name == s.selected_machine_name { break true }
+    } else {
+        false
+    }
+    if !m_found {
+        s.selected_machine_name = if !s.snap.machines.is_empty() {
+            s.snap.machines[0u64].name.clone()
+        } else {
+            ""
+        }
+    }
+}
+
+priv fn selected_machine_is_running(s: AppState) -> bool {
+    for i in 0u64..s.snap.machines.len() {
+        if s.snap.machines[i].name == s.selected_machine_name {
+            return s.snap.machines[i].running
+        }
+    }
+    false
+}
+
 pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
     let loc = s.locale
     match ev {
         .Snapshot(snap) => {
             s.snap = snap.clone()
+            reconcile_selections(mut s)
             s.menubar_dirty = true
         },
         .Toast { is_err, key, detail } => {
             let txt = if detail.is_empty() {
                 bloodcrate_l10n.t(loc, key)
             } else {
-                bloodcrate_l10n.t1(loc, key, "detail", detail)
+                bloodcrate_l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, detail))
             }
             s.toast = ToastNotice {
                 visible: true,
@@ -63,18 +111,23 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
                 expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
             }
         },
-        .CompactDone { reclaimed_bytes } => {
+        .CompactDone { ok, reclaimed_bytes, err_detail } => {
             s.compacting = false
-            let sz = bloodcrate_l10n.format_bytes(loc, reclaimed_bytes)
+            let txt = if ok {
+                let sz = bloodcrate_l10n.format_bytes(loc, reclaimed_bytes)
+                bloodcrate_l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz)
+            } else {
+                bloodcrate_l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, err_detail))
+            }
             s.toast = ToastNotice {
                 visible: true,
-                is_err: false,
-                text: bloodcrate_l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz),
+                is_err: !ok,
+                text: txt,
                 expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
             }
         },
-        .LogChunk { container_id, reset, text } => {
-            if container_id == s.logs.container_id {
+        .LogChunk { stream_id, container_id, reset, text } => {
+            if stream_id == s.log_stream_id && container_id == s.logs.container_id {
                 if reset {
                     s.logs.lines.clear()
                     s.logs.partial = ""
@@ -82,14 +135,20 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
                 s.logs.push_chunk(text)
             }
         },
-        .TermChunk { reset, bytes } => {
-            if reset {
-                s.term_state.term = vt.Terminal.new(TERM_ROWS, TERM_COLS)
+        .TermChunk { session_id, reset, bytes } => {
+            if session_id == s.term_session_id && s.detail_mode == ContainerDetailMode.Terminal {
+                if reset {
+                    s.term_state.term = vt.Terminal.new(TERM_ROWS, TERM_COLS)
+                }
+                s.term_state.feed_bytes(bytes.view_of())
             }
-            s.term_state.feed_bytes(bytes.view_of())
         },
-        .TermStatus { open, connected, label } => {
+        .TermStatus { session_id, open, connected, label } => {
+            if session_id != s.term_session_id {
+                return
+            }
             s.term_state.open = open
+            s.term_state.connecting = false
             s.term_state.connected = connected
             if !label.is_empty() {
                 s.term_state.label = label.clone()
@@ -127,6 +186,7 @@ pub fn update_app(
         .ToggleTheme => {
             s.theme = if s.theme == ThemeMode.Dark { ThemeMode.Light } else { ThemeMode.Dark }
         },
+        .SetTheme(mode) => s.theme = mode,
         .SetLocale(loc) => {
             s.locale = loc
             s.menubar_dirty = true
@@ -135,16 +195,24 @@ pub fn update_app(
             let cname = find_container_name(s, cid)
             s.selected_container_id = cid.clone()
             s.detail_mode = ContainerDetailMode.Logs
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
+            s.term_state.open = false
+            s.term_state.connecting = false
+            s.term_state.connected = false
             s.logs.reset(cid.clone(), cname)
             out_cmds.push(BackendCmd.TermClose)
-            out_cmds.push(BackendCmd.LogsStart { container_id: cid })
+            out_cmds.push(BackendCmd.LogsStart { stream_id: s.log_stream_id, container_id: cid })
         },
         .OpenContainerTerm { id, name } => {
             s.selected_container_id = id.clone()
             s.detail_mode = ContainerDetailMode.Terminal
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
             s.term_state.reset_for(name.clone())
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
+                session_id: s.term_session_id,
                 target: TerminalTarget.ContainerShell { id, name },
                 rows: TERM_ROWS.to_u16(),
                 cols: TERM_COLS.to_u16(),
@@ -153,19 +221,26 @@ pub fn update_app(
         .OpenMachineTerm(name) => {
             s.selected_machine_name = name.clone()
             s.detail_mode = ContainerDetailMode.Terminal
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
             s.term_state.reset_for(name.clone())
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
+                session_id: s.term_session_id,
                 target: TerminalTarget.MachineShell { name },
                 rows: TERM_ROWS.to_u16(),
                 cols: TERM_COLS.to_u16(),
             })
         },
         .OpenVmTerm => {
+            if !s.snap.telemetry.vm_running { return }
             s.detail_mode = ContainerDetailMode.Terminal
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
             s.term_state.reset_for("vm")
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
+                session_id: s.term_session_id,
                 target: TerminalTarget.VmShell,
                 rows: TERM_ROWS.to_u16(),
                 cols: TERM_COLS.to_u16(),
@@ -173,7 +248,10 @@ pub fn update_app(
         },
         .CloseDetail => {
             s.detail_mode = ContainerDetailMode.None
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
             s.term_state.open = false
+            s.term_state.connecting = false
             s.term_state.connected = false
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermClose)
@@ -206,6 +284,7 @@ pub fn update_app(
         .CreateNameInput(txt) => s.create_name_input = txt,
         .CreateDistroSelect(ix) => s.create_distro_idx = ix,
         .CreateMachineSubmit => {
+            if !s.snap.telemetry.connected { return }
             let clean = s.create_name_input.trim()
             if clean.is_empty() {
                 s.toast = ToastNotice {
@@ -222,6 +301,7 @@ pub fn update_app(
         },
         .CloneTargetInput(txt) => s.clone_target_input = txt,
         .CloneMachineSubmit => {
+            if selected_machine_is_running(s) { return }
             let clean = s.clone_target_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
                 s.toast = ToastNotice {
@@ -237,6 +317,7 @@ pub fn update_app(
         },
         .SnapNameInput(txt) => s.snap_name_input = txt,
         .SnapCreateSubmit => {
+            if selected_machine_is_running(s) { return }
             let clean = s.snap_name_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
                 s.toast = ToastNotice {
@@ -253,7 +334,7 @@ pub fn update_app(
         .DeleteImage(id) => out_cmds.push(BackendCmd.ImageDelete { id }),
         .DeleteVolume(name) => out_cmds.push(BackendCmd.VolumeDelete { name }),
         .CompactStorage => {
-            if !s.compacting {
+            if !s.compacting && s.snap.telemetry.connected {
                 s.compacting = true
                 out_cmds.push(BackendCmd.RunCompact { target: "all" })
             }
@@ -267,8 +348,11 @@ pub fn update_app(
             out_cmds.push(BackendCmd.SetClipboard { enabled: next })
         },
         .ToggleRosetta => {
-            let next = !s.snap.telemetry.rosetta_enabled
-            s.snap.telemetry.rosetta_enabled = next
+            let next = !s.snap.telemetry.rosetta_configured
+            s.snap.telemetry.rosetta_configured = next
+            if s.snap.telemetry.vm_running {
+                s.snap.telemetry.rosetta_restart_required = next != s.snap.telemetry.rosetta_enabled
+            }
             out_cmds.push(BackendCmd.SetRosetta { enabled: next, restart: false })
         },
         .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
@@ -283,165 +367,5 @@ pub fn update_app(
         },
         .DismissToast => s.toast.visible = false,
         .SmokeQuit | .QuitApp => cmds.quit(),
-    }
-}
-
-priv fn draw_nav_item(
-    mut v: ui.View<GuiMsg>,
-    key: str,
-    symbol: str,
-    label: str,
-    active: bool,
-    pal: ThemePalette,
-    move msg: GuiMsg,
-) {
-    let st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
-        bg: Option<ui.Color>.Some(if active { pal.bg_surface_selected } else { pal.bg_sidebar }),
-        hover_bg: Option<ui.Color>.Some(if active { pal.bg_surface_selected } else { pal.bg_surface_hover }),
-        color: Option<ui.Color>.Some(if active { pal.accent_primary } else { pal.text_primary }),
-        font: font_callout(),
-    })
-    let txt_st = v.style(ui.Style {
-        color: Option<ui.Color>.Some(if active { pal.text_primary } else { pal.text_secondary }),
-        font: font_callout(),
-    })
-    v.row(key, ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-        v.on_click(move msg)
-        v.system_symbol("ic", symbol, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color {
-            color: if active { pal.accent_primary } else { pal.text_muted },
-        })
-        v.text("lbl", label, txt_st)
-    }
-}
-
-pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
-    let pal = palette_for(state.theme)
-    let loc = state.locale
-    let root_st = v.style(ui.Style { bg: Option<ui.Color>.Some(pal.bg_window) })
-    let side_st = v.style(ui.Style {
-        pad: ui.Insets.all(TOK_SPACE_MD),
-        bg: Option<ui.Color>.Some(pal.bg_sidebar),
-        border_w: TOK_BORDER_HAIRLINE,
-        border: Option<ui.Color>.Some(pal.border_subtle),
-    })
-    let top_st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_SM),
-        bg: Option<ui.Color>.Some(pal.bg_surface),
-        border_w: TOK_BORDER_HAIRLINE,
-        border: Option<ui.Color>.Some(pal.border_subtle),
-    })
-    let brand_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
-    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
-
-    v.row("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-        // Left Navigation Sidebar
-        v.col("sidebar", ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
-            v.col("brand", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS, pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XS) }) { mut v =>
-                v.text("t", bloodcrate_l10n.t(loc, "gui.app_title"), brand_st)
-                v.text("s", bloodcrate_l10n.t(loc, "gui.app_subtitle"), sub_st)
-            }
-            draw_divider(mut v, "sdiv", pal)
-            draw_nav_item(mut v, "nav_c", "shippingbox.fill", bloodcrate_l10n.t(loc, "gui.nav_containers"), state.tab == GuiTab.Containers, pal, GuiMsg.SelectTab(GuiTab.Containers))
-            draw_nav_item(mut v, "nav_m", "desktopcomputer", bloodcrate_l10n.t(loc, "gui.nav_machines"), state.tab == GuiTab.Machines, pal, GuiMsg.SelectTab(GuiTab.Machines))
-            draw_nav_item(mut v, "nav_s", "internaldrive.fill", bloodcrate_l10n.t(loc, "gui.nav_storage"), state.tab == GuiTab.Storage, pal, GuiMsg.SelectTab(GuiTab.Storage))
-            draw_nav_item(mut v, "nav_p", "slider.horizontal.3", bloodcrate_l10n.t(loc, "gui.nav_settings"), state.tab == GuiTab.Settings, pal, GuiMsg.SelectTab(GuiTab.Settings))
-            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Fill)
-            let conn_lbl = if state.snap.telemetry.connected {
-                bloodcrate_l10n.t(loc, "gui.status_connected")
-            } else {
-                bloodcrate_l10n.t(loc, "gui.status_offline")
-            }
-            let conn_tone = if state.snap.telemetry.connected { StatusTone.Running } else { StatusTone.Stopped }
-            draw_status_badge(mut v, "conn", conn_lbl, conn_tone, pal)
-        }
-
-        // Right Workspace Pane
-        v.col("main", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-            // Topbar
-            v.row("topbar", ui.Box { style: top_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_TOPBAR_HEIGHT }, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                let tel = state.snap.telemetry
-                let rt_lbl = if !tel.connected {
-                    bloodcrate_l10n.t(loc, "gui.status_offline")
-                } else if tel.vm_running && tel.docker_ready {
-                    bloodcrate_l10n.t(loc, "gui.status_running")
-                } else if tel.vm_running {
-                    bloodcrate_l10n.t(loc, "gui.status_starting")
-                } else {
-                    bloodcrate_l10n.t(loc, "gui.status_stopped")
-                }
-                let rt_tone = if !tel.connected {
-                    StatusTone.Stopped
-                } else if tel.vm_running && tel.docker_ready {
-                    StatusTone.Running
-                } else if tel.vm_running {
-                    StatusTone.Starting
-                } else {
-                    StatusTone.Stopped
-                }
-                v.row("tb_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                    draw_status_badge(mut v, "rt_st", rt_lbl, rt_tone, pal)
-                    if tel.connected && tel.memory_mib > 0u64 {
-                        let mem_lbl = bloodcrate_l10n.t_args(loc, "gui.topbar_telemetry", [
-                            bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
-                            bloodcrate_l10n.arg("balloon", "${tel.balloon_target_mib}"),
-                            bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
-                        ])
-                        draw_chip(mut v, "mem_ch", mem_lbl, pal)
-                    }
-                }
-                v.row("tb_r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
-                    let th_lbl = if state.theme == ThemeMode.Dark {
-                        bloodcrate_l10n.t(loc, "gui.theme_light")
-                    } else {
-                        bloodcrate_l10n.t(loc, "gui.theme_dark")
-                    }
-                    let next_loc = if loc == bloodcrate_l10n.Locale.En {
-                        bloodcrate_l10n.Locale.Es
-                    } else {
-                        bloodcrate_l10n.Locale.En
-                    }
-                    let lang_lbl = if next_loc == bloodcrate_l10n.Locale.Es {
-                        bloodcrate_l10n.t(loc, "gui.lang_es")
-                    } else {
-                        bloodcrate_l10n.t(loc, "gui.lang_en")
-                    }
-                    draw_action_btn(mut v, "th_btn", th_lbl, BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.ToggleTheme)
-                    draw_action_btn(mut v, "lg_btn", lang_lbl, BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.SetLocale(next_loc))
-                }
-            }
-
-            // Content Body
-            v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_MD, pad: ui.Insets.all(TOK_SPACE_LG) }) { mut v =>
-                if state.toast.visible {
-                    let t_tone = if state.toast.is_err { StatusTone.Danger } else { StatusTone.Running }
-                    v.row("toast", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                        draw_info_banner(mut v, "tb", "", state.toast.text, t_tone, pal)
-                        draw_action_btn(mut v, "td", bloodcrate_l10n.t(loc, "gui.action_dismiss"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.DismissToast)
-                    }
-                }
-                if !state.snap.telemetry.connected {
-                    v.row("offline", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                        draw_info_banner(
-                            mut v,
-                            "ob",
-                            bloodcrate_l10n.t(loc, "gui.offline_banner_title"),
-                            bloodcrate_l10n.t(loc, "gui.offline_banner_detail"),
-                            StatusTone.Warning,
-                            pal,
-                        )
-                        draw_action_btn(mut v, "ost", bloodcrate_l10n.t(loc, "gui.action_start_runtime"), BtnSpec { variant: ActionVariant.Primary, compact: false }, pal, GuiMsg.StartRuntime)
-                    }
-                }
-                match state.tab {
-                    .Containers => draw_containers_pane(mut v, state, pal),
-                    .Machines => draw_machines_pane(mut v, state, pal),
-                    .Storage => draw_storage_pane(mut v, state, pal),
-                    .Settings => draw_settings_pane(mut v, state, pal),
-                }
-            }
-        }
     }
 }

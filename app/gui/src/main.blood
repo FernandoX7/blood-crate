@@ -150,9 +150,44 @@ priv fn drain_backend_events(
     }
 }
 
-priv fn flush_backend_cmds(cmd_sink: std.sync.Sink<BackendCmd>, move out_cmds: Vec<BackendCmd>) {
+priv fn flush_backend_cmds(
+    cmd_sink: std.sync.Sink<BackendCmd>,
+    log_sink: std.sync.Sink<LogWorkerCmd>,
+    log_wake_wfd: i32,
+    term_sink: std.sync.Sink<TermWorkerCmd>,
+    term_wake_wfd: i32,
+    move out_cmds: Vec<BackendCmd>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
     for c in move out_cmds {
-        let _ = cmd_sink.try_send(move c)
+        match move c {
+            .LogsStart { stream_id, container_id } => {
+                let _ = log_sink.try_send(LogWorkerCmd.Start { stream_id, container_id })
+                bloodcrate_sys_darwin.signal_wake_pipe(log_wake_wfd)
+            },
+            .LogsStop => {
+                let _ = log_sink.try_send(LogWorkerCmd.Stop)
+                bloodcrate_sys_darwin.signal_wake_pipe(log_wake_wfd)
+            },
+            .TermOpen { session_id, target, rows, cols } => {
+                let _ = term_sink.try_send(TermWorkerCmd.Open { session_id, target, rows, cols })
+                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+            },
+            .TermInput { data } => {
+                let _ = term_sink.try_send(TermWorkerCmd.Input { data })
+                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+            },
+            .TermResize { rows, cols } => {
+                let _ = term_sink.try_send(TermWorkerCmd.Resize { rows, cols })
+                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+            },
+            .TermClose => {
+                let _ = term_sink.try_send(TermWorkerCmd.Close)
+                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+            },
+            other => {
+                let _ = cmd_sink.try_send(move other)
+            },
+        }
     }
 }
 
@@ -178,6 +213,10 @@ pub fn main() -> u8 {
 
         let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let log_wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(log_wp)
+        let term_wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(term_wp)
 
         let cfg = BackendConfig {
             root_dir: paths.root_dir.clone(),
@@ -191,7 +230,7 @@ pub fn main() -> u8 {
 
         let cmd_ch = std.sync.Channel.new<BackendCmd>(64u64)
         defer std.sync.Channel.release(move cmd_ch)
-        let ev_ch = std.sync.Channel.new<BackendEvent>(128u64)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(256u64)
         defer std.sync.Channel.release(move ev_ch)
         let log_ch = std.sync.Channel.new<LogWorkerCmd>(16u64)
         defer std.sync.Channel.release(move log_ch)
@@ -201,6 +240,10 @@ pub fn main() -> u8 {
 
         let cmd_sink = cmd_ch.sink()
         defer std.sync.Sink.release(move cmd_sink)
+        let log_sink = log_ch.sink()
+        defer std.sync.Sink.release(move log_sink)
+        let term_sink = term_ch.sink()
+        defer std.sync.Sink.release(move term_sink)
 
         let state = AppState.new(locale, opts.theme)
         state.wake_read_fd = wp.read_fd
@@ -209,24 +252,26 @@ pub fn main() -> u8 {
         scope {
             let daemon_task = fork {
                 let es = ev_ch.sink()
-                let ls = log_ch.sink()
-                let ts = term_ch.sink()
                 defer std.sync.Sink.release(move es)
-                defer std.sync.Sink.release(move ls)
-                defer std.sync.Sink.release(move ts)
-                run_daemon_worker(cfg.clone(), cmd_ch, es, ls, ts, stop_flag)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_flag)
             }
             let log_task = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, es, stop_flag)
+                run_log_streamer(cfg.clone(), log_ch, log_wp.read_fd, es, stop_flag)
             }
             let term_task = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, es, stop_flag)
+                run_term_streamer(cfg.clone(), term_ch, term_wp.read_fd, es, stop_flag)
             }
 
+            // Register menubar_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
+            defer {
+                if state.menubar_enabled {
+                    bloodcrate_sys_darwin.menubar_shutdown()
+                }
+            }
             let runner = ui.app.Runner.open<ui.app.Main, GuiMsg>()
             defer runner.close()
             if opts.enable_menubar && opts.smoke_ms == 0u64 {
@@ -244,11 +289,6 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut state)
                 }
             }
-            defer {
-                if state.menubar_enabled {
-                    bloodcrate_sys_darwin.menubar_shutdown()
-                }
-            }
 
             while runner.next(
                 mut state,
@@ -259,7 +299,7 @@ pub fn main() -> u8 {
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
                     drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
-                    flush_backend_cmds(cmd_sink, move out_cmds)
+                    flush_backend_cmds(cmd_sink, log_sink, log_wp.write_fd, term_sink, term_wp.write_fd, move out_cmds)
                     sync_menubar_if_needed(mut s)
                 },
             ) {
@@ -269,6 +309,8 @@ pub fn main() -> u8 {
 
             stop_flag.store(true, std.sync.Ordering.Release)
             let _ = cmd_sink.try_send(BackendCmd.Shutdown)
+            bloodcrate_sys_darwin.signal_wake_pipe(log_wp.write_fd)
+            bloodcrate_sys_darwin.signal_wake_pipe(term_wp.write_fd)
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
