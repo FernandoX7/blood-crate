@@ -55,6 +55,7 @@ import pathlib, re, subprocess, sys
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
 KEY_RE = re.compile(r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY")
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
+LINE_SOFT_LIMIT = 500
 LINE_HARD_LIMIT = 650
 
 res = subprocess.run(
@@ -62,7 +63,7 @@ res = subprocess.run(
     capture_output=True,
     check=False,
 )
-em_bad, home_bad, key_bad, size_bad = [], [], [], []
+em_bad, home_bad, key_bad, size_bad, size_warn = [], [], [], [], []
 for raw in res.stdout.split(b"\0"):
     if not raw:
         continue
@@ -85,7 +86,11 @@ for raw in res.stdout.split(b"\0"):
         nlines = len(text.splitlines())
         if nlines > LINE_HARD_LIMIT:
             size_bad.append(f"{rel} ({nlines})")
+        elif nlines > LINE_SOFT_LIMIT:
+            size_warn.append(f"{rel} ({nlines})")
 
+if size_warn:
+    sys.stderr.write("[pre-commit] warn: file exceeds 500-line soft target: " + ", ".join(size_warn) + "\n")
 if em_bad:
     sys.stderr.write("[pre-commit] Refusing commit: em dash (U+2014) in staged file(s): " + ", ".join(em_bad) + "\n")
     sys.exit(1)
@@ -129,7 +134,7 @@ for s in scripts/*.sh scripts/vm/*.sh; do
 done
 
 # 7. Run Blood check and dead-code lint when Blood/C/ObjC or manifest files change.
-staged_blood=$(git diff --cached --name-only -- '*.blood' '*.c' '*.m' '*.h' 'workspace.blood' || true)
+staged_blood=$(git diff --cached --name-only -- '*.blood' '*.c' '*.m' '*.h' 'workspace.blood' 'package.lock' || true)
 if [ -n "$staged_blood" ]; then
     if command -v blood >/dev/null 2>&1; then
         echo "[pre-commit] Running blood check & blood lint --dead..."

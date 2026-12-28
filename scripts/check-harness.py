@@ -55,13 +55,14 @@ PURE_PKGS = ("pkg/wire", "pkg/core", "pkg/l10n")
 NATIVE_FFI_PREFIXES = ("pkg/vz_mac/", "pkg/sys_darwin/", "pkg/sys_linux/")
 NATIVE_EXTS = {".c", ".m", ".mm", ".h", ".hpp"}
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
-HYGIENE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".md", ".yml", ".yaml", ".txt", ".entitlements"}
+SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
 FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb")
 
 EM_DASH = "\u2014"
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
 PRIVATE_KEY_RE = re.compile(r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
 
 
 def list_repo_files(errors: list[str], root: Path = ROOT) -> list[str]:
@@ -341,13 +342,20 @@ def check_package_isolation(repo_files: list[str], errors: list[str], root: Path
     vmm_manifest = root / "app" / "vmm" / "package.blood"
     if vmm_manifest.is_file():
         vmm_text = vmm_manifest.read_text(encoding="utf-8")
-        for banned_dep in ('"http"', '"tls"', '"tls.io"', '"http.tls"'):
+        for banned_dep in (
+            '"http"', '"tls"', '"tls.io"', '"http.tls"', '"dns"', '"ws"',
+            '"bloodcrate_daemon"', '"bloodcrate_sys_linux"',
+        ):
             if banned_dep in vmm_text:
                 errors.append(f"app/vmm/package.blood: forbidden dependency {banned_dep} in minimal VMM process")
 
     for rel in repo_files:
         if Path(rel).suffix in NATIVE_EXTS and not rel.startswith(NATIVE_FFI_PREFIXES):
             errors.append(f"{rel}: native C/ObjC source outside quarantined leaf FFI packages")
+        if rel.endswith(".blood") and Path(rel).name not in ("workspace.blood", "package.blood"):
+            src = (root / rel).read_text(encoding="utf-8", errors="ignore")
+            if "std.crypto." in src or "tls." in src:
+                errors.append(f"{rel}: unaudited Blood tls/std.crypto usage forbidden")
 
 
 def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) -> None:
@@ -413,26 +421,30 @@ def check_stale_claims(repo_files: list[str], errors: list[str], root: Path) -> 
 def check_hygiene_and_sizes(repo_files: list[str], warnings: list[str], errors: list[str], root: Path) -> None:
     for rel in repo_files:
         p = root / rel
+        raw = p.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
         is_hook = rel.startswith(".githooks/")
         is_code = p.suffix in CODE_EXTS or is_hook
-        is_hygiene = p.suffix in HYGIENE_EXTS or is_hook
-        if not is_code and not is_hygiene:
-            continue
-        text = p.read_text(encoding="utf-8", errors="ignore")
         if is_code:
             nlines = len(text.splitlines())
             if nlines > LINE_HARD_LIMIT:
                 errors.append(f"{rel}: {nlines} lines exceeds {LINE_HARD_LIMIT}-line hard limit")
             elif nlines > LINE_SOFT_LIMIT:
                 warnings.append(f"{rel}: {nlines} lines exceeds {LINE_SOFT_LIMIT}-line soft target")
-        if is_hygiene:
-            if EM_DASH in text:
-                errors.append(f"{rel}: contains forbidden em dash (U+2014)")
-            for pfx in HOME_PREFIXES:
-                if pfx in text:
-                    errors.append(f"{rel}: contains forbidden local home path prefix")
-            if not is_hook and rel != "scripts/check-harness.py" and PRIVATE_KEY_RE.search(text):
-                errors.append(f"{rel}: private key material detected")
+        if (p.suffix in SPDX_EXTS or is_hook) and p.name not in ("workspace.blood", "package.blood"):
+            head = "\n".join(text.splitlines()[:3])
+            if SPDX_TAG not in head:
+                errors.append(f"{rel}: missing SPDX header `{SPDX_TAG}`")
+        if EM_DASH in text:
+            errors.append(f"{rel}: contains forbidden em dash (U+2014)")
+        for pfx in HOME_PREFIXES:
+            if pfx in text:
+                errors.append(f"{rel}: contains forbidden local home path prefix")
+                break
+        if not is_hook and rel != "scripts/check-harness.py" and PRIVATE_KEY_RE.search(text):
+            errors.append(f"{rel}: private key material detected")
 
 
 def main() -> int:

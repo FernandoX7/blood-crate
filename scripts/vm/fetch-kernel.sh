@@ -15,7 +15,13 @@ KVER="6.12.123-0-virt"
 
 mkdir -p "$DL_DIR" "$MOD_DIR"
 
-if [ -f "$KERNEL_DIR/Image" ] && [ -f "$MOD_DIR/virtio_balloon.ko" ] && [ -f "$MOD_DIR/virtiofs.ko" ] && [ -f "$MOD_DIR/vmw_vsock_virtio_transport.ko" ]; then
+if [ -f "$KERNEL_DIR/Image" ] \
+  && [ -f "$MOD_DIR/vsock.ko" ] \
+  && [ -f "$MOD_DIR/vmw_vsock_virtio_transport_common.ko" ] \
+  && [ -f "$MOD_DIR/vmw_vsock_virtio_transport.ko" ] \
+  && [ -f "$MOD_DIR/fuse.ko" ] \
+  && [ -f "$MOD_DIR/virtiofs.ko" ] \
+  && [ -f "$MOD_DIR/virtio_balloon.ko" ]; then
   echo "[fetch-kernel] ready: $KERNEL_DIR/Image"
   exit 0
 fi

@@ -18,12 +18,20 @@ blood build --release --opt 3 bloodcrate_vmm.main -o "$VMM_BIN"
 echo "==> [Spike Proof 2/4] Cross-compile static musl guest_init + pack initramfs"
 "$ROOT/scripts/vm/build-guest-initramfs.sh" "$GUEST_DIR"
 
-echo "==> [Spike Proof 3/4] Run Unix-socket pkg/http 101 hijack test"
-blood test bloodcrate_daemon.unix_socket_http_101_hijack_and_bidirectional_poll_tunnel
+echo "==> [Spike Proof 3/4] Run Unix-socket pkg/http 101 hijack & Poll relay stress tests"
+blood test app/daemon/
 
 echo "==> [Spike Proof 4/4] Boot ARM64 Linux VM + vsock + VirtioFS + Memory Balloon proof"
 RUN_TMP="$(mktemp -d)"
-trap 'rm -rf "$RUN_TMP"' EXIT
+VMM_PID=""
+cleanup() {
+  if [ -n "$VMM_PID" ]; then
+    kill "$VMM_PID" 2>/dev/null || true
+    wait "$VMM_PID" 2>/dev/null || true
+  fi
+  rm -rf "$RUN_TMP"
+}
+trap cleanup EXIT
 SHARE_DIR="$RUN_TMP/share"
 CKPT_DIR="$RUN_TMP/ckpt"
 VMM_LOG="$RUN_TMP/vmm.log"
@@ -33,7 +41,7 @@ NONCE="bloodcrate-virtiofs-ok-$(date +%s)"
 printf '%s\n' "$NONCE" > "$SHARE_DIR/probe.txt"
 
 # Snapshot existing Virtualization.VirtualMachine XPC PIDs so we isolate ours cleanly.
-ps -axo pid,comm | awk '/Virtualization\.VirtualMachine/ {print $1}' | sort -n > "$RUN_TMP/vz_before.txt"
+ps -axo pid,comm | awk '/Virtualization\.VirtualMachine/ {print $1}' > "$RUN_TMP/vz_before.txt"
 
 "$VMM_BIN" \
   --kernel "$KERNEL_IMG" \
@@ -54,8 +62,16 @@ VMM_PID=$!
 VZ_PID=""
 
 find_vz_pid() {
-  ps -axo pid,comm | awk '/Virtualization\.VirtualMachine/ {print $1}' | sort -n > "$RUN_TMP/vz_now.txt"
-  VZ_PID="$(comm -13 "$RUN_TMP/vz_before.txt" "$RUN_TMP/vz_now.txt" | tail -n 1 || true)"
+  ps -axo pid,comm | awk '/Virtualization\.VirtualMachine/ {print $1}' > "$RUN_TMP/vz_now.txt"
+  VZ_PID="$(python3 - "$RUN_TMP/vz_before.txt" "$RUN_TMP/vz_now.txt" <<'PY'
+import pathlib, sys
+before = {line.strip() for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.strip()}
+now = [line.strip() for line in pathlib.Path(sys.argv[2]).read_text().splitlines() if line.strip()]
+added = [p for p in now if p not in before]
+if added:
+    print(added[-1])
+PY
+  )"
 }
 
 parse_kib() {
@@ -127,8 +143,12 @@ measure_stage baseline
 measure_stage allocated
 measure_stage reclaimed
 
-wait "$VMM_PID"
-VMM_RC=$?
+if wait "$VMM_PID"; then
+  VMM_RC=0
+else
+  VMM_RC=$?
+fi
+VMM_PID=""
 cat "$VMM_LOG"
 if [ "$VMM_RC" -ne 0 ]; then
   echo "[spike-proof] VMM exited with code $VMM_RC" >&2
