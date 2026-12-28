@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+pub struct SshOpts {
+    pub machine: Option<str> = Option<str>.None,
+    pub show_config: bool = false,
+    pub setup_config: bool = false,
+    pub ssh_config_path: Option<str> = Option<str>.None,
+    pub data_dir: Option<str> = Option<str>.None,
+}
+
+pub fn include_ssh_config_in_file(managed_cfg: str, user_cfg: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt = try { Option<str>.Some(std.path.parent(user_cfg)?) } catch { std.NotFound => Option<str>.None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            let mk_ok = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+            if !mk_ok {
+                return Result<(), str>.Err("mkdir")
+            }
+        }
+    }
+    let existing = (try std.sys.Fs.read_text(user_cfg)).ok() ?? ""
+    let directive = "Include \"$managed_cfg\""
+    let legacy = "Include $managed_cfg"
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed == directive || trimmed == legacy {
+            return Result<(), str>.Ok(())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# BloodCrate zero-config Linux machine SSH integration\n")
+    out.push_str(directive)
+    out.push_str("\n\n")
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if !existing.ends_with("\n") {
+            out.push_byte(10u8)
+        }
+    }
+    let content = (try out.to_str()).ok() ?? "$directive\n"
+    try {
+        std.sys.write_text(user_cfg, content)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("write")
+    }
+}
+
+priv fn ensure_managed_ssh_config(
+    paths: bloodcrate_core.RuntimePaths,
+    is_default_root: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process } {
+    let ssh_dir = std.path.join(paths.root_dir, "ssh")
+    let cfg_path = std.path.join(ssh_dir, "config")
+    let _ = try { std.sys.Fs.make_dir_all(ssh_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    let names: Vec<str> = []
+    if unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/machines", b"", 3000u64) is .Ok(resp) {
+        if resp.status == 200u16 {
+            if parse_machines_json(resp.body.view_of()) is .Some(rows) {
+                for r in rows {
+                    names.push(r.name.clone())
+                }
+            }
+        }
+    }
+    if !file_exists(cfg_path) || !names.is_empty() {
+        let data_arg = if is_default_root { "" } else { paths.root_dir }
+        let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "bcrate" }
+        let content = bloodcrate_core.format_ssh_config_entries(names.view_of(), self_bin, data_arg)
+        try {
+            std.sys.write_text(cfg_path, content)?
+        } catch {
+            std.sys.IoError { .. } => return Result<str, str>.Err("write")
+        }
+    }
+    Result<str, str>.Ok(cfg_path)
+}
+
+pub fn cmd_ssh(
+    opts: SshOpts,
+    cmd: [str],
+    locale: bloodcrate_l10n.Locale,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let is_default_root = opts.data_dir is .None && std.sys.Env.var("BLOODCRATE_DATA_DIR") is .None
+    let paths = resolve_paths(opts.data_dir)
+
+    if opts.setup_config {
+        let managed = match ensure_managed_ssh_config(paths, is_default_root) {
+            .Ok(p) => p,
+            .Err(detail) => {
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("path", std.path.join(std.path.join(paths.root_dir, "ssh"), "config")),
+                    bloodcrate_l10n.arg("detail", detail),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                return 1u8
+            },
+        }
+        write_line(bloodcrate_l10n.t1(locale, "cli.ssh_config_written", "path", managed))
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let user_cfg = match opts.ssh_config_path {
+            .Some(p) => if p.is_empty() { std.path.join(std.path.join(home, ".ssh"), "config") } else { p },
+            .None => std.path.join(std.path.join(home, ".ssh"), "config"),
+        }
+        match include_ssh_config_in_file(managed, user_cfg) {
+            .Ok(()) => {
+                write_line(bloodcrate_l10n.t1(locale, "cli.ssh_config_included", "path", user_cfg))
+                return 0u8
+            },
+            .Err(detail) => {
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("path", user_cfg),
+                    bloodcrate_l10n.arg("detail", detail),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                return 1u8
+            },
+        }
+    }
+
+    if opts.show_config {
+        let managed = match ensure_managed_ssh_config(paths, is_default_root) {
+            .Ok(p) => p,
+            .Err(detail) => {
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("path", std.path.join(std.path.join(paths.root_dir, "ssh"), "config")),
+                    bloodcrate_l10n.arg("detail", detail),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                return 1u8
+            },
+        }
+        let txt = (try std.sys.Fs.read_text(managed)).ok() ?? ""
+        if !txt.is_empty() {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(txt).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        return 0u8
+    }
+
+    let .Some(mname) = opts.machine else {
+        write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
+        return 2u8
+    }
+    if mname.is_empty() {
+        write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
+        return 2u8
+    }
+    if !cmd.is_empty() {
+        return cmd_machine_run(mname, MachineRunOpts { data_dir: opts.data_dir.clone() }, cmd, locale)
+    }
+    write_line(bloodcrate_l10n.t1(locale, "cli.ssh_connecting", "name", mname))
+    match unix_http_upgrade_shell_path(paths.docker_sock, "/_bloodcrate/machines/$mname/shell") {
+        .Ok(()) => 0u8,
+        .Err(detail) => {
+            write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", localize_shell_err(locale, detail)))
+            1u8
+        },
+    }
+}

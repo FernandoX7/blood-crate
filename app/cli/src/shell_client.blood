@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_cli
 
-priv const TOK_STDIN: u64 = 2u64
-priv const TOK_WINCH: u64 = 3u64
+pub const TOK_STDIN: u64 = 2u64
+pub const TOK_WINCH: u64 = 3u64
 
-priv fn write_stdout_raw(data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+pub linear struct UpgradeOpen {
+    pub conn: std.os.Fd,
+    pub trailing: Vec<u8>,
+}
+
+pub fn write_fd_raw(fd: i32, data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let off: u64 = 0u64
     let deadline = std.perf.now_ns() + 5000000000u64
     while off < data.len() {
-        match bloodcrate_sys_darwin.try_write_raw(1i32, data[off..data.len()]) {
+        match bloodcrate_sys_darwin.try_write_raw(fd, data[off..data.len()]) {
             .Bytes(n) => {
                 if n == 0u64 { break }
                 off = off + n
@@ -21,7 +26,7 @@ priv fn write_stdout_raw(data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin
                 }
                 let rem = deadline - now
                 let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
-                let out_tmp = std.os.from_raw(1i32)
+                let out_tmp = std.os.from_raw(fd)
                 let _ = poll_fd_wait_ns(out_tmp, false, true, wait_ns)
                 let _ = std.os.into_raw(move out_tmp)
             },
@@ -30,7 +35,7 @@ priv fn write_stdout_raw(data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin
     }
 }
 
-priv fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bool needs { std.sys.Poll } {
+pub fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bool needs { std.sys.Poll } {
     if raw_fd < 0i32 {
         return false
     }
@@ -45,7 +50,7 @@ priv fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bo
     ok
 }
 
-priv fn deregister_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
+pub fn deregister_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
     if raw_fd < 0i32 {
         return
     }
@@ -67,7 +72,7 @@ priv fn queue_current_winsize(mut to_sock: std.bytes.Bytes) needs { bloodcrate_s
     }
 }
 
-priv fn drain_winch_pipe(winch_fd: i32) needs { bloodcrate_sys_darwin.DarwinNative } {
+pub fn drain_winch_pipe(winch_fd: i32) needs { bloodcrate_sys_darwin.DarwinNative } {
     if winch_fd < 0i32 {
         return
     }
@@ -80,24 +85,35 @@ priv fn drain_winch_pipe(winch_fd: i32) needs { bloodcrate_sys_darwin.DarwinNati
     }
 }
 
-pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
+pub fn unix_http_upgrade_open(
+    sock_path: str,
+    path: str,
+    ssh_auth_sock: str,
+) -> Result<UpgradeOpen, str> needs {
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
-    bloodcrate_sys_darwin.DarwinNative,
 } {
     let conn = try {
         std.sys.Unix.connect(sock_path)?
     } catch {
-        std.sys.IoError { .. } => return Result<(), str>.Err("connect"),
+        std.sys.IoError { .. } => return Result<UpgradeOpen, str>.Err("connect"),
     }
-    defer std.sys.Net.close_quiet(move conn)
     let _ = try { std.sys.Net.set_nonblocking(conn, true)?; true } catch { std.sys.IoError { .. } => false }
 
     let req_bytes = std.bytes.Bytes.new()
-    req_bytes.push_str("POST /_bloodcrate/shell HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n")
+    req_bytes.push_str("POST ")
+    req_bytes.push_str(path)
+    req_bytes.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")
+    if !ssh_auth_sock.is_empty() && !ssh_auth_sock.contains("\r") && !ssh_auth_sock.contains("\n") {
+        req_bytes.push_str("X-BloodCrate-Ssh-Auth-Sock: ")
+        req_bytes.push_str(ssh_auth_sock)
+        req_bytes.push_str("\r\n")
+    }
+    req_bytes.push_str("Content-Length: 0\r\n\r\n")
     if !send_all_nb(conn, req_bytes, 5000u64) {
-        return Result<(), str>.Err("send")
+        std.sys.Net.close_quiet(move conn)
+        return Result<UpgradeOpen, str>.Err("send")
     }
 
     let head_buf = std.bytes.Bytes.new()
@@ -118,26 +134,35 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
             std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
         }
         match step {
-            .Ok(0u64) => return Result<(), str>.Err("eof"),
+            .Ok(0u64) => {
+                std.sys.Net.close_quiet(move conn)
+                return Result<UpgradeOpen, str>.Err("eof")
+            },
             .Ok(_) => (),
             .Err(-3i32) => continue,
             .Err(-1i32) => {
                 let now = std.perf.now_ns()
                 if now >= deadline {
-                    return Result<(), str>.Err("timeout")
+                    std.sys.Net.close_quiet(move conn)
+                    return Result<UpgradeOpen, str>.Err("timeout")
                 }
                 let rem = deadline - now
                 let wait_ns = if rem > 100000000u64 { 100000000u64 } else { rem }
                 let _ = poll_fd_wait_ns(conn, true, false, wait_ns)
             },
-            .Err(_) => return Result<(), str>.Err("recv"),
+            .Err(_) => {
+                std.sys.Net.close_quiet(move conn)
+                return Result<UpgradeOpen, str>.Err("recv")
+            },
         }
     }
     let .Some(hend) = hend_opt else {
-        return Result<(), str>.Err("upgrade_head")
+        std.sys.Net.close_quiet(move conn)
+        return Result<UpgradeOpen, str>.Err("upgrade_head")
     }
     let .Some(head_str) = bytes_slice_to_str(head_buf.view_range(0u64, hend)) else {
-        return Result<(), str>.Err("upgrade_utf8")
+        std.sys.Net.close_quiet(move conn)
+        return Result<UpgradeOpen, str>.Err("upgrade_utf8")
     }
     let status: u16 = 0u16
     for line in head_str.lines() {
@@ -145,8 +170,33 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         break
     }
     if status != 101u16 {
-        return Result<(), str>.Err("http_$status")
+        std.sys.Net.close_quiet(move conn)
+        return Result<UpgradeOpen, str>.Err("http_$status")
     }
+    let trail = std.bytes.Bytes.new()
+    if hend + 4u64 < head_buf.len() {
+        trail.push_bytes(head_buf.view_range(hend + 4u64, head_buf.len()))
+    }
+    Result<UpgradeOpen, str>.Ok(UpgradeOpen {
+        conn: move conn,
+        trailing: std.bytes.Bytes.into_vec(move trail),
+    })
+}
+
+pub fn unix_http_upgrade_shell_path(sock_path: str, path: str) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let ssh_sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
+    let opened = match unix_http_upgrade_open(sock_path, path, ssh_sock) {
+        .Ok(u) => move u,
+        .Err(e) => return Result<(), str>.Err(e),
+    }
+    let UpgradeOpen { conn, trailing } = move opened
+    defer std.sys.Net.close_quiet(move conn)
 
     let raw_tty = bloodcrate_sys_darwin.is_tty_fd(0i32)
     if raw_tty {
@@ -165,8 +215,8 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         }
     }
 
-    if hend + 4u64 < head_buf.len() {
-        write_stdout_raw(head_buf.view_range(hend + 4u64, head_buf.len()))
+    if !trailing.is_empty() {
+        write_fd_raw(1i32, trailing.view_of())
     }
 
     let poller = try {
@@ -269,7 +319,7 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
                         }
                         match rstep {
                             .Ok(0u64) => running = false,
-                            .Ok(_) => write_stdout_raw(sock_rx.view_of()),
+                            .Ok(_) => write_fd_raw(1i32, sock_rx.view_of()),
                             .Err(-3i32) => continue,
                             .Err(-1i32) => break,
                             .Err(_) => running = false,
@@ -302,4 +352,14 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         }
     }
     Result<(), str>.Ok(())
+}
+
+pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    unix_http_upgrade_shell_path(sock_path, "/_bloodcrate/shell")
 }

@@ -13,7 +13,7 @@ pub fn write_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn write_lines(lines: Vec<str>) needs { std.sys.Stdio } {
+pub fn write_lines(lines: Vec<str>) needs { std.sys.Stdio } {
     for line in lines {
         write_line(line)
     }
@@ -115,7 +115,7 @@ priv fn format_start_ready(locale: bloodcrate_l10n.Locale, ms: u64, socket: str)
     bloodcrate_l10n.t_args(locale, "cli.start_ready", args.view_of())
 }
 
-priv fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+pub fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
     if detail == "connect" {
         return bloodcrate_l10n.t(locale, "cli.err_shell_connect")
     }

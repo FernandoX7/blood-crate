@@ -60,7 +60,7 @@ pub fn short_id(id: str) -> str {
     }
 }
 
-priv fn pad_col(s: str, width: u64) -> str {
+pub fn pad_col(s: str, width: u64) -> str {
     if s.len() == width {
         return s.clone()
     }

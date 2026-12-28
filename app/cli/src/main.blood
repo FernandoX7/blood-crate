@@ -2,6 +2,120 @@
 namespace bloodcrate_cli
 
 @derive(cli.Command, std.Eq, std.Show)
+pub enum MachineCmd {
+    @cli.Command(help: "Create a new lightweight Linux distro machine")
+    Create {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(short: "d", long: "distro", default: "alpine", help: "Linux distro (alpine, debian, ubuntu)")
+        distro: str = "alpine",
+        @cli.Command(long: "cpus", default: "2", help: "Virtual CPU count")
+        cpus: u32 = 2u32,
+        @cli.Command(long: "memory-mib", default: "1024", help: "VM memory in MiB")
+        memory_mib: u64 = 1024u64,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(alias: "ls", help: "List Linux machines")
+    List {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Start a Linux machine")
+    Start {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Stop a running Linux machine")
+    Stop {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Clone a stopped Linux machine using APFS zero-copy clonefile")
+    Clone {
+        @cli.Command(positional: true, help: "Source machine name")
+        source: str,
+        @cli.Command(positional: true, help: "Target machine name")
+        target: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Create, list, restore, or delete APFS snapshots of a machine")
+    Snapshot {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(positional: true, help: "Snapshot name")
+        snapshot: Option<str> = Option<str>.None,
+        @cli.Command(long: "list", help: "List machine snapshots")
+        list: bool = false,
+        @cli.Command(long: "restore", help: "Restore machine disk from snapshot")
+        restore: bool = false,
+        @cli.Command(long: "delete", help: "Delete a machine snapshot")
+        delete_snap: bool = false,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(alias: "rm", help: "Delete a Linux machine and its disk")
+    Delete {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Open an interactive shell inside a Linux machine")
+    Shell {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Run a command inside a Linux machine")
+    Run {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(short: "t", long: "tty", help: "Allocate a pseudo-TTY")
+        tty: bool = false,
+        @cli.Command(long: "no-tty", help: "Disable automatic pseudo-TTY allocation")
+        no_tty: bool = false,
+        @cli.Command(long: "cwd", help: "Working directory inside the machine")
+        cwd: Option<str> = Option<str>.None,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+        @cli.Command(positional: true, trailing_var_arg: true, help: "Command and arguments")
+        cmd: Vec<str> = [],
+    },
+    @cli.Command(help: "Export a stopped Linux machine to a sparse archive")
+    Export {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(positional: true, help: "Output archive path")
+        output: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Import a Linux machine from a sparse archive")
+    Import {
+        @cli.Command(positional: true, help: "New machine name")
+        name: str,
+        @cli.Command(positional: true, help: "Input archive path")
+        input: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(hidden: true, help: "OpenSSH ProxyCommand tunnel to machine port 22")
+    Proxy {
+        @cli.Command(positional: true, help: "Machine name")
+        name: str,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+}
+
+@derive(cli.Command, std.Eq, std.Show)
 @cli.Command(name: "bcrate", version: "0.1.0", about: "BloodCrate Linux VM and container runtime CLI")
 pub enum BcrateCmd {
     @cli.Command(help: "Start the BloodCrate daemon and Linux VM")
@@ -48,6 +162,50 @@ pub enum BcrateCmd {
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
+    @cli.Command(alias: "m", help: "Manage lightweight Linux distro machines")
+    Machine(MachineCmd),
+    @cli.Command(help: "Run a command inside a Linux machine")
+    Run {
+        @cli.Command(positional: true, help: "Linux machine name")
+        machine: str,
+        @cli.Command(short: "t", long: "tty", help: "Allocate a pseudo-TTY")
+        tty: bool = false,
+        @cli.Command(long: "no-tty", help: "Disable automatic pseudo-TTY allocation")
+        no_tty: bool = false,
+        @cli.Command(long: "cwd", help: "Working directory inside the machine")
+        cwd: Option<str> = Option<str>.None,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+        @cli.Command(positional: true, trailing_var_arg: true, help: "Command and arguments")
+        cmd: Vec<str> = [],
+    },
+    @cli.Command(help: "Zero-config SSH access and SSH config integration")
+    Ssh {
+        @cli.Command(positional: true, help: "Linux machine name")
+        machine: Option<str> = Option<str>.None,
+        @cli.Command(long: "config", help: "Print managed SSH config")
+        config: bool = false,
+        @cli.Command(long: "setup-config", help: "Add BloodCrate Include directive to ~/.ssh/config")
+        setup_config: bool = false,
+        @cli.Command(long: "ssh-config-path", help: "Override user SSH config path")
+        ssh_config_path: Option<str> = Option<str>.None,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+        @cli.Command(positional: true, trailing_var_arg: true, help: "Optional command to run")
+        cmd: Vec<str> = [],
+    },
+    @cli.Command(help: "Show unified container and machine disk usage")
+    Df {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Reclaim sparse APFS disk space across containers and machines")
+    Compact {
+        @cli.Command(long: "target", default: "all", help: "Target disk (all, docker, or machine name)")
+        target: str = "all",
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
     @cli.Command(help: "Inspect or configure local *.bloodcrate.local DNS resolver")
     Dns {
         @cli.Command(long: "setup", help: "Write macOS /etc/resolver/bloodcrate.local")
@@ -77,7 +235,49 @@ priv fn detect_cli_locale() -> bloodcrate_l10n.Locale needs { std.sys.Env } {
     )
 }
 
-priv fn dispatch(cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
+priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match mcmd {
+        .Create { name, distro, cpus, memory_mib, data_dir } => {
+            cmd_machine_create(name, distro, cpus, memory_mib, data_dir, locale)
+        },
+        .List { data_dir } => cmd_machine_list(data_dir, locale),
+        .Start { name, data_dir } => cmd_machine_start(name, data_dir, locale),
+        .Stop { name, data_dir } => cmd_machine_stop(name, data_dir, locale),
+        .Clone { source, target, data_dir } => cmd_machine_clone(source, target, data_dir, locale),
+        .Snapshot { name, snapshot, list, restore, delete_snap, data_dir } => {
+            cmd_machine_snapshot(name, MachineSnapOpts {
+                snapshot: snapshot.clone(),
+                list,
+                restore,
+                delete_snap,
+                data_dir: data_dir.clone(),
+            }, locale)
+        },
+        .Delete { name, data_dir } => cmd_machine_delete(name, data_dir, locale),
+        .Shell { name, data_dir } => cmd_machine_shell(name, data_dir, locale),
+        .Run { name, tty, no_tty, cwd, data_dir, cmd } => {
+            cmd_machine_run(name, MachineRunOpts {
+                tty,
+                no_tty,
+                cwd: cwd.clone(),
+                data_dir: data_dir.clone(),
+            }, cmd.view_of(), locale)
+        },
+        .Export { name, output, data_dir } => cmd_machine_export(name, output, data_dir, locale),
+        .Import { name, input, data_dir } => cmd_machine_import(name, input, data_dir, locale),
+        .Proxy { name, data_dir } => cmd_machine_proxy(name, data_dir),
+    }
+}
+
+priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
@@ -88,7 +288,7 @@ priv fn dispatch(cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    match cmd {
+    match parsed_cmd {
         .Start { cpus, memory_mib, no_rosetta, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
             cmd_start(StartOpts {
                 cpus,
@@ -105,6 +305,26 @@ priv fn dispatch(cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
         .Ps { all, data_dir } => cmd_ps(all, data_dir, locale),
         .Images { data_dir } => cmd_images(data_dir, locale),
         .Shell { data_dir } => cmd_shell(data_dir, locale),
+        .Machine(mcmd) => dispatch_machine(mcmd, locale),
+        .Run { machine, tty, no_tty, cwd, data_dir, cmd } => {
+            cmd_machine_run(machine, MachineRunOpts {
+                tty,
+                no_tty,
+                cwd: cwd.clone(),
+                data_dir: data_dir.clone(),
+            }, cmd.view_of(), locale)
+        },
+        .Ssh { machine, config, setup_config, ssh_config_path, data_dir, cmd } => {
+            cmd_ssh(SshOpts {
+                machine: machine.clone(),
+                show_config: config,
+                setup_config,
+                ssh_config_path: ssh_config_path.clone(),
+                data_dir: data_dir.clone(),
+            }, cmd.view_of(), locale)
+        },
+        .Df { data_dir } => cmd_df(data_dir, locale),
+        .Compact { target, data_dir } => cmd_compact(target, data_dir, locale),
         .Dns { setup, resolver_path, data_dir } => cmd_dns(setup, resolver_path, data_dir, locale),
         .Doctor { data_dir } => cmd_doctor(data_dir, locale),
         .Version { data_dir } => cmd_version(data_dir, locale),

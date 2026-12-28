@@ -206,3 +206,150 @@ test "dns_resolver_setup_and_symlink_override_temp_paths" {
         assert std.sys.Fs.read_link(link_p)? == sock2
     }
 }
+
+test "cli_parses_machine_ssh_run_df_compact_subcommands" {
+    let mc = try {
+        cli.parse<BcrateCmd>(["machine", "create", "dev1", "--distro", "debian", "--cpus", "4", "--memory-mib", "2048"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    match mc {
+        .Machine(.Create { name, distro, cpus, memory_mib, .. }) => {
+            assert name == "dev1"
+            assert distro == "debian"
+            assert cpus == 4u32
+            assert memory_mib == 2048u64
+        },
+        _ => assert false,
+    }
+
+    let ls_alias = try { cli.parse<BcrateCmd>(["m", "ls"])? } catch { cli.Usage { .. } => { assert false; return } }
+    assert ls_alias is .Machine(.List { .. })
+
+    let snap_r = try {
+        cli.parse<BcrateCmd>(["machine", "snapshot", "dev1", "s1", "--restore"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    match snap_r {
+        .Machine(.Snapshot { name, snapshot, list, restore, delete_snap, .. }) => {
+            assert name == "dev1"
+            assert (snapshot ?? "") == "s1"
+            assert !list && restore && !delete_snap
+        },
+        _ => assert false,
+    }
+
+    let run_c = try {
+        cli.parse<BcrateCmd>(["run", "dev1", "-t", "--cwd", "/tmp", "--", "sh", "-c", "echo hi"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    match run_c {
+        .Run { machine, tty, no_tty, cwd, cmd, .. } => {
+            assert machine == "dev1"
+            assert tty && !no_tty
+            assert (cwd ?? "") == "/tmp"
+            assert cmd.len() == 3u64
+            assert cmd[0u64] == "sh" && cmd[1u64] == "-c" && cmd[2u64] == "echo hi"
+        },
+        _ => assert false,
+    }
+
+    let ssh_c = try {
+        cli.parse<BcrateCmd>(["ssh", "dev1", "--", "uname", "-a"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    match ssh_c {
+        .Ssh { machine, config, setup_config, cmd, .. } => {
+            assert (machine ?? "") == "dev1"
+            assert !config && !setup_config
+            assert cmd.len() == 2u64
+            assert cmd[0u64] == "uname" && cmd[1u64] == "-a"
+        },
+        _ => assert false,
+    }
+
+    let ssh_cfg = try {
+        cli.parse<BcrateCmd>(["ssh", "--setup-config", "--ssh-config-path", "/tmp/ssh-cfg"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    assert ssh_cfg is .Ssh { machine: .None, setup_config: true, .. }
+
+    let comp = try {
+        cli.parse<BcrateCmd>(["compact", "--target", "dev1"])?
+    } catch {
+        cli.Usage { .. } => { assert false; return }
+    }
+    match comp {
+        .Compact { target, .. } => assert target == "dev1",
+        _ => assert false,
+    }
+
+    let extras: Vec<Vec<str>> = [
+        ["machine", "start", "dev1"],
+        ["machine", "stop", "dev1"],
+        ["machine", "clone", "dev1", "dev2"],
+        ["machine", "rm", "dev1"],
+        ["machine", "shell", "dev1"],
+        ["machine", "run", "dev1", "--", "id"],
+        ["machine", "export", "dev1", "/tmp/a.bcimg"],
+        ["machine", "import", "dev2", "/tmp/a.bcimg"],
+        ["machine", "proxy", "dev1"],
+        ["df"],
+    ]
+    for argv in extras {
+        let ok = try { let _ = cli.parse<BcrateCmd>(argv)?; true } catch { cli.Usage { .. } => false }
+        assert ok
+    }
+}
+
+test "machine_df_compact_format_en_es_and_ssh_include_idempotent" {
+    let m_raw = std.bytes.of_str(r#"{"machines":[{"name":"dev1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":17179869184,"disk_allocated_bytes":67108864,"snapshot_count":1,"snapshots_allocated_bytes":4096}]}"#)
+    let .Some(mrows) = parse_machines_json(m_raw.view_of()) else { assert false; return }
+    assert mrows.len() == 1u64
+    let m_en = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.En)
+    let m_es = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.Es)
+    assert m_en[m_en.len() - 1u64] == "Total: 1 machine"
+    assert m_es[m_es.len() - 1u64] == "Total: 1 maquina"
+    assert format_machines_lines([], bloodcrate_l10n.Locale.Es)[0u64] == "No se encontraron maquinas Linux"
+
+    let df_raw = std.bytes.of_str(r#"{"docker":{"available":true,"images_count":2,"images_size":16777216,"images_reclaimable":4194304,"containers_count":1,"containers_size":1048576,"volumes_count":1,"volumes_size":65536,"buildcache_count":0,"buildcache_size":0,"buildcache_reclaimable":0},"docker_vm_running":true,"docker_disk_logical":68719476736,"docker_disk_allocated":536870912,"machines":[{"name":"dev1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":17179869184,"disk_allocated_bytes":67108864,"snapshot_count":1,"snapshots_allocated_bytes":4096}],"total_logical_bytes":85899345920,"total_allocated_bytes":603979776}"#)
+    let .Some(df) = parse_df_json(df_raw.view_of()) else { assert false; return }
+    let df_en = format_df_lines(df, bloodcrate_l10n.Locale.En)
+    let df_es = format_df_lines(parse_df_json(df_raw.view_of()) ?? DfReportRow {}, bloodcrate_l10n.Locale.Es)
+    assert df_en[0u64].contains("Unified Storage Usage")
+    assert df_es[0u64].contains("Uso unificado de almacenamiento")
+    assert df_en[df_en.len() - 1u64].contains("APFS on-disk")
+    assert df_es[df_es.len() - 1u64].contains("en disco APFS")
+
+    let c_raw = std.bytes.of_str(r#"{"results":[{"name":"dev1","before_bytes":134217728,"after_bytes":67108864,"reclaimed_bytes":67108864,"trimmed_bytes":67108864}],"total_reclaimed_bytes":67108864}"#)
+    let .Some(comp) = parse_compact_json(c_raw.view_of()) else { assert false; return }
+    let comp_en = format_compact_lines(comp, bloodcrate_l10n.Locale.En)
+    assert comp_en.len() == 3u64
+    assert comp_en[1u64].contains("Compacted dev1")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bc-ssh-cfg-")?
+        let base = dir.path().clone()
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let user_cfg = std.path.join(base, "config")
+        let managed = std.path.join(base, "managed.conf")
+        std.sys.write_text(user_cfg, "Host example\n  User alice\n")?
+        assert include_ssh_config_in_file(managed, user_cfg).is_ok()
+        assert include_ssh_config_in_file(managed, user_cfg).is_ok()
+        let txt = std.sys.Fs.read_text(user_cfg)?
+        let inc_idx = (try txt.find("Include")).ok() ?? 999u64
+        let host_idx = (try txt.find("Host example")).ok() ?? 0u64
+        assert inc_idx < host_idx
+        let count_inc: u64 = 0u64
+        for line in txt.lines() {
+            if line.trim().starts_with("Include ") {
+                count_inc = count_inc + 1u64
+            }
+        }
+        assert count_inc == 1u64
+    }
+}
