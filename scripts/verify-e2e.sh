@@ -162,15 +162,40 @@ if [ "$BIND_OUT" != "FROM_HOST_VIRTIOFS" ] || [ "$HOST_BACK" != "FROM_GUEST_VIRT
 fi
 echo "    VirtioFS read+write bind mount verified (${T_BIND} ms)"
 
-echo "==> [8/10] Verifying container exec, logs, and VMM crash recovery"
+echo "==> [8/10] Verifying container exec, logs, abort resilience, and VMM crash recovery"
 docker rm -f bc-e2e-bg >/dev/null 2>&1 || true
-docker run -d --name bc-e2e-bg alpine sh -c 'echo BG_LOG_OK; sleep 30' >/dev/null
+docker run -d --name bc-e2e-bg alpine sh -c 'echo BG_LOG_OK; while true; do sleep 1; done' >/dev/null
 EXEC_OUT="$(docker exec bc-e2e-bg echo EXEC_HIJACK_OK)"
 LOGS_OUT="$(docker logs bc-e2e-bg)"
 if [ "$EXEC_OUT" != "EXEC_HIJACK_OK" ] || ! printf '%s' "$LOGS_OUT" | grep -q 'BG_LOG_OK'; then
   echo "error: exec/logs mismatch (exec='$EXEC_OUT', logs='$LOGS_OUT')" >&2
   exit 1
 fi
+DAEMON_PID="$(tr -d ' \n' < "$HOME/.bloodcrate/run/daemon.pid")"
+python3 - "$DOCKER_SOCK" "$DOCKER_HOST" "$DOCKER_CFG_DIR" "$DAEMON_PID" <<'PY'
+import os, socket, subprocess, sys, time
+sock, dhost, dcfg, dpid = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+env = os.environ.copy()
+env["DOCKER_HOST"] = dhost
+env["DOCKER_CONFIG"] = dcfg
+fds0 = len(subprocess.run(["lsof", "-p", str(dpid)], capture_output=True, text=True).stdout.splitlines())
+for _ in range(3):
+    p = subprocess.Popen(["docker", "logs", "-f", "bc-e2e-bg"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.25)
+    p.kill()
+    p.wait()
+for _ in range(20):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock)
+    s.sendall(b"POST /_bloodcrate/shell HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n")
+    s.close()
+time.sleep(1.5)
+fds1 = len(subprocess.run(["lsof", "-p", str(dpid)], capture_output=True, text=True).stdout.splitlines())
+cpu1 = float(subprocess.run(["ps", "-o", "%cpu=", "-p", str(dpid)], capture_output=True, text=True).stdout.strip())
+if cpu1 > 10.0 or (fds1 - fds0) > 2:
+    sys.stderr.write(f"abort resilience failed: fds {fds0}->{fds1}, cpu={cpu1}%\n")
+    sys.exit(1)
+PY
 docker stop -t 1 bc-e2e-bg >/dev/null
 docker rm bc-e2e-bg >/dev/null
 
@@ -252,8 +277,26 @@ if rc != 0 or "GUEST_SHELL_OK" not in text:
     sys.exit(1)
 PY
 echo "    bcrate/bcr en_US + es_MX outputs and interactive VM shell verified"
+PIPE_OUT="$(printf 'echo PIPE_SHELL_OK\n' | "$ROOT/dist/bcrate" shell)"
+printf '%s\n' "$PIPE_OUT" | grep -q "PIPE_SHELL_OK"
 
-echo "==> [10/10] Stopping BloodCrate runtime cleanly"
+echo "==> [10/10] Verifying SIGTERM teardown and clean bcrate stop"
+DAEMON_PID="$(tr -d ' \n' < "$HOME/.bloodcrate/run/daemon.pid")"
+VMM_PID="$(tr -d ' \n' < "$VMM_PID_FILE")"
+kill -TERM "$DAEMON_PID"
+TERM_OK=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "$DAEMON_PID" 2>/dev/null && ! kill -0 "$VMM_PID" 2>/dev/null && [ ! -e "$DOCKER_SOCK" ]; then
+    TERM_OK=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$TERM_OK" != "1" ]; then
+  echo "error: SIGTERM did not cleanly stop daemon and VMM" >&2
+  exit 1
+fi
+LANG=en_US.UTF-8 "$ROOT/dist/bcrate" start >/dev/null
 STOP_OUT="$(LANG=en_US.UTF-8 "$ROOT/dist/bcrate" stop)"
 echo "$STOP_OUT"
 printf '%s\n' "$STOP_OUT" | grep -q "BloodCrate stopped"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_cli
 
-priv fn write_line(msg: str) needs { std.sys.Stdio } {
+pub fn write_line(msg: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(msg)
     b.push_byte(10u8)
@@ -19,7 +19,7 @@ priv fn write_lines(lines: Vec<str>) needs { std.sys.Stdio } {
     }
 }
 
-priv fn resolve_paths(data_dir: Option<str>) -> bloodcrate_core.RuntimePaths needs { std.sys.Env } {
+pub fn resolve_paths(data_dir: Option<str>) -> bloodcrate_core.RuntimePaths needs { std.sys.Env } {
     if data_dir is .Some(d) {
         if !d.is_empty() {
             return bloodcrate_core.runtime_paths_from_root(d)
@@ -34,7 +34,7 @@ priv fn resolve_paths(data_dir: Option<str>) -> bloodcrate_core.RuntimePaths nee
     bloodcrate_core.runtime_paths_from_home(home)
 }
 
-priv fn resolve_cache_root() -> str needs { std.sys.Env } {
+pub fn resolve_cache_root() -> str needs { std.sys.Env } {
     if std.sys.Env.var("BLOODCRATE_CACHE_DIR") is .Some(v) {
         if !v.is_empty() {
             return v
@@ -49,7 +49,7 @@ priv fn resolve_cache_root() -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home, ".cache"), "bloodcrate")
 }
 
-priv fn resolve_sibling_bin(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process } {
+pub fn resolve_sibling_bin(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let self_opt = try {
         Option<str>.Some(std.sys.Process.self_path()?)
     } catch {
@@ -77,11 +77,20 @@ priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn query_status(sock_path: str, timeout_ms: u64) -> Option<StatusInfo> needs {
+priv fn read_pid_file(path: str) -> i32 needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 64u64)? } catch {
+        std.sys.IoError { .. } => return -1i32
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let n = (try std.num.parse_u64(text.trim())).ok() ?? 0u64
+    if n > 1u64 && n <= 2147483647u64 { n.to_i32() } else { -1i32 }
+}
+
+pub fn query_status(sock_path: str, timeout_ms: u64) -> Option<StatusInfo> needs {
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
@@ -107,8 +116,40 @@ priv fn maybe_create_symlink(sock_path: str, locale: bloodcrate_l10n.Locale) nee
         write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
     } else {
         let ecode = -rc
-        write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", "errno=$ecode"))
+        let det = bloodcrate_l10n.t1(locale, "cli.err_errno", "code", "$ecode")
+        write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", det))
     }
+}
+
+priv fn format_start_ready(locale: bloodcrate_l10n.Locale, ms: u64, socket: str) -> str {
+    let args: Vec<bloodcrate_l10n.L10nArg> = [
+        bloodcrate_l10n.arg("ms", "$ms"),
+        bloodcrate_l10n.arg("socket", socket),
+    ]
+    bloodcrate_l10n.t_args(locale, "cli.start_ready", args.view_of())
+}
+
+priv fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail == "connect" {
+        return bloodcrate_l10n.t(locale, "cli.err_shell_connect")
+    }
+    if detail == "send" {
+        return bloodcrate_l10n.t(locale, "cli.err_shell_send")
+    }
+    if detail == "recv" {
+        return bloodcrate_l10n.t(locale, "cli.err_shell_recv")
+    }
+    if detail == "eof" {
+        return bloodcrate_l10n.t(locale, "cli.err_shell_eof")
+    }
+    if detail == "timeout" {
+        return bloodcrate_l10n.t(locale, "cli.err_shell_timeout")
+    }
+    if detail.starts_with("http_") {
+        let code = detail[5u64..detail.len()].clone()
+        return bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", code)
+    }
+    bloodcrate_l10n.t(locale, "cli.err_shell_protocol")
 }
 
 pub fn cmd_start(
@@ -147,13 +188,14 @@ pub fn cmd_start(
                     if symlink_docker_sock {
                         maybe_create_symlink(paths.docker_sock, locale)
                     }
-                    write_line(bloodcrate_l10n.t2(locale, "cli.start_ready", "ms", "$ms", "socket", paths.docker_sock))
+                    write_line(format_start_ready(locale, ms, paths.docker_sock))
                     return 0u8
                 }
             }
             std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
         }
-        write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", "vm_ready_timeout"))
+        let det = bloodcrate_l10n.t(locale, "cli.err_vm_ready_timeout")
+        write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", det))
         return 1u8
     }
 
@@ -184,7 +226,8 @@ pub fn cmd_start(
     let spawned_pid = match bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), paths.daemon_log) {
         .Ok(pid) => pid,
         .Err(code) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", "spawn_errno=$code"))
+            let det = bloodcrate_l10n.t1(locale, "cli.err_spawn_failed", "code", "$code")
+            write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", det))
             return 1u8
         },
     }
@@ -193,7 +236,7 @@ pub fn cmd_start(
         if query_status(paths.docker_sock, 1500u64) is .Some(st) {
             if st.vm_running && st.docker_ready {
                 let ms = (std.sys.Clock.now() - t0) / 1000000u64
-                write_line(bloodcrate_l10n.t2(locale, "cli.start_ready", "ms", "$ms", "socket", paths.docker_sock))
+                write_line(format_start_ready(locale, ms, paths.docker_sock))
                 return 0u8
             }
         }
@@ -205,33 +248,47 @@ pub fn cmd_start(
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
     }
 
-    write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", "startup_timeout"))
+    let det = bloodcrate_l10n.t(locale, "cli.err_startup_timeout")
+    write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", det))
     1u8
 }
 
 pub fn cmd_stop(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
 } {
     let paths = resolve_paths(data_dir)
-    if query_status(paths.docker_sock, 1500u64) is .None {
-        write_line(bloodcrate_l10n.t(locale, "cli.stop_not_running"))
-        return 0u8
+    let daemon_pid = read_pid_file(paths.daemon_pid)
+    let st_opt = query_status(paths.docker_sock, 1500u64)
+    if st_opt is .None {
+        if daemon_pid <= 1i32 || !bloodcrate_sys_darwin.pid_alive(daemon_pid) {
+            write_line(bloodcrate_l10n.t(locale, "cli.stop_not_running"))
+            return 0u8
+        }
+    } else if st_opt is .Some(st) {
+        if st.daemon_pid > 1u64 && st.daemon_pid <= 2147483647u64 {
+            daemon_pid = st.daemon_pid.to_i32()
+        }
     }
     write_line(bloodcrate_l10n.t(locale, "cli.stop_stopping"))
     let _ = unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/daemon/stop", b"", 10000u64)
     for _step in 0u64..150u64 {
-        if query_status(paths.docker_sock, 500u64) is .None {
+        let sock_gone = query_status(paths.docker_sock, 500u64) is .None
+        let proc_gone = daemon_pid <= 1i32 || !bloodcrate_sys_darwin.pid_alive(daemon_pid)
+        if sock_gone && proc_gone {
             write_line(bloodcrate_l10n.t(locale, "cli.stop_done"))
             return 0u8
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
     }
-    write_line(bloodcrate_l10n.t1(locale, "cli.stop_failed", "detail", "stop_timeout"))
+    let det = bloodcrate_l10n.t(locale, "cli.err_stop_timeout")
+    write_line(bloodcrate_l10n.t1(locale, "cli.stop_failed", "detail", det))
     1u8
 }
 
@@ -281,7 +338,8 @@ pub fn cmd_ps(all: bool, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) 
         .Ok(resp) => {
             if resp.status != 200u16 {
                 let code = resp.status
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", "HTTP $code"))
+                let det = bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", "$code")
+                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
                 return 1u8
             }
             match parse_containers_json(resp.body.view_of()) {
@@ -314,7 +372,8 @@ pub fn cmd_images(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 n
         .Ok(resp) => {
             if resp.status != 200u16 {
                 let code = resp.status
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", "HTTP $code"))
+                let det = bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", "$code")
+                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
                 return 1u8
             }
             match parse_images_json(resp.body.view_of()) {
@@ -347,141 +406,10 @@ pub fn cmd_shell(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 ne
             0u8
         },
         .Err(detail) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.shell_failed", "detail", detail))
+            let localized = localize_shell_err(locale, detail)
+            write_line(bloodcrate_l10n.t1(locale, "cli.shell_failed", "detail", localized))
             1u8
         },
-    }
-}
-
-priv fn check_codesign_entitlement(vmm_bin: str) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("codesign")
-    cmd.args.push("-d")
-    cmd.args.push("--entitlements")
-    cmd.args.push("-")
-    cmd.args.push(vmm_bin.clone())
-    cmd.timeout_ns = 5000000000u64
-    let out_res = try {
-        Option<std.sys.Output>.Some(std.sys.Process.run(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => Option<std.sys.Output>.None,
-        std.sys.Nonzero { .. } => Option<std.sys.Output>.None,
-    }
-    match out_res {
-        .Some(o) => o.stdout.contains("com.apple.security.virtualization") || o.stderr.contains("com.apple.security.virtualization"),
-        .None => false,
-    }
-}
-
-priv fn check_docker_cli() -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("docker")
-    cmd.args.push("--version")
-    cmd.timeout_ns = 5000000000u64
-    let out_res = try {
-        Option<std.sys.Output>.Some(std.sys.Process.run(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => Option<std.sys.Output>.None,
-        std.sys.Nonzero { .. } => Option<std.sys.Output>.None,
-    }
-    match out_res {
-        .Some(o) => Option<str>.Some(o.stdout.trim().clone()),
-        .None => Option<str>.None,
-    }
-}
-
-priv fn report_file_check(
-    locale: bloodcrate_l10n.Locale,
-    check_key: str,
-    path: str,
-    mut issues: u64,
-) needs { std.sys.Fs, std.sys.Stdio } {
-    let label = bloodcrate_l10n.t(locale, check_key)
-    if file_exists(path) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_present", "path", path)
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_ok", "check", label, "detail", det))
-    } else {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", path)
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_fail", "check", label, "detail", det))
-        issues = issues + 1u64
-    }
-}
-
-pub fn cmd_doctor(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    std.sys.Stdio,
-} {
-    let paths = resolve_paths(data_dir)
-    let cache = resolve_cache_root()
-    let vmm_bin = resolve_sibling_bin("bloodcrate-vmm", "dist/bloodcrate-vmm")
-    let daemon_bin = resolve_sibling_bin("bloodcrate-daemon", "dist/bloodcrate-daemon")
-    let kernel = std.path.join(std.path.join(cache, "kernel"), "Image")
-    let initrd = std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz")
-    let rootfs = std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw")
-
-    write_line(bloodcrate_l10n.t(locale, "cli.doctor_header"))
-    let issues: u64 = 0u64
-
-    // 1. VMM binary + virtualization entitlement
-    let vmm_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_vmm")
-    if !file_exists(vmm_bin) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", vmm_bin)
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_fail", "check", vmm_lbl, "detail", det))
-        issues = issues + 1u64
-    } else if check_codesign_entitlement(vmm_bin) {
-        let det = bloodcrate_l10n.t(locale, "cli.doctor_detail_signed")
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_ok", "check", vmm_lbl, "detail", det))
-    } else {
-        let det = bloodcrate_l10n.t(locale, "cli.doctor_detail_unsigned")
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_fail", "check", vmm_lbl, "detail", det))
-        issues = issues + 1u64
-    }
-
-    // 2..5. Host daemon binary & guest VM artifacts
-    report_file_check(locale, "cli.doctor_check_daemon_bin", daemon_bin, mut issues)
-    report_file_check(locale, "cli.doctor_check_kernel", kernel, mut issues)
-    report_file_check(locale, "cli.doctor_check_initrd", initrd, mut issues)
-    report_file_check(locale, "cli.doctor_check_rootfs", rootfs, mut issues)
-
-    // 6. Running daemon
-    let d_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_daemon")
-    if query_status(paths.docker_sock, 1500u64) is .Some(_) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_running", "socket", paths.docker_sock)
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_ok", "check", d_lbl, "detail", det))
-    } else {
-        let det = bloodcrate_l10n.t(locale, "cli.doctor_detail_stopped")
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_warn", "check", d_lbl, "detail", det))
-    }
-
-    // 7. Docker CLI binary
-    let cli_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_docker_cli")
-    match check_docker_cli() {
-        .Some(ver) => write_line(bloodcrate_l10n.t2(locale, "cli.doctor_ok", "check", cli_lbl, "detail", ver)),
-        .None => {
-            let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", "docker")
-            write_line(bloodcrate_l10n.t2(locale, "cli.doctor_warn", "check", cli_lbl, "detail", det))
-        },
-    }
-
-    // 8. Docker Unix socket
-    let sock_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_docker_sock")
-    if file_exists(paths.docker_sock) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_present", "path", paths.docker_sock)
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_ok", "check", sock_lbl, "detail", det))
-    } else {
-        let det = bloodcrate_l10n.t(locale, "cli.doctor_detail_stopped")
-        write_line(bloodcrate_l10n.t2(locale, "cli.doctor_warn", "check", sock_lbl, "detail", det))
-    }
-
-    if issues == 0u64 {
-        write_line(bloodcrate_l10n.t(locale, "cli.doctor_all_ok"))
-        0u8
-    } else {
-        write_line(bloodcrate_l10n.format_count(locale, "cli.doctor_summary", issues))
-        1u8
     }
 }
 
@@ -497,14 +425,11 @@ pub fn cmd_version(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 
     if unix_http_request(paths.docker_sock, "GET", "/version", b"", 2000u64) is .Ok(resp) {
         if resp.status == 200u16 {
             if parse_docker_version_json(resp.body.view_of()) is .Some(v) {
-                write_line(bloodcrate_l10n.t2(
-                    locale,
-                    "cli.server_version_line",
-                    "api",
-                    v.api_version,
-                    "server",
-                    v.server_version,
-                ))
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("api", v.api_version),
+                    bloodcrate_l10n.arg("server", v.server_version),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.server_version_line", args.view_of()))
                 return 0u8
             }
         }

@@ -51,9 +51,19 @@ pub fn short_id(id: str) -> str {
 }
 
 priv fn pad_col(s: str, width: u64) -> str {
+    if s.len() == width {
+        return s.clone()
+    }
     let b = std.bytes.Bytes.new()
-    if s.len() >= width {
-        b.push_str(s[0u64..width])
+    if s.len() > width {
+        let cut = width
+        while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
+            cut = cut - 1u64
+        }
+        b.push_str(s[0u64..cut])
+        for _i in cut..width {
+            b.push_byte(32u8)
+        }
         return (try b.to_str()).ok() ?? s.clone()
     }
     b.push_str(s)
@@ -203,16 +213,12 @@ pub fn format_status_lines(
     let cpus_s = info.cpus
     let mem_s = info.memory_mib
     let bal_s = info.balloon_target_mib
-    lines.push(bloodcrate_l10n.t3(
-        locale,
-        "cli.status_vm_resources",
-        "cpus",
-        "$cpus_s",
-        "mem_mib",
-        "$mem_s",
-        "balloon_mib",
-        "$bal_s",
-    ))
+    let res_args: Vec<bloodcrate_l10n.L10nArg> = [
+        bloodcrate_l10n.arg("cpus", "$cpus_s"),
+        bloodcrate_l10n.arg("mem_mib", "$mem_s"),
+        bloodcrate_l10n.arg("balloon_mib", "$bal_s"),
+    ]
+    lines.push(bloodcrate_l10n.t_args(locale, "cli.status_vm_resources", res_args.view_of()))
     let up_s = info.vm_uptime_ms
     lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_uptime", "ms", "$up_s"))
     if !info.guest_ip.is_empty() {

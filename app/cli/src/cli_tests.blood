@@ -122,3 +122,18 @@ test "docker_version_parse" {
     assert v.server_version == "28.3.3"
     assert v.api_version == "1.51"
 }
+
+test "pad_col_handles_exact_width_and_multibyte_utf8" {
+    let rows: Vec<ContainerRow> = [
+        ContainerRow {
+            id: "12345678901234",
+            image: "abcdefghijklmnopqrstu\u{00E9}xyz",
+            status: "Up 10 seconds",
+            name: "utf8-test",
+        },
+    ]
+    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.En)
+    assert lines.len() == 3u64
+    assert lines[1u64].contains("12345678901234")
+    assert lines[1u64].contains("utf8-test")
+}
