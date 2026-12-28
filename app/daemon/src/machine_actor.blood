@@ -281,6 +281,7 @@ pub fn run_machine_actor(
                         match store_create_machine(MachineCreateSpec {
                             root_dir: cfg.root_dir.clone(),
                             cache_root: cfg.cache_root.clone(),
+                            vmm_bin: cfg.vmm_bin.clone(),
                             raw_name: name,
                             raw_distro: distro,
                             cpus,

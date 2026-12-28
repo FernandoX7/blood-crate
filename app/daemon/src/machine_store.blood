@@ -69,43 +69,43 @@ pub fn resolve_bcrate_bin_path() -> str needs { std.sys.Fs, std.sys.Process } {
 
 priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let direct = "scripts/vm/fetch-distro-rootfs.sh"
-    if (try std.sys.Fs.exists(direct)).ok() ?? false {
-        return Option<str>.Some(direct)
-    }
     let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option<str>.None }
     if self_opt is .Some(self_p) {
         let p1 = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
         if p1 is .Some(d1) {
             let p2 = try { Option<str>.Some(std.path.parent(d1)?) } catch { std.NotFound => Option<str>.None }
             if p2 is .Some(d2) {
-                let cand = std.path.join(d2, direct)
-                if (try std.sys.Fs.exists(cand)).ok() ?? false {
-                    return Option<str>.Some(cand)
-                }
                 let res_cand = std.path.join(std.path.join(d2, "Resources"), direct)
                 if (try std.sys.Fs.exists(res_cand)).ok() ?? false {
                     return Option<str>.Some(res_cand)
                 }
+                let cand = std.path.join(d2, direct)
+                if (try std.sys.Fs.exists(cand)).ok() ?? false {
+                    return Option<str>.Some(cand)
+                }
             }
         }
+    }
+    if (try std.sys.Fs.exists(direct)).ok() ?? false {
+        return Option<str>.Some(direct)
     }
     Option<str>.None
 }
 
 /// Ensures `$CACHE_ROOT/machines/base-<distro>.raw` exists (invoking pinned-SHA-256 fetcher script if missing).
-pub fn ensure_distro_base_image(
-    cache_root: str,
-    distro: str,
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+pub fn ensure_distro_base_image(cache_root: str, distro: str, vmm_bin: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let base_img = std.path.join(std.path.join(cache_root, "machines"), "base-$distro.raw")
-    if (try std.sys.Fs.exists(base_img)).ok() ?? false {
-        return Result<str, str>.Ok(base_img)
-    }
-    let .Some(script) = resolve_distro_fetcher_script() else {
-        return Result<str, str>.Err("machine_base_missing")
-    }
-    let cmd = std.sys.command("/bin/bash")
-    cmd.args = [script, distro.clone(), base_img.clone()]
+    if (try std.sys.Fs.exists(base_img)).ok() ?? false { return Result<str, str>.Ok(base_img) }
+    let .Some(script) = resolve_distro_fetcher_script() else { return Result<str, str>.Err("machine_base_missing") }
+    let args: Vec<str> = []
+    if !cache_root.is_empty() { args.push("BLOODCRATE_CACHE_DIR=$cache_root") }
+    if !vmm_bin.is_empty() && ((try std.sys.Fs.exists(vmm_bin)).ok() ?? false) { args.push("BLOODCRATE_VMM_BIN=$vmm_bin") }
+    args.push("/bin/bash")
+    args.push(script)
+    args.push(distro.clone())
+    args.push(base_img.clone())
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = move args
     cmd.timeout_ns = 240000000000u64
     let res = try {
         Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
@@ -214,6 +214,7 @@ pub fn sync_managed_ssh_config(root_dir: str, is_default_root: bool) needs { std
 pub struct MachineCreateSpec {
     pub root_dir: str,
     pub cache_root: str,
+    pub vmm_bin: str = "",
     pub raw_name: str,
     pub raw_distro: str,
     pub cpus: u32,
@@ -247,7 +248,7 @@ pub fn store_create_machine(
     if (try std.sys.Fs.exists(mp.meta_json)).ok() ?? false {
         return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
     }
-    let base_img = ensure_distro_base_image(spec.cache_root, distro)?
+    let base_img = ensure_distro_base_image(spec.cache_root, distro, spec.vmm_bin)?
     ensure_dir_quiet(mp.dir)
     ensure_dir_quiet(mp.snapshots_dir)
     if (try std.sys.Fs.exists(mp.disk_path)).ok() ?? false {

@@ -159,6 +159,7 @@ ln -sf bcrate "$APP_DIR/Contents/MacOS/bcr"
 install -m 644 "$ROOT/LICENSE-MIT" "$APP_DIR/Contents/Resources/LICENSE-MIT"
 install -m 644 "$ROOT/LICENSE-APACHE" "$APP_DIR/Contents/Resources/LICENSE-APACHE"
 install -m 755 "$ROOT/scripts/vm/fetch-distro-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+install -m 755 "$ROOT/scripts/vm/fetch-kernel.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-kernel.sh"
 
 echo "==> [Package 4/6] Codesigning inside-out (mode=${SIGN_MODE}, Hardened Runtime + scoped VMM entitlement)"
 VMM_ENT="$ROOT/entitlements/vmm.entitlements"
@@ -278,8 +279,19 @@ if [ "$RUN_SMOKE" = "1" ]; then
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-daemon"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate"
   test -L "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcr"
+  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-kernel.sh"
   codesign --verify --deep --strict "$DMG_MOUNT/BloodCrate.app"
   "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate" version >/dev/null
+  FETCH_SMOKE_ERR=""
+  if FETCH_SMOKE_ERR="$(BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
+    echo "package-macos: expected bundled fetch-distro-rootfs.sh to fail cleanly when initramfs is missing" >&2
+    exit 1
+  fi
+  if ! grep -q "missing guest initramfs" <<<"$FETCH_SMOKE_ERR"; then
+    echo "package-macos: unexpected bundled fetch-distro-rootfs.sh error: $FETCH_SMOKE_ERR" >&2
+    exit 1
+  fi
   hdiutil detach "$DMG_MOUNT" -quiet
   DMG_MOUNT=""
 else

@@ -60,9 +60,10 @@ BloodCrate.app/
       LICENSE-MIT
       LICENSE-APACHE
       scripts/vm/fetch-distro-rootfs.sh
+      scripts/vm/fetch-kernel.sh
 ```
 
-All bundled tools resolve sibling executables from `Contents/MacOS/` automatically via `std.sys.Process.self_path()`.
+All bundled tools resolve sibling executables from `Contents/MacOS/` automatically via `std.sys.Process.self_path()`, and `Contents/Resources/scripts/vm/fetch-distro-rootfs.sh` automatically resolves its sibling `fetch-kernel.sh` and bundled `Contents/MacOS/bloodcrate-vmm` (overridable via `BLOODCRATE_VMM_BIN`).
 
 ## 4. Developer ID Signing, Notarization & Stapling
 
