@@ -1,9 +1,19 @@
 Lock {
   deps: [
     LockedDep {
+      name: "decimal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:918f0356d5f8815f6728cfc382a3557830a76ac40cb9e5f049c0be0b02c6ac98"
+      path: "pkg/decimal"
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
       path: "pkg/html"
@@ -18,6 +28,15 @@ Lock {
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "i18n"
+      url: "https://github.com/FernandoX7/blood-i18n.git"
+      version: "0.2.2"
+      ref: "refs/tags/v0.2.2"
+      commit: "19c8618264978233bb699cabc4dcbf219eaf011e"
+      hash: "blake3:4f5d588c0d7697ebe19752be44fd8b6f79936d2d50b411e72a8f82f3a7ac1bbb"
+      deps: ["decimal", "html"]
     }
     LockedDep {
       name: "schedule"

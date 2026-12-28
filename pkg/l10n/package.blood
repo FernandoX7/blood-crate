@@ -2,4 +2,11 @@ Package {
     name: "bloodcrate_l10n"
     version: "0.1.0"
     caps: []
+    deps: [
+        Dep {
+            name: "i18n"
+            source: .Git { url: "https://github.com/FernandoX7/blood-i18n.git", tag: "v0.2.2" }
+            caps: []
+        }
+    ]
 }

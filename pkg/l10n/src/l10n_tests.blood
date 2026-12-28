@@ -5,13 +5,24 @@ test "locale_negotiation" {
     assert negotiate_locale("es-MX") == Locale.Es
     assert negotiate_locale("Es-MX") == Locale.Es
     assert negotiate_locale("es_ES.UTF-8") == Locale.Es
+    assert negotiate_locale("es_MX.UTF-8") == Locale.Es
     assert negotiate_locale("es") == Locale.Es
     assert negotiate_locale("ES") == Locale.Es
     assert negotiate_locale("est") == Locale.En
     assert negotiate_locale("esperanto") == Locale.En
     assert negotiate_locale("en-US") == Locale.En
+    assert negotiate_locale("en_US.UTF-8") == Locale.En
     assert negotiate_locale("fr-FR") == Locale.En
+    assert negotiate_locale("C") == Locale.En
+    assert negotiate_locale("POSIX") == Locale.En
     assert negotiate_locale("") == Locale.En
+}
+
+test "posix_locale_detection_precedence" {
+    assert detect_locale(Option<str>.None, Option<str>.None, Option<str>.Some("es_MX.UTF-8")) == Locale.Es
+    assert detect_locale(Option<str>.None, Option<str>.None, Option<str>.Some("en_US.UTF-8")) == Locale.En
+    assert detect_locale(Option<str>.Some("C"), Option<str>.None, Option<str>.Some("es_MX.UTF-8")) == Locale.En
+    assert detect_locale(Option<str>.None, Option<str>.Some("es_ES.UTF-8"), Option<str>.Some("en_US.UTF-8")) == Locale.Es
 }
 
 test "all_keys_localized_en_and_es" {
@@ -29,4 +40,67 @@ test "all_keys_localized_en_and_es" {
         assert !es.is_empty()
         assert en != es
     }
+}
+
+test "catalog_audit_strict_clean_en_and_es" {
+    let cat = build_catalog()
+    let audit = i18n.CatalogAudit.new(i18n.AuditOptions {
+        check_extra_keys: true,
+        check_untranslated: true,
+        check_plural_branches: true,
+        allow_identical_keys: [],
+    })
+    let report = audit.verify(cat)
+    assert report.checked_locales == 2u64
+    assert report.base_keys >= 50u64
+    audit.assert_clean(cat)
+}
+
+test "catalog_audit_catches_extra_untranslated_and_missing_plural_branch" {
+    let en = en_locale()
+    let es = es_locale()
+    let cat = i18n.Catalog.new(en)
+    cat.insert(en, "greet", "Hello")
+    cat.insert(en, "items", r#".input {$n :number} .match $n one {{{$n} item}} * {{{$n} items}}"#)
+    // Untranslated key, extra stale key, and Spanish plural missing CLDR `many` branch.
+    cat.insert(es, "greet", "Hello")
+    cat.insert(es, "items", r#".input {$n :number} .match $n one {{{$n} elemento}} * {{{$n} elementos}}"#)
+    cat.insert(es, "stale.key", "Obsoleto")
+
+    let audit = i18n.CatalogAudit.new(i18n.AuditOptions {
+        check_extra_keys: true,
+        check_untranslated: true,
+        check_plural_branches: true,
+        allow_identical_keys: [],
+    })
+    let report = audit.verify(cat)
+    assert !report.is_clean()
+    let saw_extra = false
+    let saw_untranslated = false
+    let saw_plural = false
+    for iss in report.issues {
+        if iss.kind == i18n.AuditIssueKind.ExtraKey { saw_extra = true }
+        if iss.kind == i18n.AuditIssueKind.UntranslatedValue { saw_untranslated = true }
+        if iss.kind == i18n.AuditIssueKind.MissingPluralBranch { saw_plural = true }
+    }
+    assert saw_extra
+    assert saw_untranslated
+    assert saw_plural
+}
+
+test "mf2_plurals_en_and_es" {
+    assert format_count(Locale.En, "cli.ps_summary", 0u64) == "Total: 0 containers"
+    assert format_count(Locale.En, "cli.ps_summary", 1u64) == "Total: 1 container"
+    assert format_count(Locale.En, "cli.ps_summary", 3u64) == "Total: 3 containers"
+
+    assert format_count(Locale.Es, "cli.ps_summary", 0u64) == "Total: 0 contenedores"
+    assert format_count(Locale.Es, "cli.ps_summary", 1u64) == "Total: 1 contenedor"
+    assert format_count(Locale.Es, "cli.ps_summary", 3u64) == "Total: 3 contenedores"
+
+    assert format_count(Locale.En, "cli.images_summary", 1u64) == "Total: 1 image"
+    assert format_count(Locale.Es, "cli.images_summary", 1u64) == "Total: 1 imagen"
+    assert format_count(Locale.Es, "cli.images_summary", 2u64) == "Total: 2 imagenes"
+
+    assert !format_bytes(Locale.En, 2500000u64).is_empty()
+    assert !format_bytes(Locale.Es, 2500000u64).is_empty()
 }
