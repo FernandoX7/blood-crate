@@ -48,13 +48,16 @@ if [ -n "$staged_vendor" ]; then
     exit 1
 fi
 
-# 2. Enforce zero em dashes (U+2014), zero local home paths, zero private keys, and <= 650 hard line limit on staged blobs.
+# 2. Enforce zero em dashes (U+2014), zero local home paths, zero private keys, forbidden binaries, SPDX, AGENTS.md budgets, and <= 650 hard line limit on staged blobs.
 python3 - <<'PY'
 import pathlib, re, subprocess, sys
 
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
-KEY_RE = re.compile(r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY")
+KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
+SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
+SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
+BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi")
 LINE_SOFT_LIMIT = 500
 LINE_HARD_LIMIT = 650
 
@@ -63,11 +66,16 @@ res = subprocess.run(
     capture_output=True,
     check=False,
 )
-em_bad, home_bad, key_bad, size_bad, size_warn = [], [], [], [], []
+em_bad, home_bad, key_bad, size_bad, size_warn, spdx_bad, bin_bad, agents_bad = [], [], [], [], [], [], [], []
 for raw in res.stdout.split(b"\0"):
     if not raw:
         continue
     rel = raw.decode("utf-8", errors="surrogateescape")
+    p = pathlib.Path(rel)
+    low = rel.lower()
+    if low.endswith(BIN_EXTS) or p.name == "Image" or p.name.startswith("vmlinuz"):
+        bin_bad.append(rel)
+        continue
     blob = subprocess.run(["git", "show", f":{rel}"], capture_output=True)
     if blob.returncode != 0:
         continue
@@ -80,10 +88,21 @@ for raw in res.stdout.split(b"\0"):
         if pfx in text:
             home_bad.append(rel)
             break
-    if not rel.startswith(".githooks/") and rel != "scripts/check-harness.py" and KEY_RE.search(text):
+    if KEY_RE.search(text):
         key_bad.append(rel)
-    if pathlib.Path(rel).suffix in CODE_EXTS or rel.startswith(".githooks/"):
-        nlines = len(text.splitlines())
+    lines = text.splitlines()
+    if rel == "AGENTS.md" and (len(lines) > 100 or len(blob.stdout) > 5500):
+        agents_bad.append(f"AGENTS.md ({len(lines)} lines / {len(blob.stdout)} bytes)")
+    elif rel == ".agents/AGENTS.md" and (len(lines) > 25 or len(blob.stdout) > 2500):
+        agents_bad.append(f".agents/AGENTS.md ({len(lines)} lines / {len(blob.stdout)} bytes)")
+    elif p.name == "AGENTS.md" and len(lines) > 80:
+        agents_bad.append(f"{rel} ({len(lines)} lines)")
+    is_hook = rel.startswith(".githooks/")
+    if (p.suffix in SPDX_EXTS or is_hook) and p.name not in ("workspace.blood", "package.blood"):
+        if SPDX_TAG not in "\n".join(lines[:3]):
+            spdx_bad.append(rel)
+    if p.suffix in CODE_EXTS or is_hook:
+        nlines = len(lines)
         if nlines > LINE_HARD_LIMIT:
             size_bad.append(f"{rel} ({nlines})")
         elif nlines > LINE_SOFT_LIMIT:
@@ -91,18 +110,18 @@ for raw in res.stdout.split(b"\0"):
 
 if size_warn:
     sys.stderr.write("[pre-commit] warn: file exceeds 500-line soft target: " + ", ".join(size_warn) + "\n")
-if em_bad:
-    sys.stderr.write("[pre-commit] Refusing commit: em dash (U+2014) in staged file(s): " + ", ".join(em_bad) + "\n")
-    sys.exit(1)
-if home_bad:
-    sys.stderr.write("[pre-commit] Refusing commit: local home path in staged file(s): " + ", ".join(home_bad) + "\n")
-    sys.exit(1)
-if key_bad:
-    sys.stderr.write("[pre-commit] Refusing commit: private key material in staged file(s): " + ", ".join(key_bad) + "\n")
-    sys.exit(1)
-if size_bad:
-    sys.stderr.write("[pre-commit] Refusing commit: file exceeds 650-line hard limit: " + ", ".join(size_bad) + "\n")
-    sys.exit(1)
+for label, items in (
+    ("forbidden binary VM/sysroot artifact", bin_bad),
+    ("em dash (U+2014)", em_bad),
+    ("local home path", home_bad),
+    ("private key material", key_bad),
+    ("AGENTS.md budget exceeded", agents_bad),
+    ("missing SPDX header", spdx_bad),
+    ("file exceeds 650-line hard limit", size_bad),
+):
+    if items:
+        sys.stderr.write(f"[pre-commit] Refusing commit: {label} in staged file(s): " + ", ".join(items) + "\n")
+        sys.exit(1)
 PY
 
 # 3. Optional DESIGN.md token sync once added.

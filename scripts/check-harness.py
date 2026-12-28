@@ -53,14 +53,16 @@ FORBIDDEN_VENDOR_DIRS = (
 
 PURE_PKGS = ("pkg/wire", "pkg/core", "pkg/l10n")
 NATIVE_FFI_PREFIXES = ("pkg/vz_mac/", "pkg/sys_darwin/", "pkg/sys_linux/")
-NATIVE_EXTS = {".c", ".m", ".mm", ".h", ".hpp"}
+NATIVE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".s", ".S"}
 CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
 SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
-FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb")
+FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi")
 
 EM_DASH = "\u2014"
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
-PRIVATE_KEY_RE = re.compile(r"BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY")
+PRIVATE_KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
+UNAUDITED_TLS_RE = re.compile(r"\b(std\.crypto|tls)\b")
+EXTERN_SERVICE_RE = re.compile(r"\bextern\s+service\b")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
 
@@ -336,8 +338,8 @@ def check_package_isolation(repo_files: list[str], errors: list[str], root: Path
         text = manifest.read_text(encoding="utf-8")
         if not re.search(r"\bcaps\s*:\s*\[\s*\]", text):
             errors.append(f"{pkg}/package.blood: pure package must declare `caps: []`")
-        if re.search(r"\bffi\s*:", text):
-            errors.append(f"{pkg}/package.blood: pure package must not declare `ffi:`")
+        if re.search(r"\bffi\s*:", text) or re.search(r"\ballow_ffi\s*:", text):
+            errors.append(f"{pkg}/package.blood: pure package must not declare `ffi:` or `allow_ffi:`")
 
     vmm_manifest = root / "app" / "vmm" / "package.blood"
     if vmm_manifest.is_file():
@@ -350,11 +352,21 @@ def check_package_isolation(repo_files: list[str], errors: list[str], root: Path
                 errors.append(f"app/vmm/package.blood: forbidden dependency {banned_dep} in minimal VMM process")
 
     for rel in repo_files:
-        if Path(rel).suffix in NATIVE_EXTS and not rel.startswith(NATIVE_FFI_PREFIXES):
+        p = Path(rel)
+        if p.suffix in NATIVE_EXTS and not rel.startswith(NATIVE_FFI_PREFIXES):
             errors.append(f"{rel}: native C/ObjC source outside quarantined leaf FFI packages")
-        if rel.endswith(".blood") and Path(rel).name not in ("workspace.blood", "package.blood"):
+        if p.name == "package.blood":
+            mtext = (root / rel).read_text(encoding="utf-8", errors="ignore")
+            if not rel.startswith(NATIVE_FFI_PREFIXES) and re.search(r"\bffi\s*:", mtext):
+                errors.append(f"{rel}: `ffi:` block forbidden outside quarantined leaf FFI packages")
+            for tls_dep in ('"tls"', '"tls.io"', '"http.tls"'):
+                if tls_dep in mtext:
+                    errors.append(f"{rel}: direct unaudited Blood TLS dependency {tls_dep} forbidden")
+        elif rel.endswith(".blood") and p.name != "workspace.blood":
             src = (root / rel).read_text(encoding="utf-8", errors="ignore")
-            if "std.crypto." in src or "tls." in src:
+            if not rel.startswith(NATIVE_FFI_PREFIXES) and EXTERN_SERVICE_RE.search(src):
+                errors.append(f"{rel}: `extern service` forbidden outside quarantined leaf FFI packages")
+            if UNAUDITED_TLS_RE.search(src):
                 errors.append(f"{rel}: unaudited Blood tls/std.crypto usage forbidden")
 
 
@@ -443,7 +455,7 @@ def check_hygiene_and_sizes(repo_files: list[str], warnings: list[str], errors: 
             if pfx in text:
                 errors.append(f"{rel}: contains forbidden local home path prefix")
                 break
-        if not is_hook and rel != "scripts/check-harness.py" and PRIVATE_KEY_RE.search(text):
+        if PRIVATE_KEY_RE.search(text):
             errors.append(f"{rel}: private key material detected")
 
 

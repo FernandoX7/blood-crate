@@ -19,10 +19,11 @@ case "$first_line" in
         ;;
 esac
 
-# Always reject em dashes (U+2014) and local home paths in ALL commit messages (including merges/reverts).
+# Always reject em dashes (U+2014), local home paths, and private keys in ALL commit messages.
 python3 - "$msg_file" <<'PY'
-import pathlib, sys
+import pathlib, re, sys
 
+KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
 if "\u2014" in text:
     sys.stderr.write("[commit-msg] Refusing commit: em dash (U+2014) is forbidden in commit messages.\n")
@@ -31,4 +32,7 @@ for pfx in (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47)):
     if pfx in text:
         sys.stderr.write("[commit-msg] Refusing commit: local home path is forbidden in commit messages.\n")
         sys.exit(1)
+if KEY_RE.search(text):
+    sys.stderr.write("[commit-msg] Refusing commit: private key material is forbidden in commit messages.\n")
+    sys.exit(1)
 PY
