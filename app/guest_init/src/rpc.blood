@@ -151,6 +151,21 @@ priv fn handle_rpc_request(
                 container_ports: move c_entries,
             }
         },
+        .SyncClock { epoch_secs, tz_offset_secs, tz_name } => {
+            if !tz_name.is_empty() && !tz_name.contains("..") && !tz_name.starts_with("/") {
+                let _ = bloodcrate_sys_linux.write_file_bytes("/etc/timezone", "$tz_name\n")
+                let zpath = "/usr/share/zoneinfo/$tz_name"
+                if bloodcrate_sys_linux.path_exists(zpath) {
+                    let _ = bloodcrate_sys_linux.symlink_force(zpath, "/etc/localtime")
+                }
+            }
+            let posix_tz = bloodcrate_core.format_posix_tz_from_offset(tz_offset_secs)
+            let _ = bloodcrate_sys_linux.write_file_bytes("/run/bloodcrate-tz", "$posix_tz\n")
+            match bloodcrate_sys_linux.sync_clock(epoch_secs) {
+                .Ok(drift_ms) => bloodcrate_wire.GuestResponse.ClockSynced { ok: true, drift_ms, error_code: 0i32 },
+                .Err(code) => bloodcrate_wire.GuestResponse.ClockSynced { ok: false, drift_ms: 0i64, error_code: code },
+            }
+        },
         .Shutdown => {
             should_shutdown = true
             bloodcrate_wire.GuestResponse.Ack

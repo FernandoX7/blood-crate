@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_guest_init
+
+pub const MAX_EXEC_SLOTS: u64 = 16u64
+pub const TOKEN_EXEC_BASE: u64 = 3000u64
+priv const MAX_EXEC_BUF: u64 = 65536u64
+
+pub struct ExecSlot {
+    pub active: bool = false,
+    pub started: bool = false,
+    pub tty: bool = false,
+    pub vsock_fd: i32 = -1i32,
+    pub stdin_fd: i32 = -1i32,
+    pub stdout_fd: i32 = -1i32,
+    pub stderr_fd: i32 = -1i32,
+    pub child_pid: i32 = -1i32,
+    pub child_exited: bool = false,
+    pub exit_code: i32 = 0i32,
+    pub exit_sent: bool = false,
+    pub vsock_rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub vsock_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub in_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub v_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub in_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub out_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub err_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub v_eof: bool = false,
+    pub v_wclosed: bool = false,
+    pub in_eof_req: bool = false,
+    pub in_closed: bool = false,
+    pub out_eof: bool = false,
+    pub err_eof: bool = false,
+}
+
+pub fn close_exec_slot(
+    mut poller: std.sys.Poller,
+    mut s: ExecSlot,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if !s.active {
+        return
+    }
+    let _ = sync_raw_interest(mut poller, s.vsock_fd, 0u64, mut s.v_reg, false, false)
+    if !s.tty {
+        let _ = sync_raw_interest(mut poller, s.stdin_fd, 0u64, mut s.in_reg, false, false)
+    }
+    let _ = sync_raw_interest(mut poller, s.stdout_fd, 0u64, mut s.out_reg, false, false)
+    let _ = sync_raw_interest(mut poller, s.stderr_fd, 0u64, mut s.err_reg, false, false)
+
+    bloodcrate_sys_linux.close_raw_fd(s.vsock_fd)
+    if s.tty {
+        bloodcrate_sys_linux.close_raw_fd(s.stdout_fd)
+    } else {
+        bloodcrate_sys_linux.close_raw_fd(s.stdin_fd)
+        bloodcrate_sys_linux.close_raw_fd(s.stdout_fd)
+        bloodcrate_sys_linux.close_raw_fd(s.stderr_fd)
+    }
+    if s.child_pid > 1i32 && !s.child_exited {
+        let _ = bloodcrate_sys_linux.kill_pid(s.child_pid, 1i32)
+        let _ = bloodcrate_sys_linux.kill_pid(s.child_pid, 15i32)
+    }
+    s.active = false
+    s.started = false
+    s.tty = false
+    s.vsock_fd = -1i32
+    s.stdin_fd = -1i32
+    s.stdout_fd = -1i32
+    s.stderr_fd = -1i32
+    s.child_pid = -1i32
+    s.child_exited = false
+    s.exit_code = 0i32
+    s.exit_sent = false
+    s.vsock_rx.clear()
+    s.vsock_tx.clear()
+    s.in_buf.clear()
+    s.v_eof = false
+    s.v_wclosed = false
+    s.in_eof_req = false
+    s.in_closed = false
+    s.out_eof = false
+    s.err_eof = false
+}
+
+pub fn notify_exec_child_exit(mut slots: Vec<ExecSlot>, pid: i32, code: i32) {
+    if pid <= 1i32 {
+        return
+    }
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].started && slots[i].child_pid == pid {
+            slots[i].child_exited = true
+            slots[i].exit_code = code
+            slots[i].child_pid = -1i32
+            return
+        }
+    }
+}
+
+pub fn accept_exec_clients(
+    listener: std.os.Fd,
+    mut slots: Vec<ExecSlot>,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    while true {
+        match bloodcrate_sys_linux.vsock_accept(listener) {
+            .Ok(cli) => {
+                let raw = std.os.into_raw(move cli)
+                let placed = for i in 0u64..slots.len() {
+                    if !slots[i].active {
+                        slots[i].active = true
+                        slots[i].started = false
+                        slots[i].tty = false
+                        slots[i].vsock_fd = raw
+                        slots[i].stdin_fd = -1i32
+                        slots[i].stdout_fd = -1i32
+                        slots[i].stderr_fd = -1i32
+                        slots[i].child_pid = -1i32
+                        slots[i].child_exited = false
+                        slots[i].exit_code = 0i32
+                        slots[i].exit_sent = false
+                        slots[i].vsock_rx.clear()
+                        slots[i].vsock_tx.clear()
+                        slots[i].in_buf.clear()
+                        slots[i].v_reg = Option<std.sys.Interest>.None
+                        slots[i].in_reg = Option<std.sys.Interest>.None
+                        slots[i].out_reg = Option<std.sys.Interest>.None
+                        slots[i].err_reg = Option<std.sys.Interest>.None
+                        slots[i].v_eof = false
+                        slots[i].v_wclosed = false
+                        slots[i].in_eof_req = false
+                        slots[i].in_closed = false
+                        slots[i].out_eof = false
+                        slots[i].err_eof = false
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !placed {
+                    bloodcrate_sys_linux.close_raw_fd(raw)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn drain_exec_client_frames(mut s: ExecSlot) needs { bloodcrate_sys_linux.LinuxNative } {
+    while s.started && !s.v_eof && !s.v_wclosed {
+        let fr_opt = try {
+            bloodcrate_wire.try_decode_exec_client_frame(mut s.vsock_rx)?
+        } catch {
+            bloodcrate_wire.WireError.Truncated
+            | bloodcrate_wire.WireError.BadMagic
+            | bloodcrate_wire.WireError.FrameTooLarge
+            | bloodcrate_wire.WireError.Malformed => {
+                s.v_eof = true
+                Option<bloodcrate_wire.ExecClientFrame>.None
+            }
+        }
+        let .Some(fr) = move fr_opt else { break }
+        match move fr {
+            .Data { payload } => {
+                if !s.in_closed && !payload.is_empty() {
+                    s.in_buf.push_bytes(payload.view_of())
+                }
+            },
+            .Resize { rows, cols } => {
+                if s.tty && s.stdout_fd >= 0i32 {
+                    let _ = bloodcrate_sys_linux.pty_set_winsize(s.stdout_fd, rows, cols)
+                }
+            },
+            .StdinEof => {
+                s.in_eof_req = true
+                if s.tty && !s.in_closed {
+                    s.in_buf.push_byte(4u8)
+                }
+            },
+        }
+    }
+    let wfd = if s.tty { s.stdout_fd } else { s.stdin_fd }
+    if wfd >= 0i32 && !s.in_closed && !s.in_buf.is_empty() {
+        if !flush_raw_tx(wfd, mut s.in_buf) {
+            s.in_closed = true
+            s.in_buf.clear()
+        }
+    }
+}
+
+priv fn start_exec_if_ready(mut s: ExecSlot) needs { bloodcrate_sys_linux.LinuxNative } {
+    let req_opt = try {
+        bloodcrate_wire.try_decode_exec_request(mut s.vsock_rx)?
+    } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => {
+            bloodcrate_wire.encode_exec_server_error("invalid exec request", mut s.vsock_tx)
+            bloodcrate_wire.encode_exec_server_exit(126i32, mut s.vsock_tx)
+            s.exit_sent = true
+            s.child_exited = true
+            s.out_eof = true
+            s.err_eof = true
+            Option<bloodcrate_wire.ExecRequest>.None
+        }
+    }
+    let .Some(req) = move req_opt else { return }
+    if req.argv.is_empty() {
+        bloodcrate_wire.encode_exec_server_error("empty command", mut s.vsock_tx)
+        bloodcrate_wire.encode_exec_server_exit(126i32, mut s.vsock_tx)
+        s.exit_sent = true
+        s.child_exited = true
+        s.out_eof = true
+        s.err_eof = true
+        return
+    }
+    match bloodcrate_sys_linux.spawn_exec(req.argv.view_of(), req.env.view_of(), req.cwd, req.tty, req.rows, req.cols) {
+        .Ok(sp) => {
+            s.started = true
+            s.tty = req.tty
+            s.stdin_fd = sp.stdin_fd
+            s.stdout_fd = sp.stdout_fd
+            s.stderr_fd = sp.stderr_fd
+            s.child_pid = sp.child_pid
+            s.err_eof = req.tty
+            drain_exec_client_frames(mut s)
+        },
+        .Err(code) => {
+            bloodcrate_wire.encode_exec_server_error("spawn failed errno=$code", mut s.vsock_tx)
+            bloodcrate_wire.encode_exec_server_exit(127i32, mut s.vsock_tx)
+            s.exit_sent = true
+            s.child_exited = true
+            s.out_eof = true
+            s.err_eof = true
+        },
+    }
+}
+
+pub fn step_exec_slot(
+    ev: std.sys.PollEvent,
+    sub_kind: u64,
+    mut s: ExecSlot,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if !s.active {
+        return
+    }
+    if sub_kind == 0u64 {
+        if ev.writable && !s.vsock_tx.is_empty() && !s.v_wclosed {
+            if !flush_raw_tx(s.vsock_fd, mut s.vsock_tx) {
+                s.v_wclosed = true
+                s.vsock_tx.clear()
+            }
+        }
+        if (ev.readable || ev.hangup) && !s.v_eof && s.vsock_rx.len() < MAX_EXEC_BUF {
+            while s.vsock_rx.len() < MAX_EXEC_BUF {
+                let room = MAX_EXEC_BUF - s.vsock_rx.len()
+                let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+                match bloodcrate_sys_linux.try_read_raw(s.vsock_fd, mut scratch.slice_mut(0u64, want)) {
+                    .Bytes(n) => s.vsock_rx.push_bytes(scratch.view_range(0u64, n)),
+                    .WouldBlock => break,
+                    .Interrupted => continue,
+                    .Eof | .Error { .. } => {
+                        s.v_eof = true
+                        break
+                    },
+                }
+            }
+            if !s.started && !s.exit_sent {
+                start_exec_if_ready(mut s)
+            } else if s.started {
+                drain_exec_client_frames(mut s)
+            }
+        }
+        if ev.error {
+            s.v_eof = true
+            s.v_wclosed = true
+        }
+    } else if sub_kind == 1u64 {
+        // Non-TTY stdin pipe writable
+        if ev.writable && !s.in_buf.is_empty() && !s.in_closed {
+            if !flush_raw_tx(s.stdin_fd, mut s.in_buf) {
+                s.in_closed = true
+                s.in_buf.clear()
+            }
+        }
+        if ev.error || ev.hangup {
+            s.in_closed = true
+            s.in_buf.clear()
+        }
+    } else if sub_kind == 2u64 {
+        // Stdout pipe or PTY master fd
+        if s.tty && ev.writable && !s.in_buf.is_empty() && !s.in_closed {
+            if !flush_raw_tx(s.stdout_fd, mut s.in_buf) {
+                s.in_closed = true
+                s.in_buf.clear()
+            }
+        }
+        if (ev.readable || ev.hangup || ev.error) && !s.out_eof && s.vsock_tx.len() < MAX_EXEC_BUF {
+            while s.vsock_tx.len() < MAX_EXEC_BUF {
+                match bloodcrate_sys_linux.try_read_raw(s.stdout_fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+                    .Bytes(n) => bloodcrate_wire.encode_exec_server_stream(bloodcrate_wire.EXEC_SRV_STDOUT, scratch.view_range(0u64, n), mut s.vsock_tx),
+                    .WouldBlock => break,
+                    .Interrupted => continue,
+                    .Eof | .Error { .. } => {
+                        s.out_eof = true
+                        break
+                    },
+                }
+            }
+        }
+    } else if sub_kind == 3u64 {
+        // Non-TTY stderr pipe
+        if (ev.readable || ev.hangup || ev.error) && !s.err_eof && s.vsock_tx.len() < MAX_EXEC_BUF {
+            while s.vsock_tx.len() < MAX_EXEC_BUF {
+                match bloodcrate_sys_linux.try_read_raw(s.stderr_fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+                    .Bytes(n) => bloodcrate_wire.encode_exec_server_stream(bloodcrate_wire.EXEC_SRV_STDERR, scratch.view_range(0u64, n), mut s.vsock_tx),
+                    .WouldBlock => break,
+                    .Interrupted => continue,
+                    .Eof | .Error { .. } => {
+                        s.err_eof = true
+                        break
+                    },
+                }
+            }
+        }
+    }
+    if !s.vsock_tx.is_empty() && !s.v_wclosed {
+        if !flush_raw_tx(s.vsock_fd, mut s.vsock_tx) {
+            s.v_wclosed = true
+            s.vsock_tx.clear()
+        }
+    }
+}
+
+pub fn sync_exec_slots(
+    mut poller: std.sys.Poller,
+    mut slots: Vec<ExecSlot>,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    for i in 0u64..slots.len() {
+        if !slots[i].active {
+            continue
+        }
+        if !slots[i].tty && slots[i].started && slots[i].in_eof_req && slots[i].in_buf.is_empty() && !slots[i].in_closed {
+            let _ = sync_raw_interest(mut poller, slots[i].stdin_fd, 0u64, mut slots[i].in_reg, false, false)
+            bloodcrate_sys_linux.close_raw_fd(slots[i].stdin_fd)
+            slots[i].stdin_fd = -1i32
+            slots[i].in_closed = true
+        }
+        if slots[i].started && slots[i].child_exited && slots[i].out_eof && slots[i].err_eof && !slots[i].exit_sent {
+            bloodcrate_wire.encode_exec_server_exit(slots[i].exit_code, mut slots[i].vsock_tx)
+            slots[i].exit_sent = true
+            if !slots[i].v_wclosed {
+                if !flush_raw_tx(slots[i].vsock_fd, mut slots[i].vsock_tx) {
+                    slots[i].v_wclosed = true
+                    slots[i].vsock_tx.clear()
+                }
+            }
+        }
+        if slots[i].v_wclosed || (slots[i].exit_sent && slots[i].vsock_tx.is_empty()) || (slots[i].v_eof && !slots[i].exit_sent) {
+            close_exec_slot(mut poller, mut slots[i])
+            continue
+        }
+        let base = TOKEN_EXEC_BASE + i * 4u64
+        let v_r = !slots[i].v_eof && !slots[i].exit_sent && slots[i].vsock_rx.len() < MAX_EXEC_BUF
+        let v_w = !slots[i].vsock_tx.is_empty() && !slots[i].v_wclosed
+        if !sync_raw_interest(mut poller, slots[i].vsock_fd, base, mut slots[i].v_reg, v_r, v_w) {
+            close_exec_slot(mut poller, mut slots[i])
+            continue
+        }
+        if !slots[i].started {
+            continue
+        }
+        if slots[i].tty {
+            let o_r = !slots[i].out_eof && slots[i].vsock_tx.len() < MAX_EXEC_BUF
+            let o_w = !slots[i].in_buf.is_empty() && !slots[i].in_closed
+            let _ = sync_raw_interest(mut poller, slots[i].stdout_fd, base + 2u64, mut slots[i].out_reg, o_r, o_w)
+        } else {
+            let i_w = !slots[i].in_buf.is_empty() && !slots[i].in_closed && slots[i].stdin_fd >= 0i32
+            let _ = sync_raw_interest(mut poller, slots[i].stdin_fd, base + 1u64, mut slots[i].in_reg, false, i_w)
+            let o_r = !slots[i].out_eof && slots[i].vsock_tx.len() < MAX_EXEC_BUF && slots[i].stdout_fd >= 0i32
+            let _ = sync_raw_interest(mut poller, slots[i].stdout_fd, base + 2u64, mut slots[i].out_reg, o_r, false)
+            let e_r = !slots[i].err_eof && slots[i].vsock_tx.len() < MAX_EXEC_BUF && slots[i].stderr_fd >= 0i32
+            let _ = sync_raw_interest(mut poller, slots[i].stderr_fd, base + 3u64, mut slots[i].err_reg, e_r, false)
+        }
+    }
+}

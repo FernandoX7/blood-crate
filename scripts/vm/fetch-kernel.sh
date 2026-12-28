@@ -32,6 +32,7 @@ BOOT_MODS=(
   "kernel/net/core/failover.ko.gz"
   "kernel/drivers/net/net_failover.ko.gz"
   "kernel/drivers/net/virtio_net.ko.gz"
+  "kernel/net/packet/af_packet.ko.gz"
   "kernel/fs/overlayfs/overlay.ko.gz"
   "kernel/fs/binfmt_misc.ko.gz"
 )

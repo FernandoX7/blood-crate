@@ -5,6 +5,8 @@ priv const VSOCK_RPC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_PORT
 priv const VSOCK_DOCKER_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
 priv const VSOCK_SHELL_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
 priv const VSOCK_FWD_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_FWD_PORT
+priv const VSOCK_EXEC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT
+priv const VSOCK_HOSTSVC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_HOSTSVC_PORT
 priv const VIRTIOFS_MOUNT_FLAGS: u64 = 3072u64
 priv const ROSETTA_BINFMT_REG: str = r#":rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF"#
 priv const SIGTERM_NUM: i32 = 15i32
@@ -56,6 +58,7 @@ priv fn load_boot_modules() needs { bloodcrate_sys_linux.LinuxNative } {
         "/lib/modules/failover.ko",
         "/lib/modules/net_failover.ko",
         "/lib/modules/virtio_net.ko",
+        "/lib/modules/af_packet.ko",
         "/lib/modules/overlay.ko",
         "/lib/modules/binfmt_misc.ko",
     ]
@@ -131,7 +134,33 @@ priv fn start_dockerd() -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
     )
 }
 
-priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+priv fn extract_cmdline_param(cmdline: str, key: str) -> str {
+    let prefix = "$key="
+    for tok in cmdline.split(" ") {
+        let t = tok.trim()
+        if t.starts_with(prefix) && t.len() > prefix.len() {
+            return t[prefix.len()..t.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn start_sshd() -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+    if !bloodcrate_sys_linux.path_exists("/usr/sbin/sshd") {
+        return -1i32
+    }
+    bloodcrate_sys_linux.spawn_shell_bg(
+        "mkdir -p /run/sshd /root/.ssh; chmod 700 /root/.ssh; if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && [ -x /usr/bin/ssh-keygen ]; then /usr/bin/ssh-keygen -A >/dev/null 2>&1 || true; fi; exec /usr/sbin/sshd -D -e",
+        "/var/log/sshd.log",
+    )
+}
+
+priv fn setup_persistent_rootfs(mut state: RuntimeState, cmdline: str) -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+    let is_machine = cmdline.contains("bloodcrate_mode=machine")
+    let host_arg = extract_cmdline_param(cmdline, "bloodcrate_hostname")
+    let hostname = if host_arg.is_empty() { "bloodcrate" } else { host_arg }
+    state.machine_mode = is_machine
+
     let m_rc = bloodcrate_sys_linux.mount_fs("/dev/vda", "/mnt/root", "ext4", 1024u64, "")
     if m_rc != 0i32 {
         log_line("mount /dev/vda failed rc=$m_rc")
@@ -170,12 +199,20 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
     }
 
     let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/net/ipv4/ip_forward", "1\n")
-    let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/kernel/hostname", "bloodcrate\n")
+    let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/kernel/hostname", "$hostname\n")
 
-    // Load netfilter/bridge modules and bring up lo + eth0 via VirtioNet DHCP.
-    let net_cmd = "modprobe -a overlay bridge br_netfilter veth nf_tables iptable_nat iptable_filter xt_MASQUERADE xt_addrtype xt_conntrack xt_nat 2>/dev/null || true; ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up; if [ -d /sys/class/net/eth0 ]; then ip link set eth0 up 2>/dev/null || ifconfig eth0 up; udhcpc -i eth0 -q -n -t 5 -T 1 -s /usr/share/udhcpc/default.script >/var/log/udhcpc.log 2>&1 || true; ip -4 -o addr show dev eth0 | awk '{split($4,a,\"/\"); print a[1]; exit}' > /run/bloodcrate-ip 2>/dev/null || true; fi"
-    let _ = bloodcrate_sys_linux.run_shell_wait(net_cmd, 15000u32)
-    state.ip_addr = read_eth0_ip()
+    if !is_machine && bloodcrate_sys_linux.path_exists("/usr/share/udhcpc/default.script") {
+        let net_cmd = "modprobe -a overlay bridge br_netfilter veth nf_tables iptable_nat iptable_filter xt_MASQUERADE xt_addrtype xt_conntrack xt_nat 2>/dev/null || true; ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up; if [ -d /sys/class/net/eth0 ]; then ip link set eth0 up 2>/dev/null || ifconfig eth0 up; udhcpc -i eth0 -q -n -t 5 -T 1 -s /usr/share/udhcpc/default.script >/var/log/udhcpc.log 2>&1 || true; ip -4 -o addr show dev eth0 | awk '{split($4,a,\"/\"); print a[1]; exit}' > /run/bloodcrate-ip 2>/dev/null || true; fi"
+        let _ = bloodcrate_sys_linux.run_shell_wait(net_cmd, 15000u32)
+        state.ip_addr = read_eth0_ip()
+    }
+    if state.ip_addr.is_empty() {
+        if bloodcrate_sys_linux.net_up_dhcp() is .Ok(ip) {
+            state.ip_addr = ip
+        } else {
+            state.ip_addr = read_eth0_ip()
+        }
+    }
     state.net_up = !state.ip_addr.is_empty()
 
     // Ensure /etc/resolv.conf has a usable fallback if DHCP did not populate one.
@@ -183,24 +220,32 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
         let _ = bloodcrate_sys_linux.write_file_bytes("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     }
 
-    state.containerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/containerd")
-    state.dockerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/dockerd")
-    state.containerd_pid = start_containerd()
-    state.dockerd_pid = start_dockerd()
-    log_line("rootfs=ok ip=${state.ip_addr} rosetta=${state.rosetta_ready} containerd_pid=${state.containerd_pid} dockerd_pid=${state.dockerd_pid}")
+    if is_machine {
+        state.sshd_enabled = bloodcrate_sys_linux.path_exists("/usr/sbin/sshd")
+        state.sshd_pid = start_sshd()
+    } else {
+        state.containerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/containerd")
+        state.dockerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/dockerd")
+        state.containerd_pid = start_containerd()
+        state.dockerd_pid = start_dockerd()
+    }
+    log_line("rootfs=ok mode=${if is_machine { "machine" } else { "docker" }} host=$hostname ip=${state.ip_addr} rosetta=${state.rosetta_ready} sshd_pid=${state.sshd_pid}")
     vfs_rc
 }
 
-pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.LinuxNative } {
+pub fn reap_and_supervise(mut state: RuntimeState, mut exec_slots: Vec<ExecSlot>) needs { bloodcrate_sys_linux.LinuxNative } {
     while true {
-        let pid = bloodcrate_sys_linux.reap_one()
+        let (pid, code) = bloodcrate_sys_linux.reap_one_status()
         if pid <= 0i32 {
             break
         }
+        notify_exec_child_exit(mut exec_slots, pid, code)
         if state.disk_mounted && pid == state.containerd_pid {
             state.containerd_pid = -1i32
         } else if state.disk_mounted && pid == state.dockerd_pid {
             state.dockerd_pid = -1i32
+        } else if state.disk_mounted && pid == state.sshd_pid {
+            state.sshd_pid = -1i32
         }
     }
     if !state.disk_mounted {
@@ -208,7 +253,8 @@ pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.
     }
     let need_containerd = state.containerd_enabled && state.containerd_pid <= 0i32
     let need_dockerd = state.dockerd_enabled && state.dockerd_pid <= 0i32
-    if !need_containerd && !need_dockerd {
+    let need_sshd = state.sshd_enabled && state.sshd_pid <= 0i32
+    if !need_containerd && !need_dockerd && !need_sshd {
         return
     }
     let now = std.perf.now_ns()
@@ -223,6 +269,10 @@ pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.
     if need_dockerd {
         state.dockerd_pid = start_dockerd()
         log_line("restarted dockerd pid=${state.dockerd_pid}")
+    }
+    if need_sshd {
+        state.sshd_pid = start_sshd()
+        log_line("restarted sshd pid=${state.sshd_pid}")
     }
 }
 
@@ -242,6 +292,10 @@ priv fn poll_sleep_guest_ms(ms: u64) needs { std.sys.Poll } {
 }
 
 priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if state.sshd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.sshd_pid, SIGTERM_NUM)
+        state.sshd_pid = -1i32
+    }
     if state.dockerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGTERM_NUM)
     }
@@ -265,6 +319,10 @@ priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, b
             break
         }
         poll_sleep_guest_ms(25u64)
+    }
+    if state.sshd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.sshd_pid, SIGTERM_NUM)
+        state.sshd_pid = -1i32
     }
     if state.dockerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGKILL_NUM)
@@ -295,7 +353,7 @@ pub fn main() -> u8 {
 
         let vfs_rc: i32 = -1i32
         if bloodcrate_sys_linux.path_exists("/dev/vda") {
-            vfs_rc = setup_persistent_rootfs(mut state)
+            vfs_rc = setup_persistent_rootfs(mut state, cmdline)
         } else {
             vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
         }
@@ -340,13 +398,55 @@ pub fn main() -> u8 {
         }
         defer bloodcrate_sys_linux.close_owned_fd(move fwd_listener)
 
+        let exec_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_EXEC_PORT, 32i32) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                log_line("vsock exec listen failed errno=$code")
+                let _ = bloodcrate_sys_linux.poweroff()
+                return 1u8
+            },
+        }
+        defer bloodcrate_sys_linux.close_owned_fd(move exec_listener)
+
+        let hostsvc_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_HOSTSVC_PORT, 8i32) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                log_line("vsock hostsvc listen failed errno=$code")
+                let _ = bloodcrate_sys_linux.poweroff()
+                return 1u8
+            },
+        }
+        defer bloodcrate_sys_linux.close_owned_fd(move hostsvc_listener)
+
+        let agent_unix_raw: i32 = match bloodcrate_sys_linux.unix_listen(bloodcrate_core.GUEST_SSH_AGENT_SOCK, 0o666u32, 16i32) {
+            .Ok(fd) => std.os.into_raw(move fd),
+            .Err(_) => -1i32,
+        }
+        defer bloodcrate_sys_linux.close_raw_fd(agent_unix_raw)
+
+        let clip_unix_raw: i32 = match bloodcrate_sys_linux.unix_listen(bloodcrate_core.GUEST_CLIP_SOCK, 0o666u32, 16i32) {
+            .Ok(fd) => std.os.into_raw(move fd),
+            .Err(_) => -1i32,
+        }
+        defer bloodcrate_sys_linux.close_raw_fd(clip_unix_raw)
+
         if vfs_rc == 0i32 {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=ok")
         } else {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=err:$vfs_rc")
         }
 
-        let rc = run_guest_reactor(rpc_listener, docker_listener, shell_listener, fwd_listener, mut state)
+        let rc = run_guest_reactor(
+            rpc_listener,
+            docker_listener,
+            shell_listener,
+            fwd_listener,
+            exec_listener,
+            hostsvc_listener,
+            agent_unix_raw,
+            clip_unix_raw,
+            mut state,
+        )
         log_line("BLOODCRATE_GUEST_SHUTDOWN")
         stop_supervised_daemons(mut state)
         let _ = bloodcrate_sys_linux.poweroff()

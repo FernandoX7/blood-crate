@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_guest_init
+
+pub const TOKEN_HOSTSVC_TUNNEL: u64 = 9u64
+pub const TOKEN_HOSTSVC_CLI_BASE: u64 = 4000u64
+pub const MAX_HOSTSVC_CLIENTS: u64 = 16u64
+priv const MAX_HOSTSVC_BUF: u64 = 131072u64
+
+pub struct HostSvcClient {
+    pub active: bool = false,
+    pub conn_id: u32 = 0u32,
+    pub fd: i32 = -1i32,
+    pub is_clip: bool = false,
+    pub opened: bool = false,
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub r_eof: bool = false,
+    pub w_closed: bool = false,
+}
+
+pub struct HostSvcState {
+    pub tunnel_fd: i32 = -1i32,
+    pub tunnel_rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tunnel_tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tunnel_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub next_conn_id: u32 = 1u32,
+    pub clients: Vec<HostSvcClient> = [],
+}
+
+pub fn HostSvcState.new() -> HostSvcState {
+    let clients: Vec<HostSvcClient> = Vec.with_capacity<HostSvcClient>(MAX_HOSTSVC_CLIENTS)
+    for _i in 0u64..MAX_HOSTSVC_CLIENTS {
+        clients.push(HostSvcClient {})
+    }
+    HostSvcState { clients: move clients }
+}
+
+priv fn close_hostsvc_client(
+    mut poller: std.sys.Poller,
+    mut c: HostSvcClient,
+    mut tunnel_tx: std.bytes.Bytes,
+    send_close: bool,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if !c.active {
+        return
+    }
+    let _ = sync_raw_interest(mut poller, c.fd, 0u64, mut c.reg, false, false)
+    bloodcrate_sys_linux.close_raw_fd(c.fd)
+    if send_close && c.opened {
+        bloodcrate_wire.encode_hostsvc_close(c.conn_id, mut tunnel_tx)
+    }
+    c.active = false
+    c.conn_id = 0u32
+    c.fd = -1i32
+    c.is_clip = false
+    c.opened = false
+    c.tx.clear()
+    c.r_eof = false
+    c.w_closed = false
+}
+
+pub fn close_hostsvc_tunnel(
+    mut poller: std.sys.Poller,
+    mut hs: HostSvcState,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if hs.tunnel_fd >= 0i32 {
+        let _ = sync_raw_interest(mut poller, hs.tunnel_fd, 0u64, mut hs.tunnel_reg, false, false)
+        bloodcrate_sys_linux.close_raw_fd(hs.tunnel_fd)
+        hs.tunnel_fd = -1i32
+    }
+    hs.tunnel_rx.clear()
+    hs.tunnel_tx.clear()
+    for i in 0u64..hs.clients.len() {
+        close_hostsvc_client(mut poller, mut hs.clients[i], mut hs.tunnel_tx, false)
+    }
+}
+
+pub fn accept_hostsvc_tunnel(
+    mut poller: std.sys.Poller,
+    listener: std.os.Fd,
+    mut hs: HostSvcState,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    while true {
+        match bloodcrate_sys_linux.vsock_accept(listener) {
+            .Ok(conn) => {
+                close_hostsvc_tunnel(mut poller, mut hs)
+                hs.tunnel_fd = std.os.into_raw(move conn)
+                hs.tunnel_reg = Option<std.sys.Interest>.None
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+pub fn accept_hostsvc_unix_clients(
+    listen_raw: i32,
+    is_clip: bool,
+    mut hs: HostSvcState,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if listen_raw < 0i32 {
+        return
+    }
+    while true {
+        match bloodcrate_sys_linux.unix_accept_raw(listen_raw) {
+            .Ok(cfd) => {
+                if hs.tunnel_fd < 0i32 {
+                    bloodcrate_sys_linux.close_raw_fd(cfd)
+                    continue
+                }
+                let placed = for i in 0u64..hs.clients.len() {
+                    if !hs.clients[i].active {
+                        let cid = hs.next_conn_id
+                        hs.next_conn_id = if cid == 0xFFFFFFFFu32 { 1u32 } else { cid + 1u32 }
+                        hs.clients[i].active = true
+                        hs.clients[i].conn_id = cid
+                        hs.clients[i].fd = cfd
+                        hs.clients[i].is_clip = is_clip
+                        hs.clients[i].opened = !is_clip
+                        hs.clients[i].tx.clear()
+                        hs.clients[i].reg = Option<std.sys.Interest>.None
+                        hs.clients[i].r_eof = false
+                        hs.clients[i].w_closed = false
+                        if !is_clip {
+                            bloodcrate_wire.encode_hostsvc_open(cid, bloodcrate_wire.HOSTSVC_KIND_SSH_AGENT, mut hs.tunnel_tx)
+                        }
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !placed {
+                    bloodcrate_sys_linux.close_raw_fd(cfd)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    if hs.tunnel_fd >= 0i32 && !hs.tunnel_tx.is_empty() {
+        let _ = flush_raw_tx(hs.tunnel_fd, mut hs.tunnel_tx)
+    }
+}
+
+pub fn step_hostsvc_tunnel(
+    ev: std.sys.PollEvent,
+    mut poller: std.sys.Poller,
+    mut hs: HostSvcState,
+    mut scratch: std.bytes.Bytes,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if hs.tunnel_fd < 0i32 {
+        return
+    }
+    if ev.writable && !hs.tunnel_tx.is_empty() {
+        if !flush_raw_tx(hs.tunnel_fd, mut hs.tunnel_tx) {
+            close_hostsvc_tunnel(mut poller, mut hs)
+            return
+        }
+    }
+    if ev.readable || ev.hangup {
+        let dead = false
+        while hs.tunnel_rx.len() < MAX_HOSTSVC_BUF {
+            let room = MAX_HOSTSVC_BUF - hs.tunnel_rx.len()
+            let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+            match bloodcrate_sys_linux.try_read_raw(hs.tunnel_fd, mut scratch.slice_mut(0u64, want)) {
+                .Bytes(n) => hs.tunnel_rx.push_bytes(scratch.view_range(0u64, n)),
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => {
+                    dead = true
+                    break
+                },
+            }
+        }
+        while !dead {
+            let fr_opt = try {
+                bloodcrate_wire.try_decode_hostsvc_frame(mut hs.tunnel_rx)?
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => {
+                    dead = true
+                    Option<bloodcrate_wire.HostSvcFrame>.None
+                }
+            }
+            let .Some(fr) = move fr_opt else { break }
+            match move fr {
+                .Data { conn_id, payload } => {
+                    for i in 0u64..hs.clients.len() {
+                        if hs.clients[i].active && hs.clients[i].conn_id == conn_id && !hs.clients[i].w_closed {
+                            hs.clients[i].tx.push_bytes(payload.view_of())
+                            if !flush_raw_tx(hs.clients[i].fd, mut hs.clients[i].tx) {
+                                hs.clients[i].w_closed = true
+                                hs.clients[i].tx.clear()
+                            }
+                            break
+                        }
+                    }
+                },
+                .Close { conn_id } => {
+                    for i in 0u64..hs.clients.len() {
+                        if hs.clients[i].active && hs.clients[i].conn_id == conn_id {
+                            hs.clients[i].r_eof = true
+                            hs.clients[i].opened = false
+                            if hs.clients[i].tx.is_empty() {
+                                close_hostsvc_client(mut poller, mut hs.clients[i], mut hs.tunnel_tx, false)
+                            }
+                            break
+                        }
+                    }
+                },
+                .Open { .. } => (),
+            }
+        }
+        if dead {
+            close_hostsvc_tunnel(mut poller, mut hs)
+            return
+        }
+    }
+    if ev.error {
+        close_hostsvc_tunnel(mut poller, mut hs)
+    }
+}
+
+pub fn step_hostsvc_client(
+    ev: std.sys.PollEvent,
+    idx: u64,
+    mut hs: HostSvcState,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if idx >= hs.clients.len() || !hs.clients[idx].active {
+        return
+    }
+    if ev.writable && !hs.clients[idx].tx.is_empty() && !hs.clients[idx].w_closed {
+        if !flush_raw_tx(hs.clients[idx].fd, mut hs.clients[idx].tx) {
+            hs.clients[idx].w_closed = true
+            hs.clients[idx].tx.clear()
+        }
+    }
+    if (ev.readable || ev.hangup) && !hs.clients[idx].r_eof && hs.tunnel_tx.len() < MAX_HOSTSVC_BUF {
+        while hs.tunnel_tx.len() < MAX_HOSTSVC_BUF {
+            match bloodcrate_sys_linux.try_read_raw(hs.clients[idx].fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+                .Bytes(n) => {
+                    let chunk = scratch.view_range(0u64, n)
+                    if hs.clients[idx].is_clip && !hs.clients[idx].opened {
+                        let cmd_b = chunk[0u64]
+                        let kind = if cmd_b == 83u8 {
+                            bloodcrate_wire.HOSTSVC_KIND_CLIP_SET
+                        } else {
+                            bloodcrate_wire.HOSTSVC_KIND_CLIP_GET
+                        }
+                        hs.clients[idx].opened = true
+                        bloodcrate_wire.encode_hostsvc_open(hs.clients[idx].conn_id, kind, mut hs.tunnel_tx)
+                        if n > 1u64 && kind == bloodcrate_wire.HOSTSVC_KIND_CLIP_SET {
+                            bloodcrate_wire.encode_hostsvc_data(hs.clients[idx].conn_id, chunk[1u64..n], mut hs.tunnel_tx)
+                        }
+                    } else {
+                        bloodcrate_wire.encode_hostsvc_data(hs.clients[idx].conn_id, chunk, mut hs.tunnel_tx)
+                    }
+                },
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => {
+                    hs.clients[idx].r_eof = true
+                    break
+                },
+            }
+        }
+        if hs.tunnel_fd >= 0i32 && !hs.tunnel_tx.is_empty() {
+            let _ = flush_raw_tx(hs.tunnel_fd, mut hs.tunnel_tx)
+        }
+    }
+    if ev.error {
+        hs.clients[idx].r_eof = true
+        hs.clients[idx].w_closed = true
+    }
+}
+
+pub fn sync_hostsvc(
+    mut poller: std.sys.Poller,
+    mut hs: HostSvcState,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    for i in 0u64..hs.clients.len() {
+        if !hs.clients[i].active {
+            continue
+        }
+        if hs.clients[i].w_closed || (hs.clients[i].r_eof && hs.clients[i].tx.is_empty()) {
+            close_hostsvc_client(mut poller, mut hs.clients[i], mut hs.tunnel_tx, hs.tunnel_fd >= 0i32)
+            continue
+        }
+        let want_r = !hs.clients[i].r_eof && hs.tunnel_tx.len() < MAX_HOSTSVC_BUF
+        let want_w = !hs.clients[i].tx.is_empty() && !hs.clients[i].w_closed
+        if !sync_raw_interest(mut poller, hs.clients[i].fd, TOKEN_HOSTSVC_CLI_BASE + i, mut hs.clients[i].reg, want_r, want_w) {
+            close_hostsvc_client(mut poller, mut hs.clients[i], mut hs.tunnel_tx, hs.tunnel_fd >= 0i32)
+        }
+    }
+    if hs.tunnel_fd >= 0i32 {
+        if !hs.tunnel_tx.is_empty() {
+            if !flush_raw_tx(hs.tunnel_fd, mut hs.tunnel_tx) {
+                close_hostsvc_tunnel(mut poller, mut hs)
+                return
+            }
+        }
+        let tw = !hs.tunnel_tx.is_empty()
+        if !sync_raw_interest(mut poller, hs.tunnel_fd, TOKEN_HOSTSVC_TUNNEL, mut hs.tunnel_reg, true, tw) {
+            close_hostsvc_tunnel(mut poller, mut hs)
+        }
+    }
+}

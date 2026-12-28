@@ -5,6 +5,10 @@ priv const TOKEN_RPC_LISTEN: u64 = 1u64
 priv const TOKEN_DOCKER_LISTEN: u64 = 2u64
 priv const TOKEN_SHELL_LISTEN: u64 = 3u64
 priv const TOKEN_FWD_LISTEN: u64 = 4u64
+priv const TOKEN_EXEC_LISTEN: u64 = 5u64
+priv const TOKEN_HOSTSVC_LISTEN: u64 = 6u64
+priv const TOKEN_AGENT_UNIX_LISTEN: u64 = 7u64
+priv const TOKEN_CLIP_UNIX_LISTEN: u64 = 8u64
 priv const TOKEN_RPC_BASE: u64 = 1000u64
 priv const TOKEN_RELAY_BASE: u64 = 2000u64
 
@@ -35,13 +39,16 @@ pub struct RelaySlot {
 
 pub struct RuntimeState {
     pub boot_ns: u64 = 0u64,
+    pub machine_mode: bool = false,
     pub disk_mounted: bool = false,
     pub net_up: bool = false,
     pub rosetta_ready: bool = false,
     pub containerd_enabled: bool = false,
     pub dockerd_enabled: bool = false,
+    pub sshd_enabled: bool = false,
     pub containerd_pid: i32 = -1i32,
     pub dockerd_pid: i32 = -1i32,
+    pub sshd_pid: i32 = -1i32,
     pub last_restart_ns: u64 = 0u64,
     pub ip_addr: str = "",
 }
@@ -298,6 +305,10 @@ pub fn run_guest_reactor(
     docker_listener: std.os.Fd,
     shell_listener: std.os.Fd,
     fwd_listener: std.os.Fd,
+    exec_listener: std.os.Fd,
+    hostsvc_listener: std.os.Fd,
+    agent_unix_raw: i32,
+    clip_unix_raw: i32,
     mut state: RuntimeState,
 ) -> u8 needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
     let poller = try { std.sys.Poll.open()? } catch {
@@ -315,6 +326,8 @@ pub fn run_guest_reactor(
         std.sys.Poll.register_fd(mut poller, docker_listener.borrow(), std.sys.Token { raw: TOKEN_DOCKER_LISTEN }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.register_fd(mut poller, shell_listener.borrow(), std.sys.Token { raw: TOKEN_SHELL_LISTEN }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.register_fd(mut poller, fwd_listener.borrow(), std.sys.Token { raw: TOKEN_FWD_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, exec_listener.borrow(), std.sys.Token { raw: TOKEN_EXEC_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, hostsvc_listener.borrow(), std.sys.Token { raw: TOKEN_HOSTSVC_LISTEN }, std.sys.Interest.of(.Readable))?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -323,6 +336,10 @@ pub fn run_guest_reactor(
         log_line("poll register listeners failed")
         return 1u8
     }
+    let agent_reg = Option<std.sys.Interest>.None
+    let clip_reg = Option<std.sys.Interest>.None
+    let _ = sync_raw_interest(mut poller, agent_unix_raw, TOKEN_AGENT_UNIX_LISTEN, mut agent_reg, true, false)
+    let _ = sync_raw_interest(mut poller, clip_unix_raw, TOKEN_CLIP_UNIX_LISTEN, mut clip_reg, true, false)
 
     let rpc_slots: Vec<RpcSlot> = Vec.with_capacity<RpcSlot>(MAX_RPC_CONNS)
     for _i in 0u64..MAX_RPC_CONNS {
@@ -332,13 +349,18 @@ pub fn run_guest_reactor(
     for _i in 0u64..MAX_RELAY_CONNS {
         relays.push(RelaySlot {})
     }
+    let exec_slots: Vec<ExecSlot> = Vec.with_capacity<ExecSlot>(MAX_EXEC_SLOTS)
+    for _i in 0u64..MAX_EXEC_SLOTS {
+        exec_slots.push(ExecSlot {})
+    }
+    let hs = HostSvcState.new()
 
     let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_requested = false
 
     while true {
-        reap_and_supervise(mut state)
+        reap_and_supervise(mut state, mut exec_slots)
 
         let any_rpc_tx = false
         for i in 0u64..rpc_slots.len() {
@@ -416,8 +438,11 @@ pub fn run_guest_reactor(
             }
         }
 
+        sync_exec_slots(mut poller, mut exec_slots)
+        sync_hostsvc(mut poller, mut hs)
+
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(200000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -434,6 +459,16 @@ pub fn run_guest_reactor(
                 accept_relay_clients(shell_listener, RELAY_PTY, mut relays)
             } else if tok == TOKEN_FWD_LISTEN {
                 accept_relay_clients(fwd_listener, RELAY_FWD, mut relays)
+            } else if tok == TOKEN_EXEC_LISTEN {
+                accept_exec_clients(exec_listener, mut exec_slots)
+            } else if tok == TOKEN_HOSTSVC_LISTEN {
+                accept_hostsvc_tunnel(mut poller, hostsvc_listener, mut hs)
+            } else if tok == TOKEN_AGENT_UNIX_LISTEN {
+                accept_hostsvc_unix_clients(agent_unix_raw, false, mut hs)
+            } else if tok == TOKEN_CLIP_UNIX_LISTEN {
+                accept_hostsvc_unix_clients(clip_unix_raw, true, mut hs)
+            } else if tok == TOKEN_HOSTSVC_TUNNEL {
+                step_hostsvc_tunnel(ev, mut poller, mut hs, mut scratch)
             } else if tok >= TOKEN_RPC_BASE && tok < TOKEN_RPC_BASE + MAX_RPC_CONNS {
                 let idx = tok - TOKEN_RPC_BASE
                 step_rpc_slot(ev, mut rpc_slots[idx], state, mut scratch, mut shutdown_requested)
@@ -442,10 +477,19 @@ pub fn run_guest_reactor(
                 let idx = rel / 2u64
                 let is_left = (rel % 2u64) == 0u64
                 step_relay_slot(ev, is_left, mut relays[idx], mut scratch)
+            } else if tok >= TOKEN_EXEC_BASE && tok < TOKEN_EXEC_BASE + MAX_EXEC_SLOTS * 4u64 {
+                let rel = tok - TOKEN_EXEC_BASE
+                step_exec_slot(ev, rel % 4u64, mut exec_slots[rel / 4u64], mut scratch)
+            } else if tok >= TOKEN_HOSTSVC_CLI_BASE && tok < TOKEN_HOSTSVC_CLI_BASE + MAX_HOSTSVC_CLIENTS {
+                step_hostsvc_client(ev, tok - TOKEN_HOSTSVC_CLI_BASE, mut hs, mut scratch)
             }
         }
     }
 
+    close_hostsvc_tunnel(mut poller, mut hs)
+    for i in 0u64..exec_slots.len() {
+        close_exec_slot(mut poller, mut exec_slots[i])
+    }
     for i in 0u64..rpc_slots.len() {
         close_rpc_slot(mut poller, mut rpc_slots[i])
     }
