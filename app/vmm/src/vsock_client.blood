@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_vmm
+
+priv const TOKEN_VSOCK: u64 = 10u64
+priv const READ_CHUNK: u64 = 4096u64
+
+@derive(std.Eq, std.Show)
+pub struct RpcError {
+    pub message: str,
+}
+
+/// Non-blocking vsock RPC client running over a `dup()`'d `std.os.Fd` on `std.sys.Poll`.
+/// Never blocks `PoolTasks` worker slots on raw C/vsock calls.
+pub linear struct VsockClient {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+}
+
+priv fn close_poller_best_effort(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn VsockClient.open(move fd: std.os.Fd) -> VsockClient needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } fails { RpcError } {
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(fd)
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            bloodcrate_sys_darwin.close_owned_fd(move fd)
+            fail RpcError { message: "Poll.open failed" }
+        }
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: TOKEN_VSOCK },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        let _ = close_poller_best_effort(mut poller)
+        bloodcrate_sys_darwin.close_owned_fd(move fd)
+        fail RpcError { message: "Poll.register_fd failed" }
+    }
+    VsockClient {
+        fd: move fd,
+        poller: move poller,
+        rx: std.bytes.Bytes.with_capacity(8192u64),
+    }
+}
+
+pub fn VsockClient.close(move c: VsockClient) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let VsockClient { fd, poller, rx: _ } = move c
+    let _ = try {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = close_poller_best_effort(mut poller)
+    bloodcrate_sys_darwin.close_owned_fd(move fd)
+}
+
+pub fn VsockClient.call(
+    mut c: VsockClient,
+    req: bloodcrate_wire.GuestRequest,
+    timeout_ms: u64,
+) -> bloodcrate_wire.GuestResponse needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } fails { RpcError } {
+    let encoded = try { bloodcrate_wire.encode_request(req)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => fail RpcError { message: "encode_request failed" }
+    }
+    let tx = std.bytes.Bytes.from_vec(move encoded)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
+    let deadline_ns = std.perf.now_ns() + timeout_ms * 1000000u64
+    let want_write = false
+
+    while !tx.is_empty() {
+        match bloodcrate_sys_darwin.try_write_fd(c.fd, tx.view_of()) {
+            .Bytes(n) => tx.consume(n),
+            .WouldBlock => break,
+            .Interrupted => continue,
+            .Eof => fail RpcError { message: "vsock closed on write" },
+            .Error { code } => fail RpcError { message: "vsock write error $code" },
+        }
+    }
+
+    while true {
+        if tx.is_empty() {
+            let maybe = try { bloodcrate_wire.try_extract_frame(mut c.rx)? } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => fail RpcError { message: "wire framing error" }
+            }
+            if maybe is .Some(payload) {
+                return try { bloodcrate_wire.decode_response(payload.view_of())? } catch {
+                    bloodcrate_wire.WireError.Truncated
+                    | bloodcrate_wire.WireError.BadMagic
+                    | bloodcrate_wire.WireError.FrameTooLarge
+                    | bloodcrate_wire.WireError.Malformed => fail RpcError { message: "decode_response failed" }
+                }
+            }
+        }
+
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            fail RpcError { message: "vsock RPC timed out" }
+        }
+        let rem_ns = deadline_ns - now
+        let wait_ns = if rem_ns > 100000000u64 { 100000000u64 } else { rem_ns }
+
+        let next_write = !tx.is_empty()
+        if next_write != want_write {
+            let interest = if next_write {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            try {
+                std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: TOKEN_VSOCK }, interest)?
+            } catch {
+                std.sys.IoError { .. } => fail RpcError { message: "Poll.modify_fd failed" }
+            }
+            want_write = next_write
+        }
+
+        let n_ev = try {
+            std.sys.Poll.wait(mut c.poller, mut events, Option<u64>.Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => fail RpcError { message: "Poll.wait failed" }
+        }
+
+        if n_ev == 0u64 {
+            continue
+        }
+
+        for ev in events {
+            if ev.token.raw != TOKEN_VSOCK {
+                continue
+            }
+            if ev.writable && !tx.is_empty() {
+                while !tx.is_empty() {
+                    match bloodcrate_sys_darwin.try_write_fd(c.fd, tx.view_of()) {
+                        .Bytes(n) => tx.consume(n),
+                        .WouldBlock => break,
+                        .Interrupted => continue,
+                        .Eof => fail RpcError { message: "vsock closed on write" },
+                        .Error { code } => fail RpcError { message: "vsock write error $code" },
+                    }
+                }
+            }
+            if ev.readable || ev.hangup {
+                while true {
+                    match bloodcrate_sys_darwin.try_read_fd(c.fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+                        .Bytes(n) => c.rx.push_bytes(scratch.view_range(0u64, n)),
+                        .WouldBlock => break,
+                        .Interrupted => continue,
+                        .Eof => fail RpcError { message: "vsock peer EOF" },
+                        .Error { code } => fail RpcError { message: "vsock read error $code" },
+                    }
+                }
+            }
+            if ev.error {
+                fail RpcError { message: "vsock poll error" }
+            }
+        }
+    }
+    fail RpcError { message: "vsock loop exited" }
+}

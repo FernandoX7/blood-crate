@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_darwin
+
+pub shareable extern service DarwinNative {
+    fn getpid() -> i32 = "bc_darwin_getpid"
+    fn phys_footprint(pid: i32) -> i64 = "bc_darwin_phys_footprint"
+    fn fd_read_nonblock(fd: i32, mut buf: [u8]) -> i64 = "bc_darwin_fd_read_nonblock"
+    fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_darwin_fd_write_nonblock"
+    fn set_nonblocking(fd: i32) -> i32 = "bc_darwin_set_nonblocking"
+    fn close_fd(fd: i32) -> i32 = "bc_darwin_close_fd"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NonblockIo {
+    Bytes(u64),
+    Eof,
+    WouldBlock,
+    Interrupted,
+    Error { code: i32 },
+}
+
+pub fn current_pid() -> i32 needs { DarwinNative } {
+    DarwinNative.getpid()
+}
+
+pub fn self_phys_footprint_bytes() -> Option<u64> needs { DarwinNative } {
+    let raw = DarwinNative.phys_footprint(0i32)
+    if raw < 0i64 {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some(raw.to_u64())
+    }
+}
+
+pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> NonblockIo needs { DarwinNative } {
+    let rc = DarwinNative.fd_read_nonblock(fd.borrow().raw_fd(), mut scratch)
+    if rc > 0i64 {
+        NonblockIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        NonblockIo.Eof
+    } else if rc == -1i64 {
+        NonblockIo.WouldBlock
+    } else if rc == -2i64 {
+        NonblockIo.Interrupted
+    } else {
+        NonblockIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
+pub fn try_write_fd(fd: std.os.Fd, data: [u8]) -> NonblockIo needs { DarwinNative } {
+    let rc = DarwinNative.fd_write_nonblock(fd.borrow().raw_fd(), data)
+    if rc > 0i64 {
+        NonblockIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        NonblockIo.Eof
+    } else if rc == -1i64 {
+        NonblockIo.WouldBlock
+    } else if rc == -2i64 {
+        NonblockIo.Interrupted
+    } else {
+        NonblockIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
+pub fn set_fd_nonblocking(fd: std.os.Fd) -> i32 needs { DarwinNative } {
+    DarwinNative.set_nonblocking(fd.borrow().raw_fd())
+}
+
+pub fn close_owned_fd(move fd: std.os.Fd) needs { DarwinNative } {
+    let raw = std.os.into_raw(move fd)
+    let _ = DarwinNative.close_fd(raw)
+}

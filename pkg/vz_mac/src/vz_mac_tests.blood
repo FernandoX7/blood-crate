@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_vz_mac
+
+test "vz_rejects_missing_kernel_cleanly" {
+    provide { VzNative } {
+        let failed = try {
+            let vm = VzVm.create(VzCreateSpec {
+                cpus: 1u32,
+                memory_bytes: 268435456u64,
+                kernel_path: "/nonexistent-bloodcrate-kernel",
+                initrd_path: "/nonexistent-bloodcrate-initrd",
+                cmdline: "console=hvc0",
+                share_dir: "",
+                share_tag: "",
+            })?
+            vm.stop_and_destroy(100u32)
+            false
+        } catch {
+            VzError { message, .. } => !message.is_empty()
+        }
+        assert failed
+    }
+}

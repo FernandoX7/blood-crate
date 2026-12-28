@@ -1,0 +1,18 @@
+Package {
+    name: "bloodcrate_vz_mac"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bc_vz_*"]
+        common: Link { include_dirs: ["mac"] }
+        macos: Link {
+            c_sources: ["mac/vz_bridge.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Virtualization", "Foundation"]
+        }
+        linux: Link {
+            c_sources: ["stub/vz_stub.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+        }
+    }
+}

@@ -1,0 +1,17 @@
+Package {
+    name: "bloodcrate_sys_darwin"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bc_darwin_*"]
+        common: Link { include_dirs: ["csrc"] }
+        macos: Link {
+            c_sources: ["csrc/sys_darwin.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+        linux: Link {
+            c_sources: ["stub/sys_darwin_stub.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

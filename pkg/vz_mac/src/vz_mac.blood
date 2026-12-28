@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_vz_mac
+
+pub extern service VzNative {
+    fn vm_create(
+        cpus: u32,
+        memory_bytes: u64,
+        kernel_path: std.ffi.CStr,
+        initrd_path: std.ffi.CStr,
+        cmdline: std.ffi.CStr,
+        share_dir: std.ffi.CStr,
+        share_tag: std.ffi.CStr,
+        mut err_buf: [u8],
+    ) -> u64 = "bc_vz_vm_create"
+    fn take_console_read_fd(handle: u64) -> i32 = "bc_vz_vm_take_console_read_fd"
+    fn vm_start(handle: u64, timeout_ms: u32, mut err_buf: [u8]) -> i32 = "bc_vz_vm_start"
+    fn connect_vsock(handle: u64, port: u32, timeout_ms: u32, mut err_buf: [u8]) -> i32 = "bc_vz_vm_connect_vsock"
+    fn set_balloon_target(handle: u64, target_bytes: u64) -> i32 = "bc_vz_vm_set_balloon_target"
+    fn get_balloon_target(handle: u64) -> u64 = "bc_vz_vm_get_balloon_target"
+    fn vm_stop(handle: u64, timeout_ms: u32) -> i32 = "bc_vz_vm_stop"
+    fn vm_destroy(handle: u64) = "bc_vz_vm_destroy"
+}
+
+@derive(std.Eq, std.Show)
+pub struct VzError {
+    pub code: i32,
+    pub message: str,
+}
+
+pub linear struct VzVm {
+    priv handle: u64,
+}
+
+priv fn cstr_buf_to_str(buf: [u8]) -> str {
+    let end = std.bytes.find_byte(buf, 0u64, buf.len(), 0u8)
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+pub struct VzCreateSpec {
+    pub cpus: u32,
+    pub memory_bytes: u64,
+    pub kernel_path: str,
+    pub initrd_path: str,
+    pub cmdline: str,
+    pub share_dir: str,
+    pub share_tag: str,
+}
+
+pub fn VzVm.create(spec: VzCreateSpec) -> VzVm needs { VzNative } fails { VzError } {
+    provide { std.mem.Arena } {
+        let k_cs = try { std.ffi.CStr.from_str(spec.kernel_path)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in kernel_path" }
+        }
+        let i_cs = try { std.ffi.CStr.from_str(spec.initrd_path)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in initrd_path" }
+        }
+        let c_cs = try { std.ffi.CStr.from_str(spec.cmdline)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in cmdline" }
+        }
+        let d_cs = try { std.ffi.CStr.from_str(spec.share_dir)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in share_dir" }
+        }
+        let t_cs = try { std.ffi.CStr.from_str(spec.share_tag)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in share_tag" }
+        }
+        let err_buf = std.bytes.Bytes.zeroed(512u64)
+        let h = VzNative.vm_create(
+            spec.cpus,
+            spec.memory_bytes,
+            k_cs,
+            i_cs,
+            c_cs,
+            d_cs,
+            t_cs,
+            mut err_buf.slice_mut(0u64, 512u64),
+        )
+        if h == 0u64 {
+            fail VzError { code: -1i32, message: cstr_buf_to_str(err_buf.view_of()) }
+        }
+        VzVm { handle: h }
+    }
+}
+
+pub fn VzVm.take_console_read_fd(vm: VzVm) -> std.os.Fd needs { VzNative } fails { VzError } {
+    let raw = VzNative.take_console_read_fd(vm.handle)
+    if raw < 0i32 {
+        fail VzError { code: raw, message: "console read fd unavailable" }
+    }
+    std.os.from_raw(raw)
+}
+
+pub fn VzVm.start(vm: VzVm, timeout_ms: u32) needs { VzNative } fails { VzError } {
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let rc = VzNative.vm_start(vm.handle, timeout_ms, mut err_buf.slice_mut(0u64, 512u64))
+    if rc != 0i32 {
+        fail VzError { code: rc, message: cstr_buf_to_str(err_buf.view_of()) }
+    }
+}
+
+pub fn VzVm.connect_vsock(vm: VzVm, port: u32, timeout_ms: u32) -> std.os.Fd needs { VzNative } fails { VzError } {
+    let err_buf = std.bytes.Bytes.zeroed(512u64)
+    let raw = VzNative.connect_vsock(vm.handle, port, timeout_ms, mut err_buf.slice_mut(0u64, 512u64))
+    if raw < 0i32 {
+        fail VzError { code: raw, message: cstr_buf_to_str(err_buf.view_of()) }
+    }
+    std.os.from_raw(raw)
+}
+
+pub fn VzVm.set_balloon_target(vm: VzVm, target_bytes: u64) needs { VzNative } fails { VzError } {
+    let rc = VzNative.set_balloon_target(vm.handle, target_bytes)
+    if rc != 0i32 {
+        fail VzError { code: rc, message: "failed to set balloon target" }
+    }
+}
+
+pub fn VzVm.get_balloon_target(vm: VzVm) -> u64 needs { VzNative } {
+    VzNative.get_balloon_target(vm.handle)
+}
+
+pub fn VzVm.stop_and_destroy(move vm: VzVm, timeout_ms: u32) needs { VzNative } {
+    let VzVm { handle } = move vm
+    let _ = VzNative.vm_stop(handle, timeout_ms)
+    VzNative.vm_destroy(handle)
+}

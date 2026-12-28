@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_darwin
+
+test "self_pid_and_phys_footprint" {
+    provide { DarwinNative } {
+        if std.os.macos() {
+            assert current_pid() > 0i32
+            let fp = self_phys_footprint_bytes()
+            let .Some(bytes) = fp else { assert false }
+            assert bytes > 0u64
+        } else {
+            assert current_pid() < 0i32
+            assert self_phys_footprint_bytes().is_none()
+        }
+    }
+}
