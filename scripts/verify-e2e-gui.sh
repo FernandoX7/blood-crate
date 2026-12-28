@@ -43,13 +43,13 @@ LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --smoke-ms 700
 LANG=es_MX.UTF-8 "$GUI_BIN" --theme light --smoke-ms 700
 echo "    live Metal window + NSStatusItem menu bar smoke passed (en/Dark and es/Light)"
 
-echo "==> [E2E-GUI 3/4] Verifying live daemon clipboard & Rosetta control endpoints"
+echo "==> [E2E-GUI 3/4] Verifying live daemon toggles, validation & container exec 101 PTY upgrade"
 python3 - "$DOCKER_SOCK" <<'PY'
-import json, socket, sys
+import json, socket, sys, time
 
 def unix_req(sock_path, method, target, body=b""):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
+    s.settimeout(10.0)
     s.connect(sock_path)
     hdr = (
         f"{method} {target} HTTP/1.1\r\n"
@@ -68,11 +68,17 @@ def unix_req(sock_path, method, target, body=b""):
     s.close()
     head, payload = bytes(raw).split(b"\r\n\r\n", 1)
     status = int(head.split(b" ", 2)[1])
-    return status, json.loads(payload.decode())
+    return status, (json.loads(payload.decode()) if payload.strip() else {})
 
 sock = sys.argv[1]
 st0, d0 = unix_req(sock, "GET", "/_bloodcrate/status")
 assert st0 == 200 and d0["clipboard_enabled"] is True, (st0, d0)
+
+# Reject malformed payloads cleanly (400) rather than silently disabling.
+st_bad_c, _ = unix_req(sock, "POST", "/_bloodcrate/clipboard", b'{}')
+assert st_bad_c == 400, st_bad_c
+st_bad_r, _ = unix_req(sock, "POST", "/_bloodcrate/rosetta", b'{}')
+assert st_bad_r == 400, st_bad_r
 
 st1, d1 = unix_req(sock, "POST", "/_bloodcrate/clipboard", b'{"enabled":false}')
 assert st1 == 200 and d1["clipboard_enabled"] is False, (st1, d1)
@@ -82,19 +88,74 @@ assert st2 == 200 and d2["clipboard_enabled"] is False, (st2, d2)
 st3, d3 = unix_req(sock, "POST", "/_bloodcrate/clipboard", b'{"enabled":true}')
 assert st3 == 200 and d3["clipboard_enabled"] is True, (st3, d3)
 
-cur_ros = bool(d0.get("rosetta_enabled", False))
-st4, d4 = unix_req(sock, "POST", "/_bloodcrate/rosetta", json.dumps({"enabled": cur_ros, "restart": False}).encode())
-assert st4 == 200 and d4["ok"] is True, (st4, d4)
-PY
-echo "    live /_bloodcrate/clipboard and /_bloodcrate/rosetta toggle endpoints verified"
+# Verify Rosetta toggle updates rosetta_configured + rosetta_restart_required without snapping back, then restore.
+cur_ros = bool(d0.get("rosetta_configured", d0.get("rosetta_enabled", False)))
+flipped = not cur_ros
+st4, d4 = unix_req(sock, "POST", "/_bloodcrate/rosetta", json.dumps({"enabled": flipped, "restart": False}).encode())
+assert st4 == 200 and d4["ok"] is True and d4["rosetta_configured"] is flipped, (st4, d4)
+st5, d5 = unix_req(sock, "GET", "/_bloodcrate/status")
+assert st5 == 200 and d5["rosetta_configured"] is flipped and d5["rosetta_restart_required"] is True, (st5, d5)
+st6, d6 = unix_req(sock, "POST", "/_bloodcrate/rosetta", json.dumps({"enabled": cur_ros, "restart": False}).encode())
+assert st6 == 200 and d6["rosetta_configured"] is cur_ros, (st6, d6)
+st7, d7 = unix_req(sock, "GET", "/_bloodcrate/status")
+assert st7 == 200 and d7["rosetta_configured"] is cur_ros and d7["rosetta_restart_required"] is False, (st7, d7)
 
-echo "==> [E2E-GUI 4/4] Verifying isolated non-destructive guest-to-host clipboard round-trip"
+# Verify live Docker container exec 101 Upgrade + PTY resize (exact wire sequence used by app/gui term_worker).
+st_c, dc = unix_req(sock, "POST", "/containers/create", json.dumps({"Image": "alpine:latest", "Cmd": ["sleep", "30"]}).encode())
+assert st_c == 201 and dc.get("Id"), (st_c, dc)
+cid = dc["Id"]
+try:
+    st_s, _ = unix_req(sock, "POST", f"/containers/{cid}/start")
+    assert st_s in (204, 304), st_s
+    st_ec, dec = unix_req(sock, "POST", f"/containers/{cid}/exec", json.dumps({
+        "AttachStdin": True, "AttachStdout": True, "AttachStderr": True, "Tty": True, "Cmd": ["/bin/sh"]
+    }).encode())
+    assert st_ec == 201 and dec.get("Id"), (st_ec, dec)
+    eid = dec["Id"]
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect(sock)
+    sbody = b'{"Detach":false,"Tty":true}'
+    s.sendall(
+        f"POST /exec/{eid}/start HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {len(sbody)}\r\n\r\n".encode()
+        + sbody
+    )
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(1024)
+        if not chunk:
+            break
+        head += chunk
+    assert head.startswith(b"HTTP/1.1 101 "), head
+    st_rz, _ = unix_req(sock, "POST", f"/exec/{eid}/resize?h=14&w=96")
+    assert st_rz in (200, 201, 204), st_rz
+    s.sendall(b"printf 'GUI_EXEC_OUT_%s\\n' OK; exit\r")
+    out = bytearray(head.split(b"\r\n\r\n", 1)[1])
+    t0 = time.time()
+    while time.time() - t0 < 4.0:
+        try:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if b"GUI_EXEC_OUT_OK" in out:
+                break
+        except socket.timeout:
+            break
+    s.close()
+    assert b"GUI_EXEC_OUT_OK" in out, repr(bytes(out))
+finally:
+    unix_req(sock, "DELETE", f"/containers/{cid}?force=1")
+PY
+echo "    live toggles, 400 validation, Rosetta persistence, and container exec 101 PTY + resize verified"
+
+echo "==> [E2E-GUI 4/4] Verifying --no-clipboard boot + isolated guest-to-host clipboard round-trip"
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 TMP_CLIP_DIR="$(mktemp -d /tmp/bc-clip-e2e.XXXXXX)"
 CLIP_FILE="$TMP_CLIP_DIR/isolated-clipboard.txt"
 cp -c "$CACHE_ROOT/rootfs/rootfs.raw" "$TMP_CLIP_DIR/rootfs.raw"
 printf 'HOST_TO_GUEST_ISOLATED_OK' > "$CLIP_FILE"
-"$DAEMON_BIN" --data-dir "$TMP_CLIP_DIR/rt" --disk "$TMP_CLIP_DIR/rootfs.raw" --dns-port 0 --clipboard-file "$CLIP_FILE" >"$TMP_CLIP_DIR/daemon.log" 2>&1 &
+"$DAEMON_BIN" --data-dir "$TMP_CLIP_DIR/rt" --disk "$TMP_CLIP_DIR/rootfs.raw" --dns-port 0 --no-clipboard --clipboard-file "$CLIP_FILE" >"$TMP_CLIP_DIR/daemon.log" 2>&1 &
 CLIP_DAEMON_PID=$!
 
 READY=0
@@ -112,6 +173,23 @@ if [ "$READY" != "1" ]; then
   cat "$TMP_CLIP_DIR/daemon.log" >&2 || true
   exit 1
 fi
+
+# Verify --no-clipboard starts disabled in bcrate status and blocks CLIP_GET until re-enabled.
+LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" | grep -q "Clipboard bridge: disabled"
+python3 - "$TMP_CLIP_DIR/rt/run/docker.sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+body = b'{"enabled":true}'
+s.sendall(
+    f"POST /_bloodcrate/clipboard HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+    + body
+)
+resp = s.recv(4096)
+s.close()
+assert b"200 OK" in resp and b'"clipboard_enabled":true' in resp, resp
+PY
+LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" | grep -q "Clipboard bridge: enabled"
 
 "$BCRATE" machine create clipvm --distro alpine --data-dir "$TMP_CLIP_DIR/rt" >/dev/null
 "$BCRATE" machine start clipvm --data-dir "$TMP_CLIP_DIR/rt" >/dev/null
