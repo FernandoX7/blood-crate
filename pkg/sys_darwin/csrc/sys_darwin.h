@@ -29,6 +29,8 @@ void bc_darwin_mempressure_stop(void);
 int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path);
 int32_t bc_darwin_spawn_detached_compact(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path);
 int32_t bc_darwin_waitpid_nonblock(int32_t pid);
+int32_t bc_darwin_waitpid_exit(int32_t pid, int32_t *exit_code_out);
+int32_t bc_darwin_kill_pgrp(int32_t pgid, int32_t sig);
 int32_t bc_darwin_pid_alive(int32_t pid);
 int32_t bc_darwin_symlink(const char *target, const char *link_path);
 int32_t bc_darwin_clonefile(const char *src, const char *dst);

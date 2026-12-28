@@ -36,6 +36,16 @@ priv fn gui_file_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
+priv fn gui_nonempty_file(path: str) -> bool needs { std.sys.Fs } {
+    let canon = (try std.sys.Fs.resolve(path)).ok() ?? path
+    try {
+        let st = std.sys.Fs.stat(canon)?
+        st.kind == std.sys.FileKind.File && st.len > 0u64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 priv fn resolve_gui_vm_script(script_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let rel = std.path.join("scripts/vm", script_name)
     if resolve_gui_self_dir() is .Some(d1) {
@@ -107,49 +117,106 @@ priv fn extract_gui_script_err(stderr: str, stdout: str) -> str {
     truncate_gui_utf8(last, 220u64)
 }
 
-priv fn run_gui_bootstrap_script(env_pairs: [str], script_path: str, script_args: [str]) -> Result<(), str> needs { std.sys.Process } {
+priv fn terminate_bootstrap_pgrp(pid: i32) needs { std.sys.Clock, bloodcrate_sys_darwin.DarwinNative } {
+    let _ = bloodcrate_sys_darwin.kill_process_group(pid, 15i32)
+    for _i in 0u64..12u64 {
+        if bloodcrate_sys_darwin.waitpid_exit(pid) is .Exited { .. } | .Error { .. } {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000i64 })
+    }
+    let _ = bloodcrate_sys_darwin.kill_process_group(pid, 9i32)
+    for _j in 0u64..10u64 {
+        if bloodcrate_sys_darwin.waitpid_exit(pid) is .Exited { .. } | .Error { .. } {
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20000000i64 })
+    }
+}
+
+priv fn read_bounded_log(path: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, 65536u64)? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn run_gui_bootstrap_script(
+    log_dir: str,
+    env_pairs: [str],
+    script_path: str,
+    script_args: [str],
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    if stop_flag.load(std.sync.Ordering.Acquire) {
+        return Result<(), str>.Err("cancelled")
+    }
+    let _ = try { std.sys.Fs.make_dir_all(log_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let step_log = std.path.join(log_dir, "bootstrap-step-${bloodcrate_sys_darwin.current_pid()}.log")
+    let _ = try { std.sys.Fs.remove(step_log)?; true } catch { std.sys.IoError { .. } => false }
+    defer {
+        let _ = try { std.sys.Fs.remove(step_log)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
     let args: Vec<str> = []
     for kv in env_pairs { args.push(kv.clone()) }
     args.push("/bin/bash")
     args.push(script_path.clone())
     for sa in script_args { args.push(sa.clone()) }
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = move args
-    cmd.timeout_ns = 300000000000u64
-    let res = try {
-        Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
-    } catch {
-        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("bootstrap_script_missing"),
+
+    let pid = match bloodcrate_sys_darwin.spawn_detached("/usr/bin/env", args.view_of(), step_log) {
+        .Ok(p) => p,
+        .Err(_) => return Result<(), str>.Err("bootstrap_script_missing"),
     }
-    match move res {
-        .Ok(out) => {
-            if out.status is .Code { code: 0u8 } {
-                Result<(), str>.Ok(())
-            } else {
-                let d = extract_gui_script_err(out.stderr, out.stdout)
-                Result<(), str>.Err(if d.is_empty() { "bootstrap_failed" } else { d })
-            }
-        },
-        .Err(e) => Result<(), str>.Err(e),
+
+    let deadline_ns = std.perf.now_ns() + 300000000000u64
+    while true {
+        match bloodcrate_sys_darwin.waitpid_exit(pid) {
+            .Exited { code } => {
+                if code == 0i32 {
+                    return Result<(), str>.Ok(())
+                }
+                let txt = read_bounded_log(step_log)
+                let d = extract_gui_script_err(txt, "")
+                return Result<(), str>.Err(if d.is_empty() { "bootstrap_failed" } else { d })
+            },
+            .Error { .. } => {
+                return Result<(), str>.Err("bootstrap_failed")
+            },
+            .Running => (),
+        }
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            terminate_bootstrap_pgrp(pid)
+            return Result<(), str>.Err("cancelled")
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            terminate_bootstrap_pgrp(pid)
+            return Result<(), str>.Err("timeout")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50000000i64 })
     }
+    Result<(), str>.Err("bootstrap_failed")
 }
 
 /// Ensures kernel, initramfs, and rootfs exist off the render thread, emitting localized stage keys.
+/// Polls `stop_flag` so quitting the app mid-bootstrap cleanly terminates the child process group.
 /// Returns `Ok(true)` if first-run bootstrap ran, `Ok(false)` if already cached.
 pub fn ensure_gui_runtime_bootstrapped(
     cfg: BackendConfig,
     ev_sink: std.sync.Sink<BackendEvent>,
-) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<bool, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cache = cfg.cache_root
     if cache.is_empty() {
         return Result<bool, str>.Ok(false)
     }
+    let log_dir = std.path.join(cfg.root_dir, "logs")
     let kernel = std.path.join(std.path.join(cache, "kernel"), "Image")
     let initrd = std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz")
     let rootfs = std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw")
-    let need_kernel = !gui_file_exists(kernel)
-    let need_initrd = !gui_file_exists(initrd)
-    let need_rootfs = !gui_file_exists(rootfs)
+    let need_kernel = !gui_nonempty_file(kernel)
+    let need_initrd = !gui_nonempty_file(initrd)
+    let need_rootfs = !gui_nonempty_file(rootfs)
     if !need_kernel && !need_initrd && !need_rootfs {
         return Result<bool, str>.Ok(false)
     }
@@ -166,10 +233,13 @@ pub fn ensure_gui_runtime_bootstrapped(
             stage_key: "gui.bootstrap_stage_kernel",
         })
         let env_k: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
-        run_gui_bootstrap_script(env_k.view_of(), fk, [])?
+        run_gui_bootstrap_script(log_dir, env_k.view_of(), fk, [], stop_flag)?
     }
 
     if need_initrd {
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            return Result<bool, str>.Err("cancelled")
+        }
         emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
             active: true,
             stage_key: "gui.bootstrap_stage_initrd",
@@ -179,7 +249,7 @@ pub fn ensure_gui_runtime_bootstrapped(
             if guest_bin_opt is .Some(gb) {
                 let env_p: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache", "BLOODCRATE_GUEST_INIT=$gb"]
                 let pargs: Vec<str> = [initrd.clone()]
-                run_gui_bootstrap_script(env_p.view_of(), pi, pargs.view_of())?
+                run_gui_bootstrap_script(log_dir, env_p.view_of(), pi, pargs.view_of(), stop_flag)?
                 packed = true
             }
         }
@@ -188,11 +258,14 @@ pub fn ensure_gui_runtime_bootstrapped(
                 return Result<bool, str>.Err("bootstrap_script_missing")
             }
             let env_b: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
-            run_gui_bootstrap_script(env_b.view_of(), bi, [])?
+            run_gui_bootstrap_script(log_dir, env_b.view_of(), bi, [], stop_flag)?
         }
     }
 
     if need_rootfs {
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            return Result<bool, str>.Err("cancelled")
+        }
         let .Some(br) = resolve_gui_vm_script("build-rootfs.sh") else {
             return Result<bool, str>.Err("bootstrap_script_missing")
         }
@@ -208,10 +281,10 @@ pub fn ensure_gui_runtime_bootstrapped(
         if gui_file_exists(vmm_bin) { env_r.push("BLOODCRATE_VMM_BIN=$vmm_bin") }
         if guest_bin_opt is .Some(gb) { env_r.push("BLOODCRATE_GUEST_INIT=$gb") }
         let rargs: Vec<str> = [rootfs.clone()]
-        run_gui_bootstrap_script(env_r.view_of(), br, rargs.view_of())?
+        run_gui_bootstrap_script(log_dir, env_r.view_of(), br, rargs.view_of(), stop_flag)?
     }
 
-    if !gui_file_exists(kernel) || !gui_file_exists(initrd) || !gui_file_exists(rootfs) {
+    if !gui_nonempty_file(kernel) || !gui_nonempty_file(initrd) || !gui_nonempty_file(rootfs) {
         return Result<bool, str>.Err("bootstrap_failed")
     }
     emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
@@ -243,14 +316,19 @@ pub fn handle_start_runtime(
                     return Result<bool, str>.Ok(false)
                 }
                 if !tel.vm_running {
-                    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink) {
+                    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink, stop_flag) {
                         .Ok(ran) => ran,
                         .Err(detail) => {
                             emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+                            if detail == "cancelled" { return Result<bool, str>.Ok(false) }
                             return Result<bool, str>.Err("bootstrap:$detail")
                         },
                     }
                 }
+            }
+            if stop_flag.load(std.sync.Ordering.Acquire) {
+                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+                return Result<bool, str>.Ok(ran_bootstrap)
             }
             emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
                 active: true,
@@ -270,12 +348,17 @@ pub fn handle_start_runtime(
         emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
         return Result<bool, str>.Err(daemon_bin)
     }
-    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink) {
+    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink, stop_flag) {
         .Ok(ran) => ran,
         .Err(detail) => {
             emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            if detail == "cancelled" { return Result<bool, str>.Ok(false) }
             return Result<bool, str>.Err("bootstrap:$detail")
         },
+    }
+    if stop_flag.load(std.sync.Ordering.Acquire) {
+        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+        return Result<bool, str>.Ok(ran_bootstrap)
     }
     emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
         active: true,
@@ -315,4 +398,51 @@ pub fn handle_start_runtime(
     }
     emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
     Result<bool, str>.Err("timeout")
+}
+
+test "gui_bootstrap_script_cancels_cleanly_and_rebuilds_zero_byte_files" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-gui-boot-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let zero_p = std.path.join(base, "zero.raw")
+        std.sys.Fs.write(zero_p, b"")?
+        assert !gui_nonempty_file(zero_p)
+        let ok_p = std.path.join(base, "ok.raw")
+        std.sys.Fs.write(ok_p, b"x")?
+        assert gui_nonempty_file(ok_p)
+
+        let slow_sh = std.path.join(base, "slow.sh")
+        let ready_p = std.path.join(base, "ready.txt")
+        std.sys.write_text(slow_sh, "#!/bin/bash\necho up > \"$1\"\nsleep 30 &\nwait\n")?
+        let stop_flag = std.sync.Atomic.new<bool>(false)
+        let log_dir = std.path.join(base, "logs")
+
+        let t0 = std.perf.now_ns()
+        scope {
+            let stopper = fork {
+                for _i in 0u64..200u64 {
+                    if gui_nonempty_file(ready_p) {
+                        break
+                    }
+                    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => break }
+                    let evs: Vec<std.sys.PollEvent> = []
+                    let _ = try { std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(15000000u64))?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                stop_flag.store(true, std.sync.Ordering.Release)
+            }
+            let sargs: Vec<str> = [ready_p.clone()]
+            let res = run_gui_bootstrap_script(log_dir, [], slow_sh, sargs.view_of(), stop_flag)
+            std.tasks.Task.join_ok(move stopper)
+            assert res == Result<(), str>.Err("cancelled")
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+        assert elapsed_ms < 2500u64
+    }
 }

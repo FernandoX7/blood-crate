@@ -10,6 +10,7 @@ pub struct GuiOpts {
     pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
     pub smoke_ms: u64 = 0u64,
     pub enable_menubar: bool = true,
+    pub start_runtime: bool = false,
     pub show_help: bool = false,
 }
 
@@ -23,6 +24,9 @@ pub fn parse_gui_args(args: Vec<str>) -> GuiOpts {
             return opts
         } else if a == "--no-menubar" {
             opts.enable_menubar = false
+            i = i + 1u64
+        } else if a == "--start-runtime" {
+            opts.start_runtime = true
             i = i + 1u64
         } else if (a == "--data-dir" || a == "--locale" || a == "--theme" || a == "--smoke-ms" || a == "--tab" || a == "--width" || a == "--height") && i + 1u64 < args.len() {
             let v = args[i + 1u64]
@@ -328,6 +332,12 @@ pub fn main() -> u8 {
                     state.menubar_wake_fd = bloodcrate_sys_darwin.menubar_wake_fd()
                     sync_menubar_if_needed(mut state)
                 }
+            }
+
+            if opts.start_runtime {
+                state.bootstrapping = true
+                state.bootstrap_stage_key = "gui.bootstrap_stage_starting"
+                let _ = cmd_sink.try_send(BackendCmd.StartRuntime)
             }
 
             while runner.next(

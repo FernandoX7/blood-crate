@@ -25,6 +25,8 @@ pub shareable extern service DarwinNative {
     fn spawn_detached(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached"
     fn spawn_detached_compact(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached_compact"
     fn waitpid_nonblock(pid: i32) -> i32 = "bc_darwin_waitpid_nonblock"
+    fn waitpid_exit(pid: i32, mut exit_code_out: i32) -> i32 = "bc_darwin_waitpid_exit"
+    fn kill_pgrp(pgid: i32, sig: i32) -> i32 = "bc_darwin_kill_pgrp"
     fn pid_alive(pid: i32) -> i32 = "bc_darwin_pid_alive"
     fn symlink(target: std.ffi.CStr, link_path: std.ffi.CStr) -> i32 = "bc_darwin_symlink"
     fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "bc_darwin_clonefile"
@@ -275,8 +277,31 @@ pub fn spawn_detached_compact_heap(exe: str, args: [str], log_path: str) -> Resu
     spawn_detached_inner(exe, args, log_path, true)
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum WaitPidState {
+    Running,
+    Exited { code: i32 },
+    Error { code: i32 },
+}
+
 pub fn waitpid_nonblock(pid: i32) -> i32 needs { DarwinNative } {
     DarwinNative.waitpid_nonblock(pid)
+}
+
+pub fn waitpid_exit(pid: i32) -> WaitPidState needs { DarwinNative } {
+    let code: i32 = -1i32
+    let rc = DarwinNative.waitpid_exit(pid, mut code)
+    if rc == 0i32 {
+        WaitPidState.Running
+    } else if rc == 1i32 {
+        WaitPidState.Exited { code }
+    } else {
+        WaitPidState.Error { code: -rc }
+    }
+}
+
+pub fn kill_process_group(pgid: i32, sig: i32) -> i32 needs { DarwinNative } {
+    DarwinNative.kill_pgrp(pgid, sig)
 }
 
 pub fn pid_alive(pid: i32) -> bool needs { DarwinNative } {

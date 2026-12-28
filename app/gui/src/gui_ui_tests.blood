@@ -389,3 +389,29 @@ test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
         assert sr.h <= TOK_SNAP_LIST_MAX_H + 1.0
     }
 }
+
+test "scene_click_start_runtime_enters_bootstrap_progress_banner" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)
+    let sh = ui.FakeShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let start_id = ui.Id.root().child("root").child("main").child("body").child("offline").child("ost")
+    let start_rect = sc.rect_of(start_id)
+    assert start_rect is .Some(_)
+    let .Some(sr) = start_rect else { return }
+    click_rect_center(mut sc, mut sh, mut h, sr)
+    assert h.state.bootstrapping
+    assert h.out_cmds.len() == 1u64
+    let is_start = match h.out_cmds[0u64] { .StartRuntime => true, _ => false }
+    assert is_start
+
+    for stage in ["gui.bootstrap_stage_kernel", "gui.bootstrap_stage_initrd", "gui.bootstrap_stage_rootfs", "gui.bootstrap_stage_starting"] {
+        apply_backend_event(mut h.state, BackendEvent.BootstrapProgress { active: true, stage_key: stage.clone() })
+        let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+        assert sc.rect_of(ui.Id.root().child("root").child("main").child("body").child("boot_b")) is .Some(_)
+    }
+    apply_backend_event(mut h.state, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+    assert !h.state.bootstrapping
+}

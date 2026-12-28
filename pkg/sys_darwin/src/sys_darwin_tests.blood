@@ -349,3 +349,43 @@ test "wake_pipe_signals_drains_and_menubar_fails_cleanly_without_appkit" {
         assert menubar_poll_action() is .None
     }
 }
+
+test "waitpid_exit_and_kill_process_group_terminates_child_tree_cleanly" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        // Invalid pgids (<= 1) must be rejected safely without signaling caller pgrp.
+        assert kill_process_group(0i32, 15i32) < 0i32
+        assert kill_process_group(1i32, 15i32) < 0i32
+        assert kill_process_group(-5i32, 15i32) < 0i32
+
+        let dir = std.r#test.TempDir.with_prefix("bc-pgrp-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let log_file = std.path.join(base, "pgrp.log")
+        let args: Vec<str> = ["-c", "sleep 30"]
+        match spawn_detached("/bin/sh", args.view_of(), log_file) {
+            .Ok(pid) => {
+                assert pid > 1i32
+                assert waitpid_exit(pid) == WaitPidState.Running
+                assert kill_process_group(pid, 15i32) == 0i32
+                let exited = for _i in 0u64..80u64 {
+                    if waitpid_exit(pid) is .Exited { .. } {
+                        break true
+                    }
+                    let poller = std.sys.Poll.open()?
+                    let evs: Vec<std.sys.PollEvent> = []
+                    let _ = std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(25000000u64))?
+                    std.sys.Poll.close(mut poller)?
+                } else {
+                    false
+                }
+                assert exited
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

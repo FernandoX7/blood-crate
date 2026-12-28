@@ -324,7 +324,7 @@ pub const CATALOG_ES_JSON: str = r#"{
     "mb_quit": "Salir de BloodCrate",
     "toast_ok": "Accion completada",
     "toast_failed": "Fallo la accion: {$detail}",
-    "toast_bootstrap_ready": "Imagenes iniciales listas; iniciando maquina virtual Linux",
+    "toast_bootstrap_ready": "Configuracion inicial lista; entorno Linux activo",
     "toast_bootstrap_failed": "Fallo la configuracion inicial: {$detail}",
     "toast_ssh_ready": "Configuracion SSH integrada en ~/.ssh/config",
     "toast_clipboard_on": "Puente de portapapeles habilitado",

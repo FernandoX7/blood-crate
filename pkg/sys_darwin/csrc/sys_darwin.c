@@ -382,6 +382,43 @@ int32_t bc_darwin_waitpid_nonblock(int32_t pid) {
     return -errno;
 }
 
+int32_t bc_darwin_waitpid_exit(int32_t pid, int32_t *exit_code_out) {
+    if (exit_code_out != NULL) {
+        *exit_code_out = -1;
+    }
+    if (pid <= 0) {
+        return -EINVAL;
+    }
+    int status = 0;
+    pid_t got = waitpid((pid_t)pid, &status, WNOHANG);
+    if (got == 0) {
+        return 0;
+    }
+    if (got == (pid_t)pid) {
+        int code = 1;
+        if (WIFEXITED(status)) {
+            code = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            code = 128 + WTERMSIG(status);
+        }
+        if (exit_code_out != NULL) {
+            *exit_code_out = (int32_t)code;
+        }
+        return 1;
+    }
+    return -errno;
+}
+
+int32_t bc_darwin_kill_pgrp(int32_t pgid, int32_t sig) {
+    if (pgid <= 1 || sig < 0 || sig > 31) {
+        return -EINVAL;
+    }
+    if (kill(-(pid_t)pgid, (int)sig) == 0) {
+        return 0;
+    }
+    return -errno;
+}
+
 int32_t bc_darwin_pid_alive(int32_t pid) {
     if (pid <= 0) {
         return 0;
