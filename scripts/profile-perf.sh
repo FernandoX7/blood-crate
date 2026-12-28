@@ -111,7 +111,12 @@ def sample_proc(pid: int) -> tuple[float, int, float]:
 
 def vmm_live_heap_mib(pid: int) -> float:
     out = subprocess.run(["vmmap", "-summary", str(pid)], capture_output=True, text=True).stdout
-    m = re.search(r"DefaultMallocZone_\S+\s+\d+\s+([0-9.]+)([KMG])", out)
+    # Columns: ZONE VIRTUAL RESIDENT DIRTY SWAPPED ALLOCATION_COUNT BYTES_ALLOCATED ...
+    m = re.search(
+        r"^DefaultMallocZone_\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+([0-9.]+)([BKMG]?)\b",
+        out,
+        re.MULTILINE,
+    )
     if not m:
         return -1.0
     val = float(m.group(1))
@@ -120,7 +125,9 @@ def vmm_live_heap_mib(pid: int) -> float:
         return val / 1024.0
     if unit == "G":
         return val * 1024.0
-    return val
+    if unit == "M":
+        return val
+    return val / (1024.0 * 1024.0)
 
 t0 = time.monotonic()
 s0 = {name: sample_proc(pid) for name, pid in pids.items()}
@@ -138,20 +145,26 @@ for name, pid in pids.items():
     extra = ""
     if name == "bloodcrate-vmm":
         heap_mib = vmm_live_heap_mib(pid)
-        if heap_mib >= 0.0:
+        if heap_mib < 0.0:
+            print("  FAIL: could not parse DefaultMallocZone live heap from vmmap -summary", file=sys.stderr)
+            failed = True
+        else:
             extra = f" live_heap={heap_mib:.2f} MiB"
             if heap_mib > 10.0:
                 print(f"  FAIL: bloodcrate-vmm live heap {heap_mib:.2f} MiB > 10.0 MiB", file=sys.stderr)
                 failed = True
+        if m1 <= 0.0 or m1 > 10.0:
+            print(f"  FAIL: bloodcrate-vmm host phys_footprint {m1:.2f} MiB > 10.0 MiB", file=sys.stderr)
+            failed = True
     print(f"  [idle] {name:18s} pid={pid} idle_cpu={cpu_pct:.2f}% fds={f0}->{f1} (delta={fd_delta:+d}) footprint={m1:.2f} MiB{extra}")
     if cpu_pct >= 1.0:
         print(f"  FAIL: {name} idle CPU {cpu_pct:.2f}% >= 1.0%", file=sys.stderr)
         failed = True
-    if fd_delta > 1:
+    if fd_delta > 0:
         print(f"  FAIL: {name} leaked {fd_delta} FDs during steady-state idle", file=sys.stderr)
         failed = True
 
 if failed:
     sys.exit(1)
-print("Steady-state idle CPU (< 1%), minimal VMM footprint (<= 10 MiB), and zero FD leak budgets PASSED.")
+print("Steady-state idle CPU (< 1%), VMM host footprint (<= 10 MiB), and zero FD leak budgets PASSED.")
 PY

@@ -23,6 +23,7 @@ pub shareable extern service DarwinNative {
     fn mempressure_level() -> i32 = "bc_darwin_mempressure_level"
     fn mempressure_stop() = "bc_darwin_mempressure_stop"
     fn spawn_detached(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached"
+    fn spawn_detached_compact(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached_compact"
     fn waitpid_nonblock(pid: i32) -> i32 = "bc_darwin_waitpid_nonblock"
     fn pid_alive(pid: i32) -> i32 = "bc_darwin_pid_alive"
     fn symlink(target: std.ffi.CStr, link_path: std.ffi.CStr) -> i32 = "bc_darwin_symlink"
@@ -242,7 +243,7 @@ pub fn stop_mempressure_monitor() needs { DarwinNative } {
     DarwinNative.mempressure_stop()
 }
 
-pub fn spawn_detached(exe: str, args: [str], log_path: str) -> Result<i32, i32> needs { DarwinNative } {
+priv fn spawn_detached_inner(exe: str, args: [str], log_path: str, compact_heap: bool) -> Result<i32, i32> needs { DarwinNative } {
     provide { std.mem.Arena } {
         let exe_cs = try { std.ffi.CStr.from_str(exe)? } catch { std.Malformed { .. } => return Result<i32, i32>.Err(22i32) }
         let log_cs = try { std.ffi.CStr.from_str(log_path)? } catch { std.Malformed { .. } => return Result<i32, i32>.Err(22i32) }
@@ -251,13 +252,27 @@ pub fn spawn_detached(exe: str, args: [str], log_path: str) -> Result<i32, i32> 
             packed.push_str(a)
             packed.push_byte(0u8)
         }
-        let pid = DarwinNative.spawn_detached(exe_cs, packed.view_of(), log_cs)
+        let pid = if compact_heap {
+            DarwinNative.spawn_detached_compact(exe_cs, packed.view_of(), log_cs)
+        } else {
+            DarwinNative.spawn_detached(exe_cs, packed.view_of(), log_cs)
+        }
         if pid < 0i32 {
             Result<i32, i32>.Err(-pid)
         } else {
             Result<i32, i32>.Ok(pid)
         }
     }
+}
+
+pub fn spawn_detached(exe: str, args: [str], log_path: str) -> Result<i32, i32> needs { DarwinNative } {
+    spawn_detached_inner(exe, args, log_path, false)
+}
+
+/// Spawns a detached child with `MallocSpaceEfficient=1` in the child environment (when unset)
+/// so macOS `libmalloc` avoids retaining empty per-CPU small magazines on high-core Apple Silicon.
+pub fn spawn_detached_compact_heap(exe: str, args: [str], log_path: str) -> Result<i32, i32> needs { DarwinNative } {
+    spawn_detached_inner(exe, args, log_path, true)
 }
 
 pub fn waitpid_nonblock(pid: i32) -> i32 needs { DarwinNative } {

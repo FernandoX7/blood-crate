@@ -243,11 +243,12 @@ int32_t bc_darwin_open_log_append(const char *path) {
     return (int32_t)fd;
 }
 
-int32_t bc_darwin_spawn_detached(
+static int32_t bc_spawn_detached_impl(
     const char *exe,
     const uint8_t *argv_nul,
     size_t argv_len,
-    const char *log_path
+    const char *log_path,
+    int compact_heap
 ) {
     if (exe == NULL || exe[0] == '\0') {
         return -EINVAL;
@@ -310,8 +311,35 @@ int32_t bc_darwin_spawn_detached(
         (void)posix_spawnattr_setflags(&attr, flags);
     }
 
+    char **child_envp = NULL;
+    char *const *eff_envp = environ;
+    if (compact_heap) {
+        size_t n_env = 0;
+        int has_compact = 0;
+        if (environ != NULL) {
+            while (environ[n_env] != NULL) {
+                if (strncmp(environ[n_env], "MallocSpaceEfficient=", 21) == 0) {
+                    has_compact = 1;
+                }
+                n_env++;
+            }
+        }
+        if (!has_compact) {
+            child_envp = (char **)malloc((n_env + 2u) * sizeof(char *));
+            if (child_envp != NULL) {
+                for (size_t i = 0; i < n_env; i++) {
+                    child_envp[i] = environ[i];
+                }
+                child_envp[n_env] = "MallocSpaceEfficient=1";
+                child_envp[n_env + 1u] = NULL;
+                eff_envp = child_envp;
+            }
+        }
+    }
+
     pid_t child = -1;
-    int rc = posix_spawn(&child, exe, &actions, &attr, argv, environ);
+    int rc = posix_spawn(&child, exe, &actions, &attr, argv, eff_envp);
+    free(child_envp);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     free(copy);
@@ -319,6 +347,24 @@ int32_t bc_darwin_spawn_detached(
         return -rc;
     }
     return (int32_t)child;
+}
+
+int32_t bc_darwin_spawn_detached(
+    const char *exe,
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    const char *log_path
+) {
+    return bc_spawn_detached_impl(exe, argv_nul, argv_len, log_path, 0);
+}
+
+int32_t bc_darwin_spawn_detached_compact(
+    const char *exe,
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    const char *log_path
+) {
+    return bc_spawn_detached_impl(exe, argv_nul, argv_len, log_path, 1);
 }
 
 int32_t bc_darwin_waitpid_nonblock(int32_t pid) {

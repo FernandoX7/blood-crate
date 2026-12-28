@@ -140,6 +140,29 @@ test "spawn_detached_and_waitpid" {
             },
             .Err(_) => assert false,
         }
+
+        let log_compact = std.path.join(base, "compact.log")
+        let c_args: Vec<str> = ["-c", "echo MSE=$$MallocSpaceEfficient"]
+        match spawn_detached_compact_heap("/bin/sh", c_args.view_of(), log_compact) {
+            .Ok(cpid) => {
+                assert cpid > 0i32
+                let creaped = for _i in 0u64..100u64 {
+                    if waitpid_nonblock(cpid) == 1i32 {
+                        break true
+                    }
+                    let poller = std.sys.Poll.open()?
+                    let evs: Vec<std.sys.PollEvent> = []
+                    let _ = std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(10000000u64))?
+                    std.sys.Poll.close(mut poller)?
+                } else {
+                    false
+                }
+                assert creaped
+                let cout = std.sys.Fs.read_text(log_compact)?
+                assert cout.contains("MSE=1")
+            },
+            .Err(_) => assert false,
+        }
     }
 }
 

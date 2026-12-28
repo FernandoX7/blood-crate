@@ -127,6 +127,14 @@ int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_
     return -ENOSYS;
 }
 
+int32_t bc_darwin_spawn_detached_compact(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path) {
+    (void)exe;
+    (void)argv_nul;
+    (void)argv_len;
+    (void)log_path;
+    return -ENOSYS;
+}
+
 int32_t bc_darwin_waitpid_nonblock(int32_t pid) {
     (void)pid;
     return -ENOSYS;

@@ -135,7 +135,7 @@ measure_stage() {
   fi
 
   echo "[memory:$stage] vmm_pid=$vmm_pid vmm_footprint_bytes=${vmm_fp:-0} vz_pid=${VZ_PID:-none} vz_footprint_bytes=${vz_fp:-0} vz_ram_rsdnt=${vz_rsdnt:-0K} vz_ram_dirty=${vz_dirty:-0K} (${vz_dirty_kib} KiB)"
-  printf '%s %s\n' "${vz_fp:-0}" "${vz_dirty_kib:-0}" > "$RUN_TMP/mem_${stage}.txt"
+  printf '%s %s %s\n' "${vz_fp:-0}" "${vz_dirty_kib:-0}" "${vmm_fp:-0}" > "$RUN_TMP/mem_${stage}.txt"
   touch "$ack"
 }
 
@@ -164,12 +164,27 @@ if ! grep -q "METRIC spike_proof=ok" "$VMM_LOG"; then
   exit 1
 fi
 
-read -r FP_BASE DIRTY_BASE < "$RUN_TMP/mem_baseline.txt"
-read -r FP_ALLOC DIRTY_ALLOC < "$RUN_TMP/mem_allocated.txt"
-read -r FP_RECLAIM DIRTY_RECLAIM < "$RUN_TMP/mem_reclaimed.txt"
+read -r FP_BASE DIRTY_BASE VMM_FP_BASE < "$RUN_TMP/mem_baseline.txt"
+read -r FP_ALLOC DIRTY_ALLOC VMM_FP_ALLOC < "$RUN_TMP/mem_allocated.txt"
+read -r FP_RECLAIM DIRTY_RECLAIM VMM_FP_RECLAIM < "$RUN_TMP/mem_reclaimed.txt"
 
-echo "[spike-proof] summary: vz_footprint_bytes base=$FP_BASE alloc=$FP_ALLOC reclaim=$FP_RECLAIM | vz_ram_dirty_kib base=$DIRTY_BASE alloc=$DIRTY_ALLOC reclaim=$DIRTY_RECLAIM"
+BOOT_MS="$(sed -nE 's/^METRIC boot_ms=([0-9]+).*/\1/p' "$VMM_LOG" | head -n 1)"
+VSOCK_P99_US="$(sed -nE 's/^METRIC vsock_rtt_us .* p99=([0-9]+).*/\1/p' "$VMM_LOG" | head -n 1)"
 
+echo "[spike-proof] summary: boot_ms=${BOOT_MS:-unknown} vsock_p99_us=${VSOCK_P99_US:-unknown} vmm_fp_bytes base=$VMM_FP_BASE reclaim=$VMM_FP_RECLAIM | vz_footprint_bytes base=$FP_BASE alloc=$FP_ALLOC reclaim=$FP_RECLAIM | vz_ram_dirty_kib base=$DIRTY_BASE alloc=$DIRTY_ALLOC reclaim=$DIRTY_RECLAIM"
+
+if [ -z "$BOOT_MS" ] || [ "$BOOT_MS" -gt 250 ]; then
+  echo "[spike-proof] cold boot exceeded 250 ms budget: boot_ms=${BOOT_MS:-missing}" >&2
+  exit 1
+fi
+if [ -z "$VSOCK_P99_US" ] || [ "$VSOCK_P99_US" -gt 150 ]; then
+  echo "[spike-proof] AF_VSOCK p99 RTT exceeded 150 us budget: p99=${VSOCK_P99_US:-missing} us" >&2
+  exit 1
+fi
+if [ "$VMM_FP_BASE" -le 0 ] || [ "$VMM_FP_BASE" -gt 10485760 ] || [ "$VMM_FP_RECLAIM" -le 0 ] || [ "$VMM_FP_RECLAIM" -gt 10485760 ]; then
+  echo "[spike-proof] bloodcrate-vmm host footprint exceeded 10 MiB budget: base=$VMM_FP_BASE reclaim=$VMM_FP_RECLAIM" >&2
+  exit 1
+fi
 if [ "$FP_ALLOC" -le "$FP_BASE" ]; then
   echo "[spike-proof] expected VZ phys_footprint to grow on guest allocation" >&2
   exit 1
@@ -184,4 +199,4 @@ if [ "$RECLAIMED_KIB" -lt 262144 ]; then
   exit 1
 fi
 
-echo "All 4 end-to-end spike proofs PASSED (reclaimed ${RECLAIMED_KIB} KiB dirty guest RAM)."
+echo "All 4 end-to-end spike proofs PASSED (boot=${BOOT_MS} ms, vsock_p99=${VSOCK_P99_US} us, reclaimed ${RECLAIMED_KIB} KiB dirty guest RAM)."
