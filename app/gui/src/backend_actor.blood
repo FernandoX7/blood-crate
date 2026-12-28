@@ -339,6 +339,32 @@ priv fn exec_backend_mutation(
     true
 }
 
+/// Decides whether background polling should fetch heavy `/_bloodcrate/df`, `/images/json`,
+/// and `/volumes` endpoints (only on explicit refresh/mutation or throttled while Storage tab is visible).
+priv fn should_poll_storage_assets(
+    force_assets: bool,
+    win_visible: bool,
+    tab_id: u64,
+    now_ns: u64,
+    last_assets_ns: u64,
+) -> bool {
+    if force_assets {
+        return true
+    }
+    win_visible && tab_id == 2u64 && now_ns >= last_assets_ns && (now_ns - last_assets_ns) >= 15000000000u64
+}
+
+/// Decides whether relative-time container status ticks (`Up 12 seconds`) should wake the Metal UI
+/// (only when the window is visible on the Containers tab, avoiding idle/hidden GPU redraws).
+priv fn should_emit_cosmetic_status(
+    win_visible: bool,
+    tab_id: u64,
+    now_ns: u64,
+    last_status_emit_ns: u64,
+) -> bool {
+    win_visible && tab_id == 0u64 && now_ns >= last_status_emit_ns && (now_ns - last_status_emit_ns) >= 10000000000u64
+}
+
 /// Non-blocking daemon control actor running completely off the Metal render thread.
 /// Drives periodic background polling itself and suppresses duplicate Snapshot events when
 /// visible state has not changed, keeping Metal UI idle CPU near zero.
@@ -418,11 +444,11 @@ pub fn run_daemon_worker(
         if shutdown_now { break }
         if pending_refresh {
             let now = std.perf.now_ns()
+            let visible = win_visible.load(std.sync.Ordering.Acquire)
             let tab_id = active_tab.load(std.sync.Ordering.Acquire)
-            let on_storage = tab_id == 2u64
             let on_settings = tab_id == 3u64
-            let need_assets = force_assets || on_storage || (now >= last_assets_ns && (now - last_assets_ns) >= 15000000000u64)
-            let allow_cosmetic = now >= last_status_emit_ns && (now - last_status_emit_ns) >= 10000000000u64
+            let need_assets = should_poll_storage_assets(force_assets, visible, tab_id, now, last_assets_ns)
+            let allow_cosmetic = should_emit_cosmetic_status(visible, tab_id, now, last_status_emit_ns)
             let next_snap = fetch_dashboard_snapshot(cfg, need_assets, last_snap)
             last_poll_ns = std.perf.now_ns()
             if need_assets {

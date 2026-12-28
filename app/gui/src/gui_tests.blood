@@ -485,4 +485,14 @@ test "snapshot_visually_eq throttles cosmetic relative-time ticks but never hide
     let c = a.clone()
     c.containers[0u64].state = "exited"
     assert !snapshot_visually_eq(a, c, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
+
+    assert should_poll_storage_assets(true, false, 0u64, 1000u64, 1000u64)
+    assert !should_poll_storage_assets(false, true, 0u64, 30000000000u64, 0u64)
+    assert !should_poll_storage_assets(false, false, 2u64, 30000000000u64, 0u64)
+    assert !should_poll_storage_assets(false, true, 2u64, 14000000000u64, 0u64)
+    assert should_poll_storage_assets(false, true, 2u64, 15000000000u64, 0u64)
+    assert !should_emit_cosmetic_status(false, 0u64, 20000000000u64, 0u64)
+    assert !should_emit_cosmetic_status(true, 1u64, 20000000000u64, 0u64)
+    assert !should_emit_cosmetic_status(true, 0u64, 9000000000u64, 0u64)
+    assert should_emit_cosmetic_status(true, 0u64, 10000000000u64, 0u64)
 }

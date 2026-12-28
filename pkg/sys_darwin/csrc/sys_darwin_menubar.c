@@ -155,6 +155,7 @@ typedef struct {
 } BcSize;
 
 static id bc_load_menubar_template_image(Class img_cls, const char *tooltip) {
+    const char *a11y = (tooltip != NULL && tooltip[0] != '\0') ? tooltip : "BloodCrate";
     Class bundle_cls = objc_getClass("NSBundle");
     if (bundle_cls != Nil) {
         id main_b = ((id (*)(Class, SEL))objc_msgSend)(bundle_cls, sel_registerName("mainBundle"));
@@ -170,15 +171,14 @@ static id bc_load_menubar_template_image(Class img_cls, const char *tooltip) {
                     ((void (*)(id, SEL, BcSize))objc_msgSend)(img, sel_registerName("setSize:"), sz);
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
                     ((void (*)(id, SEL, id))objc_msgSend)(
-                        img, sel_registerName("setAccessibilityDescription:"),
-                        bc_nsstring(tooltip != NULL ? tooltip : "BloodCrate"));
+                        img, sel_registerName("setAccessibilityDescription:"), bc_nsstring(a11y));
                     return ((id (*)(id, SEL))objc_msgSend)(img, sel_registerName("autorelease"));
                 }
             }
         }
     }
     id sym = bc_nsstring("shippingbox.fill");
-    id desc = bc_nsstring(tooltip != NULL ? tooltip : "BloodCrate");
+    id desc = bc_nsstring(a11y);
     SEL img_sel = sel_registerName("imageWithSystemSymbolName:accessibilityDescription:");
     if (((BOOL (*)(Class, SEL, SEL))objc_msgSend)(img_cls, sel_registerName("respondsToSelector:"), img_sel)) {
         id img = ((id (*)(Class, SEL, id, id))objc_msgSend)(img_cls, img_sel, sym, desc);
