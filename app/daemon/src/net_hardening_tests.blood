@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+test "parse_containers_net_json_ipv6_loopback_and_specific_ip" {
+    let body = r#"[
+      {
+        "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "Names": ["/v6_only_web"],
+        "Ports": [
+          {"IP": "::1", "PrivatePort": 80, "PublicPort": 18094, "Type": "tcp"},
+          {"IP": "192.168.64.5", "PrivatePort": 81, "PublicPort": 18095, "Type": "tcp"},
+          {"IP": "::", "PrivatePort": 82, "PublicPort": 18096, "Type": "tcp"},
+          {"IP": "0.0.0.0", "PrivatePort": 82, "PublicPort": 18096, "Type": "tcp"}
+        ],
+        "NetworkSettings": {"Networks": {"bridge": {"IPAddress": "172.17.0.4"}}}
+      }
+    ]"#
+    let parsed = parse_containers_net_json(body)
+    let merged = bloodcrate_core.reconcile_port_targets(
+        parsed.explicit_ports.view_of(),
+        [],
+        [],
+        parsed.auto_ports.view_of(),
+        10053u16,
+    )
+    assert merged.len() == 3u64
+    // 18095 (specific IPv4) and 18096 (dual-stack -> IPv4 preferred) precede 18094 (IPv6-only ::1).
+    assert merged[0u64].host_port == 18095u16
+    assert !merged[0u64].ipv6_loopback
+    assert merged[0u64].guest_ipv4_be == 0xC0A84005u32
+    assert merged[1u64].host_port == 18096u16
+    assert !merged[1u64].ipv6_loopback
+    assert merged[1u64].guest_ipv4_be == bloodcrate_core.IPV4_LOOPBACK_BE
+    assert merged[2u64].host_port == 18094u16
+    assert merged[2u64].ipv6_loopback
+    assert parsed.dns_records.len() == 2u64
+}
+
+test "tty_cache_matches_short_container_id_prefixes" {
+    let cache = ContainerTtyCache.new()
+    defer cache.release()
+    let full_id = "ca3533d86d646b2532b1db0357f404ee821684057de5730b2c3ab9f5cc5a2921"
+    cache.record(full_id, "/my-tty", true)
+    assert cache.lookup("ca35") == Option<bool>.Some(true)
+    assert cache.lookup("ca3533d86d64") == Option<bool>.Some(true)
+    assert cache.lookup("my-tty") == Option<bool>.Some(true)
+
+    cache.begin_attach("ca35")
+    assert cache.has_pending_attach(full_id)
+    cache.end_attach("ca35")
+    assert !cache.has_pending_attach(full_id)
+}
+
+test "port_forwarder_recovers_automatically_when_conflict_clears" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let occ = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false, backlog: 8i32 })?
+        let conflict_port_res = try {
+            Result<u16, u8>.Ok(std.sys.Net.local_port(occ)?)
+        } catch {
+            std.sys.IoError { .. } => Result<u16, u8>.Err(1u8)
+        }
+        let .Ok(cport) = conflict_port_res else {
+            std.sys.Net.close_quiet(move occ)
+            assert false
+            return
+        }
+
+        let store = PortForwardStore.new()
+        defer store.release()
+        let fwd_ch = std.sync.Channel.new<FwdAcceptJob>(4u64)
+        defer std.sync.Channel.close_drain(move fwd_ch) { move j => close_fwd_accept_job(move j) }
+        let stop = std.sync.Atomic.new<bool>(false)
+        store.set_desired([
+            bloodcrate_core.PortTarget { host_port: cport, guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE, guest_port: 80u16, ipv6_loopback: false },
+        ])
+
+        scope {
+            let fwd_t = fork {
+                let s = store.share()
+                let sink = fwd_ch.sink()
+                defer s.release()
+                defer std.sync.Sink.release(move sink)
+                run_port_forwarder(s, sink, stop, bloodcrate_l10n.Locale.En, false)
+            }
+
+            let saw_conflict = false
+            for _i in 0u64..40u64 {
+                let (act, conf) = store.status_ports()
+                if act.is_empty() && conf.len() == 1u64 && conf[0u64] == cport {
+                    saw_conflict = true
+                    break
+                }
+                poll_sleep_ms(25u64)
+            }
+
+            // Release the occupied macOS port while container remains desired.
+            std.sys.Net.close_quiet(move occ)
+
+            let recovered = false
+            for _i in 0u64..80u64 {
+                let (act, conf) = store.status_ports()
+                if act.len() == 1u64 && act[0u64] == cport && conf.is_empty() {
+                    recovered = true
+                    break
+                }
+                poll_sleep_ms(50u64)
+            }
+
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(fwd_ch)
+            std.tasks.Task.join_ok(move fwd_t)
+            assert saw_conflict && recovered
+        }
+    }
+}
+
+priv fn run_multi_stalled_actor(
+    vmm_ch: std.sync.Channel<VmmActorReq>,
+    fds: Vec<i32>,
+) needs { std.sys.Net } {
+    let idx: u64 = 0u64
+    while true {
+        let req = try { vmm_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        let VmmActorReq { op, reply } = move req
+        let rep = match op {
+            .ConnectVsock { .. } => {
+                if idx < fds.len() {
+                    let raw = fds[idx]
+                    idx = idx + 1u64
+                    VmmActorReply.Connected { raw_fd: raw }
+                } else {
+                    VmmActorReply.Err { message: "exhausted" }
+                }
+            },
+            _ => VmmActorReply.Err { message: "unsupported" },
+        }
+        let _ = reply.try_send(rep)
+        std.sync.Sink.release(move reply)
+    }
+    while idx < fds.len() {
+        std.sys.Net.close_quiet(std.os.from_raw(fds[idx]))
+        idx = idx + 1u64
+    }
+}
+
+test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(16u64)
+        defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let mux_ch = std.sync.Channel.new<MuxSession>(16u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(16u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let tty_cache = ContainerTtyCache.new()
+        defer tty_cache.release()
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, vmm_ch.sink())
+        defer vmm_cli.release()
+
+        // Create 5 upstream pairs: 4 stalled Docker upgrades + 1 live shell.
+        let host_fds: Vec<i32> = []
+        let peer_fds: Vec<i32> = []
+        for _i in 0u64..5u64 {
+            let (h, p) = std.sys.Unix.pair_nonblocking()?
+            host_fds.push(std.os.into_raw(move h))
+            peer_fds.push(std.os.into_raw(move p))
+        }
+        let shell_peer_raw = peer_fds[4u64]
+
+        scope {
+            let actor_t = fork { run_multi_stalled_actor(vmm_ch, host_fds) }
+            let hs_t = fork {
+                let c = vmm_cli.share()
+                let ms = mux_ch.sink()
+                let tc = tty_cache.share()
+                defer c.release()
+                defer std.sync.Sink.release(move ms)
+                defer tc.release()
+                run_upgrade_handshaker(hs_ch, c, ms, tc)
+            }
+            let mux_t = fork { run_relay_mux(mux_ch) }
+
+            let hs_sink = hs_ch.sink()
+            defer std.sync.Sink.release(move hs_sink)
+
+            let stalled_clients: Vec<i32> = []
+            let ok = try {
+                // Enqueue 4 Docker upgrades whose upstreams never send HTTP 101.
+                for _i in 0u64..4u64 {
+                    let (c_srv, c_usr) = std.sys.Unix.pair_nonblocking()?
+                    stalled_clients.push(std.os.into_raw(move c_usr))
+                    let job = UpgradeHandshakeJob {
+                        client_fd: move c_srv,
+                        client_init: [],
+                        is_shell: false,
+                        attach_cid: "",
+                        req_wire: std.bytes.of_str("POST /exec/x/start HTTP/1.1\r\nHost: localhost\r\nUpgrade: tcp\r\n\r\n"),
+                    }
+                    match hs_sink.try_send(move job) {
+                        .Ok(()) => (),
+                        .Err(.Full { item }) | .Err(.Closed { item }) => close_upgrade_handshake_job(move item),
+                    }
+                }
+
+                // Immediately enqueue a 5th shell upgrade; single Poll handshaker must admit it with zero stall!
+                let t0 = std.perf.now_ns()
+                let (sh_srv, sh_usr) = std.sys.Unix.pair_nonblocking()?
+                let sh_job = UpgradeHandshakeJob {
+                    client_fd: move sh_srv,
+                    client_init: std.bytes.of_str("BSH1"),
+                    is_shell: true,
+                    attach_cid: "",
+                    req_wire: [],
+                }
+                match hs_sink.try_send(move sh_job) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_upgrade_handshake_job(move item),
+                }
+
+                let shell_peer = std.os.from_raw(shell_peer_raw)
+                let got = poll_read_exact(shell_peer, 4u64, 1500u64)
+                let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+                std.sys.Net.close_quiet(move shell_peer)
+                std.sys.Net.close_quiet(move sh_usr)
+
+                match move got {
+                    .Some(b) => std.text.from_utf8_lossy(b.view_of()) == "BSH1" && elapsed_ms < 500u64,
+                    .None => false,
+                }
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Net.close_quiet(std.os.from_raw(shell_peer_raw))
+                    false
+                }
+            }
+
+            // Close all 4 stalled peers so handshaker finishes cleanly on shutdown.
+            for k in 0u64..4u64 {
+                std.sys.Net.close_quiet(std.os.from_raw(peer_fds[k]))
+            }
+            for raw_c in stalled_clients {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_c))
+            }
+
+            std.sync.Channel.close(hs_ch)
+            vmm_cli.close_sink()
+            std.sync.Channel.close(vmm_ch)
+            std.sync.Channel.close(mux_ch)
+            std.tasks.Task.join_ok(move hs_t)
+            std.tasks.Task.join_ok(move mux_t)
+            std.tasks.Task.join_ok(move actor_t)
+            assert ok
+        }
+    }
+}

@@ -267,6 +267,10 @@ pub fn main() -> u8 {
             let rc = apply_docker_sock_symlink(sock_path, docker_sock_link)
             if rc == 0i32 {
                 write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
+            } else {
+                let ecode = -rc
+                let det = bloodcrate_l10n.t1(locale, "cli.err_errno", "code", "$ecode")
+                write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", det))
             }
         }
 
@@ -349,16 +353,7 @@ pub fn main() -> u8 {
                     wpool_run.run()
                 }
                 let mux_task = fork { run_relay_mux(mux_ch) }
-                let hs_task_1 = fork {
-                    let c = vmm_cli.share()
-                    let ms = mux_ch.sink()
-                    let tc = tty_cache.share()
-                    defer c.release()
-                    defer std.sync.Sink.release(move ms)
-                    defer tc.release()
-                    run_upgrade_handshaker(hs_ch, c, ms, tc)
-                }
-                let hs_task_2 = fork {
+                let hs_task = fork {
                     let c = vmm_cli.share()
                     let ms = mux_ch.sink()
                     let tc = tty_cache.share()
@@ -459,8 +454,7 @@ pub fn main() -> u8 {
                 std.sync.Channel.close(vmm_ch)
                 std.sync.Channel.close(mux_ch)
                 std.tasks.Task.join_ok(move worker_task)
-                std.tasks.Task.join_ok(move hs_task_1)
-                std.tasks.Task.join_ok(move hs_task_2)
+                std.tasks.Task.join_ok(move hs_task)
                 std.tasks.Task.join_ok(move pipe_task_1)
                 std.tasks.Task.join_ok(move pipe_task_2)
                 std.tasks.Task.join_ok(move dns_task)

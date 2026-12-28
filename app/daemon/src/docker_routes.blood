@@ -180,6 +180,10 @@ priv fn forward_docker_request(
                         } else if (meta.route_id == RT_CONTAINERS_INSPECT || meta.route_id == RT_V_CONTAINERS_INSPECT) && head.status == 200u16 {
                             if extract_inspect_tty(body.view_of()) is .Some((cid, cname, ctty)) {
                                 tty_cache.record(cid, cname, ctty)
+                                let path_cid = extract_container_id_from_path(req.path())
+                                if !path_cid.is_empty() {
+                                    tty_cache.record(path_cid, "", ctty)
+                                }
                             }
                         } else if is_container_lifecycle_route(meta.route_id) && head.status >= 200u16 && head.status < 300u16 {
                             sync_network_once(sup, ports_store, dns_store, false)

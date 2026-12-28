@@ -221,14 +221,32 @@ pub fn ContainerTtyCache.record(c: ContainerTtyCache, id: str, name: str, tty: b
     })
 }
 
+priv fn ids_match_or_prefix(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if a.len() >= 12u64 && b.starts_with(a) {
+        return true
+    }
+    if b.len() >= 12u64 && a.starts_with(b) {
+        return true
+    }
+    if a.len() >= 3u64 && b.len() == 64u64 && b.starts_with(a) {
+        return true
+    }
+    if b.len() >= 3u64 && a.len() == 64u64 && a.starts_with(b) {
+        return true
+    }
+    false
+}
+
 pub fn ContainerTtyCache.lookup(c: ContainerTtyCache, id_or_name: str) -> Option<bool> {
     if id_or_name.is_empty() {
         return Option<bool>.None
     }
     std.sync.Shared.with_mutex(c.state, |mut st| {
         for i in 0u64..st.entries.len() {
-            let k = st.entries[i].0
-            if k == id_or_name || (id_or_name.len() >= 12u64 && k.starts_with(id_or_name)) || (k.len() >= 12u64 && id_or_name.starts_with(k)) {
+            if ids_match_or_prefix(st.entries[i].0, id_or_name) {
                 return Option<bool>.Some(st.entries[i].1)
             }
         }
@@ -269,7 +287,7 @@ pub fn ContainerTtyCache.has_pending_attach(c: ContainerTtyCache, cid: str) -> b
     }
     std.sync.Shared.with_mutex(c.state, |mut st| {
         for item in st.pending_attaches {
-            if item == cid || (cid.len() >= 12u64 && item.starts_with(cid)) || (item.len() >= 12u64 && cid.starts_with(item)) {
+            if ids_match_or_prefix(item, cid) {
                 return true
             }
         }

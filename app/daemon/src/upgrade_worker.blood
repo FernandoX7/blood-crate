@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
+priv const MAX_HANDSHAKE_SLOTS: u64 = 64u64
+priv const HS_TOKEN_BASE: u64 = 700u64
+priv const HS_TIMEOUT_NS: u64 = 15000000000u64
+priv const HS_MAX_HEAD_BYTES: u64 = 65536u64
+
 /// Detached client connection awaiting off-loop upstream vsock + HTTP 101 handshake.
 pub linear struct UpgradeHandshakeJob {
     pub client_fd: std.os.Fd,
@@ -15,348 +20,319 @@ pub fn close_upgrade_handshake_job(move job: UpgradeHandshakeJob) needs { std.sy
     std.sys.Net.close_quiet(move client_fd)
 }
 
-/// Runs off the HTTP Exchange loop: connects to guest vsock (5002 for shell, 5001 for Docker),
-/// completes any upstream HTTP 101 handshake, and hands the live fd pair to `run_relay_mux`.
+priv struct HandshakeSlot {
+    active: bool = false,
+    client_fd: i32 = -1i32,
+    vsock_fd: i32 = -1i32,
+    client_init: Vec<u8> = [],
+    attach_cid: str = "",
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    deadline_ns: u64 = 0u64,
+}
+
+priv fn close_hs_slot(
+    mut poller: std.sys.Poller,
+    mut s: HandshakeSlot,
+    tty_cache: ContainerTtyCache,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !s.active {
+        return
+    }
+    let _ = sync_raw_fd_interest(mut poller, s.vsock_fd, 0u64, mut s.reg, false, false)
+    if s.client_fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(s.client_fd))
+    }
+    if s.vsock_fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(s.vsock_fd))
+    }
+    let cid = std.mem.replace<str>(mut s.attach_cid, "")
+    tty_cache.end_attach(cid)
+    s.active = false
+    s.client_fd = -1i32
+    s.vsock_fd = -1i32
+    s.client_init = []
+    s.tx.clear()
+    s.rx.clear()
+    s.deadline_ns = 0u64
+}
+
+priv fn finish_hs_head(
+    mut poller: std.sys.Poller,
+    mut s: HandshakeSlot,
+    end_idx: u64,
+    mux_sink: std.sync.Sink<MuxSession>,
+    tty_cache: ContainerTtyCache,
+) needs { std.sys.Net, std.sys.Poll } {
+    let head_res = parse_upstream_head(s.rx.view_range(0u64, end_idx))
+    s.rx.consume(end_idx + 4u64)
+    let .Ok(up_head) = move head_res else {
+        close_hs_slot(mut poller, mut s, tty_cache)
+        return
+    }
+    if up_head.status != 101u16 {
+        close_hs_slot(mut poller, mut s, tty_cache)
+        return
+    }
+    let _ = sync_raw_fd_interest(mut poller, s.vsock_fd, 0u64, mut s.reg, false, false)
+    let cid = std.mem.replace<str>(mut s.attach_cid, "")
+    tty_cache.end_attach(cid)
+    let c_raw = s.client_fd
+    let v_raw = s.vsock_fd
+    let c_init = std.mem.replace<Vec<u8>>(mut s.client_init, [])
+    let trailing = std.mem.replace<std.bytes.Bytes>(mut s.rx, std.bytes.Bytes.new())
+    s.active = false
+    s.client_fd = -1i32
+    s.vsock_fd = -1i32
+    s.tx.clear()
+    s.deadline_ns = 0u64
+
+    let sess = MuxSession {
+        left_fd: std.os.from_raw(c_raw),
+        left_init: move c_init,
+        right_fd: std.os.from_raw(v_raw),
+        right_init: std.bytes.Bytes.into_vec(move trailing),
+    }
+    match mux_sink.try_send(move sess) {
+        .Ok(()) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
+    }
+}
+
+priv fn flush_hs_tx(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let ok = true
+    while !tx.is_empty() {
+        let step = try {
+            Result<u64, u8>.Ok(std.sys.Net.send_from(fd, tx, 0u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+            std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+            std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+        }
+        match step {
+            .Ok(0u64) => {
+                ok = false
+                break
+            },
+            .Ok(n) => tx.consume(n),
+            .Err(1u8) => break,
+            .Err(2u8) => continue,
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn step_hs_slot(
+    ev: std.sys.PollEvent,
+    mut poller: std.sys.Poller,
+    mut s: HandshakeSlot,
+    mux_sink: std.sync.Sink<MuxSession>,
+    tty_cache: ContainerTtyCache,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !s.active {
+        return
+    }
+    if ev.writable && !s.tx.is_empty() {
+        if !flush_hs_tx(s.vsock_fd, mut s.tx) {
+            close_hs_slot(mut poller, mut s, tty_cache)
+            return
+        }
+    }
+    if ev.readable || ev.hangup {
+        let fd = std.os.from_raw(s.vsock_fd)
+        let eof = false
+        let failed = false
+        while s.rx.len() < HS_MAX_HEAD_BYTES {
+            let room = HS_MAX_HEAD_BYTES - s.rx.len()
+            let want = if room < 4096u64 { room } else { 4096u64 }
+            let r = try {
+                Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut s.rx, want)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+                std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+            }
+            match r {
+                .Ok(0u64) => {
+                    eof = true
+                    break
+                },
+                .Ok(_) => {
+                    if find_header_end(s.rx.view_of()) is .Some(_) {
+                        break
+                    }
+                },
+                .Err(1u8) => break,
+                .Err(2u8) => continue,
+                .Err(_) => {
+                    failed = true
+                    break
+                },
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if find_header_end(s.rx.view_of()) is .Some(end_idx) {
+            finish_hs_head(mut poller, mut s, end_idx, mux_sink, tty_cache)
+            return
+        }
+        if eof || failed || s.rx.len() >= HS_MAX_HEAD_BYTES {
+            close_hs_slot(mut poller, mut s, tty_cache)
+            return
+        }
+    }
+    if ev.error {
+        close_hs_slot(mut poller, mut s, tty_cache)
+    }
+}
+
+priv fn admit_hs_job(
+    move job: UpgradeHandshakeJob,
+    vmm_cli: VmmClient,
+    mux_sink: std.sync.Sink<MuxSession>,
+    tty_cache: ContainerTtyCache,
+    mut slots: Vec<HandshakeSlot>,
+) needs { std.sys.Net } {
+    let UpgradeHandshakeJob { client_fd, client_init, is_shell, attach_cid, req_wire } = move job
+    let port = if is_shell {
+        bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
+    } else {
+        bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
+    }
+    let vsock_res = vmm_cli.connect_vsock(port)
+    let .Ok(vsock_fd) = move vsock_res else {
+        tty_cache.end_attach(attach_cid)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if is_shell {
+        tty_cache.end_attach(attach_cid)
+        let sess = MuxSession {
+            left_fd: move client_fd,
+            left_init: move client_init,
+            right_fd: move vsock_fd,
+            right_init: [],
+        }
+        match mux_sink.try_send(move sess) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
+        }
+        return
+    }
+    let free_idx: u64 = slots.len()
+    for i in 0u64..slots.len() {
+        if !slots[i].active {
+            free_idx = i
+            break
+        }
+    }
+    if free_idx < slots.len() {
+        slots[free_idx].active = true
+        slots[free_idx].client_fd = std.os.into_raw(move client_fd)
+        slots[free_idx].vsock_fd = std.os.into_raw(move vsock_fd)
+        slots[free_idx].client_init = move client_init
+        slots[free_idx].attach_cid = attach_cid
+        slots[free_idx].tx.clear()
+        slots[free_idx].tx.push_bytes(req_wire.view_of())
+        slots[free_idx].rx.clear()
+        slots[free_idx].reg = Option<std.sys.Interest>.None
+        slots[free_idx].deadline_ns = std.perf.now_ns() + HS_TIMEOUT_NS
+        let _ = flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx)
+    } else {
+        tty_cache.end_attach(attach_cid)
+        std.sys.Net.close_quiet(move vsock_fd)
+        std.sys.Net.close_quiet(move client_fd)
+    }
+}
+
+/// Non-blocking `std.sys.Poll` upgrade handshaker off the HTTP Exchange loop: multiplexes up to
+/// 64 concurrent upstream HTTP 101 handshakes so stalled guest handshakes never block new upgrades or `bcrate shell`.
 pub fn run_upgrade_handshaker(
     ch: std.sync.Channel<UpgradeHandshakeJob>,
     vmm_cli: VmmClient,
     mux_sink: std.sync.Sink<MuxSession>,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let slots: Vec<HandshakeSlot> = Vec.with_capacity<HandshakeSlot>(MAX_HANDSHAKE_SLOTS)
+    for _i in 0u64..MAX_HANDSHAKE_SLOTS {
+        slots.push(HandshakeSlot {})
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    let ch_closed = false
+
     while true {
-        let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
-        let UpgradeHandshakeJob { client_fd, client_init, is_shell, attach_cid, req_wire } = move job
-        let port = if is_shell {
-            bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
-        } else {
-            bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
-        }
-        let vsock_res = vmm_cli.connect_vsock(port)
-        let .Ok(vsock_fd) = move vsock_res else {
-            tty_cache.end_attach(attach_cid)
-            std.sys.Net.close_quiet(move client_fd)
-            continue
-        }
-        if is_shell {
-            tty_cache.end_attach(attach_cid)
-            let sess = MuxSession {
-                left_fd: move client_fd,
-                left_init: move client_init,
-                right_fd: move vsock_fd,
-                right_init: [],
-            }
-            match mux_sink.try_send(move sess) {
-                .Ok(()) => (),
-                .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
-            }
-            continue
-        }
-        let hs_res = upstream_send_and_read_head(vsock_fd, req_wire.view_of(), 15000u64)
-        tty_cache.end_attach(attach_cid)
-        match move hs_res {
-            .Ok((up_head, trailing)) => {
-                if up_head.status == 101u16 {
-                    let sess = MuxSession {
-                        left_fd: move client_fd,
-                        left_init: move client_init,
-                        right_fd: move vsock_fd,
-                        right_init: std.bytes.Bytes.into_vec(move trailing),
-                    }
-                    match mux_sink.try_send(move sess) {
-                        .Ok(()) => (),
-                        .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
-                    }
-                } else {
-                    std.sys.Net.close_quiet(move vsock_fd)
-                    std.sys.Net.close_quiet(move client_fd)
-                }
-            },
-            .Err(_) => {
-                std.sys.Net.close_quiet(move vsock_fd)
-                std.sys.Net.close_quiet(move client_fd)
-            },
-        }
-    }
-}
-
-pub struct PipeJob {
-    pub conn: http.ConnId,
-    pub meta: http.RequestMeta,
-    pub flight: http.FlightId,
-    pub head_only: bool,
-    pub minor: u8,
-    pub req_wire: Vec<u8>,
-}
-
-priv struct PipeTableInner {
-    next_id: u64 = 1u64,
-    pending_reqs: Vec<(u64, Vec<u8>)> = [],
-    done_actions: Vec<http.PipeAction> = [],
-    cancelled: Vec<http.ConnId> = [],
-}
-
-/// Shareable state bridging non-upgrade requests on `RouteKind.Upgrade` routes
-/// (such as `POST /exec/{id}/start` with `Detach: true`) onto off-loop background pipe workers.
-pub struct DockerPipeTable {
-    priv state: std.sync.Shared<std.sync.Mutex<PipeTableInner>>,
-}
-
-pub fn DockerPipeTable.new() -> DockerPipeTable {
-    DockerPipeTable {
-        state: std.sync.Shared.new_mutex<PipeTableInner>(PipeTableInner {}),
-    }
-}
-
-pub fn DockerPipeTable.share(t: DockerPipeTable) -> DockerPipeTable {
-    DockerPipeTable { state: t.state.share() }
-}
-
-pub fn DockerPipeTable.release(move t: DockerPipeTable) {
-    let DockerPipeTable { state } = move t
-    std.sync.Shared.release_mutex(move state)
-}
-
-pub fn DockerPipeTable.register_req(t: DockerPipeTable, move req_wire: Vec<u8>) -> Option<http.FlightId> {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        if st.pending_reqs.len() >= 128u64 {
-            return Option<http.FlightId>.None
-        }
-        let fid = st.next_id
-        st.next_id = st.next_id + 1u64
-        st.pending_reqs.push((fid, move req_wire))
-        Option<http.FlightId>.Some(http.FlightId.new(fid))
-    })
-}
-
-pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Option<Vec<u8>> {
-    let fid = flight.raw()
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        let found: Option<Vec<u8>> = Option<Vec<u8>>.None
-        let kept: Vec<(u64, Vec<u8>)> = []
-        let prev = std.mem.replace<Vec<(u64, Vec<u8>)>>(mut st.pending_reqs, [])
-        for pair in move prev {
-            if found is .None && pair.0 == fid {
-                found = Option<Vec<u8>>.Some(move pair.1)
-            } else {
-                kept.push(move pair)
+        while !ch_closed {
+            match ch.try_recv() {
+                .Ok(job) => admit_hs_job(move job, vmm_cli, mux_sink, tty_cache, mut slots),
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    ch_closed = true
+                    break
+                },
             }
         }
-        st.pending_reqs = move kept
-        found
-    })
-}
 
-pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        for c in st.cancelled {
-            if c == conn {
-                return
+        let now = std.perf.now_ns()
+        let active_count: u64 = 0u64
+        for i in 0u64..slots.len() {
+            if !slots[i].active {
+                continue
             }
-        }
-        st.cancelled.push(conn)
-    })
-}
-
-pub fn DockerPipeTable.clear_cancelled(t: DockerPipeTable, conn: http.ConnId) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        let next: Vec<http.ConnId> = []
-        for c in st.cancelled {
-            if c != conn {
-                next.push(c)
+            if now >= slots[i].deadline_ns {
+                close_hs_slot(mut poller, mut slots[i], tty_cache)
+                continue
             }
-        }
-        st.cancelled = move next
-    })
-}
-
-pub fn DockerPipeTable.is_cancelled(t: DockerPipeTable, conn: http.ConnId) -> bool {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        for c in st.cancelled {
-            if c == conn {
-                return true
+            let want_w = !slots[i].tx.is_empty()
+            if !sync_raw_fd_interest(mut poller, slots[i].vsock_fd, HS_TOKEN_BASE + i, mut slots[i].reg, true, want_w) {
+                close_hs_slot(mut poller, mut slots[i], tty_cache)
+                continue
             }
+            active_count = active_count + 1u64
         }
-        false
-    })
-}
 
-pub fn DockerPipeTable.push_action(t: DockerPipeTable, move action: http.PipeAction) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        st.done_actions.push(move action)
-    })
-}
-
-pub fn DockerPipeTable.has_done(t: DockerPipeTable) -> bool {
-    std.sync.Shared.with_mutex(t.state, |mut st| !st.done_actions.is_empty())
-}
-
-pub fn DockerPipeTable.drain_actions(t: DockerPipeTable, mut out: Vec<http.PipeAction>) {
-    let taken: Vec<http.PipeAction> = std.sync.Shared.with_mutex(t.state, |mut st| {
-        std.mem.replace<Vec<http.PipeAction>>(mut st.done_actions, [])
-    })
-    for act in move taken {
-        out.push(move act)
-    }
-}
-
-priv fn upstream_headers_to_client_headers(head: UpstreamHead) -> http.ClientHeaders {
-    let h = http.ClientHeaders.new()
-    if !head.content_type.is_empty() {
-        let _ = try { h.set("Content-Type", head.content_type)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
+        if ch_closed && active_count == 0u64 {
+            break
         }
-    }
-    for pair in head.headers {
-        let _ = try { h.append(pair.0, pair.1)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    move h
-}
-
-/// Runs off the HTTP Exchange loop to serve non-upgrade requests on Upgrade routes (`POST /exec/{id}/start` `Detach: true`).
-pub fn run_pipe_worker(
-    ch: std.sync.Channel<PipeJob>,
-    vmm_cli: VmmClient,
-    pipe_tbl: DockerPipeTable,
-    handle: http.ServerHandle,
-) needs { std.sys.Net, std.sys.Poll } {
-    while true {
-        let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
-        if pipe_tbl.is_cancelled(job.conn) {
-            continue
-        }
-        let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT)
-        let .Ok(vsock_fd) = move vsock_res else {
-            if !pipe_tbl.is_cancelled(job.conn) {
-                pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                    conn: job.conn,
-                    meta: job.meta,
-                    status: 503u16,
-                    head_only: job.head_only,
-                })
-                handle.wake()
+        if active_count == 0u64 {
+            match ch.recv_timeout(50000000u64) {
+                .Ok(job) => admit_hs_job(move job, vmm_cli, mux_sink, tty_cache, mut slots),
+                .Err(.Timeout) => (),
+                .Err(.Closed) => ch_closed = true,
             }
             continue
         }
-        let head_res = upstream_send_and_read_head(vsock_fd, job.req_wire.view_of(), 60000u64)
-        match move head_res {
-            .Err(_) => {
-                std.sys.Net.close_quiet(move vsock_fd)
-                if !pipe_tbl.is_cancelled(job.conn) {
-                    pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                        conn: job.conn,
-                        meta: job.meta,
-                        status: 502u16,
-                        head_only: job.head_only,
-                    })
-                    handle.wake()
-                }
-            },
-            .Ok((head, trailing)) => {
-                let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 60000u64, job.head_only)
-                std.sys.Net.close_quiet(move vsock_fd)
-                if pipe_tbl.is_cancelled(job.conn) {
-                    continue
-                }
-                match move body_res {
-                    .Err(_) => {
-                        pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                            conn: job.conn,
-                            meta: job.meta,
-                            status: 502u16,
-                            head_only: job.head_only,
-                        })
-                    },
-                    .Ok(body) => {
-                        let has_body = !job.head_only
-                            && head.status != 204u16
-                            && head.status != 304u16
-                            && !(head.status >= 100u16 && head.status < 200u16)
-                        let headers = upstream_headers_to_client_headers(head)
-                        pipe_tbl.push_action(http.PipeAction.OpenedHead {
-                            conn: job.conn,
-                            meta: job.meta,
-                            status: head.status,
-                            headers: move headers,
-                            head_only: job.head_only,
-                            minor: job.minor,
-                            has_body,
-                        })
-                        if has_body {
-                            pipe_tbl.push_action(http.PipeAction.Chunk {
-                                conn: job.conn,
-                                meta: job.meta,
-                                flight: job.flight,
-                                chunk: move body,
-                                done: true,
-                                minor: job.minor,
-                            })
-                        }
-                    },
-                }
-                handle.wake()
-            },
-        }
-    }
-}
 
-/// Reactor-facing `http.PipeLane` implementation delivering off-loop `PipeJob` completions cleanly.
-pub layer DockerPipeLane(
-    pipe_tbl: DockerPipeTable,
-    pipe_sink: std.sync.Sink<PipeJob>,
-): http.PipeLane {
-    fn is_active() -> bool { true }
-    fn claim_reactor(_reactor_id: u64) -> bool { true }
-    fn release_reactor(_reactor_id: u64, mut _poll: std.sys.Poller) {}
-    fn next_deadline_ns(_reactor_id: u64) -> Option<u64> {
-        if pipe_tbl.has_done() { Option<u64>.Some(0u64) } else { Option<u64>.None }
-    }
-    fn enqueue(
-        _reactor_id: u64,
-        conn: http.ConnId,
-        meta: http.RequestMeta,
-        move _upstream: http.ClientRequest,
-        flight: http.FlightId,
-        head_only: bool,
-        minor: u8,
-    ) -> bool {
-        let .Some(req_wire) = pipe_tbl.take_req(flight) else { return false }
-        let job = PipeJob { conn, meta, flight, head_only, minor, req_wire: move req_wire }
-        match pipe_sink.try_send(move job) {
-            .Ok(()) => true,
-            .Err(.Full { .. }) | .Err(.Closed { .. }) => false,
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(10000000u64))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+        for ev in events {
+            let tok = ev.token.raw
+            if tok >= HS_TOKEN_BASE && tok < HS_TOKEN_BASE + MAX_HANDSHAKE_SLOTS {
+                let idx = tok - HS_TOKEN_BASE
+                step_hs_slot(ev, mut poller, mut slots[idx], mux_sink, tty_cache)
+            }
         }
     }
-    fn cancel(_reactor_id: u64, conn: http.ConnId) {
-        pipe_tbl.mark_cancelled(conn)
-    }
-    fn step(
-        _reactor_id: u64,
-        mut _poll: std.sys.Poller,
-        _ready: [std.sys.PollEvent],
-        _now_ns: u64,
-        mut out: Vec<http.PipeAction>,
-    ) -> bool {
-        pipe_tbl.drain_actions(mut out)
-        false
-    }
-    fn refill(
-        _reactor_id: u64,
-        mut _poll: std.sys.Poller,
-        _ready_conns: [http.ConnId],
-        _now_ns: u64,
-        mut _aborts: Vec<http.ConnId>,
-    ) -> bool {
-        false
-    }
-    fn finish_conn(_reactor_id: u64, mut _poll: std.sys.Poller, conn: http.ConnId, _abort: bool, _now_ns: u64) {
-        pipe_tbl.clear_cancelled(conn)
+
+    for i in 0u64..slots.len() {
+        close_hs_slot(mut poller, mut slots[i], tty_cache)
     }
 }

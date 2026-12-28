@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct PipeJob {
+    pub conn: http.ConnId,
+    pub meta: http.RequestMeta,
+    pub flight: http.FlightId,
+    pub head_only: bool,
+    pub minor: u8,
+    pub req_wire: Vec<u8>,
+}
+
+priv struct PipeTableInner {
+    next_id: u64 = 1u64,
+    pending_reqs: Vec<(u64, Vec<u8>)> = [],
+    done_actions: Vec<http.PipeAction> = [],
+    cancelled: Vec<http.ConnId> = [],
+}
+
+/// Shareable state bridging non-upgrade requests on `RouteKind.Upgrade` routes
+/// (such as `POST /exec/{id}/start` with `Detach: true`) onto off-loop background pipe workers.
+pub struct DockerPipeTable {
+    priv state: std.sync.Shared<std.sync.Mutex<PipeTableInner>>,
+}
+
+pub fn DockerPipeTable.new() -> DockerPipeTable {
+    DockerPipeTable {
+        state: std.sync.Shared.new_mutex<PipeTableInner>(PipeTableInner {}),
+    }
+}
+
+pub fn DockerPipeTable.share(t: DockerPipeTable) -> DockerPipeTable {
+    DockerPipeTable { state: t.state.share() }
+}
+
+pub fn DockerPipeTable.release(move t: DockerPipeTable) {
+    let DockerPipeTable { state } = move t
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn DockerPipeTable.register_req(t: DockerPipeTable, move req_wire: Vec<u8>) -> Option<http.FlightId> {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        if st.pending_reqs.len() >= 128u64 {
+            return Option<http.FlightId>.None
+        }
+        let fid = st.next_id
+        st.next_id = st.next_id + 1u64
+        st.pending_reqs.push((fid, move req_wire))
+        Option<http.FlightId>.Some(http.FlightId.new(fid))
+    })
+}
+
+pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Option<Vec<u8>> {
+    let fid = flight.raw()
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        let found: Option<Vec<u8>> = Option<Vec<u8>>.None
+        let kept: Vec<(u64, Vec<u8>)> = []
+        let prev = std.mem.replace<Vec<(u64, Vec<u8>)>>(mut st.pending_reqs, [])
+        for pair in move prev {
+            if found is .None && pair.0 == fid {
+                found = Option<Vec<u8>>.Some(move pair.1)
+            } else {
+                kept.push(move pair)
+            }
+        }
+        st.pending_reqs = move kept
+        found
+    })
+}
+
+pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for c in st.cancelled {
+            if c == conn {
+                return
+            }
+        }
+        st.cancelled.push(conn)
+    })
+}
+
+pub fn DockerPipeTable.clear_cancelled(t: DockerPipeTable, conn: http.ConnId) {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        let next: Vec<http.ConnId> = []
+        for c in st.cancelled {
+            if c != conn {
+                next.push(c)
+            }
+        }
+        st.cancelled = move next
+    })
+}
+
+pub fn DockerPipeTable.is_cancelled(t: DockerPipeTable, conn: http.ConnId) -> bool {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for c in st.cancelled {
+            if c == conn {
+                return true
+            }
+        }
+        false
+    })
+}
+
+pub fn DockerPipeTable.push_action(t: DockerPipeTable, move action: http.PipeAction) {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        st.done_actions.push(move action)
+    })
+}
+
+pub fn DockerPipeTable.has_done(t: DockerPipeTable) -> bool {
+    std.sync.Shared.with_mutex(t.state, |mut st| !st.done_actions.is_empty())
+}
+
+pub fn DockerPipeTable.drain_actions(t: DockerPipeTable, mut out: Vec<http.PipeAction>) {
+    let taken: Vec<http.PipeAction> = std.sync.Shared.with_mutex(t.state, |mut st| {
+        std.mem.replace<Vec<http.PipeAction>>(mut st.done_actions, [])
+    })
+    for act in move taken {
+        out.push(move act)
+    }
+}
+
+priv fn upstream_headers_to_client_headers(head: UpstreamHead) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    if !head.content_type.is_empty() {
+        let _ = try { h.set("Content-Type", head.content_type)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false
+        }
+    }
+    for pair in head.headers {
+        let _ = try { h.append(pair.0, pair.1)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false
+        }
+    }
+    move h
+}
+
+/// Runs off the HTTP Exchange loop to serve non-upgrade requests on Upgrade routes (`POST /exec/{id}/start` `Detach: true`).
+pub fn run_pipe_worker(
+    ch: std.sync.Channel<PipeJob>,
+    vmm_cli: VmmClient,
+    pipe_tbl: DockerPipeTable,
+    handle: http.ServerHandle,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
+        if pipe_tbl.is_cancelled(job.conn) {
+            continue
+        }
+        let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT)
+        let .Ok(vsock_fd) = move vsock_res else {
+            if !pipe_tbl.is_cancelled(job.conn) {
+                pipe_tbl.push_action(http.PipeAction.OpenFailed {
+                    conn: job.conn,
+                    meta: job.meta,
+                    status: 503u16,
+                    head_only: job.head_only,
+                })
+                handle.wake()
+            }
+            continue
+        }
+        let head_res = upstream_send_and_read_head(vsock_fd, job.req_wire.view_of(), 60000u64)
+        match move head_res {
+            .Err(_) => {
+                std.sys.Net.close_quiet(move vsock_fd)
+                if !pipe_tbl.is_cancelled(job.conn) {
+                    pipe_tbl.push_action(http.PipeAction.OpenFailed {
+                        conn: job.conn,
+                        meta: job.meta,
+                        status: 502u16,
+                        head_only: job.head_only,
+                    })
+                    handle.wake()
+                }
+            },
+            .Ok((head, trailing)) => {
+                let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 60000u64, job.head_only)
+                std.sys.Net.close_quiet(move vsock_fd)
+                if pipe_tbl.is_cancelled(job.conn) {
+                    continue
+                }
+                match move body_res {
+                    .Err(_) => {
+                        pipe_tbl.push_action(http.PipeAction.OpenFailed {
+                            conn: job.conn,
+                            meta: job.meta,
+                            status: 502u16,
+                            head_only: job.head_only,
+                        })
+                    },
+                    .Ok(body) => {
+                        let has_body = !job.head_only
+                            && head.status != 204u16
+                            && head.status != 304u16
+                            && !(head.status >= 100u16 && head.status < 200u16)
+                        let headers = upstream_headers_to_client_headers(head)
+                        pipe_tbl.push_action(http.PipeAction.OpenedHead {
+                            conn: job.conn,
+                            meta: job.meta,
+                            status: head.status,
+                            headers: move headers,
+                            head_only: job.head_only,
+                            minor: job.minor,
+                            has_body,
+                        })
+                        if has_body {
+                            pipe_tbl.push_action(http.PipeAction.Chunk {
+                                conn: job.conn,
+                                meta: job.meta,
+                                flight: job.flight,
+                                chunk: move body,
+                                done: true,
+                                minor: job.minor,
+                            })
+                        }
+                    },
+                }
+                handle.wake()
+            },
+        }
+    }
+}
+
+/// Reactor-facing `http.PipeLane` implementation delivering off-loop `PipeJob` completions cleanly.
+pub layer DockerPipeLane(
+    pipe_tbl: DockerPipeTable,
+    pipe_sink: std.sync.Sink<PipeJob>,
+): http.PipeLane {
+    fn is_active() -> bool { true }
+    fn claim_reactor(_reactor_id: u64) -> bool { true }
+    fn release_reactor(_reactor_id: u64, mut _poll: std.sys.Poller) {}
+    fn next_deadline_ns(_reactor_id: u64) -> Option<u64> {
+        if pipe_tbl.has_done() { Option<u64>.Some(0u64) } else { Option<u64>.None }
+    }
+    fn enqueue(
+        _reactor_id: u64,
+        conn: http.ConnId,
+        meta: http.RequestMeta,
+        move _upstream: http.ClientRequest,
+        flight: http.FlightId,
+        head_only: bool,
+        minor: u8,
+    ) -> bool {
+        let .Some(req_wire) = pipe_tbl.take_req(flight) else { return false }
+        let job = PipeJob { conn, meta, flight, head_only, minor, req_wire: move req_wire }
+        match pipe_sink.try_send(move job) {
+            .Ok(()) => true,
+            .Err(.Full { .. }) | .Err(.Closed { .. }) => false,
+        }
+    }
+    fn cancel(_reactor_id: u64, conn: http.ConnId) {
+        pipe_tbl.mark_cancelled(conn)
+    }
+    fn step(
+        _reactor_id: u64,
+        mut _poll: std.sys.Poller,
+        _ready: [std.sys.PollEvent],
+        _now_ns: u64,
+        mut out: Vec<http.PipeAction>,
+    ) -> bool {
+        pipe_tbl.drain_actions(mut out)
+        false
+    }
+    fn refill(
+        _reactor_id: u64,
+        mut _poll: std.sys.Poller,
+        _ready_conns: [http.ConnId],
+        _now_ns: u64,
+        mut _aborts: Vec<http.ConnId>,
+    ) -> bool {
+        false
+    }
+    fn finish_conn(_reactor_id: u64, mut _poll: std.sys.Poller, conn: http.ConnId, _abort: bool, _now_ns: u64) {
+        pipe_tbl.clear_cancelled(conn)
+    }
+}
