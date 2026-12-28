@@ -46,6 +46,69 @@ pub fn write_macos_resolver_config(path: str, port: u16) -> Result<(), str> need
     }
 }
 
+priv struct DnsInfo {
+    port: u16 = bloodcrate_core.DEFAULT_DNS_PORT,
+    hostnames: Vec<str> = [],
+}
+
+priv fn query_dns_info(sock_path: str, timeout_ms: u64) -> Option<DnsInfo> needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+} {
+    let resp = match unix_http_request(sock_path, "GET", "/_bloodcrate/dns", b"", timeout_ms) {
+        .Ok(r) => move r,
+        .Err(_) => return Option<DnsInfo>.None,
+    }
+    if resp.status != 200u16 {
+        return Option<DnsInfo>.None
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    try {
+        let p_u64 = cur.u64_or("port", bloodcrate_core.DEFAULT_DNS_PORT.to_u64())?
+        let port = if p_u64 > 0u64 && p_u64 <= 65535u64 { p_u64.to_u16() } else { bloodcrate_core.DEFAULT_DNS_PORT }
+        let hosts: Vec<str> = []
+        if cur.opt_field("hostnames")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? == std.json.Kind.Str {
+                        hosts.push(el.as_str()?)
+                    }
+                }
+            }
+        }
+        Option<DnsInfo>.Some(DnsInfo { port, hostnames: move hosts })
+    } catch {
+        std.json.Bad { .. } => Option<DnsInfo>.None,
+    }
+}
+
+priv fn resolver_file_matches_port(path: str, expected_port: u16) -> bool needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    let want = "port $expected_port"
+    for raw_line in text.lines() {
+        if raw_line.trim() == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_hostnames(hosts: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..hosts.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(hosts[i])
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
 pub fn cmd_dns(
     setup: bool,
     resolver_path: Option<str>,
@@ -60,9 +123,13 @@ pub fn cmd_dns(
     std.sys.Stdio,
 } {
     let paths = resolve_paths(data_dir)
-    let port: u16 = match query_status(paths.docker_sock, 1500u64) {
-        .Some(st) => if st.dns_port > 0u64 && st.dns_port <= 65535u64 { st.dns_port.to_u16() } else { bloodcrate_core.DEFAULT_DNS_PORT },
-        .None => bloodcrate_core.DEFAULT_DNS_PORT,
+    let dns_info_opt = query_dns_info(paths.docker_sock, 1500u64)
+    let port: u16 = match dns_info_opt {
+        .Some(di) => di.port,
+        .None => match query_status(paths.docker_sock, 1500u64) {
+            .Some(st) => if st.dns_port > 0u64 && st.dns_port <= 65535u64 { st.dns_port.to_u16() } else { bloodcrate_core.DEFAULT_DNS_PORT },
+            .None => bloodcrate_core.DEFAULT_DNS_PORT,
+        },
     }
     let target = match resolver_path {
         .Some(p) => if p.is_empty() { bloodcrate_core.DEFAULT_RESOLVER_PATH } else { p },
@@ -93,8 +160,23 @@ pub fn cmd_dns(
 
     write_line(bloodcrate_l10n.t(locale, "cli.dns_header"))
     write_line(bloodcrate_l10n.t1(locale, "cli.dns_endpoint", "port", "$port"))
+    if dns_info_opt is .Some(di) {
+        if !di.hostnames.is_empty() {
+            let joined = join_hostnames(di.hostnames.view_of())
+            write_line(bloodcrate_l10n.t1(locale, "cli.dns_hostnames_list", "hosts", joined))
+        }
+    }
     if file_exists(target) {
-        write_line(bloodcrate_l10n.t1(locale, "cli.dns_resolver_ok", "path", target))
+        if resolver_file_matches_port(target, port) {
+            write_line(bloodcrate_l10n.t1(locale, "cli.dns_resolver_ok", "path", target))
+        } else {
+            let args: Vec<bloodcrate_l10n.L10nArg> = [
+                bloodcrate_l10n.arg("path", target),
+                bloodcrate_l10n.arg("port", "$port"),
+            ]
+            write_line(bloodcrate_l10n.t_args(locale, "cli.dns_resolver_mismatch", args.view_of()))
+            write_line(bloodcrate_l10n.t(locale, "cli.dns_setup_hint"))
+        }
     } else {
         write_line(bloodcrate_l10n.t1(locale, "cli.dns_resolver_missing", "path", target))
         write_line(bloodcrate_l10n.t(locale, "cli.dns_setup_hint"))

@@ -183,6 +183,7 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         std.sys.IoError { .. } => return Result<(), str>.Err("poll_add_sock")
     }
     let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+    let stdin_paused = false
     let winch_reg = if winch_fd >= 0i32 { register_raw_fd(mut poller, winch_fd, TOK_WINCH) } else { false }
     defer {
         if winch_reg {
@@ -204,6 +205,18 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
     let running = true
 
     while running {
+        if stdin_open {
+            if !stdin_paused && to_sock.len() >= 65536u64 {
+                deregister_raw_fd(mut poller, 0i32)
+                stdin_paused = true
+            } else if stdin_paused && to_sock.len() < 32768u64 {
+                if register_raw_fd(mut poller, 0i32, TOK_STDIN) {
+                    stdin_paused = false
+                } else {
+                    stdin_open = false
+                }
+            }
+        }
         let want_w = !to_sock.is_empty() && !sock_wclosed
         if want_w != sock_want_w {
             let interest = if want_w {

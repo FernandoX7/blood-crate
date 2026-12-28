@@ -22,7 +22,7 @@ cleanup_net() {
   if [ -n "$VFS_DIR" ] && [ -d "$VFS_DIR" ]; then
     rm -rf "$VFS_DIR"
   fi
-  docker rm -f bc-e2e-web bc-e2e-conflict bc-dns-srv >/dev/null 2>&1 || true
+  docker rm -f bc-e2e-web bc-e2e-nopub bc-e2e-v6 bc-e2e-conflict bc-dns-srv bc_under_1 >/dev/null 2>&1 || true
   docker network rm bc-e2e-net >/dev/null 2>&1 || true
 }
 trap cleanup_net EXIT
@@ -80,6 +80,41 @@ if [ "$ZERO_UNBOUND" != "1" ]; then
 fi
 echo "    Clean zero-config port 18090 unbind verified"
 
+# Zero-config container netns listener forwarding (NO -p and NO EXPOSE).
+docker rm -f bc-e2e-nopub bc-e2e-v6 >/dev/null 2>&1 || true
+docker run -d --name bc-e2e-nopub alpine sh -c 'exec nc -lk -p 18092 -e sh -c "read _r; printf \"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nNOPUB_OK\""' >/dev/null
+NOPUB_OUT=""
+for _ in $(seq 1 40); do
+  NOPUB_OUT="$(curl -fsS --max-time 2 http://127.0.0.1:18092/ 2>/dev/null || true)"
+  if [ "$NOPUB_OUT" = "NOPUB_OK" ]; then
+    break
+  fi
+  sleep 0.15
+done
+if [ "$NOPUB_OUT" != "NOPUB_OK" ]; then
+  echo "error: zero-config container netns port 18092 forwarding failed (got='$NOPUB_OUT')" >&2
+  exit 1
+fi
+docker rm -f bc-e2e-nopub >/dev/null
+echo "    Zero-config container netns listener (no -p, no EXPOSE) 127.0.0.1:18092 -> '$NOPUB_OUT'"
+
+# Explicit IPv6 loopback Docker port publish (-p '[::1]:18094:80').
+docker run -d --name bc-e2e-v6 -p '[::1]:18094:80' alpine sh -c 'exec nc -lk -p 80 -e sh -c "read _r; printf \"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nV6PUB_OK\""' >/dev/null
+V6_OUT=""
+for _ in $(seq 1 40); do
+  V6_OUT="$(curl -fsS --max-time 2 http://127.0.0.1:18094/ 2>/dev/null || true)"
+  if [ "$V6_OUT" = "V6PUB_OK" ]; then
+    break
+  fi
+  sleep 0.15
+done
+if [ "$V6_OUT" != "V6PUB_OK" ]; then
+  echo "error: Docker -p '[::1]:18094:80' forwarding failed (got='$V6_OUT')" >&2
+  exit 1
+fi
+docker rm -f bc-e2e-v6 >/dev/null
+echo "    Docker -p '[::1]:18094:80' IPv6 loopback forwarding -> '$V6_OUT'"
+
 # Verify macOS port conflict detection does not stall or crash daemon + docker exec -d (Detach: true).
 docker exec -d bc-e2e-web sh -c 'echo DETACH_EXEC_OK > /tmp/detach.txt'
 sleep 0.2
@@ -100,7 +135,8 @@ occ.bind(("127.0.0.1", 0))
 occ.listen(4)
 cport = occ.getsockname()[1]
 subprocess.run(
-    ["docker", "run", "-d", "--name", "bc-e2e-conflict", "-p", f"{cport}:80", "alpine", "sleep", "30"],
+    ["docker", "run", "-d", "--name", "bc-e2e-conflict", "-p", f"{cport}:80", "alpine", "sh", "-c",
+     'exec nc -lk -p 80 -e sh -c "read _r; printf \\"HTTP/1.1 200 OK\\r\\nContent-Length: 6\\r\\nConnection: close\\r\\n\\r\\nRECOK!\\""'],
     env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
 )
 try:
@@ -122,10 +158,22 @@ try:
             break
         time.sleep(0.1)
     assert seen, f"expected port {cport} in port_conflicts"
-    print(f"    macOS occupied-port conflict handling verified (127.0.0.1:{cport} skipped cleanly)")
+    occ.close()
+    rec_ok = False
+    for _ in range(30):
+        r = subprocess.run(["curl", "-fsS", "--max-time", "1", f"http://127.0.0.1:{cport}/"], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout == "RECOK!":
+            rec_ok = True
+            break
+        time.sleep(0.15)
+    assert rec_ok, f"port {cport} did not recover after host released it"
+    print(f"    macOS occupied-port conflict + auto-recovery verified (127.0.0.1:{cport})")
 finally:
     subprocess.run(["docker", "rm", "-f", "bc-e2e-conflict"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    occ.close()
+    try:
+        occ.close()
+    except OSError:
+        pass
 PY
 
 echo "==> [E2E-Net 2/5] Verifying *.bloodcrate.local UDP DNS + container-to-container + outbound DNS"
@@ -172,6 +220,8 @@ assert dns_port > 0, f"dns_port missing: {st}"
 
 rc1, an1, ip1 = dns_query_a(dns_port, "bc-e2e-web.bloodcrate.local", 1)
 assert rc1 == 0 and an1 == 1 and ip1 == "127.0.0.1", (rc1, an1, ip1)
+rc1u, an1u, ip1u = dns_query_a(dns_port, "bc_e2e_web.bloodcrate.local", 1)
+assert rc1u == 0 and an1u == 1 and ip1u == "127.0.0.1", (rc1u, an1u, ip1u)
 
 rc2, an2, ip2 = dns_query_a(dns_port, "bloodcrate.local", 1)
 assert rc2 == 0 and an2 == 1 and ip2 == "127.0.0.1", (rc2, an2, ip2)

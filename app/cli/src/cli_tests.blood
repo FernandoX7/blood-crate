@@ -190,6 +190,11 @@ test "dns_resolver_setup_and_symlink_override_temp_paths" {
         assert txt.contains("nameserver 127.0.0.1")
         assert txt.contains("port 10053")
 
+        // Verify read-only bcrate dns succeeds both on matching and mismatched resolver port files.
+        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En) == 0u8
+        std.sys.write_text(resolver_file, "nameserver 127.0.0.1\nport 9999\n")?
+        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.Es) == 0u8
+
         let sock1 = std.path.join(base, "s1.sock")
         let sock2 = std.path.join(base, "s2.sock")
         let link_p = std.path.join(base, "docker.sock")
