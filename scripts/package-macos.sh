@@ -230,7 +230,7 @@ DMG_NAME="BloodCrate-${VERSION}-arm64.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 DMG_STAGE="$WORK_TMP/dmg-stage"
 mkdir -p "$DMG_STAGE"
-cp -R "$APP_DIR" "$DMG_STAGE/BloodCrate.app"
+ditto "$APP_DIR" "$DMG_STAGE/BloodCrate.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 rm -f "$DMG_PATH"
@@ -284,12 +284,22 @@ if [ "$RUN_SMOKE" = "1" ]; then
   codesign --verify --deep --strict "$DMG_MOUNT/BloodCrate.app"
   "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate" version >/dev/null
   FETCH_SMOKE_ERR=""
-  if FETCH_SMOKE_ERR="$(BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
+  if FETCH_SMOKE_ERR="$(PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
     echo "package-macos: expected bundled fetch-distro-rootfs.sh to fail cleanly when initramfs is missing" >&2
     exit 1
   fi
   if ! grep -q "missing guest initramfs" <<<"$FETCH_SMOKE_ERR"; then
     echo "package-macos: unexpected bundled fetch-distro-rootfs.sh error: $FETCH_SMOKE_ERR" >&2
+    exit 1
+  fi
+  ln -sf "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" "$WORK_TMP/fetch-distro-link"
+  FETCH_LINK_ERR=""
+  if FETCH_LINK_ERR="$(PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$WORK_TMP/fetch-distro-link" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
+    echo "package-macos: expected symlinked fetch-distro-rootfs.sh to fail cleanly when initramfs is missing" >&2
+    exit 1
+  fi
+  if ! grep -q "missing guest initramfs" <<<"$FETCH_LINK_ERR"; then
+    echo "package-macos: unexpected symlinked fetch-distro-rootfs.sh error: $FETCH_LINK_ERR" >&2
     exit 1
   fi
   hdiutil detach "$DMG_MOUNT" -quiet

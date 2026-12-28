@@ -7,7 +7,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 DL_DIR="$CACHE_ROOT/downloads/rootfs-apks"
-KERNEL_APK="$CACHE_ROOT/downloads/linux-virt-6.12.123-r0.apk"
+KERNEL_APK_NAME="linux-virt-6.12.123-r0.apk"
+KERNEL_APK_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea"
+KERNEL_APK="$CACHE_ROOT/downloads/$KERNEL_APK_NAME"
 KERNEL_IMG="$CACHE_ROOT/kernel/Image"
 INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
 VMM_BIN="$ROOT/dist/bloodcrate-vmm"
@@ -71,7 +73,19 @@ if [ ! -x "$VMM_BIN" ]; then
   "$ROOT/scripts/codesign-vmm.sh" "$VMM_BIN"
 fi
 
-mkdir -p "$DL_DIR" "$(dirname "$OUT_IMG")"
+mkdir -p "$(dirname "$KERNEL_APK")" "$DL_DIR" "$(dirname "$OUT_IMG")"
+
+if [ ! -f "$KERNEL_APK" ]; then
+  echo "[build-rootfs] downloading main/$KERNEL_APK_NAME"
+  curl -fsSL --retry 3 -o "$KERNEL_APK.tmp" "$BASE_URL/main/aarch64/$KERNEL_APK_NAME"
+  mv "$KERNEL_APK.tmp" "$KERNEL_APK"
+fi
+got_ksha="$(shasum -a 256 "$KERNEL_APK" | awk '{print $1}')"
+if [ "$got_ksha" != "$KERNEL_APK_SHA" ]; then
+  echo "[build-rootfs] SHA-256 mismatch for $KERNEL_APK_NAME: expected $KERNEL_APK_SHA got $got_ksha" >&2
+  rm -f "$KERNEL_APK"
+  exit 1
+fi
 
 for entry in "${ROOTFS_APKS[@]}"; do
   IFS='|' read -r repo pkg expected_sha <<< "$entry"

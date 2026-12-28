@@ -63,7 +63,7 @@ BloodCrate.app/
       scripts/vm/fetch-kernel.sh
 ```
 
-All bundled tools resolve sibling executables from `Contents/MacOS/` automatically via `std.sys.Process.self_path()`, and `Contents/Resources/scripts/vm/fetch-distro-rootfs.sh` automatically resolves its sibling `fetch-kernel.sh` and bundled `Contents/MacOS/bloodcrate-vmm` (overridable via `BLOODCRATE_VMM_BIN`).
+All bundled tools resolve sibling executables from `Contents/MacOS/` automatically via `std.sys.Process.self_path()`, and `Contents/Resources/scripts/vm/fetch-distro-rootfs.sh` dereferences symlinks and automatically resolves its sibling `fetch-kernel.sh` and bundled `Contents/MacOS/bloodcrate-vmm` (overridable via `BLOODCRATE_VMM_BIN`, `BLOODCRATE_KERNEL`, and `BLOODCRATE_INITRD`).
 
 ## 4. Developer ID Signing, Notarization & Stapling
 

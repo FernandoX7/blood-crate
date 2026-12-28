@@ -4,13 +4,22 @@ set -euo pipefail
 
 # Reproducibly fetches pinned-SHA-256 ARM64 Linux distro minirootfs archives
 # (alpine, debian, ubuntu) and assembles 16 GiB APFS sparse ext4 base images outside Git.
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_PATH" ]; do
+  LINK_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  case "$SCRIPT_PATH" in
+    /*) ;;
+    *) SCRIPT_PATH="$LINK_DIR/$SCRIPT_PATH" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+ROOT="$(cd -P "$SCRIPT_DIR/../.." && pwd)"
 FETCH_KERNEL_SCRIPT="$SCRIPT_DIR/fetch-kernel.sh"
 BUILD_INITRD_SCRIPT="$SCRIPT_DIR/build-guest-initramfs.sh"
 IS_APP_BUNDLE=0
 BUNDLE_VMM=""
-if [ "$(basename "$ROOT")" = "Resources" ] && [ "$(basename "$(dirname "$ROOT")")" = "Contents" ]; then
+if [ "$(basename "$ROOT")" = "Resources" ] && [ "$(basename "$(dirname "$ROOT")")" = "Contents" ] && [ ! -f "$ROOT/workspace.blood" ]; then
   IS_APP_BUNDLE=1
   BUNDLE_VMM="$(dirname "$ROOT")/MacOS/bloodcrate-vmm"
 fi
@@ -32,9 +41,23 @@ CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 DL_ROOTFS="$CACHE_ROOT/downloads/rootfs-apks"
 DL_MACHINE="$CACHE_ROOT/downloads/machine-apks"
 DL_DISTRO="$CACHE_ROOT/downloads/distro-images"
-KERNEL_APK="$CACHE_ROOT/downloads/linux-virt-6.12.123-r0.apk"
-KERNEL_IMG="$CACHE_ROOT/kernel/Image"
-INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
+KERNEL_APK_NAME="linux-virt-6.12.123-r0.apk"
+KERNEL_APK_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea"
+KERNEL_APK="$CACHE_ROOT/downloads/$KERNEL_APK_NAME"
+KERNEL_EXPLICIT=0
+if [ -n "${BLOODCRATE_KERNEL:-}" ]; then
+  KERNEL_IMG="$BLOODCRATE_KERNEL"
+  KERNEL_EXPLICIT=1
+else
+  KERNEL_IMG="$CACHE_ROOT/kernel/Image"
+fi
+INITRD_EXPLICIT=0
+if [ -n "${BLOODCRATE_INITRD:-}" ]; then
+  INITRD="$BLOODCRATE_INITRD"
+  INITRD_EXPLICIT=1
+else
+  INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
+fi
 VMM_BIN_EXPLICIT=0
 if [ -n "${BLOODCRATE_VMM_BIN:-}" ]; then
   VMM_BIN="$BLOODCRATE_VMM_BIN"
@@ -103,32 +126,46 @@ verify_fetch() {
   fi
 }
 
-if [ "$VMM_BIN_EXPLICIT" -eq 1 ] && [ ! -x "$VMM_BIN" ]; then
-  echo "[fetch-distro] configured BLOODCRATE_VMM_BIN is not executable: $VMM_BIN" >&2
+is_exec_file() {
+  [ -f "$1" ] && [ -x "$1" ]
+}
+
+if [ "$VMM_BIN_EXPLICIT" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
+  echo "[fetch-distro] configured BLOODCRATE_VMM_BIN is not an executable file: $VMM_BIN" >&2
   exit 1
 fi
-if [ "$IS_APP_BUNDLE" -eq 1 ] && [ ! -x "$VMM_BIN" ]; then
+if [ "$IS_APP_BUNDLE" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
   echo "[fetch-distro] missing bundled bloodcrate-vmm at $VMM_BIN (set BLOODCRATE_VMM_BIN or reinstall BloodCrate.app)" >&2
   exit 1
 fi
-if [ ! -f "$INITRD" ] && { [ ! -x "$BUILD_INITRD_SCRIPT" ] || [ ! -f "$ROOT/workspace.blood" ]; }; then
-  echo "[fetch-distro] missing guest initramfs at $INITRD" >&2
-  echo "[fetch-distro] prebuilt initramfs is required outside a BloodCrate source checkout (build via ./scripts/vm/build-guest-initramfs.sh from source or set BLOODCRATE_CACHE_DIR to a populated cache)" >&2
+if [ "$KERNEL_EXPLICIT" -eq 1 ] && [ ! -f "$KERNEL_IMG" ]; then
+  echo "[fetch-distro] configured BLOODCRATE_KERNEL does not exist: $KERNEL_IMG" >&2
   exit 1
 fi
-if [ ! -x "$VMM_BIN" ] && { [ ! -f "$ROOT/workspace.blood" ] || [ ! -x "$ROOT/scripts/codesign-vmm.sh" ]; }; then
+if [ "$INITRD_EXPLICIT" -eq 1 ] && [ ! -f "$INITRD" ]; then
+  echo "[fetch-distro] configured BLOODCRATE_INITRD does not exist: $INITRD" >&2
+  exit 1
+fi
+if [ ! -f "$INITRD" ] && { ! is_exec_file "$BUILD_INITRD_SCRIPT" || [ ! -f "$ROOT/workspace.blood" ]; }; then
+  echo "[fetch-distro] missing guest initramfs at $INITRD" >&2
+  echo "[fetch-distro] prebuilt initramfs is required outside a BloodCrate source checkout (build via ./scripts/vm/build-guest-initramfs.sh from source, set BLOODCRATE_INITRD, or set BLOODCRATE_CACHE_DIR to a populated cache)" >&2
+  exit 1
+fi
+if ! is_exec_file "$VMM_BIN" && { [ ! -f "$ROOT/workspace.blood" ] || ! is_exec_file "$ROOT/scripts/codesign-vmm.sh"; }; then
   echo "[fetch-distro] missing bloodcrate-vmm at $VMM_BIN (set BLOODCRATE_VMM_BIN to an executable bloodcrate-vmm binary)" >&2
   exit 1
 fi
 
-if [ -x "$FETCH_KERNEL_SCRIPT" ]; then
-  "$FETCH_KERNEL_SCRIPT"
-elif [ ! -f "$KERNEL_IMG" ] || [ ! -f "$KERNEL_APK" ]; then
-  echo "[fetch-distro] missing helper script $FETCH_KERNEL_SCRIPT and cached kernel artifacts ($KERNEL_IMG, $KERNEL_APK)" >&2
-  exit 1
+if [ "$KERNEL_EXPLICIT" -eq 0 ]; then
+  if is_exec_file "$FETCH_KERNEL_SCRIPT"; then
+    "$FETCH_KERNEL_SCRIPT"
+  elif [ ! -f "$KERNEL_IMG" ]; then
+    echo "[fetch-distro] missing helper script $FETCH_KERNEL_SCRIPT and cached kernel image ($KERNEL_IMG)" >&2
+    exit 1
+  fi
 fi
-if [ ! -f "$KERNEL_IMG" ] || [ ! -f "$KERNEL_APK" ]; then
-  echo "[fetch-distro] missing cached kernel artifacts ($KERNEL_IMG, $KERNEL_APK); remove $KERNEL_IMG and re-run to re-fetch" >&2
+if [ ! -f "$KERNEL_IMG" ]; then
+  echo "[fetch-distro] missing kernel image at $KERNEL_IMG" >&2
   exit 1
 fi
 
@@ -139,7 +176,7 @@ if [ ! -f "$INITRD" ]; then
   echo "[fetch-distro] guest initramfs was not produced at $INITRD" >&2
   exit 1
 fi
-if [ ! -x "$VMM_BIN" ]; then
+if ! is_exec_file "$VMM_BIN"; then
   if ! command -v blood >/dev/null 2>&1; then
     echo "[fetch-distro] missing bloodcrate-vmm at $VMM_BIN and blood toolchain is not in PATH (set BLOODCRATE_VMM_BIN)" >&2
     exit 1
@@ -152,7 +189,8 @@ if [ ! -x "$VMM_BIN" ]; then
   )
 fi
 
-mkdir -p "$DL_ROOTFS" "$DL_MACHINE" "$DL_DISTRO" "$(dirname "$OUT_IMG")"
+mkdir -p "$(dirname "$KERNEL_APK")" "$DL_ROOTFS" "$DL_MACHINE" "$DL_DISTRO" "$(dirname "$OUT_IMG")"
+verify_fetch "$ALPINE_BASE_URL/$KERNEL_APK_NAME" "$KERNEL_APK" "$KERNEL_APK_SHA"
 
 for entry in "${BOOTSTRAP_APKS[@]}"; do
   IFS='|' read -r pkg sha <<< "$entry"

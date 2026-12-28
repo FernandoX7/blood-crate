@@ -282,6 +282,8 @@ pub fn run_machine_actor(
                             root_dir: cfg.root_dir.clone(),
                             cache_root: cfg.cache_root.clone(),
                             vmm_bin: cfg.vmm_bin.clone(),
+                            kernel_path: cfg.kernel_path.clone(),
+                            initrd_path: cfg.initrd_path.clone(),
                             raw_name: name,
                             raw_distro: distro,
                             cpus,

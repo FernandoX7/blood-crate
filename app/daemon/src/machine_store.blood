@@ -93,13 +93,15 @@ priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.s
 }
 
 /// Ensures `$CACHE_ROOT/machines/base-<distro>.raw` exists (invoking pinned-SHA-256 fetcher script if missing).
-pub fn ensure_distro_base_image(cache_root: str, distro: str, vmm_bin: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
-    let base_img = std.path.join(std.path.join(cache_root, "machines"), "base-$distro.raw")
+pub fn ensure_distro_base_image(spec: MachineCreateSpec, distro: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let base_img = std.path.join(std.path.join(spec.cache_root, "machines"), "base-$distro.raw")
     if (try std.sys.Fs.exists(base_img)).ok() ?? false { return Result<str, str>.Ok(base_img) }
     let .Some(script) = resolve_distro_fetcher_script() else { return Result<str, str>.Err("machine_base_missing") }
     let args: Vec<str> = []
-    if !cache_root.is_empty() { args.push("BLOODCRATE_CACHE_DIR=$cache_root") }
-    if !vmm_bin.is_empty() && ((try std.sys.Fs.exists(vmm_bin)).ok() ?? false) { args.push("BLOODCRATE_VMM_BIN=$vmm_bin") }
+    if !spec.cache_root.is_empty() { args.push("BLOODCRATE_CACHE_DIR=${spec.cache_root}") }
+    if !spec.vmm_bin.is_empty() && ((try std.sys.Fs.exists(spec.vmm_bin)).ok() ?? false) { args.push("BLOODCRATE_VMM_BIN=${spec.vmm_bin}") }
+    if !spec.kernel_path.is_empty() && ((try std.sys.Fs.exists(spec.kernel_path)).ok() ?? false) { args.push("BLOODCRATE_KERNEL=${spec.kernel_path}") }
+    if !spec.initrd_path.is_empty() && ((try std.sys.Fs.exists(spec.initrd_path)).ok() ?? false) { args.push("BLOODCRATE_INITRD=${spec.initrd_path}") }
     args.push("/bin/bash")
     args.push(script)
     args.push(distro.clone())
@@ -113,8 +115,8 @@ pub fn ensure_distro_base_image(cache_root: str, distro: str, vmm_bin: str) -> R
         std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("machine_base_missing"),
     }
     match move res {
-        .Ok(_) => {
-            if (try std.sys.Fs.exists(base_img)).ok() ?? false {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } && ((try std.sys.Fs.exists(base_img)).ok() ?? false) {
                 Result<str, str>.Ok(base_img)
             } else {
                 Result<str, str>.Err("machine_base_missing")
@@ -215,6 +217,8 @@ pub struct MachineCreateSpec {
     pub root_dir: str,
     pub cache_root: str,
     pub vmm_bin: str = "",
+    pub kernel_path: str = "",
+    pub initrd_path: str = "",
     pub raw_name: str,
     pub raw_distro: str,
     pub cpus: u32,
@@ -248,7 +252,7 @@ pub fn store_create_machine(
     if (try std.sys.Fs.exists(mp.meta_json)).ok() ?? false {
         return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
     }
-    let base_img = ensure_distro_base_image(spec.cache_root, distro, spec.vmm_bin)?
+    let base_img = ensure_distro_base_image(spec, distro)?
     ensure_dir_quiet(mp.dir)
     ensure_dir_quiet(mp.snapshots_dir)
     if (try std.sys.Fs.exists(mp.disk_path)).ok() ?? false {

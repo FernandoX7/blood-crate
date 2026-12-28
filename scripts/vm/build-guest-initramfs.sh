@@ -3,10 +3,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
-SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
+abs_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
+CACHE_ROOT="$(abs_path "${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}")"
+export BLOODCRATE_CACHE_DIR="$CACHE_ROOT"
+SYSROOT="$(abs_path "${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}")"
 KERNEL_MODS="$CACHE_ROOT/kernel/modules"
-OUT_DIR="${1:-$CACHE_ROOT/guest}"
+OUT_DIR="$(abs_path "${1:-$CACHE_ROOT/guest}")"
 
 "$ROOT/scripts/vm/setup-musl-sysroot.sh"
 "$ROOT/scripts/vm/fetch-kernel.sh"
