@@ -92,10 +92,15 @@ priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.s
     Option<str>.None
 }
 
-/// Ensures `$CACHE_ROOT/machines/base-<distro>.raw` exists (invoking pinned-SHA-256 fetcher script if missing).
+priv fn is_nonempty_img(path: str) -> bool needs { std.sys.Fs } {
+    let canon = (try std.sys.Fs.resolve(path)).ok() ?? path
+    try { let st = std.sys.Fs.stat(canon)?; st.kind == std.sys.FileKind.File && st.len > 0u64 } catch { std.sys.IoError { .. } => false }
+}
+
+/// Ensures `$CACHE_ROOT/machines/base-<distro>.raw` exists and is non-empty (rebuilding via fetcher if missing/0-byte).
 pub fn ensure_distro_base_image(spec: MachineCreateSpec, distro: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let base_img = std.path.join(std.path.join(spec.cache_root, "machines"), "base-$distro.raw")
-    if (try std.sys.Fs.exists(base_img)).ok() ?? false { return Result<str, str>.Ok(base_img) }
+    if is_nonempty_img(base_img) { return Result<str, str>.Ok(base_img) }
     let .Some(script) = resolve_distro_fetcher_script() else { return Result<str, str>.Err("machine_base_missing") }
     let args: Vec<str> = []
     if !spec.cache_root.is_empty() { args.push("BLOODCRATE_CACHE_DIR=${spec.cache_root}") }
@@ -109,19 +114,11 @@ pub fn ensure_distro_base_image(spec: MachineCreateSpec, distro: str) -> Result<
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args = move args
     cmd.timeout_ns = 240000000000u64
-    let res = try {
-        Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
-    } catch {
+    let res = try { Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?) } catch {
         std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("machine_base_missing"),
     }
     match move res {
-        .Ok(out) => {
-            if out.status is .Code { code: 0u8 } && ((try std.sys.Fs.exists(base_img)).ok() ?? false) {
-                Result<str, str>.Ok(base_img)
-            } else {
-                Result<str, str>.Err("machine_base_missing")
-            }
-        },
+        .Ok(out) => if out.status is .Code { code: 0u8 } && is_nonempty_img(base_img) { Result<str, str>.Ok(base_img) } else { Result<str, str>.Err("machine_base_missing") },
         .Err(e) => Result<str, str>.Err(e),
     }
 }

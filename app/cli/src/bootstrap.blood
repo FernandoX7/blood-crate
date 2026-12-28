@@ -126,6 +126,16 @@ priv fn run_bootstrap_script(
     }
 }
 
+priv fn nonempty_file(path: str) -> bool needs { std.sys.Fs } {
+    let canon = (try std.sys.Fs.resolve(path)).ok() ?? path
+    try {
+        let st = std.sys.Fs.stat(canon)?
+        st.kind == std.sys.FileKind.File && st.len > 0u64
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub fn ensure_runtime_bootstrapped(
     locale: bloodcrate_l10n.Locale,
 ) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -133,9 +143,9 @@ pub fn ensure_runtime_bootstrapped(
     let kernel = std.path.join(std.path.join(cache, "kernel"), "Image")
     let initrd = std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz")
     let rootfs = std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw")
-    let need_kernel = !file_exists(kernel)
-    let need_initrd = !file_exists(initrd)
-    let need_rootfs = !file_exists(rootfs)
+    let need_kernel = !nonempty_file(kernel)
+    let need_initrd = !nonempty_file(initrd)
+    let need_rootfs = !nonempty_file(rootfs)
     if !need_kernel && !need_initrd && !need_rootfs {
         return Result<(), str>.Ok(())
     }
@@ -196,7 +206,7 @@ pub fn ensure_runtime_bootstrapped(
         run_bootstrap_script(env_r.view_of(), br, rargs.view_of(), locale)?
     }
 
-    if !file_exists(kernel) || !file_exists(initrd) || !file_exists(rootfs) {
+    if !nonempty_file(kernel) || !nonempty_file(initrd) || !nonempty_file(rootfs) {
         return Result<(), str>.Err(bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths"))
     }
     write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_ready"))

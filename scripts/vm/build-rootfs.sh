@@ -113,7 +113,7 @@ ROOTFS_APKS=(
   "main|zstd-libs-1.6.0-r1.apk|0d614fab1cf67b1a1258c979a6d3e9875084731ada7bfd499090f083ca506bed"
 )
 
-if [ -f "$OUT_IMG" ] && [ "$FORCE_REBUILD" != "1" ]; then
+if [ -s "$OUT_IMG" ] && [ "$FORCE_REBUILD" != "1" ]; then
   echo "[build-rootfs] ready: $OUT_IMG"
   exit 0
 fi
@@ -137,19 +137,19 @@ if [ "$IS_APP_BUNDLE" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
   echo "[build-rootfs] missing bundled bloodcrate-vmm at $VMM_BIN (set BLOODCRATE_VMM_BIN or reinstall BloodCrate.app)" >&2
   exit 1
 fi
-if [ "$KERNEL_EXPLICIT" -eq 1 ] && [ ! -f "$KERNEL_IMG" ]; then
-  echo "[build-rootfs] configured BLOODCRATE_KERNEL does not exist: $KERNEL_IMG" >&2
+if [ "$KERNEL_EXPLICIT" -eq 1 ] && [ ! -s "$KERNEL_IMG" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_KERNEL does not exist or is empty: $KERNEL_IMG" >&2
   exit 1
 fi
-if [ "$INITRD_EXPLICIT" -eq 1 ] && [ ! -f "$INITRD" ]; then
-  echo "[build-rootfs] configured BLOODCRATE_INITRD does not exist: $INITRD" >&2
+if [ "$INITRD_EXPLICIT" -eq 1 ] && [ ! -s "$INITRD" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_INITRD does not exist or is empty: $INITRD" >&2
   exit 1
 fi
-if [ -n "${BLOODCRATE_GUEST_INIT:-}" ] && [ ! -f "$BLOODCRATE_GUEST_INIT" ]; then
-  echo "[build-rootfs] configured BLOODCRATE_GUEST_INIT does not exist: $BLOODCRATE_GUEST_INIT" >&2
+if [ -n "${BLOODCRATE_GUEST_INIT:-}" ] && [ ! -s "$BLOODCRATE_GUEST_INIT" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_GUEST_INIT does not exist or is empty: $BLOODCRATE_GUEST_INIT" >&2
   exit 1
 fi
-if [ ! -f "$INITRD" ]; then
+if [ ! -s "$INITRD" ]; then
   if ! (is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init) && ! (is_exec_file "$BUILD_INITRD_SCRIPT" && [ -f "$ROOT/workspace.blood" ]); then
     echo "[build-rootfs] missing guest initramfs at $INITRD and no bundled guest_init or source checkout found" >&2
     exit 1
@@ -163,24 +163,24 @@ fi
 if [ "$KERNEL_EXPLICIT" -eq 0 ]; then
   if is_exec_file "$FETCH_KERNEL_SCRIPT"; then
     "$FETCH_KERNEL_SCRIPT"
-  elif [ ! -f "$KERNEL_IMG" ]; then
+  elif [ ! -s "$KERNEL_IMG" ]; then
     echo "[build-rootfs] missing helper script $FETCH_KERNEL_SCRIPT and cached kernel image ($KERNEL_IMG)" >&2
     exit 1
   fi
 fi
-if [ ! -f "$KERNEL_IMG" ]; then
+if [ ! -s "$KERNEL_IMG" ]; then
   echo "[build-rootfs] missing kernel image at $KERNEL_IMG" >&2
   exit 1
 fi
 
-if [ ! -f "$INITRD" ]; then
+if [ ! -s "$INITRD" ]; then
   if is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init; then
     "$PACK_INITRD_SCRIPT" "$INITRD"
   else
     "$BUILD_INITRD_SCRIPT"
   fi
 fi
-if [ ! -f "$INITRD" ]; then
+if [ ! -s "$INITRD" ]; then
   echo "[build-rootfs] guest initramfs was not produced at $INITRD" >&2
   exit 1
 fi
