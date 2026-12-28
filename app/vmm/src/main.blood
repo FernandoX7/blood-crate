@@ -7,15 +7,15 @@ priv const MAX_CONSOLE_WINDOW: u64 = 65536u64
 priv const MAX_BALLOON_WAIT_MS: u64 = 600000u64
 priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 
-priv struct CliOpts {
-    cfg: bloodcrate_core.VmConfig,
-    spike_proof: bool = false,
-    wait_marker: str = "BLOODCRATE_GUEST_READY",
-    wait_timeout_ms: u64 = 15000u64,
-    alloc_mb: u32 = 384u32,
-    balloon_target_mib: u64 = 256u64,
-    balloon_wait_ms: u64 = 6000u64,
-    checkpoint_dir: str = "",
+pub struct CliOpts {
+    pub cfg: bloodcrate_core.VmConfig,
+    pub spike_proof: bool = false,
+    pub wait_marker: str = "BLOODCRATE_GUEST_READY",
+    pub wait_timeout_ms: u64 = 15000u64,
+    pub alloc_mb: u32 = 384u32,
+    pub balloon_target_mib: u64 = 256u64,
+    pub balloon_wait_ms: u64 = 6000u64,
+    pub checkpoint_dir: str = "",
 }
 
 priv fn write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
@@ -27,7 +27,7 @@ priv fn write_stdout(data: [u8]) -> bool needs { std.sys.Stdio } {
     }
 }
 
-priv fn print_line(msg: str) needs { std.sys.Stdio } {
+pub fn print_line(msg: str) needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.new()
     out.push_str(msg)
     out.push_byte(10u8)
@@ -236,7 +236,7 @@ priv fn wait_for_console_marker(
     (false, (std.perf.now_ns() - start_ns) / 1000000u64)
 }
 
-priv fn sleep_poll_ms(ms: u64) needs { std.sys.Poll } {
+pub fn sleep_poll_ms(ms: u64) needs { std.sys.Poll } {
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return
     }
@@ -250,190 +250,6 @@ priv fn sleep_poll_ms(ms: u64) needs { std.sys.Poll } {
     } catch {
         std.sys.IoError { .. } => 0u64
     }
-}
-
-priv fn sync_checkpoint(dir: str, stage: str, pid: i32) needs { std.sys.Fs, std.sys.Poll } {
-    if dir.is_empty() {
-        return
-    }
-    let ready_path = std.path.join(dir, "$stage.ready")
-    let ack_path = std.path.join(dir, "$stage.ack")
-    let wrote = try {
-        std.sys.write_text(ready_path, "$pid\n")?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !wrote {
-        return
-    }
-    let deadline = std.perf.now_ns() + 10000000000u64
-    while std.perf.now_ns() < deadline {
-        let ack_exists = try { std.sys.Fs.exists(ack_path)? } catch {
-            std.sys.IoError { .. } => false
-        }
-        if ack_exists {
-            return
-        }
-        sleep_poll_ms(50u64)
-    }
-}
-
-priv fn run_spike_proof(
-    vm: bloodcrate_vz_mac.VzVm,
-    opts: CliOpts,
-    balloon_bytes: u64,
-) -> u8 needs {
-    std.sys.Fs,
-    std.sys.Poll,
-    std.sys.Stdio,
-    bloodcrate_vz_mac.VzNative,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
-    let vsock_fd = try { vm.connect_vsock(opts.cfg.vsock_port, 5000u32)? } catch {
-        bloodcrate_vz_mac.VzError { code, message } => {
-            print_line("vmm: connect_vsock failed ($code): $message")
-            return 1u8
-        }
-    }
-    let client = try { VsockClient.open(move vsock_fd)? } catch {
-        RpcError { message } => {
-            print_line("vmm: VsockClient.open failed: $message")
-            return 1u8
-        }
-    }
-    defer client.close()
-
-    let min_us: u64 = std.u64.MAX
-    let max_us: u64 = 0u64
-    let sum_us: u64 = 0u64
-    for seq in 1u64..=10u64 {
-        let p0 = std.perf.now_ns()
-        let resp = try {
-            client.call(bloodcrate_wire.GuestRequest.Ping { seq, payload: "bloodcrate-ping-$seq" }, 3000u64)?
-        } catch {
-            RpcError { message } => {
-                print_line("vmm: ping $seq failed: $message")
-                return 1u8
-            }
-        }
-        let dt_us = (std.perf.now_ns() - p0) / 1000u64
-        if dt_us < min_us { min_us = dt_us }
-        if dt_us > max_us { max_us = dt_us }
-        sum_us = sum_us + dt_us
-        match resp {
-            .Pong { seq: got_seq, echo, .. } => {
-                if got_seq != seq || echo != "bloodcrate-ping-$seq" {
-                    print_line("vmm: ping mismatch seq=$got_seq echo=$echo")
-                    return 1u8
-                }
-            },
-            _ => {
-                print_line("vmm: unexpected ping response")
-                return 1u8
-            },
-        }
-    }
-    let avg_us = sum_us / 10u64
-    print_line("METRIC vsock_rtt_us min=$min_us avg=$avg_us max=$max_us rounds=10")
-
-    if !opts.cfg.share_dir.is_empty() {
-        let vfs = try {
-            client.call(bloodcrate_wire.GuestRequest.VirtioFsProbe { path: "/mnt/host/probe.txt" }, 3000u64)?
-        } catch {
-            RpcError { message } => {
-                print_line("vmm: virtiofs probe failed: $message")
-                return 1u8
-            }
-        }
-        match vfs {
-            .VirtioFsResult { ok, content, error_code } => {
-                if !ok {
-                    print_line("vmm: virtiofs probe returned error_code=$error_code")
-                    return 1u8
-                }
-                let trimmed = content.trim()
-                print_line("METRIC virtiofs_probe=ok content=$trimmed")
-            },
-            _ => {
-                print_line("vmm: unexpected virtiofs response")
-                return 1u8
-            },
-        }
-    }
-
-    let pid = bloodcrate_sys_darwin.current_pid()
-    let base_fp = bloodcrate_sys_darwin.self_phys_footprint_bytes() ?? 0u64
-    print_line("METRIC balloon_stage=baseline pid=$pid phys_footprint_bytes=$base_fp")
-    sync_checkpoint(opts.checkpoint_dir, "baseline", pid)
-
-    let alloc_resp = try {
-        client.call(bloodcrate_wire.GuestRequest.AllocMem { megabytes: opts.alloc_mb, fill_byte: 0x5Au8 }, 10000u64)?
-    } catch {
-        RpcError { message } => {
-            print_line("vmm: AllocMem failed: $message")
-            return 1u8
-        }
-    }
-    sleep_poll_ms(1000u64)
-    let alloc_fp = bloodcrate_sys_darwin.self_phys_footprint_bytes() ?? 0u64
-    match alloc_resp {
-        .MemResult { allocated_mb, mem_available_kb, mem_total_kb } => {
-            print_line("METRIC balloon_stage=allocated pid=$pid alloc_mb=$allocated_mb phys_footprint_bytes=$alloc_fp guest_avail_kb=$mem_available_kb guest_total_kb=$mem_total_kb")
-        },
-        _ => {
-            print_line("vmm: unexpected AllocMem response")
-            return 1u8
-        },
-    }
-    sync_checkpoint(opts.checkpoint_dir, "allocated", pid)
-
-    let free_resp = try {
-        client.call(bloodcrate_wire.GuestRequest.FreeMem, 5000u64)?
-    } catch {
-        RpcError { message } => {
-            print_line("vmm: FreeMem failed: $message")
-            return 1u8
-        }
-    }
-    let set_ok = try { vm.set_balloon_target(balloon_bytes)?; true } catch {
-        bloodcrate_vz_mac.VzError { code, message } => {
-            print_line("vmm: set_balloon_target failed ($code): $message")
-            false
-        }
-    }
-    if !set_ok {
-        return 1u8
-    }
-
-    let wait_deadline = std.perf.now_ns() + opts.balloon_wait_ms * 1000000u64
-    let final_fp = alloc_fp
-    while std.perf.now_ns() < wait_deadline {
-        sleep_poll_ms(250u64)
-        final_fp = bloodcrate_sys_darwin.self_phys_footprint_bytes() ?? final_fp
-    }
-    let after_info = try {
-        client.call(bloodcrate_wire.GuestRequest.MemInfo, 3000u64)?
-    } catch {
-        RpcError { .. } => free_resp
-    }
-    let applied_target = vm.get_balloon_target()
-    match after_info {
-        .MemResult { mem_available_kb, mem_total_kb, .. } => {
-            print_line("METRIC balloon_stage=reclaimed pid=$pid phys_footprint_bytes=$final_fp target_bytes=$applied_target guest_avail_kb=$mem_available_kb guest_total_kb=$mem_total_kb")
-        },
-        _ => {
-            print_line("METRIC balloon_stage=reclaimed pid=$pid phys_footprint_bytes=$final_fp target_bytes=$applied_target")
-        },
-    }
-    sync_checkpoint(opts.checkpoint_dir, "reclaimed", pid)
-
-    let _ = try { client.call(bloodcrate_wire.GuestRequest.Shutdown, 2000u64)? } catch {
-        RpcError { .. } => bloodcrate_wire.GuestResponse.Ack
-    }
-    sleep_poll_ms(200u64)
-    print_line("METRIC spike_proof=ok")
-    0u8
 }
 
 priv fn run_vmm(opts: CliOpts) -> u8 needs {
@@ -537,7 +353,7 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     print_line("METRIC boot_ms=$total_boot_ms console_ready_ms=$console_ms")
 
     if !opts.cfg.control_sock.is_empty() {
-        return serve_vmm_control_loop(vm, console_fd, opts.cfg, t0)
+        return serve_vmm_control_loop(vm, console_fd, opts.cfg, t0, boot_log_raw)
     }
     if !opts.spike_proof {
         return 0u8

@@ -73,6 +73,17 @@ static void bc_configure_fd_nonblock(int fd) {
     }
 }
 
+static BOOL bc_wait_gate(dispatch_semaphore_t sem, BcAsyncGate *gate, uint32_t timeout_ms) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
+    if (dispatch_semaphore_wait(sem, deadline) != 0) {
+        if ([gate claimFinish]) {
+            return NO;
+        }
+        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    }
+    return YES;
+}
+
 static BOOL bc_add_virtiofs_share(
     NSMutableArray<VZDirectorySharingDeviceConfiguration *> *arr,
     const char *dir_path,
@@ -148,47 +159,26 @@ static BOOL bc_add_virtiofs_share(
 @end
 
 uint64_t bc_vz_vm_create(
-    uint32_t cpus,
-    uint64_t memory_bytes,
-    const char *kernel_path,
-    const char *initrd_path,
-    const char *cmdline,
-    const char *share_dir,
-    const char *share_tag,
-    const char *disk_path,
-    uint32_t flags,
-    const char *home_dir,
-    const char *tmp_dir,
-    const char *tmpdir_dir,
-    char *err_buf,
-    size_t err_cap
+    uint32_t cpus, uint64_t memory_bytes, const char *kernel_path, const char *initrd_path,
+    const char *cmdline, const char *share_dir, const char *share_tag, const char *disk_path,
+    uint32_t flags, const char *home_dir, const char *tmp_dir, const char *tmpdir_dir,
+    char *err_buf, size_t err_cap
 ) {
     @autoreleasepool {
         if (kernel_path == NULL || kernel_path[0] == '\0' || initrd_path == NULL || initrd_path[0] == '\0') {
             bc_copy_err(err_buf, err_cap, "null or empty kernel/initrd path");
             return 0;
         }
-        if (access(kernel_path, R_OK) != 0) {
-            bc_copy_err(err_buf, err_cap, "kernel path is not readable");
-            return 0;
-        }
-        if (access(initrd_path, R_OK) != 0) {
-            bc_copy_err(err_buf, err_cap, "initrd path is not readable");
+        if (access(kernel_path, R_OK) != 0 || access(initrd_path, R_OK) != 0) {
+            bc_copy_err(err_buf, err_cap, "kernel or initrd path is not readable");
             return 0;
         }
         NSString *kernelNs = bc_nsstring_utf8(kernel_path);
         NSString *initrdNs = bc_nsstring_utf8(initrd_path);
-        if (kernelNs == nil || initrdNs == nil) {
-            bc_copy_err(err_buf, err_cap, "invalid UTF-8 in kernel or initrd path");
+        NSString *cmdlineNs = (cmdline != NULL && cmdline[0] != '\0') ? bc_nsstring_utf8(cmdline) : nil;
+        if (kernelNs == nil || initrdNs == nil || (cmdline != NULL && cmdline[0] != '\0' && cmdlineNs == nil)) {
+            bc_copy_err(err_buf, err_cap, "invalid UTF-8 in boot parameters");
             return 0;
-        }
-        NSString *cmdlineNs = nil;
-        if (cmdline != NULL && cmdline[0] != '\0') {
-            cmdlineNs = bc_nsstring_utf8(cmdline);
-            if (cmdlineNs == nil) {
-                bc_copy_err(err_buf, err_cap, "invalid UTF-8 in cmdline");
-                return 0;
-            }
         }
 
         NSMutableArray<VZDirectorySharingDeviceConfiguration *> *fsDevices = [NSMutableArray array];
@@ -342,13 +332,9 @@ int32_t bc_vz_vm_start(uint64_t handle, uint32_t timeout_ms, char *err_buf, size
             }];
         });
 
-        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
-        if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            if ([gate claimFinish]) {
-                bc_copy_err(err_buf, err_cap, "VM start timed out");
-                return -ETIMEDOUT;
-            }
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (!bc_wait_gate(sem, gate, timeout_ms)) {
+            bc_copy_err(err_buf, err_cap, "VM start timed out");
+            return -ETIMEDOUT;
         }
         if (rc != 0) {
             bc_copy_err(err_buf, err_cap, errMsg != nil ? errMsg.UTF8String : "VM start failed");
@@ -400,13 +386,9 @@ int32_t bc_vz_vm_connect_vsock(uint64_t handle, uint32_t port, uint32_t timeout_
             }];
         });
 
-        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
-        if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            if ([gate claimFinish]) {
-                bc_copy_err(err_buf, err_cap, "vsock connect timed out");
-                return -ETIMEDOUT;
-            }
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (!bc_wait_gate(sem, gate, timeout_ms)) {
+            bc_copy_err(err_buf, err_cap, "vsock connect timed out");
+            return -ETIMEDOUT;
         }
         if (dup_fd < 0) {
             bc_copy_err(err_buf, err_cap, errMsg != nil ? errMsg.UTF8String : "vsock connect failed");
@@ -481,12 +463,8 @@ int32_t bc_vz_vm_stop(uint64_t handle, uint32_t timeout_ms) {
             }];
         });
 
-        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
-        if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            if ([gate claimFinish]) {
-                return -ETIMEDOUT;
-            }
-            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (!bc_wait_gate(sem, gate, timeout_ms)) {
+            return -ETIMEDOUT;
         }
         return rc;
     }

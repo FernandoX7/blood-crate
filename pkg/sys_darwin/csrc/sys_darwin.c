@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -130,12 +132,19 @@ int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *me
         memcpy(CMSG_DATA(cmsg), &raw, sizeof(int));
     }
 
+    int retries = 0;
     for (;;) {
         ssize_t n = sendmsg((int)sock_fd, &msg, 0);
         if (n >= 0) {
             return 0;
         }
         if (errno == EINTR) {
+            continue;
+        }
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && retries < 20) {
+            struct pollfd pfd = { .fd = (int)sock_fd, .events = POLLOUT, .revents = 0 };
+            (void)poll(&pfd, 1, 50);
+            retries++;
             continue;
         }
         return -errno;
@@ -357,6 +366,16 @@ int32_t bc_darwin_waitpid_nonblock(int32_t pid) {
         return 1;
     }
     return -errno;
+}
+
+int32_t bc_darwin_pid_alive(int32_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    if (kill((pid_t)pid, 0) == 0) {
+        return 1;
+    }
+    return (errno == EPERM) ? 1 : 0;
 }
 
 int32_t bc_darwin_symlink(const char *target, const char *link_path) {

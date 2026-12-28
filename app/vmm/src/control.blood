@@ -214,10 +214,67 @@ priv fn send_vmm_reply_only(
     let _ = bloodcrate_sys_darwin.send_meta_no_fd(client, encoded.view_of())
 }
 
-priv fn try_guest_shutdown_best_effort(
+priv fn drain_console_until_poweroff(
+    console_fd: std.os.Fd,
+    log_raw: i32,
+    echo_stdout: bool,
+    timeout_ms: u64,
+) needs { std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            sleep_poll_ms(500u64)
+            return
+        }
+    }
+    defer {
+        let _ = close_poller_best_effort(mut poller)
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            console_fd.borrow(),
+            std.sys.Token { raw: CTRL_TOKEN_CONSOLE },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        sleep_poll_ms(500u64)
+        return
+    }
+    let scratch = std.bytes.Bytes.zeroed(CTRL_CONSOLE_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    while std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+            std.sys.IoError { .. } => break
+        }
+        while true {
+            match bloodcrate_sys_darwin.try_read_fd(console_fd, mut scratch.slice_mut(0u64, CTRL_CONSOLE_CHUNK)) {
+                .Bytes(n) => write_console_sink(scratch.view_range(0u64, n), log_raw, echo_stdout),
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => return,
+            }
+        }
+    }
+}
+
+priv fn try_guest_shutdown_and_wait(
     vm: bloodcrate_vz_mac.VzVm,
+    console_fd: std.os.Fd,
     vsock_port: u32,
-) needs { std.sys.Poll, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
+    log_raw: i32,
+    echo_stdout: bool,
+) needs { std.sys.Poll, std.sys.Stdio, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
     let fd_opt = try { Option<std.os.Fd>.Some(vm.connect_vsock(vsock_port, 1500u32)?) } catch {
         bloodcrate_vz_mac.VzError { .. } => Option<std.os.Fd>.None
     }
@@ -226,22 +283,27 @@ priv fn try_guest_shutdown_best_effort(
         RpcError { .. } => Option<VsockClient>.None
     }
     let .Some(cli) = move cli_opt else { return }
-    defer cli.close()
-    let _ = try {
+    let sent = try {
         let _ = cli.call(bloodcrate_wire.GuestRequest.Shutdown, 1500u64)?
         true
     } catch {
         RpcError { .. } => false
     }
-    sleep_poll_ms(200u64)
+    cli.close()
+    if sent {
+        drain_console_until_poweroff(console_fd, log_raw, echo_stdout, 2500u64)
+    }
 }
 
 priv fn handle_control_client(
     move client: std.os.Fd,
     vm: bloodcrate_vz_mac.VzVm,
+    console_fd: std.os.Fd,
     cfg: bloodcrate_core.VmConfig,
     boot_ns: u64,
-) -> bool needs { std.sys.Poll, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
+    log_raw: i32,
+    echo_stdout: bool,
+) -> bool needs { std.sys.Poll, std.sys.Stdio, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
     defer bloodcrate_sys_darwin.close_owned_fd(move client)
     let .Some(cmd) = read_one_vmm_command(client, 3000u64) else {
         return false
@@ -314,7 +376,7 @@ priv fn handle_control_client(
             false
         },
         .Shutdown => {
-            try_guest_shutdown_best_effort(vm, cfg.vsock_port)
+            try_guest_shutdown_and_wait(vm, console_fd, cfg.vsock_port, log_raw, echo_stdout)
             send_vmm_reply_only(client, bloodcrate_wire.VmmReply.Ack)
             true
         },
@@ -327,6 +389,7 @@ pub fn serve_vmm_control_loop(
     console_fd: std.os.Fd,
     cfg: bloodcrate_core.VmConfig,
     boot_ns: u64,
+    log_raw: i32,
 ) -> u8 needs {
     std.sys.Fs,
     std.sys.Net,
@@ -354,20 +417,6 @@ pub fn serve_vmm_control_loop(
         remove_file_quiet(cfg.control_sock)
     }
     let _ = bloodcrate_sys_darwin.set_fd_nonblocking(listener)
-
-    let log_raw: i32 = -1i32
-    if !cfg.console_log.is_empty() {
-        match bloodcrate_sys_darwin.open_log_append(cfg.console_log) {
-            .Ok(lfd) => log_raw = std.os.into_raw(move lfd),
-            .Err(_) => log_raw = -1i32,
-        }
-    }
-    defer {
-        if log_raw >= 0i32 {
-            let owned = std.os.from_raw(log_raw)
-            bloodcrate_sys_darwin.close_owned_fd(move owned)
-        }
-    }
 
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return 1u8
@@ -400,7 +449,7 @@ pub fn serve_vmm_control_loop(
     let scratch = std.bytes.Bytes.zeroed(CTRL_CONSOLE_CHUNK)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
     let console_eof = false
-    let echo_stdout = cfg.console_log.is_empty()
+    let echo_stdout = log_raw < 0i32
 
     while !console_eof {
         let n_ev = try {
@@ -432,7 +481,7 @@ pub fn serve_vmm_control_loop(
                         std.sys.IoError { .. } => Option<std.os.Fd>.None
                     }
                     let .Some(client) = move acc else { break }
-                    let do_stop = handle_control_client(move client, vm, cfg, boot_ns)
+                    let do_stop = handle_control_client(move client, vm, console_fd, cfg, boot_ns, log_raw, echo_stdout)
                     if do_stop {
                         return 0u8
                     }

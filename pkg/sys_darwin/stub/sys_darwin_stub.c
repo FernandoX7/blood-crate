@@ -94,6 +94,11 @@ int32_t bc_darwin_waitpid_nonblock(int32_t pid) {
     return -ENOSYS;
 }
 
+int32_t bc_darwin_pid_alive(int32_t pid) {
+    (void)pid;
+    return 0;
+}
+
 int32_t bc_darwin_symlink(const char *target, const char *link_path) {
     (void)target;
     (void)link_path;

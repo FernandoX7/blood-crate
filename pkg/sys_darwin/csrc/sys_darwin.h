@@ -20,6 +20,7 @@ int32_t bc_darwin_tty_set_raw(int32_t fd);
 int32_t bc_darwin_tty_restore(int32_t fd);
 int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path);
 int32_t bc_darwin_waitpid_nonblock(int32_t pid);
+int32_t bc_darwin_pid_alive(int32_t pid);
 int32_t bc_darwin_symlink(const char *target, const char *link_path);
 
 #endif
