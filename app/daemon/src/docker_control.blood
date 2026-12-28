@@ -161,9 +161,13 @@ pub fn handle_bloodcrate_control(
         }
     }
     if route_id == RT_BC_VM_STOP {
-        let _ = sup.stop()
-        ports_store.set_desired([])
-        return ok_json_response()
+        return match sup.stop() {
+            .Ok(()) => {
+                ports_store.set_desired([])
+                ok_json_response()
+            },
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+        }
     }
     if route_id == RT_BC_VM_RESTART {
         return match sup.restart() {

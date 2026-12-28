@@ -62,6 +62,7 @@ test "fuzz_daemon_http_chunk_path_query_and_json" (_seed: u64, mut t: std.Tape) 
     )
     let _ = extract_container_id_from_path(raw.view_of())
     let _ = extract_machine_name_from_path(raw.view_of())
+    let _ = extract_snapshot_name_from_path(raw.view_of())
     let _ = extract_query_name_param(raw.view_of())
     let _ = parse_containers_net_json(raw.view_of())
     let _ = extract_json_bool(raw.view_of(), "Tty")
@@ -161,7 +162,28 @@ test "bcma1_native_c_import_rejects_corrupted_truncated_and_oversized_archives" 
             }
             std.sys.Fs.write_atomic(arch, buf.view_of())?
             assert bloodcrate_sys_darwin.import_sparse_archive(arch, disk).is_err()
+            assert store_import_machine(td.path(), "imp-$i", arch, 1700000000u64, false).is_err()
         }
+
+        // Valid > 65 KiB archive (exercises partial-prefix preflight path `st.len > cap`) + trailing-byte corruption.
+        let src_disk = td.join("large-src.raw")?
+        let big_payload = std.bytes.Bytes.with_capacity(81920u64)
+        for k in 0u64..81920u64 {
+            big_payload.push_byte(((k * 13u64 + 7u64) & 0xFFu64).to_u8())
+        }
+        std.sys.Fs.write_atomic(src_disk, big_payload.view_of())?
+        let ok_arch = td.join("large-ok.bcma")?
+        let meta = bloodcrate_core.encode_machine_meta_json(bloodcrate_core.MachineMeta { name: "bigbox", distro: "alpine" })
+        assert bloodcrate_sys_darwin.export_sparse_archive(src_disk, meta.view_of(), ok_arch) == 0i32
+        assert store_import_machine(td.path(), "bigok", ok_arch, 1700000000u64, false).is_ok()
+
+        let raw_ok = std.sys.Fs.read_regular_bounded(ok_arch, 262144u64)?
+        let corrupt = std.bytes.Bytes.with_capacity(raw_ok.len() + 1u64)
+        corrupt.push_bytes(raw_ok.view_of())
+        corrupt.push_byte(0xAAu8)
+        let bad_large = td.join("large-trailing.bcma")?
+        std.sys.Fs.write_atomic(bad_large, corrupt.view_of())?
+        assert store_import_machine(td.path(), "bigbad", bad_large, 1700000000u64, false).is_err()
     }
 }
 

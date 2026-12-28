@@ -70,7 +70,7 @@ pub fn extract_machine_name_from_path(path_bytes: [u8]) -> str {
     rest[0u64..end].clone()
 }
 
-priv fn extract_snapshot_name_from_path(path_bytes: [u8]) -> str {
+pub fn extract_snapshot_name_from_path(path_bytes: [u8]) -> str {
     let path = std.text.from_utf8_lossy(path_bytes)
     let marker = "/snapshots/"
     let idx = try { path.find(marker)? } catch { std.NotFound => return "" }
