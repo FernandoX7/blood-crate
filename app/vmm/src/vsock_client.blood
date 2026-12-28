@@ -3,6 +3,8 @@ namespace bloodcrate_vmm
 
 priv const TOKEN_VSOCK: u64 = 10u64
 priv const READ_CHUNK: u64 = 4096u64
+priv const MAX_RX_BYTES: u64 = bloodcrate_wire.MAX_FRAME_BYTES + bloodcrate_wire.FRAME_HEADER_BYTES
+priv const MAX_TIMEOUT_MS: u64 = 3600000u64
 
 @derive(std.Eq, std.Show)
 pub struct RpcError {
@@ -83,8 +85,10 @@ pub fn VsockClient.call(
     let tx = std.bytes.Bytes.from_vec(move encoded)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
     let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
-    let deadline_ns = std.perf.now_ns() + timeout_ms * 1000000u64
+    let clamped_ms = if timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { timeout_ms }
+    let deadline_ns = std.perf.now_ns() + clamped_ms * 1000000u64
     let want_write = false
+    let peer_eof = false
 
     while !tx.is_empty() {
         match bloodcrate_sys_darwin.try_write_fd(c.fd, tx.view_of()) {
@@ -111,6 +115,9 @@ pub fn VsockClient.call(
                     | bloodcrate_wire.WireError.FrameTooLarge
                     | bloodcrate_wire.WireError.Malformed => fail RpcError { message: "decode_response failed" }
                 }
+            }
+            if peer_eof {
+                fail RpcError { message: "vsock peer EOF" }
             }
         }
 
@@ -161,13 +168,19 @@ pub fn VsockClient.call(
                     }
                 }
             }
-            if ev.readable || ev.hangup {
+            if (ev.readable || ev.hangup) && !peer_eof {
                 while true {
+                    if c.rx.len() > MAX_RX_BYTES {
+                        fail RpcError { message: "vsock rx buffer limit exceeded" }
+                    }
                     match bloodcrate_sys_darwin.try_read_fd(c.fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
                         .Bytes(n) => c.rx.push_bytes(scratch.view_range(0u64, n)),
                         .WouldBlock => break,
                         .Interrupted => continue,
-                        .Eof => fail RpcError { message: "vsock peer EOF" },
+                        .Eof => {
+                            peer_eof = true
+                            break
+                        },
                         .Error { code } => fail RpcError { message: "vsock read error $code" },
                     }
                 }

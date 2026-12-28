@@ -61,6 +61,9 @@ pub fn vsock_accept(listener: std.os.Fd) -> Result<std.os.Fd, i32> needs { Linux
 }
 
 pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> LinuxIo needs { LinuxNative } {
+    if scratch.is_empty() {
+        return LinuxIo.Bytes(0u64)
+    }
     let rc = LinuxNative.fd_read_nonblock(fd.borrow().raw_fd(), mut scratch)
     if rc > 0i64 {
         LinuxIo.Bytes(rc.to_u64())
@@ -76,6 +79,9 @@ pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> LinuxIo needs { LinuxNat
 }
 
 pub fn try_write_fd(fd: std.os.Fd, data: [u8]) -> LinuxIo needs { LinuxNative } {
+    if data.is_empty() {
+        return LinuxIo.Bytes(0u64)
+    }
     let rc = LinuxNative.fd_write_nonblock(fd.borrow().raw_fd(), data)
     if rc > 0i64 {
         LinuxIo.Bytes(rc.to_u64())

@@ -3,7 +3,12 @@ namespace bloodcrate_l10n
 
 test "locale_negotiation" {
     assert negotiate_locale("es-MX") == Locale.Es
+    assert negotiate_locale("Es-MX") == Locale.Es
+    assert negotiate_locale("es_ES.UTF-8") == Locale.Es
     assert negotiate_locale("es") == Locale.Es
+    assert negotiate_locale("ES") == Locale.Es
+    assert negotiate_locale("est") == Locale.En
+    assert negotiate_locale("esperanto") == Locale.En
     assert negotiate_locale("en-US") == Locale.En
     assert negotiate_locale("fr-FR") == Locale.En
     assert negotiate_locale("") == Locale.En

@@ -14,3 +14,13 @@ test "self_pid_and_phys_footprint" {
         }
     }
 }
+
+test "empty_slice_nonblock_io_returns_zero_not_eof" {
+    provide { DarwinNative } {
+        let dummy = std.os.from_raw(-1i32)
+        let empty = std.bytes.Bytes.new()
+        assert try_read_fd(dummy, mut empty.slice_mut(0u64, 0u64)) == NonblockIo.Bytes(0u64)
+        assert try_write_fd(dummy, empty.view_of()) == NonblockIo.Bytes(0u64)
+        let _ = std.os.into_raw(move dummy)
+    }
+}

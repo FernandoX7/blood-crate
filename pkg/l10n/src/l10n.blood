@@ -16,9 +16,25 @@ pub enum MessageKey {
     HijackAttached,
 }
 
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
 pub fn negotiate_locale(tag: str) -> Locale {
     let clean = tag.trim()
-    if clean.starts_with("es") || clean.starts_with("ES") {
+    if clean.len() < 2u64 {
+        return Locale.En
+    }
+    let b0 = ascii_lower(clean.byte(0u64))
+    let b1 = ascii_lower(clean.byte(1u64))
+    if b0 != 101u8 || b1 != 115u8 {
+        return Locale.En
+    }
+    if clean.len() == 2u64 {
+        return Locale.Es
+    }
+    let sep = clean.byte(2u64)
+    if sep == 45u8 || sep == 95u8 || sep == 46u8 || sep == 64u8 {
         Locale.Es
     } else {
         Locale.En

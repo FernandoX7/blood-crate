@@ -33,6 +33,9 @@ pub fn self_phys_footprint_bytes() -> Option<u64> needs { DarwinNative } {
 }
 
 pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> NonblockIo needs { DarwinNative } {
+    if scratch.is_empty() {
+        return NonblockIo.Bytes(0u64)
+    }
     let rc = DarwinNative.fd_read_nonblock(fd.borrow().raw_fd(), mut scratch)
     if rc > 0i64 {
         NonblockIo.Bytes(rc.to_u64())
@@ -48,6 +51,9 @@ pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> NonblockIo needs { Darwi
 }
 
 pub fn try_write_fd(fd: std.os.Fd, data: [u8]) -> NonblockIo needs { DarwinNative } {
+    if data.is_empty() {
+        return NonblockIo.Bytes(0u64)
+    }
     let rc = DarwinNative.fd_write_nonblock(fd.borrow().raw_fd(), data)
     if rc > 0i64 {
         NonblockIo.Bytes(rc.to_u64())

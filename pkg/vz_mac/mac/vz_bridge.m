@@ -4,12 +4,40 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "vz_bridge.h"
+
+@interface BcAsyncGate : NSObject
+- (BOOL)claimFinish;
+@end
+
+@implementation BcAsyncGate {
+    _Atomic bool _finished;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        atomic_init(&_finished, false);
+    }
+    return self;
+}
+- (BOOL)claimFinish {
+    return !atomic_exchange(&_finished, true);
+}
+@end
+
+static NSString *bc_nsstring_utf8(const char *s) {
+    if (s == NULL) {
+        return nil;
+    }
+    return [NSString stringWithUTF8String:s];
+}
 
 static void bc_copy_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf == NULL || err_cap == 0) {
@@ -31,17 +59,25 @@ static void bc_copy_nserror(char *err_buf, size_t err_cap, NSError *err) {
     bc_copy_err(err_buf, err_cap, desc != NULL ? desc : "Virtualization error");
 }
 
+static void bc_set_cloexec(int fd) {
+    int fdflags = fcntl(fd, F_GETFD, 0);
+    if (fdflags >= 0) {
+        (void)fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+    }
+}
+
 static int bc_configure_fd_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
-    int fdflags = fcntl(fd, F_GETFD, 0);
-    if (fdflags >= 0) {
-        (void)fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
-    }
+    bc_set_cloexec(fd);
     int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+#ifdef F_SETNOSIGPIPE
+        (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
+    }
     return 0;
 }
 
@@ -81,6 +117,44 @@ uint64_t bc_vz_vm_create(
             bc_copy_err(err_buf, err_cap, "null or empty kernel/initrd path");
             return 0;
         }
+        if (access(kernel_path, R_OK) != 0) {
+            bc_copy_err(err_buf, err_cap, "kernel path is not readable");
+            return 0;
+        }
+        if (access(initrd_path, R_OK) != 0) {
+            bc_copy_err(err_buf, err_cap, "initrd path is not readable");
+            return 0;
+        }
+        NSString *kernelNs = bc_nsstring_utf8(kernel_path);
+        NSString *initrdNs = bc_nsstring_utf8(initrd_path);
+        if (kernelNs == nil || initrdNs == nil) {
+            bc_copy_err(err_buf, err_cap, "invalid UTF-8 in kernel or initrd path");
+            return 0;
+        }
+        NSString *cmdlineNs = nil;
+        if (cmdline != NULL && cmdline[0] != '\0') {
+            cmdlineNs = bc_nsstring_utf8(cmdline);
+            if (cmdlineNs == nil) {
+                bc_copy_err(err_buf, err_cap, "invalid UTF-8 in cmdline");
+                return 0;
+            }
+        }
+        NSString *shareDirNs = nil;
+        NSString *shareTagNs = nil;
+        if (share_dir != NULL && share_dir[0] != '\0' &&
+            share_tag != NULL && share_tag[0] != '\0') {
+            struct stat st;
+            if (stat(share_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                bc_copy_err(err_buf, err_cap, "share_dir does not exist or is not a directory");
+                return 0;
+            }
+            shareDirNs = bc_nsstring_utf8(share_dir);
+            shareTagNs = bc_nsstring_utf8(share_tag);
+            if (shareDirNs == nil || shareTagNs == nil) {
+                bc_copy_err(err_buf, err_cap, "invalid UTF-8 in share_dir or share_tag");
+                return 0;
+            }
+        }
 
         int out_pipe[2] = { -1, -1 };
         int in_pipe[2] = { -1, -1 };
@@ -96,16 +170,18 @@ uint64_t bc_vz_vm_create(
         }
         bc_configure_fd_nonblock(out_pipe[0]);
         bc_configure_fd_nonblock(in_pipe[1]);
+        bc_set_cloexec(out_pipe[1]);
+        bc_set_cloexec(in_pipe[0]);
 
         VZVirtualMachineConfiguration *vzCfg = [[VZVirtualMachineConfiguration alloc] init];
         vzCfg.CPUCount = (NSUInteger)cpus;
         vzCfg.memorySize = memory_bytes;
 
-        NSURL *kernelUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:kernel_path]];
+        NSURL *kernelUrl = [NSURL fileURLWithPath:kernelNs];
         VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:kernelUrl];
-        boot.initialRamdiskURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:initrd_path]];
-        if (cmdline != NULL && cmdline[0] != '\0') {
-            boot.commandLine = [NSString stringWithUTF8String:cmdline];
+        boot.initialRamdiskURL = [NSURL fileURLWithPath:initrdNs];
+        if (cmdlineNs != nil) {
+            boot.commandLine = cmdlineNs;
         }
         vzCfg.bootLoader = boot;
 
@@ -134,21 +210,19 @@ uint64_t bc_vz_vm_create(
         vzCfg.memoryBalloonDevices = @[balloonCfg];
 
         /* Optional VirtioFS directory share. */
-        if (share_dir != NULL && share_dir[0] != '\0' &&
-            share_tag != NULL && share_tag[0] != '\0') {
-            NSString *tag = [NSString stringWithUTF8String:share_tag];
+        if (shareDirNs != nil && shareTagNs != nil) {
             NSError *tagErr = nil;
-            if (![VZVirtioFileSystemDeviceConfiguration validateTag:tag error:&tagErr]) {
+            if (![VZVirtioFileSystemDeviceConfiguration validateTag:shareTagNs error:&tagErr]) {
                 close(out_pipe[0]);
                 close(in_pipe[1]);
                 bc_copy_nserror(err_buf, err_cap, tagErr);
                 return 0;
             }
-            NSURL *shareUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:share_dir]];
+            NSURL *shareUrl = [NSURL fileURLWithPath:shareDirNs];
             VZSharedDirectory *sharedDir = [[VZSharedDirectory alloc] initWithURL:shareUrl readOnly:NO];
             VZSingleDirectoryShare *share = [[VZSingleDirectoryShare alloc] initWithDirectory:sharedDir];
             VZVirtioFileSystemDeviceConfiguration *fsCfg =
-                [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:tag];
+                [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:shareTagNs];
             fsCfg.share = share;
             vzCfg.directorySharingDevices = @[fsCfg];
         }
@@ -203,11 +277,15 @@ int32_t bc_vz_vm_start(uint64_t handle, uint32_t timeout_ms, char *err_buf, size
     @autoreleasepool {
         BcVmBox *box = (__bridge BcVmBox *)(void *)(uintptr_t)handle;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        BcAsyncGate *gate = [[BcAsyncGate alloc] init];
         __block int32_t rc = 0;
         __block NSString *errMsg = nil;
 
         dispatch_async(box.queue, ^{
             [box.vm startWithCompletionHandler:^(NSError * _Nullable err) {
+                if (![gate claimFinish]) {
+                    return;
+                }
                 if (err != nil) {
                     rc = -1;
                     errMsg = err.localizedDescription;
@@ -218,8 +296,11 @@ int32_t bc_vz_vm_start(uint64_t handle, uint32_t timeout_ms, char *err_buf, size
 
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            bc_copy_err(err_buf, err_cap, "VM start timed out");
-            return -ETIMEDOUT;
+            if ([gate claimFinish]) {
+                bc_copy_err(err_buf, err_cap, "VM start timed out");
+                return -ETIMEDOUT;
+            }
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         }
         if (rc != 0) {
             bc_copy_err(err_buf, err_cap, errMsg != nil ? errMsg.UTF8String : "VM start failed");
@@ -236,18 +317,24 @@ int32_t bc_vz_vm_connect_vsock(uint64_t handle, uint32_t port, uint32_t timeout_
     @autoreleasepool {
         BcVmBox *box = (__bridge BcVmBox *)(void *)(uintptr_t)handle;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        BcAsyncGate *gate = [[BcAsyncGate alloc] init];
         __block int32_t dup_fd = -ECONNREFUSED;
         __block NSString *errMsg = nil;
 
         dispatch_async(box.queue, ^{
             VZVirtioSocketDevice *dev = (VZVirtioSocketDevice *)box.vm.socketDevices.firstObject;
             if (dev == nil) {
-                dup_fd = -ENODEV;
-                errMsg = @"no VZVirtioSocketDevice attached";
-                dispatch_semaphore_signal(sem);
+                if ([gate claimFinish]) {
+                    dup_fd = -ENODEV;
+                    errMsg = @"no VZVirtioSocketDevice attached";
+                    dispatch_semaphore_signal(sem);
+                }
                 return;
             }
             [dev connectToPort:port completionHandler:^(VZVirtioSocketConnection * _Nullable conn, NSError * _Nullable err) {
+                if (![gate claimFinish]) {
+                    return;
+                }
                 if (err != nil || conn == nil) {
                     dup_fd = -ECONNREFUSED;
                     errMsg = err != nil ? err.localizedDescription : @"null vsock connection";
@@ -269,8 +356,11 @@ int32_t bc_vz_vm_connect_vsock(uint64_t handle, uint32_t port, uint32_t timeout_
 
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            bc_copy_err(err_buf, err_cap, "vsock connect timed out");
-            return -ETIMEDOUT;
+            if ([gate claimFinish]) {
+                bc_copy_err(err_buf, err_cap, "vsock connect timed out");
+                return -ETIMEDOUT;
+            }
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         }
         if (dup_fd < 0) {
             bc_copy_err(err_buf, err_cap, errMsg != nil ? errMsg.UTF8String : "vsock connect failed");
@@ -324,14 +414,20 @@ int32_t bc_vz_vm_stop(uint64_t handle, uint32_t timeout_ms) {
     @autoreleasepool {
         BcVmBox *box = (__bridge BcVmBox *)(void *)(uintptr_t)handle;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        BcAsyncGate *gate = [[BcAsyncGate alloc] init];
         __block int32_t rc = 0;
 
         dispatch_async(box.queue, ^{
-            if (box.vm.state == VZVirtualMachineStateStopped) {
-                dispatch_semaphore_signal(sem);
+            if (box.vm.state == VZVirtualMachineStateStopped || !box.vm.canStop) {
+                if ([gate claimFinish]) {
+                    dispatch_semaphore_signal(sem);
+                }
                 return;
             }
             [box.vm stopWithCompletionHandler:^(NSError * _Nullable err) {
+                if (![gate claimFinish]) {
+                    return;
+                }
                 if (err != nil) {
                     rc = -1;
                 }
@@ -341,7 +437,10 @@ int32_t bc_vz_vm_stop(uint64_t handle, uint32_t timeout_ms) {
 
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC);
         if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            return -ETIMEDOUT;
+            if ([gate claimFinish]) {
+                return -ETIMEDOUT;
+            }
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         }
         return rc;
     }
@@ -353,6 +452,13 @@ void bc_vz_vm_destroy(uint64_t handle) {
     }
     @autoreleasepool {
         BcVmBox *box = (__bridge_transfer BcVmBox *)(void *)(uintptr_t)handle;
-        (void)box;
+        dispatch_queue_t q = box.queue;
+        if (q != nil) {
+            dispatch_sync(q, ^{
+                box.vm = nil;
+            });
+        } else {
+            box.vm = nil;
+        }
     }
 }

@@ -5,6 +5,7 @@ priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_CLIENT: u64 = 2u64
 priv const VSOCK_PORT: u32 = 5000u32
 priv const READ_CHUNK: u64 = 4096u64
+priv const MAX_RX_BYTES: u64 = bloodcrate_wire.MAX_FRAME_BYTES + bloodcrate_wire.FRAME_HEADER_BYTES
 
 priv fn log_line(msg: str) needs { bloodcrate_sys_linux.LinuxNative } {
     let out = std.bytes.Bytes.new()
@@ -112,6 +113,46 @@ priv fn flush_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { bloodcr
     true
 }
 
+priv fn sync_client_interest(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    mut current: Option<std.sys.Interest>,
+    want_read: bool,
+    want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    let desired = if want_read && want_write {
+        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Readable).with(.Writable))
+    } else if want_read {
+        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Readable))
+    } else if want_write {
+        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Writable))
+    } else {
+        Option<std.sys.Interest>.None
+    }
+    if desired == current {
+        return true
+    }
+    let ok = match (current, desired) {
+        (.None, .Some(next)) => try {
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_CLIENT }, next)?
+            true
+        } catch { std.sys.IoError { .. } => false },
+        (.Some(_), .Some(next)) => try {
+            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_CLIENT }, next)?
+            true
+        } catch { std.sys.IoError { .. } => false },
+        (.Some(_), .None) => try {
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+            true
+        } catch { std.sys.IoError { .. } => false },
+        (.None, .None) => true,
+    }
+    if ok {
+        current = desired
+    }
+    ok
+}
+
 priv fn serve_client(
     move client: std.os.Fd,
     boot_ns: u64,
@@ -124,46 +165,27 @@ priv fn serve_client(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
-    let reg_ok = try {
-        std.sys.Poll.register_fd(
-            mut poller,
-            client.borrow(),
-            std.sys.Token { raw: TOKEN_CLIENT },
-            std.sys.Interest.of(.Readable),
-        )?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !reg_ok {
-        return false
-    }
 
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     let tx = std.bytes.Bytes.with_capacity(8192u64)
     let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
-    let want_write = false
+    let reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None
+    let read_eof = false
+    let write_closed = false
     let shutdown_requested = false
 
     while true {
-        let next_write = !tx.is_empty()
-        if next_write != want_write {
-            let interest = if next_write {
-                std.sys.Interest.of(.Readable).with(.Writable)
-            } else {
-                std.sys.Interest.of(.Readable)
-            }
-            let mod_ok = try {
-                std.sys.Poll.modify_fd(mut poller, client.borrow(), std.sys.Token { raw: TOKEN_CLIENT }, interest)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            if !mod_ok {
-                break
-            }
-            want_write = next_write
+        if shutdown_requested && tx.is_empty() {
+            return true
+        }
+        if write_closed || (read_eof && tx.is_empty()) {
+            break
+        }
+        let want_read = !read_eof && !shutdown_requested
+        let want_write = !tx.is_empty() && !write_closed
+        if !sync_client_interest(mut poller, client, mut reg, want_read, want_write) {
+            break
         }
 
         let n_ev = try {
@@ -176,18 +198,22 @@ priv fn serve_client(
             continue
         }
 
-        let peer_closed = false
         for ev in events {
             if ev.token.raw != TOKEN_CLIENT {
                 continue
             }
-            if ev.writable && !tx.is_empty() {
+            if ev.writable && !tx.is_empty() && !write_closed {
                 if !flush_tx(client, mut tx) {
-                    peer_closed = true
+                    write_closed = true
                 }
             }
-            if ev.readable || ev.hangup {
+            if (ev.readable || ev.hangup) && !read_eof {
                 while true {
+                    if rx.len() > MAX_RX_BYTES {
+                        read_eof = true
+                        write_closed = true
+                        break
+                    }
                     let io = bloodcrate_sys_linux.try_read_fd(client, mut scratch.slice_mut(0u64, READ_CHUNK))
                     match io {
                         .Bytes(n) => {
@@ -196,22 +222,24 @@ priv fn serve_client(
                         .WouldBlock => break,
                         .Interrupted => continue,
                         .Eof => {
-                            peer_closed = true
+                            read_eof = true
                             break
                         },
                         .Error { .. } => {
-                            peer_closed = true
+                            read_eof = true
+                            write_closed = true
                             break
                         },
                     }
                 }
-                while true {
+                while !write_closed {
                     let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
                         bloodcrate_wire.WireError.Truncated
                         | bloodcrate_wire.WireError.BadMagic
                         | bloodcrate_wire.WireError.FrameTooLarge
                         | bloodcrate_wire.WireError.Malformed => {
-                            peer_closed = true
+                            read_eof = true
+                            write_closed = true
                             Option<Vec<u8>>.None
                         }
                     }
@@ -234,24 +262,27 @@ priv fn serve_client(
                     }
                     tx.push_bytes(encoded.view_of())
                 }
-                if !tx.is_empty() {
+                if !tx.is_empty() && !write_closed {
                     if !flush_tx(client, mut tx) {
-                        peer_closed = true
+                        write_closed = true
                     }
                 }
             }
             if ev.error {
-                peer_closed = true
+                read_eof = true
+                write_closed = true
             }
         }
-        if shutdown_requested && tx.is_empty() {
-            return true
-        }
-        if peer_closed {
-            break
-        }
     }
+    let _ = sync_client_interest(mut poller, client, mut reg, false, false)
     shutdown_requested
+}
+
+priv fn mount_or_log(source: str, target: str, fstype: str) needs { bloodcrate_sys_linux.LinuxNative } {
+    let rc = bloodcrate_sys_linux.mount_fs(source, target, fstype, 0u64, "")
+    if rc != 0i32 {
+        log_line("mount $target ($fstype) failed rc=$rc")
+    }
 }
 
 priv fn load_virtio_modules() needs { bloodcrate_sys_linux.LinuxNative } {
@@ -274,10 +305,10 @@ priv fn load_virtio_modules() needs { bloodcrate_sys_linux.LinuxNative } {
 pub fn main() -> u8 {
     provide { std.sys.Host, bloodcrate_sys_linux.LinuxNative } {
         let boot_ns = std.perf.now_ns()
-        let _ = bloodcrate_sys_linux.mount_fs("proc", "/proc", "proc", 0u64, "")
-        let _ = bloodcrate_sys_linux.mount_fs("sysfs", "/sys", "sysfs", 0u64, "")
-        let _ = bloodcrate_sys_linux.mount_fs("devtmpfs", "/dev", "devtmpfs", 0u64, "")
-        let _ = bloodcrate_sys_linux.mount_fs("tmpfs", "/tmp", "tmpfs", 0u64, "")
+        mount_or_log("proc", "/proc", "proc")
+        mount_or_log("sysfs", "/sys", "sysfs")
+        mount_or_log("devtmpfs", "/dev", "devtmpfs")
+        mount_or_log("tmpfs", "/tmp", "tmpfs")
 
         load_virtio_modules()
 

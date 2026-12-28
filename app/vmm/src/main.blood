@@ -3,6 +3,8 @@ namespace bloodcrate_vmm
 
 priv const TOKEN_CONSOLE: u64 = 1u64
 priv const CONSOLE_CHUNK: u64 = 4096u64
+priv const MAX_BALLOON_WAIT_MS: u64 = 600000u64
+priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 
 priv struct CliOpts {
     cfg: bloodcrate_core.VmConfig,
@@ -37,6 +39,14 @@ priv fn parse_u64_opt(raw: str, flag_name: str) -> Result<u64, str> {
     }
 }
 
+priv fn parse_u32_opt(raw: str, flag_name: str) -> Result<u32, str> {
+    let v = parse_u64_opt(raw, flag_name)?
+    if v > 4294967295u64 {
+        return Result<u32, str>.Err("out-of-range $flag_name")
+    }
+    Result<u32, str>.Ok(v.to_u32())
+}
+
 priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
     let opts = CliOpts { cfg: bloodcrate_core.VmConfig {} }
     let i: u64 = 0u64
@@ -62,7 +72,7 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             } else if a == "--checkpoint-dir" {
                 opts.checkpoint_dir = v
             } else if a == "--cpus" {
-                opts.cfg.cpus = parse_u64_opt(v, "--cpus")?.to_u32()
+                opts.cfg.cpus = parse_u32_opt(v, "--cpus")?
             } else if a == "--memory-mib" {
                 opts.cfg.memory_mib = parse_u64_opt(v, "--memory-mib")?
             } else if a == "--balloon-min-mib" {
@@ -70,11 +80,15 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             } else if a == "--balloon-target-mib" {
                 opts.balloon_target_mib = parse_u64_opt(v, "--balloon-target-mib")?
             } else if a == "--alloc-mb" {
-                opts.alloc_mb = parse_u64_opt(v, "--alloc-mb")?.to_u32()
+                opts.alloc_mb = parse_u32_opt(v, "--alloc-mb")?
             } else if a == "--balloon-wait-ms" {
-                opts.balloon_wait_ms = parse_u64_opt(v, "--balloon-wait-ms")?
+                let wait_ms = parse_u64_opt(v, "--balloon-wait-ms")?
+                if wait_ms > MAX_BALLOON_WAIT_MS {
+                    return Result<CliOpts, str>.Err("out-of-range --balloon-wait-ms")
+                }
+                opts.balloon_wait_ms = wait_ms
             } else if a == "--vsock-port" {
-                opts.cfg.vsock_port = parse_u64_opt(v, "--vsock-port")?.to_u32()
+                opts.cfg.vsock_port = parse_u32_opt(v, "--vsock-port")?
             } else {
                 return Result<CliOpts, str>.Err("unknown argument: $a")
             }
@@ -92,7 +106,8 @@ priv fn wait_for_console_marker(
     timeout_ms: u64,
 ) -> (bool, u64) needs { std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative } {
     let start_ns = std.perf.now_ns()
-    let deadline_ns = start_ns + timeout_ms * 1000000u64
+    let safe_ms = if timeout_ms > MAX_POLL_WAIT_MS { MAX_POLL_WAIT_MS } else { timeout_ms }
+    let deadline_ns = start_ns + safe_ms * 1000000u64
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return (false, 0u64)
     }
@@ -163,9 +178,10 @@ priv fn sleep_poll_ms(ms: u64) needs { std.sys.Poll } {
     defer {
         let _ = close_poller_best_effort(mut poller)
     }
+    let safe_ms = if ms > MAX_POLL_WAIT_MS { MAX_POLL_WAIT_MS } else { ms }
     let events: Vec<std.sys.PollEvent> = []
     let _ = try {
-        std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(ms * 1000000u64))?
+        std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(safe_ms * 1000000u64))?
     } catch {
         std.sys.IoError { .. } => 0u64
     }
