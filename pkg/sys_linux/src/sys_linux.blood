@@ -29,6 +29,23 @@ pub extern service LinuxNative {
     fn kill_pid(pid: i32, sig: i32) -> i32 = "bc_linux_kill_pid"
     fn write_console(buf: [u8]) -> i64 = "bc_linux_write_console"
     fn poweroff() -> i32 = "bc_linux_poweroff"
+    fn net_up_dhcp(mut ip_buf: [u8]) -> i32 = "bc_linux_net_up_dhcp"
+    fn unix_listen(path: std.ffi.CStr, mode: u32, backlog: i32) -> i32 = "bc_linux_unix_listen"
+    fn unix_accept(listen_fd: i32) -> i32 = "bc_linux_unix_accept"
+    fn sync_clock(host_epoch_secs: i64, mut drift_ms_out: i64) -> i32 = "bc_linux_sync_clock"
+    fn symlink_force(target: std.ffi.CStr, link_path: std.ffi.CStr) -> i32 = "bc_linux_symlink_force"
+    fn spawn_exec(
+        argv_nul: [u8],
+        env_nul: [u8],
+        cwd: std.ffi.CStr,
+        use_tty: i32,
+        rows: u16,
+        cols: u16,
+        mut stdin_fd_out: i32,
+        mut stdout_fd_out: i32,
+        mut stderr_fd_out: i32,
+        mut child_pid_out: i32,
+    ) -> i32 = "bc_linux_spawn_exec"
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -290,6 +307,12 @@ pub fn reap_one() -> i32 needs { LinuxNative } {
     LinuxNative.reap_one(mut code)
 }
 
+pub fn reap_one_status() -> (i32, i32) needs { LinuxNative } {
+    let code: i32 = 0i32
+    let pid = LinuxNative.reap_one(mut code)
+    (pid, code)
+}
+
 pub fn kill_pid(pid: i32, sig: i32) -> i32 needs { LinuxNative } {
     LinuxNative.kill_pid(pid, sig)
 }
@@ -300,4 +323,112 @@ pub fn write_console(msg: str) needs { LinuxNative } {
 
 pub fn poweroff() -> i32 needs { LinuxNative } {
     LinuxNative.poweroff()
+}
+
+pub fn net_up_dhcp() -> Result<str, i32> needs { LinuxNative } {
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    let rc = LinuxNative.net_up_dhcp(mut buf.slice_mut(0u64, 64u64))
+    if rc < 0i32 {
+        Result<str, i32>.Err(-rc)
+    } else {
+        let n = rc.to_u64()
+        let capped = if n > 64u64 { 64u64 } else { n }
+        Result<str, i32>.Ok(std.text.from_utf8_lossy(buf.view_range(0u64, capped)))
+    }
+}
+
+pub fn unix_listen(path: str, mode: u32, backlog: i32) -> Result<std.os.Fd, i32> needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let p = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Result<std.os.Fd, i32>.Err(22i32) }
+        let raw = LinuxNative.unix_listen(p, mode, backlog)
+        if raw < 0i32 {
+            Result<std.os.Fd, i32>.Err(-raw)
+        } else {
+            Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
+        }
+    }
+}
+
+pub fn unix_accept_raw(listen_raw_fd: i32) -> Result<i32, i32> needs { LinuxNative } {
+    let raw = LinuxNative.unix_accept(listen_raw_fd)
+    if raw < 0i32 {
+        Result<i32, i32>.Err(-raw)
+    } else {
+        Result<i32, i32>.Ok(raw)
+    }
+}
+
+pub fn sync_clock(host_epoch_secs: i64) -> Result<i64, i32> needs { LinuxNative } {
+    let drift_ms: i64 = 0i64
+    let rc = LinuxNative.sync_clock(host_epoch_secs, mut drift_ms)
+    if rc < 0i32 {
+        Result<i64, i32>.Err(-rc)
+    } else {
+        Result<i64, i32>.Ok(drift_ms)
+    }
+}
+
+pub fn symlink_force(target: str, link_path: str) -> i32 needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let t = try { std.ffi.CStr.from_str(target)? } catch { std.Malformed { .. } => return -22i32 }
+        let l = try { std.ffi.CStr.from_str(link_path)? } catch { std.Malformed { .. } => return -22i32 }
+        LinuxNative.symlink_force(t, l)
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct ExecSpawned {
+    pub stdin_fd: i32 = -1i32,
+    pub stdout_fd: i32 = -1i32,
+    pub stderr_fd: i32 = -1i32,
+    pub child_pid: i32 = -1i32,
+}
+
+pub fn spawn_exec(
+    argv: [str],
+    env: [str],
+    cwd: str,
+    use_tty: bool,
+    rows: u16,
+    cols: u16,
+) -> Result<ExecSpawned, i32> needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let cwd_cs = try { std.ffi.CStr.from_str(cwd)? } catch { std.Malformed { .. } => return Result<ExecSpawned, i32>.Err(22i32) }
+        let a_pack = std.bytes.Bytes.new()
+        for a in argv {
+            a_pack.push_str(a)
+            a_pack.push_byte(0u8)
+        }
+        let e_pack = std.bytes.Bytes.new()
+        for e in env {
+            e_pack.push_str(e)
+            e_pack.push_byte(0u8)
+        }
+        let in_fd: i32 = -1i32
+        let out_fd: i32 = -1i32
+        let err_fd: i32 = -1i32
+        let pid: i32 = -1i32
+        let rc = LinuxNative.spawn_exec(
+            a_pack.view_of(),
+            e_pack.view_of(),
+            cwd_cs,
+            if use_tty { 1i32 } else { 0i32 },
+            rows,
+            cols,
+            mut in_fd,
+            mut out_fd,
+            mut err_fd,
+            mut pid,
+        )
+        if rc < 0i32 {
+            Result<ExecSpawned, i32>.Err(-rc)
+        } else {
+            Result<ExecSpawned, i32>.Ok(ExecSpawned {
+                stdin_fd: in_fd,
+                stdout_fd: out_fd,
+                stderr_fd: err_fd,
+                child_pid: pid,
+            })
+        }
+    }
 }

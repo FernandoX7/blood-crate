@@ -32,5 +32,24 @@ int32_t bc_linux_reap_one(int32_t *exit_code_out);
 int32_t bc_linux_kill_pid(int32_t pid, int32_t sig);
 int64_t bc_linux_write_console(const uint8_t *buf, size_t len);
 int32_t bc_linux_poweroff(void);
+int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap);
+int32_t bc_linux_unix_listen(const char *path, uint32_t mode, int32_t backlog);
+int32_t bc_linux_unix_accept(int32_t listen_fd);
+int32_t bc_linux_sync_clock(int64_t host_epoch_secs, int64_t *drift_ms_out);
+int32_t bc_linux_symlink_force(const char *target, const char *link_path);
+int32_t bc_linux_spawn_exec(
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    const uint8_t *env_nul,
+    size_t env_len,
+    const char *cwd,
+    int32_t use_tty,
+    uint16_t rows,
+    uint16_t cols,
+    int32_t *stdin_fd_out,
+    int32_t *stdout_fd_out,
+    int32_t *stderr_fd_out,
+    int32_t *child_pid_out
+);
 
 #endif

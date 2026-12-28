@@ -7,7 +7,7 @@ Package {
         symbols: ["bc_darwin_*"]
         common: Link { include_dirs: ["csrc"] }
         macos: Link {
-            c_sources: ["csrc/sys_darwin.c", "csrc/sys_darwin_tty.c"]
+            c_sources: ["csrc/sys_darwin.c", "csrc/sys_darwin_tty.c", "csrc/sys_darwin_fs.c"]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
         }
         linux: Link {

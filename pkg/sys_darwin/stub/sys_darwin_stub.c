@@ -134,3 +134,47 @@ int32_t bc_darwin_symlink(const char *target, const char *link_path) {
     (void)link_path;
     return -ENOSYS;
 }
+
+int32_t bc_darwin_clonefile(const char *src, const char *dst) {
+    (void)src;
+    (void)dst;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_stat_disk_usage(const char *path, uint64_t *logical_out, uint64_t *allocated_out) {
+    (void)path;
+    if (logical_out != NULL) {
+        *logical_out = 0;
+    }
+    if (allocated_out != NULL) {
+        *allocated_out = 0;
+    }
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_out) {
+    (void)path;
+    if (reclaimed_bytes_out != NULL) {
+        *reclaimed_bytes_out = 0;
+    }
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_export_sparse_archive(const char *disk_path, const uint8_t *meta, size_t meta_len, const char *out_path) {
+    (void)disk_path;
+    (void)meta;
+    (void)meta_len;
+    (void)out_path;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_import_sparse_archive(const char *archive_path, const char *disk_out_path, uint8_t *meta_out, size_t meta_cap, uint64_t *meta_len_out) {
+    (void)archive_path;
+    (void)disk_out_path;
+    (void)meta_out;
+    (void)meta_cap;
+    if (meta_len_out != NULL) {
+        *meta_len_out = 0;
+    }
+    return -ENOSYS;
+}

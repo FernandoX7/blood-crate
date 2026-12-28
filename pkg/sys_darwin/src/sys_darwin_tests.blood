@@ -142,3 +142,94 @@ test "spawn_detached_and_waitpid" {
         }
     }
 }
+
+test "apfs_clonefile_stat_punch_holes_and_sparse_archive_roundtrip" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-apfs-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let disk = std.path.join(base, "disk.raw")
+        {
+            let fd = std.sys.Fs.open(disk, std.sys.OpenHow.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let block_nonzero = std.bytes.Bytes.with_capacity(65536u64)
+            block_nonzero.push_byte(0x42u8)
+            block_nonzero.push_byte(0x43u8)
+            block_nonzero.resize(65536u64, 0u8)
+            let zeros = std.bytes.Bytes.zeroed(2097152u64)
+            // Write 64 KiB data, 2 MiB explicit zeros, 64 KiB data, then extend sparsely to 64 MiB.
+            let _ = std.sys.Fs.write_at(fd, 0u64, block_nonzero.view_of())?
+            let _ = std.sys.Fs.write_at(fd, 65536u64, zeros.view_of())?
+            let _ = std.sys.Fs.write_at(fd, 2162688u64, block_nonzero.view_of())?
+            std.sys.Fs.truncate(fd, 67108864u64)?
+        }
+
+        let st_before = match stat_disk_usage(disk) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert st_before.logical_bytes == 67108864u64
+        assert st_before.allocated_bytes >= 2097152u64
+        assert st_before.allocated_bytes < 16777216u64
+
+        // Test APFS clonefile(2) zero-copy clone.
+        let cloned = std.path.join(base, "cloned.raw")
+        assert clonefile(disk, cloned) == 0i32
+        let st_cloned = match stat_disk_usage(cloned) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert st_cloned.logical_bytes == st_before.logical_bytes
+
+        // Punch zero holes in the 2 MiB zero region and verify real APFS st_blocks reclaim.
+        let reclaimed = match punch_zero_holes(cloned) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        let st_after = match stat_disk_usage(cloned) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert reclaimed >= 1048576u64
+        assert st_after.allocated_bytes < st_before.allocated_bytes
+
+        // Export sparse archive and import back, verifying metadata + sparse preservation + corruption rejection.
+        let archive = std.path.join(base, "backup.bcimg")
+        let meta = std.bytes.of_str(r#"{"name":"demo","distro":"alpine"}"#)
+        assert export_sparse_archive(cloned, meta.view_of(), archive) == 0i32
+        let st_arch = match stat_disk_usage(archive) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        // Sparse archive must be tiny (< 1 MiB) for a 64 MiB logical disk!
+        assert st_arch.logical_bytes < 1048576u64
+
+        let restored = std.path.join(base, "restored.raw")
+        let got_meta = match import_sparse_archive(archive, restored) {
+            .Ok(m) => move m,
+            .Err(_) => { assert false; return },
+        }
+        assert std.text.from_utf8_lossy(got_meta.view_of()) == r#"{"name":"demo","distro":"alpine"}"#
+        let st_restored = match stat_disk_usage(restored) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert st_restored.logical_bytes == 67108864u64
+        assert st_restored.allocated_bytes < 1048576u64
+
+        // Corrupt 1 byte at end of archive and verify checksum rejection.
+        let bad_bytes = std.sys.Fs.read(archive)?
+        let last_idx = bad_bytes.len() - 1u64
+        bad_bytes[last_idx] = bad_bytes[last_idx] ^ 0xFFu8
+        let bad_arch = std.path.join(base, "corrupt.bcimg")
+        std.sys.Fs.write(bad_arch, bad_bytes)?
+        let bad_out = std.path.join(base, "corrupt.raw")
+        assert import_sparse_archive(bad_arch, bad_out).is_err()
+        assert !std.sys.Fs.exists(bad_out)?
+    }
+}

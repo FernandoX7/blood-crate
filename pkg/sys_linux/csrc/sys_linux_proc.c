@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -28,6 +29,7 @@ static char *const BC_DEFAULT_ENVP[] = {
     "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME=/root",
     "TERM=xterm-256color",
+    "SSH_AUTH_SOCK=/run/bloodcrate-ssh-agent.sock",
     NULL
 };
 
@@ -288,9 +290,166 @@ int32_t bc_linux_reap_one(int32_t *exit_code_out) {
         return 0;
     }
     if (exit_code_out != NULL) {
-        *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (WIFEXITED(status)) {
+            *exit_code_out = WEXITSTATUS(status);
+        } else if (WIFSIGNALED(status)) {
+            *exit_code_out = 128 + WTERMSIG(status);
+        } else {
+            *exit_code_out = -1;
+        }
     }
     return (int32_t)got;
+}
+
+static void bc_set_fd_nb_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int dfl = fcntl(fd, F_GETFD, 0);
+    if (dfl >= 0) (void)fcntl(fd, F_SETFD, dfl | FD_CLOEXEC);
+}
+
+static void bc_child_exec_with_env(
+    char **argv,
+    char **extra_env,
+    size_t extra_envc,
+    const char *cwd
+) {
+    if (cwd != NULL && cwd[0] != '\0') (void)chdir(cwd);
+    (void)setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    (void)setenv("HOME", "/root", 1);
+    (void)setenv("TERM", "xterm-256color", 1);
+    (void)setenv("SSH_AUTH_SOCK", "/run/bloodcrate-ssh-agent.sock", 1);
+    for (size_t k = 0; k < extra_envc; k++) {
+        char *eq = strchr(extra_env[k], '=');
+        if (eq != NULL && eq != extra_env[k]) {
+            *eq = '\0';
+            (void)setenv(extra_env[k], eq + 1, 1);
+        }
+    }
+    execvp(argv[0], argv);
+    _exit(127);
+}
+
+int32_t bc_linux_spawn_exec(
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    const uint8_t *env_nul,
+    size_t env_len,
+    const char *cwd,
+    int32_t use_tty,
+    uint16_t rows,
+    uint16_t cols,
+    int32_t *stdin_fd_out,
+    int32_t *stdout_fd_out,
+    int32_t *stderr_fd_out,
+    int32_t *child_pid_out
+) {
+    if (stdin_fd_out != NULL) *stdin_fd_out = -1;
+    if (stdout_fd_out != NULL) *stdout_fd_out = -1;
+    if (stderr_fd_out != NULL) *stderr_fd_out = -1;
+    if (child_pid_out != NULL) *child_pid_out = -1;
+    if (argv_nul == NULL || argv_len == 0) return -EINVAL;
+
+    char *argv_copy = (char *)malloc(argv_len + 1u);
+    if (argv_copy == NULL) return -ENOMEM;
+    memcpy(argv_copy, argv_nul, argv_len);
+    argv_copy[argv_len] = '\0';
+
+    char *argv[128];
+    size_t argc = 0;
+    for (size_t pos = 0; pos < argv_len && argc < 127u; pos += strlen(argv_copy + pos) + 1u) {
+        argv[argc++] = argv_copy + pos;
+    }
+    argv[argc] = NULL;
+    if (argc == 0 || argv[0][0] == '\0') {
+        free(argv_copy);
+        return -EINVAL;
+    }
+
+    char *env_copy = NULL;
+    char *extra_env[64];
+    size_t extra_envc = 0;
+    if (env_nul != NULL && env_len > 0) {
+        env_copy = (char *)malloc(env_len + 1u);
+        if (env_copy == NULL) {
+            free(argv_copy);
+            return -ENOMEM;
+        }
+        memcpy(env_copy, env_nul, env_len);
+        env_copy[env_len] = '\0';
+        for (size_t ep = 0; ep < env_len && extra_envc < 63u; ep += strlen(env_copy + ep) + 1u) {
+            if (env_copy[ep] != '\0') extra_env[extra_envc++] = env_copy + ep;
+        }
+    }
+
+    if (use_tty != 0) {
+        int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (master < 0) {
+            int saved = errno; free(argv_copy); free(env_copy); return -saved;
+        }
+        int unlock = 0;
+        unsigned int ptn = 0;
+        if (ioctl(master, TIOCSPTLCK, &unlock) != 0 || ioctl(master, TIOCGPTN, &ptn) != 0) {
+            int saved = errno; close(master); free(argv_copy); free(env_copy); return -saved;
+        }
+        if (rows > 0 && cols > 0) (void)bc_linux_pty_set_winsize(master, rows, cols);
+        char slave_path[64];
+        snprintf(slave_path, sizeof(slave_path), "/dev/pts/%u", ptn);
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            int saved = errno; close(master); free(argv_copy); free(env_copy); return -saved;
+        }
+        if (pid == 0) {
+            close(master);
+            (void)setsid();
+            int slave = open(slave_path, O_RDWR);
+            if (slave < 0) _exit(126);
+            (void)ioctl(slave, TIOCSCTTY, 0);
+            (void)dup2(slave, 0); (void)dup2(slave, 1); (void)dup2(slave, 2);
+            if (slave > 2) close(slave);
+            bc_child_exec_with_env(argv, extra_env, extra_envc, cwd);
+        }
+        free(argv_copy); free(env_copy);
+        if (stdin_fd_out != NULL) *stdin_fd_out = master;
+        if (stdout_fd_out != NULL) *stdout_fd_out = master;
+        if (child_pid_out != NULL) *child_pid_out = (int32_t)pid;
+        return 0;
+    }
+
+    int in_p[2] = { -1, -1 }, out_p[2] = { -1, -1 }, err_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0) {
+        int saved = errno;
+        if (in_p[0] >= 0) { close(in_p[0]); close(in_p[1]); }
+        if (out_p[0] >= 0) { close(out_p[0]); close(out_p[1]); }
+        if (err_p[0] >= 0) { close(err_p[0]); close(err_p[1]); }
+        free(argv_copy); free(env_copy); return -saved;
+    }
+    bc_set_fd_nb_cloexec(in_p[1]);
+    bc_set_fd_nb_cloexec(out_p[0]);
+    bc_set_fd_nb_cloexec(err_p[0]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved = errno;
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]); close(err_p[0]); close(err_p[1]);
+        free(argv_copy); free(env_copy); return -saved;
+    }
+    if (pid == 0) {
+        close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        (void)dup2(in_p[0], 0); (void)dup2(out_p[1], 1); (void)dup2(err_p[1], 2);
+        if (in_p[0] > 2) close(in_p[0]);
+        if (out_p[1] > 2) close(out_p[1]);
+        if (err_p[1] > 2) close(err_p[1]);
+        bc_child_exec_with_env(argv, extra_env, extra_envc, cwd);
+    }
+    close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    free(argv_copy); free(env_copy);
+    if (stdin_fd_out != NULL) *stdin_fd_out = in_p[1];
+    if (stdout_fd_out != NULL) *stdout_fd_out = out_p[0];
+    if (stderr_fd_out != NULL) *stderr_fd_out = err_p[0];
+    if (child_pid_out != NULL) *child_pid_out = (int32_t)pid;
+    return 0;
 }
 
 int32_t bc_linux_kill_pid(int32_t pid, int32_t sig) {

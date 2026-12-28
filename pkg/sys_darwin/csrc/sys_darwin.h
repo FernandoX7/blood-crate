@@ -28,5 +28,10 @@ int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_
 int32_t bc_darwin_waitpid_nonblock(int32_t pid);
 int32_t bc_darwin_pid_alive(int32_t pid);
 int32_t bc_darwin_symlink(const char *target, const char *link_path);
+int32_t bc_darwin_clonefile(const char *src, const char *dst);
+int32_t bc_darwin_stat_disk_usage(const char *path, uint64_t *logical_out, uint64_t *allocated_out);
+int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_out);
+int32_t bc_darwin_export_sparse_archive(const char *disk_path, const uint8_t *meta, size_t meta_len, const char *out_path);
+int32_t bc_darwin_import_sparse_archive(const char *archive_path, const char *disk_out_path, uint8_t *meta_out, size_t meta_cap, uint64_t *meta_len_out);
 
 #endif

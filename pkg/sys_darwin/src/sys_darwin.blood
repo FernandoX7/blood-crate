@@ -24,6 +24,11 @@ pub shareable extern service DarwinNative {
     fn waitpid_nonblock(pid: i32) -> i32 = "bc_darwin_waitpid_nonblock"
     fn pid_alive(pid: i32) -> i32 = "bc_darwin_pid_alive"
     fn symlink(target: std.ffi.CStr, link_path: std.ffi.CStr) -> i32 = "bc_darwin_symlink"
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "bc_darwin_clonefile"
+    fn stat_disk_usage(path: std.ffi.CStr, mut logical: u64, mut allocated: u64) -> i32 = "bc_darwin_stat_disk_usage"
+    fn punch_zero_holes(path: std.ffi.CStr, mut reclaimed: u64) -> i32 = "bc_darwin_punch_zero_holes"
+    fn export_sparse_archive(disk_path: std.ffi.CStr, meta: [u8], out_path: std.ffi.CStr) -> i32 = "bc_darwin_export_sparse_archive"
+    fn import_sparse_archive(archive_path: std.ffi.CStr, disk_out_path: std.ffi.CStr, mut meta_out: [u8], mut meta_len_out: u64) -> i32 = "bc_darwin_import_sparse_archive"
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -248,5 +253,71 @@ pub fn create_symlink(target: str, link_path: str) -> i32 needs { DarwinNative }
         let t_cs = try { std.ffi.CStr.from_str(target)? } catch { std.Malformed { .. } => return -22i32 }
         let l_cs = try { std.ffi.CStr.from_str(link_path)? } catch { std.Malformed { .. } => return -22i32 }
         DarwinNative.symlink(t_cs, l_cs)
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DiskUsageStat {
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+}
+
+pub fn clonefile(src: str, dst: str) -> i32 needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let s_cs = try { std.ffi.CStr.from_str(src)? } catch { std.Malformed { .. } => return -22i32 }
+        let d_cs = try { std.ffi.CStr.from_str(dst)? } catch { std.Malformed { .. } => return -22i32 }
+        DarwinNative.clonefile(s_cs, d_cs)
+    }
+}
+
+pub fn stat_disk_usage(path: str) -> Result<DiskUsageStat, i32> needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let p_cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Result<DiskUsageStat, i32>.Err(22i32) }
+        let logical: u64 = 0u64
+        let allocated: u64 = 0u64
+        let rc = DarwinNative.stat_disk_usage(p_cs, mut logical, mut allocated)
+        if rc < 0i32 {
+            Result<DiskUsageStat, i32>.Err(-rc)
+        } else {
+            Result<DiskUsageStat, i32>.Ok(DiskUsageStat { logical_bytes: logical, allocated_bytes: allocated })
+        }
+    }
+}
+
+pub fn punch_zero_holes(path: str) -> Result<u64, i32> needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let p_cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Result<u64, i32>.Err(22i32) }
+        let reclaimed: u64 = 0u64
+        let rc = DarwinNative.punch_zero_holes(p_cs, mut reclaimed)
+        if rc < 0i32 {
+            Result<u64, i32>.Err(-rc)
+        } else {
+            Result<u64, i32>.Ok(reclaimed)
+        }
+    }
+}
+
+pub fn export_sparse_archive(disk_path: str, meta: [u8], out_path: str) -> i32 needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let d_cs = try { std.ffi.CStr.from_str(disk_path)? } catch { std.Malformed { .. } => return -22i32 }
+        let o_cs = try { std.ffi.CStr.from_str(out_path)? } catch { std.Malformed { .. } => return -22i32 }
+        DarwinNative.export_sparse_archive(d_cs, meta, o_cs)
+    }
+}
+
+pub fn import_sparse_archive(archive_path: str, disk_out_path: str) -> Result<Vec<u8>, i32> needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let a_cs = try { std.ffi.CStr.from_str(archive_path)? } catch { std.Malformed { .. } => return Result<Vec<u8>, i32>.Err(22i32) }
+        let d_cs = try { std.ffi.CStr.from_str(disk_out_path)? } catch { std.Malformed { .. } => return Result<Vec<u8>, i32>.Err(22i32) }
+        let buf = std.bytes.Bytes.zeroed(65536u64)
+        let got_len: u64 = 0u64
+        let rc = DarwinNative.import_sparse_archive(a_cs, d_cs, mut buf.slice_mut(0u64, 65536u64), mut got_len)
+        if rc < 0i32 {
+            Result<Vec<u8>, i32>.Err(-rc)
+        } else {
+            let capped = if got_len > 65536u64 { 65536u64 } else { got_len }
+            buf.resize(capped, 0u8)
+            Result<Vec<u8>, i32>.Ok(std.bytes.Bytes.into_vec(move buf))
+        }
     }
 }

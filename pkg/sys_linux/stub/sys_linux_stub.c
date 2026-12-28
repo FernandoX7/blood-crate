@@ -176,3 +176,62 @@ int64_t bc_linux_write_console(const uint8_t *buf, size_t len) {
 int32_t bc_linux_poweroff(void) {
     return -ENOSYS;
 }
+
+int32_t bc_linux_net_up_dhcp(uint8_t *ip_buf, size_t ip_cap) {
+    (void)ip_buf;
+    (void)ip_cap;
+    return -ENOSYS;
+}
+
+int32_t bc_linux_unix_listen(const char *path, uint32_t mode, int32_t backlog) {
+    (void)path;
+    (void)mode;
+    (void)backlog;
+    return -ENOSYS;
+}
+
+int32_t bc_linux_unix_accept(int32_t listen_fd) {
+    (void)listen_fd;
+    return -ENOSYS;
+}
+
+int32_t bc_linux_sync_clock(int64_t host_epoch_secs, int64_t *drift_ms_out) {
+    (void)host_epoch_secs;
+    if (drift_ms_out != NULL) *drift_ms_out = 0;
+    return -ENOSYS;
+}
+
+int32_t bc_linux_symlink_force(const char *target, const char *link_path) {
+    (void)target;
+    (void)link_path;
+    return -ENOSYS;
+}
+
+int32_t bc_linux_spawn_exec(
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    const uint8_t *env_nul,
+    size_t env_len,
+    const char *cwd,
+    int32_t use_tty,
+    uint16_t rows,
+    uint16_t cols,
+    int32_t *stdin_fd_out,
+    int32_t *stdout_fd_out,
+    int32_t *stderr_fd_out,
+    int32_t *child_pid_out
+) {
+    (void)argv_nul;
+    (void)argv_len;
+    (void)env_nul;
+    (void)env_len;
+    (void)cwd;
+    (void)use_tty;
+    (void)rows;
+    (void)cols;
+    if (stdin_fd_out != NULL) *stdin_fd_out = -1;
+    if (stdout_fd_out != NULL) *stdout_fd_out = -1;
+    if (stderr_fd_out != NULL) *stderr_fd_out = -1;
+    if (child_pid_out != NULL) *child_pid_out = -1;
+    return -ENOSYS;
+}
