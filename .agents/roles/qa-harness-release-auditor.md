@@ -12,7 +12,9 @@ owns:
   - docs/
   - scripts/gate.sh
   - scripts/check-harness.py
+  - scripts/audit-l10n.py
   - scripts/run-spike-proofs.sh
+  - scripts/verify-e2e.sh
 reads:
   - workspace.blood
   - package.lock
@@ -30,6 +32,7 @@ forbidden:
   - app/vmm/
   - app/guest_init/
   - app/daemon/
+  - app/cli/
 required_skills:
   - blood-ground-truth
   - verify-fuzz-gates

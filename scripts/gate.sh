@@ -35,8 +35,9 @@ blood lint --dead \
   --entry bloodcrate_vmm.main \
   --entry bloodcrate_guest_init.main \
   --entry bloodcrate_daemon.main \
+  --entry bloodcrate_cli.main \
   pkg/wire pkg/core pkg/l10n pkg/vz_mac pkg/sys_darwin pkg/sys_linux \
-  app/vmm app/guest_init app/daemon
+  app/vmm app/guest_init app/daemon app/cli
 
 echo "==> [4/7] blood test (dev)"
 blood test
@@ -44,13 +45,18 @@ blood test
 echo "==> [5/7] blood test --release --guard"
 blood test --release --guard
 
-echo "==> [6/7] macOS build + entitlements codesign (app/vmm & app/daemon)"
+echo "==> [6/7] macOS build + entitlements codesign (app/vmm, app/daemon, app/cli)"
 mkdir -p dist
 blood build --release --opt 3 bloodcrate_vmm.main -o dist/bloodcrate-vmm
 ./scripts/codesign-vmm.sh dist/bloodcrate-vmm
 ./dist/bloodcrate-vmm --help >/dev/null
 blood build --release --opt 3 bloodcrate_daemon.main -o dist/bloodcrate-daemon
 ./dist/bloodcrate-daemon --help >/dev/null
+blood build --release --opt 3 bloodcrate_cli.main -o dist/bcrate
+ln -sf bcrate dist/bcr
+./dist/bcrate --help >/dev/null
+LANG=en_US.UTF-8 ./dist/bcrate version >/dev/null
+LANG=es_MX.UTF-8 ./dist/bcr version >/dev/null
 
 echo "==> [7/7] aarch64-unknown-linux-musl cross-build (app/guest_init + initramfs)"
 ./scripts/vm/build-guest-initramfs.sh
