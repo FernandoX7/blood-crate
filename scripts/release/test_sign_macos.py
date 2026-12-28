@@ -177,7 +177,14 @@ class SimulatedMacSigningRunner:
 
         if exe == "codesign":
             if "--sign" in cmd:
-                self.signed_targets.append(Path(cmd[-1]).name)
+                target_p = Path(cmd[-1])
+                self.signed_targets.append(target_p.name)
+                if target_p.is_dir() and target_p.name.endswith(".app"):
+                    cs_dir = target_p / "Contents" / "_CodeSignature"
+                    cs_dir.mkdir(parents=True, exist_ok=True)
+                    cr = cs_dir / "CodeResources"
+                    cr.write_bytes(b"<plist>CODERESOURCES</plist>")
+                    os.chmod(cr, 0o600)  # Simulates real macOS codesign under umask 077.
                 if self.interrupt_on_stage == "codesign_dmg" and cmd[-1].endswith(".dmg"):
                     raise KeyboardInterrupt("interrupted during codesign")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -214,7 +221,7 @@ class SimulatedMacSigningRunner:
                 payload = {"id": f"sub-{kind}-001", "status": "Accepted"}
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
             if tool == "notarytool" and sub == "log":
-                sub_id = cmd[3]
+                sub_id = cmd[-2]
                 log_dst = Path(cmd[-1])
                 kind = "dmg" if "dmg" in sub_id else "app"
                 if self.reject_notary_log == kind:
@@ -226,7 +233,9 @@ class SimulatedMacSigningRunner:
             if tool == "stapler" and sub == "staple":
                 target = Path(cmd[3])
                 if target.is_dir():
-                    (target / "Contents" / "CodeResources").write_bytes(b"STAPLED_TICKET")
+                    ticket = target / "Contents" / "CodeResources"
+                    ticket.write_bytes(b"STAPLED_TICKET")
+                    os.chmod(ticket, 0o600)  # Simulates real stapler under umask 077.
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if tool == "stapler" and sub == "validate":
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -422,6 +431,17 @@ class SignMacOSTests(unittest.TestCase):
         found = mc.discover_macho_binaries(self.app)
         self.assertEqual(found, mc.EXPECTED_MACHO_RELS)
         self.assertNotIn("Contents/Resources/guest/guest_init", found)
+
+    def test_compare_app_trees_rejects_umask_077_mode_leak(self) -> None:
+        copy_app = self.tmp / "copy" / "BloodCrate.app"
+        shutil.copytree(self.app, copy_app, symlinks=True)
+        mc.compare_app_trees_byte_for_byte(self.app, copy_app)
+        cr = copy_app / "Contents" / "CodeResources"
+        cr.write_bytes(b"TICKET")
+        os.chmod(cr, 0o600)
+        with self.assertRaises(ms.SigningError) as ctx:
+            mc.compare_app_trees_byte_for_byte(copy_app, copy_app)
+        self.assertEqual(ctx.exception.code, "ERR_BYTE_EQUALITY_MISMATCH")
 
 
 if __name__ == "__main__":

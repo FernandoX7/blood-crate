@@ -231,6 +231,7 @@ class BuildDmgTests(unittest.TestCase):
         self.assertEqual(FakeDSStore.records[("BloodCrate.app", "Iloc")], BD.APP_ICON_POS)
         self.assertEqual(FakeDSStore.records[("Applications", "Iloc")], BD.APPS_LINK_POS)
         self.assertEqual(FakeDSStore.records[(".", "vSrn")], ("long", 1))
+        self.assertEqual(FakeDSStore.records[(".", "vstl")], ("type", b"icnv"))
         icvp = FakeDSStore.records[(".", "icvp")]
         self.assertIsInstance(icvp, dict)
         self.assertEqual(icvp["backgroundType"], 2)  # type: ignore[index]
@@ -317,6 +318,28 @@ class BuildDmgTests(unittest.TestCase):
 
         # World-writable mode must be rejected.
         os.chmod(mnt / "BloodCrate.app" / "Contents" / "Resources" / "AppIcon.icns", 0o666)
+        with self.assertRaises(BD.DmgBuildError):
+            BD.verify_mounted_dmg(
+                mnt,
+                "BloodCrate.app",
+                BD.sha256_file(self.icon),
+                BD.sha256_file(self.bg),
+                require_ds_store=True,
+            )
+
+        # Restrictive 0600 on .DS_Store or .VolumeIcon.icns must be rejected.
+        os.chmod(mnt / "BloodCrate.app" / "Contents" / "Resources" / "AppIcon.icns", 0o644)
+        os.chmod(mnt / ".DS_Store", 0o600)
+        with self.assertRaises(BD.DmgBuildError):
+            BD.verify_mounted_dmg(
+                mnt,
+                "BloodCrate.app",
+                BD.sha256_file(self.icon),
+                BD.sha256_file(self.bg),
+                require_ds_store=True,
+            )
+        os.chmod(mnt / ".DS_Store", 0o644)
+        os.chmod(mnt / ".VolumeIcon.icns", 0o600)
         with self.assertRaises(BD.DmgBuildError):
             BD.verify_mounted_dmg(
                 mnt,

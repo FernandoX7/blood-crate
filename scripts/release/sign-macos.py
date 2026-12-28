@@ -209,6 +209,9 @@ def run_signing_pipeline(
                 runner=runner,
             )
             staple_and_validate(staged_app, kind="app", runner=runner)
+            # Re-normalize permissions after codesign/stapler (which run under umask 077 and
+            # create _CodeSignature/CodeResources and stapled CodeResources at 0600).
+            build_dmg_mod.normalize_permissions(staged_app)  # type: ignore[attr-defined]
             syspolicy_ok = assess_gatekeeper(staged_app, kind="app", runner=runner, syspolicy_bin=cfg.syspolicy_bin)
 
             # Re-zip the now-stapled BloodCrate.app as the distributable standalone .zip.

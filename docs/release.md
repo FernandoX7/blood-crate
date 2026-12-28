@@ -107,7 +107,7 @@ Production releases MUST use [scripts/release/sign-macos.py](../scripts/release/
 
 ## 5. Distribution, Quarantined Offline & Developer ID Footprint Verification
 
-After Developer ID signing and notarization, verify all three release-day acceptance checks on Apple Silicon macOS:
+After Developer ID signing and notarization, install `BloodCrate.app` to `/Applications` (by dragging from `dist/signed/BloodCrate-0.1.0-arm64.dmg` or extracting `dist/signed/BloodCrate-0.1.0-arm64.zip` via `ditto -x -k`) and verify all three release-day acceptance checks on Apple Silicon macOS:
 
 ```sh
 # 1. macOS 14+ distribution policy & Gatekeeper verification

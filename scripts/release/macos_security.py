@@ -103,7 +103,13 @@ def sha256_file(path: Path) -> str:
 def write_secret_file(path: Path, data: bytes) -> Path:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to secret file")
+            written += n
         os.fsync(fd)
     finally:
         os.close(fd)

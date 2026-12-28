@@ -2,8 +2,15 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 set -euo pipefail
 
+CALLER_PWD="$(pwd)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+
+abs_from_caller() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$CALLER_PWD" "$1" ;;
+  esac
+}
 
 SKIP_BUILD=0
 RUN_SMOKE=1
@@ -56,6 +63,10 @@ while [ $# -gt 0 ]; do
     *) echo "package-macos: unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+OUT_DIR="$(abs_from_caller "$OUT_DIR")"
+CACHE_ROOT="$(abs_from_caller "$CACHE_ROOT")"
+cd "$ROOT"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
   echo "package-macos: Apple Silicon macOS (Darwin arm64) is required." >&2

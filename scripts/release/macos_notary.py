@@ -48,6 +48,8 @@ def submit_and_inspect_notary(
             "--issuer",
             issuer_id,
             "--wait",
+            "--timeout",
+            "30m",
             "--output-format",
             "json",
         ]
@@ -71,13 +73,13 @@ def submit_and_inspect_notary(
             "/usr/bin/xcrun",
             "notarytool",
             "log",
-            sub_id,
             "--key",
             str(notary_key_path),
             "--key-id",
             key_id,
             "--issuer",
             issuer_id,
+            sub_id,
             str(log_path),
         ]
     )

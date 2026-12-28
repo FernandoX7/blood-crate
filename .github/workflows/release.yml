@@ -145,6 +145,10 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          if ! [[ "$INPUT_VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+            echo "Invalid release version: $INPUT_VERSION" >&2
+            exit 1
+          fi
           python3 - <<'PY'
           import json, pathlib, sys
           data = json.loads(pathlib.Path("dist/signed/signing-result.json").read_text(encoding="utf-8"))
@@ -178,6 +182,8 @@ jobs:
         run: |
           TAG="v${INPUT_VERSION}"
           gh release create "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
             --draft \
             --title "BloodCrate ${TAG}" \
             --notes "BloodCrate ${TAG} for Apple Silicon macOS (signed, dual-notarized, and stapled)." \

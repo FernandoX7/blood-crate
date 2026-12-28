@@ -16,6 +16,7 @@ import sys
 import tempfile
 import types
 from typing import Callable
+from urllib.parse import quote as url_quote
 
 sys.dont_write_bytecode = True
 
@@ -130,6 +131,7 @@ def write_ds_store(
     ds_path = mountpoint / ".DS_Store"
     with ds_store_mod.DSStore.open(str(ds_path), "w+") as d:
         d["."]["vSrn"] = ("long", 1)
+        d["."]["vstl"] = ("type", b"icnv")
         d["."]["bwsp"] = {
             "ContainerShowSidebar": False,
             "ShowPathbar": False,
@@ -165,7 +167,7 @@ def write_ds_store(
                     if 0x2002 in toc:
                         toc[0x2002] = vol_mount
                     if 0x2005 in toc and hasattr(mac_alias_mod, "URL"):
-                        toc[0x2005] = mac_alias_mod.URL(f"file://{vol_mount}")
+                        toc[0x2005] = mac_alias_mod.URL(f"file://{url_quote(vol_mount, safe='/')}")
             d["."]["pBBk"] = bmk
         except OSError:
             pass
@@ -264,6 +266,11 @@ def verify_mounted_dmg(
     ds_file = mountpoint / ".DS_Store"
     if require_ds_store and (not ds_file.is_file() or ds_file.stat().st_size == 0):
         raise DmgBuildError("mounted DMG missing required .DS_Store")
+
+    for meta_p in (vol_icon, ds_file) if require_ds_store else (vol_icon,):
+        m = stat.S_IMODE(os.lstat(meta_p).st_mode)
+        if (m & 0o444) != 0o444 or (m & 0o002) != 0:
+            raise DmgBuildError(f"mounted DMG metadata bad mode: {meta_p.name} ({oct(m)})")
 
     # Verify permissions inside BloodCrate.app and DMG metadata have zero umask-077 leakage.
     for rel_exec in (

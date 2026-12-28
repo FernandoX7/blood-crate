@@ -407,6 +407,16 @@ def build_retina_tiff(bg_1x: Path, bg_2x: Path, out_tiff: Path) -> None:
         check=True,
         capture_output=True,
     )
+    info = subprocess.run(
+        ["/usr/bin/tiffutil", "-info", str(out_tiff)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    if "Image Width: 600 Image Length: 400" not in info or "Resolution: 72, 72" not in info:
+        raise RuntimeError("generated TIFF missing 600x400 @ 72 DPI 1x representation")
+    if "Image Width: 1200 Image Length: 800" not in info or "Resolution: 144, 144" not in info:
+        raise RuntimeError("generated TIFF missing 1200x800 @ 144 DPI @2x Retina representation")
 
 
 def main() -> int:
@@ -420,8 +430,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bloodcrate-assets-") as tmp:
         tmp_dir = Path(tmp)
         icon_png = tmp_dir / "icon_1024.png"
-        bg1_png = tmp_dir / "dmg_bg_1x.png"
-        bg2_png = tmp_dir / "dmg_bg_2x.png"
+        # Use standard @2x suffix so tiffutil -cathidpicheck records 72 DPI (1x) + 144 DPI (2x).
+        bg1_png = tmp_dir / "dmg_bg.png"
+        bg2_png = tmp_dir / "dmg_bg@2x.png"
 
         write_png(icon_png, 1024, 1024, render_app_icon(1024, pal))
         write_png(bg1_png, 600, 400, render_dmg_background(600, 400, pal))

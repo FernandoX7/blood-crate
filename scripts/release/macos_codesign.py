@@ -225,7 +225,10 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = ("symlink", os.readlink(p))
             else:
-                entries[rel] = ("dir", "")
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o555) != 0o555 or (mode & 0o002) != 0:
+                    raise SigningError("ERR_BYTE_EQUALITY_MISMATCH", "app_dir_mode")
+                entries[rel] = (f"dir:{oct(mode)}", "")
         for fname in filenames:
             p = dp / fname
             rel = p.relative_to(root).as_posix()
@@ -233,8 +236,10 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
             if stat.S_ISLNK(st.st_mode):
                 entries[rel] = ("symlink", os.readlink(p))
             elif stat.S_ISREG(st.st_mode):
-                is_exec = "x" if (st.st_mode & 0o111) else "-"
-                entries[rel] = (f"file:{is_exec}", sha256_file(p))
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o444) != 0o444 or (mode & 0o002) != 0:
+                    raise SigningError("ERR_BYTE_EQUALITY_MISMATCH", "app_file_mode")
+                entries[rel] = (f"file:{oct(mode)}", sha256_file(p))
             else:
                 entries[rel] = ("other", str(stat.S_IFMT(st.st_mode)))
     return entries
