@@ -14,6 +14,11 @@ uint64_t bc_vz_vm_create(
     const char *cmdline,
     const char *share_dir,
     const char *share_tag,
+    const char *disk_path,
+    uint32_t flags,
+    const char *home_dir,
+    const char *tmp_dir,
+    const char *tmpdir_dir,
     char *err_buf,
     size_t err_cap
 ) {
@@ -24,6 +29,11 @@ uint64_t bc_vz_vm_create(
     (void)cmdline;
     (void)share_dir;
     (void)share_tag;
+    (void)disk_path;
+    (void)flags;
+    (void)home_dir;
+    (void)tmp_dir;
+    (void)tmpdir_dir;
     if (err_buf != NULL && err_cap > 0) {
         snprintf(err_buf, err_cap, "Virtualization.framework requires macOS");
     }

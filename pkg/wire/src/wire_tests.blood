@@ -8,6 +8,8 @@ test "request_roundtrip_all_variants" {
         GuestRequest.AllocMem { megabytes: 128u32, fill_byte: 0x5Au8 },
         GuestRequest.FreeMem,
         GuestRequest.MemInfo,
+        GuestRequest.RunTrim { path: "/" },
+        GuestRequest.RuntimeStatus,
         GuestRequest.Shutdown,
     ]
     for req in reqs {
@@ -26,6 +28,8 @@ test "response_roundtrip_all_variants" {
         GuestResponse.Pong { seq: 7u64, echo: "ok", guest_uptime_ms: 1234u64 },
         GuestResponse.VirtioFsResult { ok: true, content: "host-token", error_code: 0i32 },
         GuestResponse.MemResult { allocated_mb: 256u32, mem_available_kb: 400000u64, mem_total_kb: 1024000u64 },
+        GuestResponse.TrimResult { ok: true, trimmed_bytes: 1048576u64, error_code: 0i32 },
+        GuestResponse.RuntimeInfo { disk_mounted: true, net_up: true, docker_ready: true, ip_addr: "192.168.64.2", guest_uptime_ms: 512u64 },
         GuestResponse.Ack,
         GuestResponse.Error { code: 22i32, message: "invalid" },
     ]
@@ -37,6 +41,40 @@ test "response_roundtrip_all_variants" {
         let decoded = decode_response(payload.view_of())?
         assert decoded == resp
         assert rx.is_empty()
+    }
+}
+
+test "vmm_control_protocol_roundtrip" {
+    let cmds: Vec<VmmCommand> = [
+        VmmCommand.Status,
+        VmmCommand.ConnectVsock { port: 5001u32 },
+        VmmCommand.SetBalloon { target_mib: 512u64 },
+        VmmCommand.Shutdown,
+    ]
+    for cmd in cmds {
+        let wire = encode_vmm_command(cmd)?
+        let rx = std.bytes.Bytes.from_vec(move wire)
+        let .Some(payload) = try_extract_frame(mut rx)? else { assert false }
+        assert decode_vmm_command(payload.view_of())? == cmd
+    }
+    let replies: Vec<VmmReply> = [
+        VmmReply.Status {
+            running: true,
+            pid: 4242u32,
+            uptime_ms: 9001u64,
+            cpus: 4u32,
+            memory_mib: 2048u64,
+            balloon_target_mib: 512u64,
+        },
+        VmmReply.VsockReady { port: 5001u32 },
+        VmmReply.Ack,
+        VmmReply.Error { code: 61i32, message: "refused" },
+    ]
+    for rep in replies {
+        let wire = encode_vmm_reply(rep)?
+        let rx = std.bytes.Bytes.from_vec(move wire)
+        let .Some(payload) = try_extract_frame(mut rx)? else { assert false }
+        assert decode_vmm_reply(payload.view_of())? == rep
     }
 }
 

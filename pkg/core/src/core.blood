@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_core
 
+pub const VERSION: str = "0.1.0"
 pub const DEFAULT_VSOCK_PORT: u32 = 5000u32
+pub const DEFAULT_VSOCK_DOCKER_PORT: u32 = 5001u32
+pub const DEFAULT_VSOCK_SHELL_PORT: u32 = 5002u32
 pub const DEFAULT_VIRTIOFS_TAG: str = "bloodcrate"
+pub const DEFAULT_VIRTIOFS_HOME_TAG: str = "hosthome"
+pub const DEFAULT_VIRTIOFS_TMP_TAG: str = "hosttmp"
+pub const DEFAULT_VIRTIOFS_TMPDIR_TAG: str = "hosttmpdir"
 pub const MIN_MEMORY_MIB: u64 = 128u64
 pub const MAX_MEMORY_MIB: u64 = 65536u64
 pub const MIN_CPUS: u32 = 1u32
 pub const MAX_CPUS: u32 = 32u32
 pub const BYTES_PER_MIB: u64 = 1048576u64
 pub const MAX_VIRTIOFS_TAG_LEN: u64 = 36u64
+pub const MAX_UNIX_SOCK_PATH_LEN: u64 = 100u64
 
 @derive(Copy, std.Eq, std.Show)
 pub enum ConfigError {
@@ -18,18 +25,63 @@ pub enum ConfigError {
     EmptyPath,
     InvalidShareTag,
     InvalidVsockPort,
+    SocketPathTooLong,
 }
 
 pub struct VmConfig {
     pub cpus: u32 = 2u32,
-    pub memory_mib: u64 = 1024u64,
+    pub memory_mib: u64 = 2048u64,
     pub balloon_min_mib: u64 = 256u64,
     pub kernel_path: str = "",
     pub initrd_path: str = "",
     pub cmdline: str = "console=hvc0 rdinit=/init quiet init_on_alloc=0",
     pub share_dir: str = "",
     pub share_tag: str = DEFAULT_VIRTIOFS_TAG,
+    pub disk_path: str = "",
+    pub disk_read_only: bool = false,
+    pub enable_nat: bool = false,
+    pub home_dir: str = "",
+    pub tmp_dir: str = "",
+    pub tmpdir_dir: str = "",
+    pub control_sock: str = "",
+    pub console_log: str = "",
     pub vsock_port: u32 = DEFAULT_VSOCK_PORT,
+}
+
+pub struct RuntimePaths {
+    pub root_dir: str,
+    pub run_dir: str,
+    pub data_dir: str,
+    pub logs_dir: str,
+    pub docker_sock: str,
+    pub vmm_sock: str,
+    pub daemon_pid: str,
+    pub vmm_pid: str,
+    pub console_log: str,
+    pub daemon_log: str,
+}
+
+pub fn runtime_paths_from_home(home_dir: str) -> RuntimePaths {
+    let root = std.path.join(home_dir, ".bloodcrate")
+    runtime_paths_from_root(root)
+}
+
+pub fn runtime_paths_from_root(root_dir: str) -> RuntimePaths {
+    let run_dir = std.path.join(root_dir, "run")
+    let data_dir = std.path.join(root_dir, "data")
+    let logs_dir = std.path.join(root_dir, "logs")
+    RuntimePaths {
+        root_dir: root_dir.clone(),
+        run_dir: run_dir.clone(),
+        data_dir: data_dir.clone(),
+        logs_dir: logs_dir.clone(),
+        docker_sock: std.path.join(run_dir, "docker.sock"),
+        vmm_sock: std.path.join(run_dir, "vmm.sock"),
+        daemon_pid: std.path.join(run_dir, "daemon.pid"),
+        vmm_pid: std.path.join(run_dir, "vmm.pid"),
+        console_log: std.path.join(logs_dir, "vm-console.log"),
+        daemon_log: std.path.join(logs_dir, "daemon.log"),
+    }
 }
 
 pub fn mib_to_bytes(mib: u64) -> u64 fails { ConfigError } {
@@ -73,6 +125,9 @@ pub fn VmConfig.validate(config: VmConfig) fails { ConfigError } {
     }
     if config.vsock_port == 0u32 {
         fail ConfigError.InvalidVsockPort
+    }
+    if !config.control_sock.is_empty() && config.control_sock.len() > MAX_UNIX_SOCK_PATH_LEN {
+        fail ConfigError.SocketPathTooLong
     }
 }
 
@@ -124,4 +179,69 @@ pub fn contains_bytes(buf: [u8], marker: str) -> bool {
     let end = buf.len()
     let pos = std.bytes.find(buf, 0u64, end, marker)
     pos < end
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 && p.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    p[0u64..end].clone()
+}
+
+priv fn rewrite_prefix(host_path: str, prefix: str, guest_base: str) -> Option<str> {
+    if prefix.is_empty() {
+        return Option<str>.None
+    }
+    let clean_pfx = strip_trailing_slash(prefix)
+    if host_path == clean_pfx {
+        return Option<str>.Some(guest_base.clone())
+    }
+    let pfx_len = clean_pfx.len()
+    if host_path.len() > pfx_len && host_path.starts_with(clean_pfx) && host_path.byte(pfx_len) == 47u8 {
+        let suffix = host_path[pfx_len..host_path.len()]
+        return Option<str>.Some("$guest_base$suffix")
+    }
+    Option<str>.None
+}
+
+/// Translates a macOS host filesystem path into its VirtioFS mountpoint inside the Linux guest.
+/// Leaves named Docker volumes (non-absolute) and guest-native paths unchanged.
+pub fn translate_host_path_to_guest(
+    host_path: str,
+    home_dir: str,
+    tmp_dir: str,
+    tmpdir_dir: str,
+) -> str {
+    if host_path.is_empty() || host_path.byte(0u64) != 47u8 {
+        return host_path.clone()
+    }
+    if rewrite_prefix(host_path, home_dir, "/mnt/hosthome") is .Some(mapped) {
+        return mapped
+    }
+    if !tmpdir_dir.is_empty() {
+        if rewrite_prefix(host_path, tmpdir_dir, "/mnt/hosttmpdir") is .Some(mapped) {
+            return mapped
+        }
+        let priv_tmpdir = if tmpdir_dir.starts_with("/private/") {
+            tmpdir_dir[8u64..tmpdir_dir.len()].clone()
+        } else {
+            "/private$tmpdir_dir"
+        }
+        if rewrite_prefix(host_path, priv_tmpdir, "/mnt/hosttmpdir") is .Some(mapped) {
+            return mapped
+        }
+    }
+    if !tmp_dir.is_empty() {
+        if rewrite_prefix(host_path, tmp_dir, "/mnt/hosttmp") is .Some(mapped) {
+            return mapped
+        }
+        if rewrite_prefix(host_path, "/tmp", "/mnt/hosttmp") is .Some(mapped) {
+            return mapped
+        }
+        if rewrite_prefix(host_path, "/private/tmp", "/mnt/hosttmp") is .Some(mapped) {
+            return mapped
+        }
+    }
+    host_path.clone()
 }

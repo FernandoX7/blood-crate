@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_vz_mac
 
+priv const FLAG_DISK_RO: u32 = 1u32
+priv const FLAG_ENABLE_NAT: u32 = 2u32
+
 pub extern service VzNative {
     fn vm_create(
         cpus: u32,
@@ -10,6 +13,11 @@ pub extern service VzNative {
         cmdline: std.ffi.CStr,
         share_dir: std.ffi.CStr,
         share_tag: std.ffi.CStr,
+        disk_path: std.ffi.CStr,
+        flags: u32,
+        home_dir: std.ffi.CStr,
+        tmp_dir: std.ffi.CStr,
+        tmpdir_dir: std.ffi.CStr,
         mut err_buf: [u8],
     ) -> u64 = "bc_vz_vm_create"
     fn take_console_read_fd(handle: u64) -> i32 = "bc_vz_vm_take_console_read_fd"
@@ -42,8 +50,14 @@ pub struct VzCreateSpec {
     pub kernel_path: str,
     pub initrd_path: str,
     pub cmdline: str,
-    pub share_dir: str,
-    pub share_tag: str,
+    pub share_dir: str = "",
+    pub share_tag: str = "",
+    pub disk_path: str = "",
+    pub disk_read_only: bool = false,
+    pub enable_nat: bool = false,
+    pub home_dir: str = "",
+    pub tmp_dir: str = "",
+    pub tmpdir_dir: str = "",
 }
 
 pub fn VzVm.create(spec: VzCreateSpec) -> VzVm needs { VzNative } fails { VzError } {
@@ -63,6 +77,25 @@ pub fn VzVm.create(spec: VzCreateSpec) -> VzVm needs { VzNative } fails { VzErro
         let t_cs = try { std.ffi.CStr.from_str(spec.share_tag)? } catch {
             std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in share_tag" }
         }
+        let disk_cs = try { std.ffi.CStr.from_str(spec.disk_path)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in disk_path" }
+        }
+        let home_cs = try { std.ffi.CStr.from_str(spec.home_dir)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in home_dir" }
+        }
+        let tmp_cs = try { std.ffi.CStr.from_str(spec.tmp_dir)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in tmp_dir" }
+        }
+        let tmpdir_cs = try { std.ffi.CStr.from_str(spec.tmpdir_dir)? } catch {
+            std.Malformed { .. } => fail VzError { code: -22i32, message: "NUL in tmpdir_dir" }
+        }
+        let flags: u32 = 0u32
+        if spec.disk_read_only {
+            flags = flags | FLAG_DISK_RO
+        }
+        if spec.enable_nat {
+            flags = flags | FLAG_ENABLE_NAT
+        }
         let err_buf = std.bytes.Bytes.zeroed(512u64)
         let h = VzNative.vm_create(
             spec.cpus,
@@ -72,6 +105,11 @@ pub fn VzVm.create(spec: VzCreateSpec) -> VzVm needs { VzNative } fails { VzErro
             c_cs,
             d_cs,
             t_cs,
+            disk_cs,
+            flags,
+            home_cs,
+            tmp_cs,
+            tmpdir_cs,
             mut err_buf.slice_mut(0u64, 512u64),
         )
         if h == 0u64 {

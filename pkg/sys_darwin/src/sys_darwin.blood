@@ -8,6 +8,15 @@ pub shareable extern service DarwinNative {
     fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_darwin_fd_write_nonblock"
     fn set_nonblocking(fd: i32) -> i32 = "bc_darwin_set_nonblocking"
     fn close_fd(fd: i32) -> i32 = "bc_darwin_close_fd"
+    fn send_fd(sock_fd: i32, fd_to_send: i32, meta: [u8]) -> i32 = "bc_darwin_send_fd"
+    fn recv_fd(sock_fd: i32, mut meta: [u8], mut out_fd: i32) -> i64 = "bc_darwin_recv_fd"
+    fn open_log_append(path: std.ffi.CStr) -> i32 = "bc_darwin_open_log_append"
+    fn isatty(fd: i32) -> i32 = "bc_darwin_isatty"
+    fn tty_set_raw(fd: i32) -> i32 = "bc_darwin_tty_set_raw"
+    fn tty_restore(fd: i32) -> i32 = "bc_darwin_tty_restore"
+    fn spawn_detached(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached"
+    fn waitpid_nonblock(pid: i32) -> i32 = "bc_darwin_waitpid_nonblock"
+    fn symlink(target: std.ffi.CStr, link_path: std.ffi.CStr) -> i32 = "bc_darwin_symlink"
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -68,6 +77,42 @@ pub fn try_write_fd(fd: std.os.Fd, data: [u8]) -> NonblockIo needs { DarwinNativ
     }
 }
 
+pub fn try_read_raw(raw_fd: i32, mut scratch: [u8]) -> NonblockIo needs { DarwinNative } {
+    if scratch.is_empty() {
+        return NonblockIo.Bytes(0u64)
+    }
+    let rc = DarwinNative.fd_read_nonblock(raw_fd, mut scratch)
+    if rc > 0i64 {
+        NonblockIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        NonblockIo.Eof
+    } else if rc == -1i64 {
+        NonblockIo.WouldBlock
+    } else if rc == -2i64 {
+        NonblockIo.Interrupted
+    } else {
+        NonblockIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
+pub fn try_write_raw(raw_fd: i32, data: [u8]) -> NonblockIo needs { DarwinNative } {
+    if data.is_empty() {
+        return NonblockIo.Bytes(0u64)
+    }
+    let rc = DarwinNative.fd_write_nonblock(raw_fd, data)
+    if rc > 0i64 {
+        NonblockIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        NonblockIo.Eof
+    } else if rc == -1i64 {
+        NonblockIo.WouldBlock
+    } else if rc == -2i64 {
+        NonblockIo.Interrupted
+    } else {
+        NonblockIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
 pub fn set_fd_nonblocking(fd: std.os.Fd) -> i32 needs { DarwinNative } {
     DarwinNative.set_nonblocking(fd.borrow().raw_fd())
 }
@@ -75,4 +120,89 @@ pub fn set_fd_nonblocking(fd: std.os.Fd) -> i32 needs { DarwinNative } {
 pub fn close_owned_fd(move fd: std.os.Fd) needs { DarwinNative } {
     let raw = std.os.into_raw(move fd)
     let _ = DarwinNative.close_fd(raw)
+}
+
+pub fn send_fd_with_meta(sock: std.os.Fd, fd_to_send: std.os.Fd, meta: [u8]) -> i32 needs { DarwinNative } {
+    DarwinNative.send_fd(sock.borrow().raw_fd(), fd_to_send.borrow().raw_fd(), meta)
+}
+
+pub fn send_meta_no_fd(sock: std.os.Fd, meta: [u8]) -> i32 needs { DarwinNative } {
+    DarwinNative.send_fd(sock.borrow().raw_fd(), -1i32, meta)
+}
+
+/// Non-blocking `recvmsg` (`SCM_RIGHTS`) returning `(meta, raw_fd)` (`raw_fd == -1` if no fd arrived),
+/// or `Err(0)` on EOF, `Err(-1)` on WouldBlock, `Err(errno)` on error.
+pub fn recv_fd_raw_nonblock(sock: std.os.Fd, max_meta: u64) -> Result<(Vec<u8>, i32), i32> needs { DarwinNative } {
+    let cap = if max_meta == 0u64 { 1u64 } else { max_meta }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let out_fd: i32 = -1i32
+    let rc = DarwinNative.recv_fd(sock.borrow().raw_fd(), mut buf.slice_mut(0u64, cap), mut out_fd)
+    if rc > 0i64 {
+        let n = rc.to_u64()
+        buf.resize(n, 0u8)
+        Result<(Vec<u8>, i32), i32>.Ok((std.bytes.Bytes.into_vec(move buf), out_fd))
+    } else if rc == 0i64 {
+        if out_fd >= 0i32 {
+            let _ = DarwinNative.close_fd(out_fd)
+        }
+        Result<(Vec<u8>, i32), i32>.Err(0i32)
+    } else if rc == -1i64 || rc == -2i64 {
+        Result<(Vec<u8>, i32), i32>.Err(-1i32)
+    } else {
+        Result<(Vec<u8>, i32), i32>.Err((-1000i64 - rc).to_i32())
+    }
+}
+
+pub fn open_log_append(path: str) -> Result<std.os.Fd, i32> needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let cs = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Result<std.os.Fd, i32>.Err(22i32) }
+        let raw = DarwinNative.open_log_append(cs)
+        if raw < 0i32 {
+            Result<std.os.Fd, i32>.Err(-raw)
+        } else {
+            Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
+        }
+    }
+}
+
+pub fn is_tty_fd(raw_fd: i32) -> bool needs { DarwinNative } {
+    DarwinNative.isatty(raw_fd) != 0i32
+}
+
+pub fn enter_raw_tty(raw_fd: i32) -> i32 needs { DarwinNative } {
+    DarwinNative.tty_set_raw(raw_fd)
+}
+
+pub fn restore_tty(raw_fd: i32) -> i32 needs { DarwinNative } {
+    DarwinNative.tty_restore(raw_fd)
+}
+
+pub fn spawn_detached(exe: str, args: [str], log_path: str) -> Result<i32, i32> needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let exe_cs = try { std.ffi.CStr.from_str(exe)? } catch { std.Malformed { .. } => return Result<i32, i32>.Err(22i32) }
+        let log_cs = try { std.ffi.CStr.from_str(log_path)? } catch { std.Malformed { .. } => return Result<i32, i32>.Err(22i32) }
+        let packed = std.bytes.Bytes.new()
+        for a in args {
+            packed.push_str(a)
+            packed.push_byte(0u8)
+        }
+        let pid = DarwinNative.spawn_detached(exe_cs, packed.view_of(), log_cs)
+        if pid < 0i32 {
+            Result<i32, i32>.Err(-pid)
+        } else {
+            Result<i32, i32>.Ok(pid)
+        }
+    }
+}
+
+pub fn waitpid_nonblock(pid: i32) -> i32 needs { DarwinNative } {
+    DarwinNative.waitpid_nonblock(pid)
+}
+
+pub fn create_symlink(target: str, link_path: str) -> i32 needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let t_cs = try { std.ffi.CStr.from_str(target)? } catch { std.Malformed { .. } => return -22i32 }
+        let l_cs = try { std.ffi.CStr.from_str(link_path)? } catch { std.Malformed { .. } => return -22i32 }
+        DarwinNative.symlink(t_cs, l_cs)
+    }
 }

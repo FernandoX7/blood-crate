@@ -20,6 +20,8 @@ pub enum GuestRequest {
     AllocMem { megabytes: u32, fill_byte: u8 },
     FreeMem,
     MemInfo,
+    RunTrim { path: str },
+    RuntimeStatus,
     Shutdown,
 }
 
@@ -28,6 +30,31 @@ pub enum GuestResponse {
     Pong { seq: u64, echo: str, guest_uptime_ms: u64 },
     VirtioFsResult { ok: bool, content: str, error_code: i32 },
     MemResult { allocated_mb: u32, mem_available_kb: u64, mem_total_kb: u64 },
+    TrimResult { ok: bool, trimmed_bytes: u64, error_code: i32 },
+    RuntimeInfo { disk_mounted: bool, net_up: bool, docker_ready: bool, ip_addr: str, guest_uptime_ms: u64 },
+    Ack,
+    Error { code: i32, message: str },
+}
+
+@derive(Copy, bind.Pack, std.Eq, std.Show)
+pub enum VmmCommand {
+    Status,
+    ConnectVsock { port: u32 },
+    SetBalloon { target_mib: u64 },
+    Shutdown,
+}
+
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum VmmReply {
+    Status {
+        running: bool,
+        pid: u32,
+        uptime_ms: u64,
+        cpus: u32,
+        memory_mib: u64,
+        balloon_target_mib: u64,
+    },
+    VsockReady { port: u32 },
     Ack,
     Error { code: i32, message: str },
 }
@@ -78,6 +105,46 @@ pub fn decode_response(payload: [u8]) -> GuestResponse fails { WireError } {
         let resp = bind.Pack.unpack(payload, mut r)?
         bind.finished(payload, r)?
         resp
+    } catch {
+        std.Malformed { .. } => fail WireError.Malformed
+    }
+}
+
+pub fn encode_vmm_command(cmd: VmmCommand) -> Vec<u8> fails { WireError } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    cmd.pack(mut raw)
+    frame_payload(raw.view_of())?
+}
+
+pub fn decode_vmm_command(payload: [u8]) -> VmmCommand fails { WireError } {
+    if payload.len() > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let r = try { bind.reader(payload)? } catch { bind.TooLarge => fail WireError.FrameTooLarge }
+    try {
+        let cmd = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        cmd
+    } catch {
+        std.Malformed { .. } => fail WireError.Malformed
+    }
+}
+
+pub fn encode_vmm_reply(reply: VmmReply) -> Vec<u8> fails { WireError } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    reply.pack(mut raw)
+    frame_payload(raw.view_of())?
+}
+
+pub fn decode_vmm_reply(payload: [u8]) -> VmmReply fails { WireError } {
+    if payload.len() > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let r = try { bind.reader(payload)? } catch { bind.TooLarge => fail WireError.FrameTooLarge }
+    try {
+        let reply = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        reply
     } catch {
         std.Malformed { .. } => fail WireError.Malformed
     }

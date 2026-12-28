@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define BC_VZ_FLAG_DISK_RO    (1u << 0)
+#define BC_VZ_FLAG_ENABLE_NAT (1u << 1)
+
 uint64_t bc_vz_vm_create(
     uint32_t cpus,
     uint64_t memory_bytes,
@@ -13,6 +16,11 @@ uint64_t bc_vz_vm_create(
     const char *cmdline,
     const char *share_dir,
     const char *share_tag,
+    const char *disk_path,
+    uint32_t flags,
+    const char *home_dir,
+    const char *tmp_dir,
+    const char *tmpdir_dir,
     char *err_buf,
     size_t err_cap
 );

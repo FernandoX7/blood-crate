@@ -24,3 +24,73 @@ test "empty_slice_nonblock_io_returns_zero_not_eof" {
         let _ = std.os.into_raw(move dummy)
     }
 }
+
+test "scm_rights_send_and_recv_fd_roundtrip" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let (ctl_a, ctl_b) = std.sys.Unix.pair_nonblocking()?
+        defer close_owned_fd(move ctl_a)
+        defer close_owned_fd(move ctl_b)
+
+        let (payload_tx, payload_rx) = std.sys.Unix.pair_nonblocking()?
+        defer close_owned_fd(move payload_tx)
+        defer close_owned_fd(move payload_rx)
+
+        let rc = send_fd_with_meta(ctl_a, payload_rx, "VSOCK-META")
+        assert rc == 0i32
+
+        match recv_fd_raw_nonblock(ctl_b, 64u64) {
+            .Ok((meta, raw_fd)) => {
+                assert raw_fd >= 0i32
+                let passed_fd = std.os.from_raw(raw_fd)
+                defer close_owned_fd(move passed_fd)
+                assert std.text.from_utf8_lossy(meta.view_of()) == "VSOCK-META"
+                let _ = try_write_fd(payload_tx, "HELLO-PASSED")
+                let scratch = std.bytes.Bytes.zeroed(64u64)
+                match try_read_fd(passed_fd, mut scratch.slice_mut(0u64, 64u64)) {
+                    .Bytes(n) => assert std.text.from_utf8_lossy(scratch.view_range(0u64, n)) == "HELLO-PASSED",
+                    _ => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "spawn_detached_and_waitpid" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-darwin-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let log_file = std.path.join(base, "child.log")
+        let args: Vec<str> = ["-c", "echo SPAWN_DETACHED_OK"]
+        let pid_res = spawn_detached("/bin/sh", args.view_of(), log_file)
+        match pid_res {
+            .Ok(pid) => {
+                assert pid > 0i32
+                let reaped = for _i in 0u64..100u64 {
+                    if waitpid_nonblock(pid) == 1i32 {
+                        break true
+                    }
+                    let poller = std.sys.Poll.open()?
+                    let evs: Vec<std.sys.PollEvent> = []
+                    let _ = std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(10000000u64))?
+                    std.sys.Poll.close(mut poller)?
+                } else {
+                    false
+                }
+                assert reaped
+                let out = std.sys.Fs.read_text(log_file)?
+                assert out.contains("SPAWN_DETACHED_OK")
+            },
+            .Err(_) => assert false,
+        }
+    }
+}

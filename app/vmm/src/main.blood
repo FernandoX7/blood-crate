@@ -10,6 +10,8 @@ priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 priv struct CliOpts {
     cfg: bloodcrate_core.VmConfig,
     spike_proof: bool = false,
+    wait_marker: str = "BLOODCRATE_GUEST_READY",
+    wait_timeout_ms: u64 = 15000u64,
     alloc_mb: u32 = 384u32,
     balloon_target_mib: u64 = 256u64,
     balloon_wait_ms: u64 = 6000u64,
@@ -54,6 +56,14 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--cmdline"
         || flag == "--share-dir"
         || flag == "--share-tag"
+        || flag == "--disk"
+        || flag == "--home-dir"
+        || flag == "--tmp-dir"
+        || flag == "--tmpdir-dir"
+        || flag == "--control-sock"
+        || flag == "--console-log"
+        || flag == "--wait-marker"
+        || flag == "--wait-timeout-ms"
         || flag == "--checkpoint-dir"
         || flag == "--cpus"
         || flag == "--memory-mib"
@@ -65,7 +75,7 @@ priv fn is_value_flag(flag: str) -> bool {
 }
 
 priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
-    let opts = CliOpts { cfg: bloodcrate_core.VmConfig {} }
+    let opts = CliOpts { cfg: bloodcrate_core.VmConfig { memory_mib: 1024u64 } }
     let balloon_target_set = false
     let i: u64 = 0u64
     while i < args.len() {
@@ -74,6 +84,12 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             return Result<CliOpts, str>.Err("help")
         } else if a == "--spike-proof" {
             opts.spike_proof = true
+            i = i + 1u64
+        } else if a == "--disk-ro" {
+            opts.cfg.disk_read_only = true
+            i = i + 1u64
+        } else if a == "--nat" {
+            opts.cfg.enable_nat = true
             i = i + 1u64
         } else if !is_value_flag(a) {
             return Result<CliOpts, str>.Err("unknown argument: $a")
@@ -89,6 +105,23 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
                 opts.cfg.share_dir = v
             } else if a == "--share-tag" {
                 opts.cfg.share_tag = v
+            } else if a == "--disk" {
+                opts.cfg.disk_path = v
+            } else if a == "--home-dir" {
+                opts.cfg.home_dir = v
+            } else if a == "--tmp-dir" {
+                opts.cfg.tmp_dir = v
+            } else if a == "--tmpdir-dir" {
+                opts.cfg.tmpdir_dir = v
+            } else if a == "--control-sock" {
+                opts.cfg.control_sock = v
+            } else if a == "--console-log" {
+                opts.cfg.console_log = v
+            } else if a == "--wait-marker" {
+                opts.wait_marker = v
+            } else if a == "--wait-timeout-ms" {
+                let w = parse_u64_opt(v, "--wait-timeout-ms")?
+                opts.wait_timeout_ms = if w > MAX_POLL_WAIT_MS { MAX_POLL_WAIT_MS } else { w }
             } else if a == "--checkpoint-dir" {
                 opts.checkpoint_dir = v
             } else if a == "--cpus" {
@@ -126,6 +159,7 @@ priv fn wait_for_console_marker(
     console_fd: std.os.Fd,
     marker: str,
     timeout_ms: u64,
+    log_raw_fd: i32,
 ) -> (bool, u64) needs { std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative } {
     let start_ns = std.perf.now_ns()
     let safe_ms = if timeout_ms > MAX_POLL_WAIT_MS { MAX_POLL_WAIT_MS } else { timeout_ms }
@@ -177,10 +211,14 @@ priv fn wait_for_console_marker(
                 .Bytes(n) => {
                     let chunk = scratch.view_range(0u64, n)
                     acc.push_bytes(chunk)
-                    let _ = write_stdout(chunk)
+                    write_console_sink(chunk, log_raw_fd, log_raw_fd < 0i32)
                     if bloodcrate_core.contains_bytes(acc.view_of(), marker) {
                         let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000u64
                         return (true, elapsed_ms)
+                    }
+                    if bloodcrate_core.contains_bytes(acc.view_of(), "BLOODCRATE_BOOTSTRAP_ERR") {
+                        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000u64
+                        return (false, elapsed_ms)
                     }
                     if acc.len() > MAX_CONSOLE_WINDOW {
                         let keep = marker.len()
@@ -241,85 +279,17 @@ priv fn sync_checkpoint(dir: str, stage: str, pid: i32) needs { std.sys.Fs, std.
     }
 }
 
-priv fn run_vmm(opts: CliOpts) -> u8 needs {
+priv fn run_spike_proof(
+    vm: bloodcrate_vz_mac.VzVm,
+    opts: CliOpts,
+    balloon_bytes: u64,
+) -> u8 needs {
     std.sys.Fs,
     std.sys.Poll,
     std.sys.Stdio,
     bloodcrate_vz_mac.VzNative,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    let val_ok = try { opts.cfg.validate()?; true } catch {
-        e => {
-            print_line("vmm: invalid config: $e")
-            false
-        }
-    }
-    if !val_ok {
-        return 2u8
-    }
-    let mem_bytes = try { bloodcrate_core.mib_to_bytes(opts.cfg.memory_mib)? } catch {
-        e => {
-            print_line("vmm: invalid memory: $e")
-            return 2u8
-        }
-    }
-    let balloon_bytes = try { bloodcrate_core.compute_balloon_target_bytes(opts.cfg, opts.balloon_target_mib)? } catch {
-        e => {
-            print_line("vmm: invalid balloon target: $e")
-            return 2u8
-        }
-    }
-
-    let t0 = std.perf.now_ns()
-    let vm = try {
-        bloodcrate_vz_mac.VzVm.create(bloodcrate_vz_mac.VzCreateSpec {
-            cpus: opts.cfg.cpus,
-            memory_bytes: mem_bytes,
-            kernel_path: opts.cfg.kernel_path.clone(),
-            initrd_path: opts.cfg.initrd_path.clone(),
-            cmdline: opts.cfg.cmdline.clone(),
-            share_dir: opts.cfg.share_dir.clone(),
-            share_tag: opts.cfg.share_tag.clone(),
-        })?
-    } catch {
-        bloodcrate_vz_mac.VzError { code, message } => {
-            print_line("vmm: create failed ($code): $message")
-            return 1u8
-        }
-    }
-    defer vm.stop_and_destroy(3000u32)
-
-    let console_fd = try { vm.take_console_read_fd()? } catch {
-        bloodcrate_vz_mac.VzError { message, .. } => {
-            print_line("vmm: console fd failed: $message")
-            return 1u8
-        }
-    }
-    defer bloodcrate_sys_darwin.close_owned_fd(move console_fd)
-
-    let started = try { vm.start(10000u32)?; true } catch {
-        bloodcrate_vz_mac.VzError { code, message } => {
-            print_line("vmm: start failed ($code): $message")
-            false
-        }
-    }
-    if !started {
-        return 1u8
-    }
-
-    let (ready, console_ms) = wait_for_console_marker(console_fd, "BLOODCRATE_GUEST_READY", 15000u64)
-    let total_boot_ms = (std.perf.now_ns() - t0) / 1000000u64
-    print_line("")
-    if !ready {
-        print_line("vmm: guest did not reach BLOODCRATE_GUEST_READY within timeout (${console_ms} ms)")
-        return 1u8
-    }
-    print_line("METRIC boot_ms=$total_boot_ms console_ready_ms=$console_ms")
-
-    if !opts.spike_proof {
-        return 0u8
-    }
-
     let vsock_fd = try { vm.connect_vsock(opts.cfg.vsock_port, 5000u32)? } catch {
         bloodcrate_vz_mac.VzError { code, message } => {
             print_line("vmm: connect_vsock failed ($code): $message")
@@ -466,14 +436,137 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     0u8
 }
 
+priv fn run_vmm(opts: CliOpts) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bloodcrate_vz_mac.VzNative,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let val_ok = try { opts.cfg.validate()?; true } catch {
+        e => {
+            print_line("vmm: invalid config: $e")
+            false
+        }
+    }
+    if !val_ok {
+        return 2u8
+    }
+    let mem_bytes = try { bloodcrate_core.mib_to_bytes(opts.cfg.memory_mib)? } catch {
+        e => {
+            print_line("vmm: invalid memory: $e")
+            return 2u8
+        }
+    }
+    let balloon_bytes = try { bloodcrate_core.compute_balloon_target_bytes(opts.cfg, opts.balloon_target_mib)? } catch {
+        e => {
+            print_line("vmm: invalid balloon target: $e")
+            return 2u8
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let vm = try {
+        bloodcrate_vz_mac.VzVm.create(bloodcrate_vz_mac.VzCreateSpec {
+            cpus: opts.cfg.cpus,
+            memory_bytes: mem_bytes,
+            kernel_path: opts.cfg.kernel_path.clone(),
+            initrd_path: opts.cfg.initrd_path.clone(),
+            cmdline: opts.cfg.cmdline.clone(),
+            share_dir: opts.cfg.share_dir.clone(),
+            share_tag: opts.cfg.share_tag.clone(),
+            disk_path: opts.cfg.disk_path.clone(),
+            disk_read_only: opts.cfg.disk_read_only,
+            enable_nat: opts.cfg.enable_nat,
+            home_dir: opts.cfg.home_dir.clone(),
+            tmp_dir: opts.cfg.tmp_dir.clone(),
+            tmpdir_dir: opts.cfg.tmpdir_dir.clone(),
+        })?
+    } catch {
+        bloodcrate_vz_mac.VzError { code, message } => {
+            print_line("vmm: create failed ($code): $message")
+            return 1u8
+        }
+    }
+    defer vm.stop_and_destroy(3000u32)
+
+    let console_fd = try { vm.take_console_read_fd()? } catch {
+        bloodcrate_vz_mac.VzError { message, .. } => {
+            print_line("vmm: console fd failed: $message")
+            return 1u8
+        }
+    }
+    defer bloodcrate_sys_darwin.close_owned_fd(move console_fd)
+
+    let boot_log_raw: i32 = -1i32
+    if !opts.cfg.console_log.is_empty() {
+        match bloodcrate_sys_darwin.open_log_append(opts.cfg.console_log) {
+            .Ok(lfd) => boot_log_raw = std.os.into_raw(move lfd),
+            .Err(_) => boot_log_raw = -1i32,
+        }
+    }
+    defer {
+        if boot_log_raw >= 0i32 {
+            let lfd = std.os.from_raw(boot_log_raw)
+            bloodcrate_sys_darwin.close_owned_fd(move lfd)
+        }
+    }
+
+    let started = try { vm.start(10000u32)?; true } catch {
+        bloodcrate_vz_mac.VzError { code, message } => {
+            print_line("vmm: start failed ($code): $message")
+            false
+        }
+    }
+    if !started {
+        return 1u8
+    }
+
+    let (ready, console_ms) = wait_for_console_marker(console_fd, opts.wait_marker, opts.wait_timeout_ms, boot_log_raw)
+    let total_boot_ms = (std.perf.now_ns() - t0) / 1000000u64
+    if boot_log_raw < 0i32 {
+        print_line("")
+    }
+    if !ready {
+        print_line("vmm: guest did not reach ${opts.wait_marker} within timeout (${console_ms} ms)")
+        return 1u8
+    }
+    print_line("METRIC boot_ms=$total_boot_ms console_ready_ms=$console_ms")
+
+    if !opts.cfg.control_sock.is_empty() {
+        return serve_vmm_control_loop(vm, console_fd, opts.cfg, t0)
+    }
+    if !opts.spike_proof {
+        return 0u8
+    }
+
+    // Continuously drain console_fd in the background during post-boot operations
+    // so guest hvc0 output never stalls the serial pipe.
+    let raw_console = console_fd.borrow().raw_fd()
+    let stop_drain = std.sync.Atomic.new<bool>(false)
+    let echo_stdout = boot_log_raw < 0i32
+    scope {
+        let drain_task = fork {
+            run_background_console_drain(raw_console, boot_log_raw, echo_stdout, stop_drain)
+        }
+        let code = run_spike_proof(vm, opts, balloon_bytes)
+        stop_drain.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move drain_task)
+        return code
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
         let args = std.os.args()
         match parse_args(args) {
             .Ok(opts) => run_vmm(opts),
             .Err(msg) => {
                 if msg == "help" {
-                    print_line("bloodcrate-vmm --kernel PATH --initrd PATH [--share-dir DIR] [--spike-proof]")
+                    print_line("bloodcrate-vmm --kernel PATH --initrd PATH [--disk PATH] [--nat] [--control-sock SOCK] [--spike-proof]")
                     0u8
                 } else {
                     print_line("vmm: $msg")

@@ -10,6 +10,9 @@ test "vm_config_validation_valid_and_bounds" {
         initrd_path: "initramfs.cpio.gz",
         share_dir: "/tmp/share",
         share_tag: "bloodcrate",
+        disk_path: "/tmp/rootfs.raw",
+        enable_nat: true,
+        control_sock: "/tmp/bc-vmm.sock",
         vsock_port: 5000u32,
     }
     valid.validate()?
@@ -18,29 +21,37 @@ test "vm_config_validation_valid_and_bounds" {
     let bad_cpus = VmConfig { cpus: 0u32, ..valid.clone() }
     let cpu_err = try { bad_cpus.validate()?; false } catch {
         ConfigError.InvalidCpus => true,
-        ConfigError.InvalidMemory | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort => false,
+        ConfigError.InvalidMemory | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort | ConfigError.SocketPathTooLong => false,
     }
     assert cpu_err
 
     let bad_mem = VmConfig { memory_mib: 64u64, ..valid.clone() }
     let mem_err = try { bad_mem.validate()?; false } catch {
         ConfigError.InvalidMemory => true,
-        ConfigError.InvalidCpus | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort => false,
+        ConfigError.InvalidCpus | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort | ConfigError.SocketPathTooLong => false,
     }
     assert mem_err
 
     let bad_tag = VmConfig { share_tag: "bad tag!", ..valid.clone() }
     let tag_err = try { bad_tag.validate()?; false } catch {
         ConfigError.InvalidShareTag => true,
-        ConfigError.InvalidCpus | ConfigError.InvalidMemory | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidVsockPort => false,
+        ConfigError.InvalidCpus | ConfigError.InvalidMemory | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidVsockPort | ConfigError.SocketPathTooLong => false,
     }
     assert tag_err
 
     let bad_balloon = try { let _ = compute_balloon_target_bytes(valid, 128u64)?; false } catch {
         ConfigError.InvalidBalloonTarget => true,
-        ConfigError.InvalidCpus | ConfigError.InvalidMemory | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort => false,
+        ConfigError.InvalidCpus | ConfigError.InvalidMemory | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort | ConfigError.SocketPathTooLong => false,
     }
     assert bad_balloon
+
+    let long_sock = "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock"
+    let bad_sock = VmConfig { control_sock: long_sock, ..valid.clone() }
+    let sock_err = try { bad_sock.validate()?; false } catch {
+        ConfigError.SocketPathTooLong => true,
+        ConfigError.InvalidCpus | ConfigError.InvalidMemory | ConfigError.InvalidBalloonTarget | ConfigError.EmptyPath | ConfigError.InvalidShareTag | ConfigError.InvalidVsockPort => false,
+    }
+    assert sock_err
 }
 
 test "parse_meminfo_kb_extracts_fields" {
@@ -53,4 +64,28 @@ test "parse_meminfo_kb_extracts_fields" {
 test "contains_bytes_finds_marker" {
     assert contains_bytes("[0.12] BLOODCRATE_GUEST_READY\n", "BLOODCRATE_GUEST_READY")
     assert !contains_bytes("[0.12] booting...\n", "BLOODCRATE_GUEST_READY")
+}
+
+test "runtime_paths_and_virtiofs_translation" {
+    let p = runtime_paths_from_root("/var/tmp/bcroot")
+    assert p.docker_sock == "/var/tmp/bcroot/run/docker.sock"
+    assert p.vmm_sock == "/var/tmp/bcroot/run/vmm.sock"
+    assert p.console_log == "/var/tmp/bcroot/logs/vm-console.log"
+
+    let fake_home = "/var/fakehome/alice"
+    let fake_tmp = "/private/tmp"
+    let fake_tmpdir = "/var/folders/aa/bb/T"
+
+    assert translate_host_path_to_guest("/var/fakehome/alice/proj", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosthome/proj"
+    assert translate_host_path_to_guest("/var/fakehome/alice", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosthome"
+    // Must not falsely match sibling directory with shared prefix!
+    assert translate_host_path_to_guest("/var/fakehome/alice2/proj", fake_home, fake_tmp, fake_tmpdir) == "/var/fakehome/alice2/proj"
+    assert translate_host_path_to_guest("/tmp/work", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmp/work"
+    assert translate_host_path_to_guest("/private/tmp/work", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmp/work"
+    assert translate_host_path_to_guest("/var/folders/aa/bb/T/dir1", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmpdir/dir1"
+    assert translate_host_path_to_guest("/private/var/folders/aa/bb/T/dir1", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmpdir/dir1"
+    // Named Docker volumes stay untouched.
+    assert translate_host_path_to_guest("my-named-vol", fake_home, fake_tmp, fake_tmpdir) == "my-named-vol"
+    // Guest-only paths stay untouched.
+    assert translate_host_path_to_guest("/var/run/docker.sock", fake_home, fake_tmp, fake_tmpdir) == "/var/run/docker.sock"
 }

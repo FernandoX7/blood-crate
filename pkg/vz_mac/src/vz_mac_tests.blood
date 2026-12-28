@@ -70,5 +70,21 @@ test "vz_rejects_missing_kernel_cleanly" {
             VzError { message, .. } => !message.is_empty()
         }
         assert bad_share_dir
+        let bad_disk = try {
+            let vm = VzVm.create(VzCreateSpec {
+                cpus: 1u32,
+                memory_bytes: 268435456u64,
+                kernel_path: "/bin/sh",
+                initrd_path: "/bin/sh",
+                cmdline: "console=hvc0",
+                disk_path: "/nonexistent-bloodcrate-disk.raw",
+                enable_nat: true,
+            })?
+            vm.stop_and_destroy(100u32)
+            false
+        } catch {
+            VzError { message, .. } => !message.is_empty()
+        }
+        assert bad_disk
     }
 }

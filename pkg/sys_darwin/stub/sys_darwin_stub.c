@@ -36,3 +36,66 @@ int32_t bc_darwin_close_fd(int32_t fd) {
     (void)fd;
     return -ENOSYS;
 }
+
+int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *meta, size_t meta_len) {
+    (void)sock_fd;
+    (void)fd_to_send;
+    (void)meta;
+    (void)meta_len;
+    return -ENOSYS;
+}
+
+int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32_t *out_fd) {
+    (void)sock_fd;
+    (void)meta;
+    (void)meta_cap;
+    if (out_fd != NULL) {
+        *out_fd = -1;
+    }
+    return -1000 - ENOSYS;
+}
+
+int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes) {
+    (void)path;
+    (void)size_bytes;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_open_log_append(const char *path) {
+    (void)path;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_isatty(int32_t fd) {
+    (void)fd;
+    return 0;
+}
+
+int32_t bc_darwin_tty_set_raw(int32_t fd) {
+    (void)fd;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_tty_restore(int32_t fd) {
+    (void)fd;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path) {
+    (void)exe;
+    (void)argv_nul;
+    (void)argv_len;
+    (void)log_path;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_waitpid_nonblock(int32_t pid) {
+    (void)pid;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_symlink(const char *target, const char *link_path) {
+    (void)target;
+    (void)link_path;
+    return -ENOSYS;
+}

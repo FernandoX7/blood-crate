@@ -33,21 +33,14 @@
 @end
 
 static NSString *bc_nsstring_utf8(const char *s) {
-    if (s == NULL) {
-        return nil;
-    }
-    return [NSString stringWithUTF8String:s];
+    return (s == NULL) ? nil : [NSString stringWithUTF8String:s];
 }
 
 static void bc_copy_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf == NULL || err_cap == 0) {
         return;
     }
-    if (msg == NULL) {
-        err_buf[0] = '\0';
-        return;
-    }
-    snprintf(err_buf, err_cap, "%s", msg);
+    snprintf(err_buf, err_cap, "%s", msg != NULL ? msg : "");
 }
 
 static void bc_copy_nserror(char *err_buf, size_t err_cap, NSError *err) {
@@ -66,7 +59,7 @@ static void bc_set_cloexec(int fd) {
     }
 }
 
-static int bc_configure_fd_nonblock(int fd) {
+static void bc_configure_fd_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -78,7 +71,46 @@ static int bc_configure_fd_nonblock(int fd) {
         (void)fcntl(fd, F_SETNOSIGPIPE, 1);
 #endif
     }
-    return 0;
+}
+
+static BOOL bc_add_virtiofs_share(
+    NSMutableArray<VZDirectorySharingDeviceConfiguration *> *arr,
+    const char *dir_path,
+    const char *tag,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (dir_path == NULL || dir_path[0] == '\0') {
+        return YES;
+    }
+    if (tag == NULL || tag[0] == '\0') {
+        bc_copy_err(err_buf, err_cap, "share_dir specified with empty share_tag");
+        return NO;
+    }
+    struct stat st;
+    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        bc_copy_err(err_buf, err_cap, "share_dir does not exist or is not a directory");
+        return NO;
+    }
+    NSString *dirNs = bc_nsstring_utf8(dir_path);
+    NSString *tagNs = bc_nsstring_utf8(tag);
+    if (dirNs == nil || tagNs == nil) {
+        bc_copy_err(err_buf, err_cap, "invalid UTF-8 in share_dir or share_tag");
+        return NO;
+    }
+    NSError *tagErr = nil;
+    if (![VZVirtioFileSystemDeviceConfiguration validateTag:tagNs error:&tagErr]) {
+        bc_copy_nserror(err_buf, err_cap, tagErr);
+        return NO;
+    }
+    VZSharedDirectory *sharedDir =
+        [[VZSharedDirectory alloc] initWithURL:[NSURL fileURLWithPath:dirNs] readOnly:NO];
+    VZSingleDirectoryShare *share = [[VZSingleDirectoryShare alloc] initWithDirectory:sharedDir];
+    VZVirtioFileSystemDeviceConfiguration *fsCfg =
+        [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:tagNs];
+    fsCfg.share = share;
+    [arr addObject:fsCfg];
+    return YES;
 }
 
 @interface BcVmBox : NSObject
@@ -123,6 +155,11 @@ uint64_t bc_vz_vm_create(
     const char *cmdline,
     const char *share_dir,
     const char *share_tag,
+    const char *disk_path,
+    uint32_t flags,
+    const char *home_dir,
+    const char *tmp_dir,
+    const char *tmpdir_dir,
     char *err_buf,
     size_t err_cap
 ) {
@@ -153,24 +190,40 @@ uint64_t bc_vz_vm_create(
                 return 0;
             }
         }
-        NSString *shareDirNs = nil;
-        NSString *shareTagNs = nil;
-        if (share_dir != NULL && share_dir[0] != '\0') {
-            if (share_tag == NULL || share_tag[0] == '\0') {
-                bc_copy_err(err_buf, err_cap, "share_dir specified with empty share_tag");
+
+        NSMutableArray<VZDirectorySharingDeviceConfiguration *> *fsDevices = [NSMutableArray array];
+        if (!bc_add_virtiofs_share(fsDevices, share_dir, share_tag, err_buf, err_cap)
+            || !bc_add_virtiofs_share(fsDevices, home_dir, "hosthome", err_buf, err_cap)
+            || !bc_add_virtiofs_share(fsDevices, tmp_dir, "hosttmp", err_buf, err_cap)
+            || !bc_add_virtiofs_share(fsDevices, tmpdir_dir, "hosttmpdir", err_buf, err_cap)) {
+            return 0;
+        }
+
+        VZVirtioBlockDeviceConfiguration *blkCfg = nil;
+        if (disk_path != NULL && disk_path[0] != '\0') {
+            BOOL diskRo = (flags & BC_VZ_FLAG_DISK_RO) != 0;
+            if (access(disk_path, diskRo ? R_OK : (R_OK | W_OK)) != 0) {
+                bc_copy_err(err_buf, err_cap, "disk_path is not accessible");
                 return 0;
             }
-            struct stat st;
-            if (stat(share_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-                bc_copy_err(err_buf, err_cap, "share_dir does not exist or is not a directory");
+            NSString *diskNs = bc_nsstring_utf8(disk_path);
+            if (diskNs == nil) {
+                bc_copy_err(err_buf, err_cap, "invalid UTF-8 in disk_path");
                 return 0;
             }
-            shareDirNs = bc_nsstring_utf8(share_dir);
-            shareTagNs = bc_nsstring_utf8(share_tag);
-            if (shareDirNs == nil || shareTagNs == nil) {
-                bc_copy_err(err_buf, err_cap, "invalid UTF-8 in share_dir or share_tag");
+            NSError *diskErr = nil;
+            VZDiskImageStorageDeviceAttachment *diskAtt =
+                [[VZDiskImageStorageDeviceAttachment alloc]
+                    initWithURL:[NSURL fileURLWithPath:diskNs]
+                       readOnly:diskRo
+                    cachingMode:VZDiskImageCachingModeAutomatic
+            synchronizationMode:VZDiskImageSynchronizationModeFull
+                          error:&diskErr];
+            if (diskAtt == nil) {
+                bc_copy_nserror(err_buf, err_cap, diskErr);
                 return 0;
             }
+            blkCfg = [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:diskAtt];
         }
 
         int out_pipe[2] = { -1, -1 };
@@ -194,15 +247,13 @@ uint64_t bc_vz_vm_create(
         vzCfg.CPUCount = (NSUInteger)cpus;
         vzCfg.memorySize = memory_bytes;
 
-        NSURL *kernelUrl = [NSURL fileURLWithPath:kernelNs];
-        VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:kernelUrl];
+        VZLinuxBootLoader *boot = [[VZLinuxBootLoader alloc] initWithKernelURL:[NSURL fileURLWithPath:kernelNs]];
         boot.initialRamdiskURL = [NSURL fileURLWithPath:initrdNs];
         if (cmdlineNs != nil) {
             boot.commandLine = cmdlineNs;
         }
         vzCfg.bootLoader = boot;
 
-        /* Serial console over VirtioConsole (hvc0). */
         NSFileHandle *guestRead = [[NSFileHandle alloc] initWithFileDescriptor:in_pipe[0] closeOnDealloc:YES];
         NSFileHandle *guestWrite = [[NSFileHandle alloc] initWithFileDescriptor:out_pipe[1] closeOnDealloc:YES];
         VZFileHandleSerialPortAttachment *serialAtt =
@@ -213,35 +264,20 @@ uint64_t bc_vz_vm_create(
         serialCfg.attachment = serialAtt;
         vzCfg.serialPorts = @[serialCfg];
 
-        /* Entropy so Linux CRNG initializes immediately. */
-        VZVirtioEntropyDeviceConfiguration *entropyCfg = [[VZVirtioEntropyDeviceConfiguration alloc] init];
-        vzCfg.entropyDevices = @[entropyCfg];
+        vzCfg.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
+        vzCfg.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
+        vzCfg.memoryBalloonDevices = @[[[VZVirtioTraditionalMemoryBalloonDeviceConfiguration alloc] init]];
 
-        /* VirtioSocket (vsock) for host <-> guest RPC. */
-        VZVirtioSocketDeviceConfiguration *vsockCfg = [[VZVirtioSocketDeviceConfiguration alloc] init];
-        vzCfg.socketDevices = @[vsockCfg];
-
-        /* Traditional memory balloon for host physical RAM reclaim. */
-        VZVirtioTraditionalMemoryBalloonDeviceConfiguration *balloonCfg =
-            [[VZVirtioTraditionalMemoryBalloonDeviceConfiguration alloc] init];
-        vzCfg.memoryBalloonDevices = @[balloonCfg];
-
-        /* Optional VirtioFS directory share. */
-        if (shareDirNs != nil && shareTagNs != nil) {
-            NSError *tagErr = nil;
-            if (![VZVirtioFileSystemDeviceConfiguration validateTag:shareTagNs error:&tagErr]) {
-                close(out_pipe[0]);
-                close(in_pipe[1]);
-                bc_copy_nserror(err_buf, err_cap, tagErr);
-                return 0;
-            }
-            NSURL *shareUrl = [NSURL fileURLWithPath:shareDirNs];
-            VZSharedDirectory *sharedDir = [[VZSharedDirectory alloc] initWithURL:shareUrl readOnly:NO];
-            VZSingleDirectoryShare *share = [[VZSingleDirectoryShare alloc] initWithDirectory:sharedDir];
-            VZVirtioFileSystemDeviceConfiguration *fsCfg =
-                [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:shareTagNs];
-            fsCfg.share = share;
-            vzCfg.directorySharingDevices = @[fsCfg];
+        if (blkCfg != nil) {
+            vzCfg.storageDevices = @[blkCfg];
+        }
+        if ((flags & BC_VZ_FLAG_ENABLE_NAT) != 0) {
+            VZVirtioNetworkDeviceConfiguration *netCfg = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+            netCfg.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
+            vzCfg.networkDevices = @[netCfg];
+        }
+        if (fsDevices.count > 0) {
+            vzCfg.directorySharingDevices = fsDevices;
         }
 
         NSError *valErr = nil;
@@ -351,9 +387,7 @@ int32_t bc_vz_vm_connect_vsock(uint64_t handle, uint32_t port, uint32_t timeout_
                     dup_fd = -ECONNREFUSED;
                     errMsg = err != nil ? err.localizedDescription : @"null vsock connection";
                 } else {
-                    /* dup() BEFORE ARC releases conn so closing conn never invalidates Blood's std.os.Fd. */
-                    int raw = conn.fileDescriptor;
-                    int cloned = dup(raw);
+                    int cloned = dup(conn.fileDescriptor);
                     if (cloned < 0) {
                         dup_fd = -errno;
                         errMsg = @"dup(vsock fd) failed";

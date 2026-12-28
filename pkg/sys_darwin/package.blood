@@ -2,6 +2,7 @@ Package {
     name: "bloodcrate_sys_darwin"
     version: "0.1.0"
     caps: []
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler]
     ffi: Ffi {
         symbols: ["bc_darwin_*"]
         common: Link { include_dirs: ["csrc"] }

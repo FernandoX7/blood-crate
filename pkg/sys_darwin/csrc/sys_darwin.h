@@ -11,5 +11,15 @@ int64_t bc_darwin_fd_read_nonblock(int32_t fd, uint8_t *buf, size_t len);
 int64_t bc_darwin_fd_write_nonblock(int32_t fd, const uint8_t *buf, size_t len);
 int32_t bc_darwin_set_nonblocking(int32_t fd);
 int32_t bc_darwin_close_fd(int32_t fd);
+int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *meta, size_t meta_len);
+int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32_t *out_fd);
+int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes);
+int32_t bc_darwin_open_log_append(const char *path);
+int32_t bc_darwin_isatty(int32_t fd);
+int32_t bc_darwin_tty_set_raw(int32_t fd);
+int32_t bc_darwin_tty_restore(int32_t fd);
+int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path);
+int32_t bc_darwin_waitpid_nonblock(int32_t pid);
+int32_t bc_darwin_symlink(const char *target, const char *link_path);
 
 #endif
