@@ -353,3 +353,21 @@ test "machine_df_compact_format_en_es_and_ssh_include_idempotent" {
         assert count_inc == 1u64
     }
 }
+
+test "cli_start_no_clipboard_flag_and_status_clipboard_lines_en_es" {
+    let parsed = cli.parse<BcrateCmd>(["start", "--no-clipboard", "--no-rosetta"])?
+    assert parsed is .Start { no_clipboard: true, no_rosetta: true, .. }
+
+    let st_json = r#"{"version":"0.1.0","vm_running":true,"cpus":2,"memory_mib":2048,"balloon_target_mib":640,"docker_ready":true,"rosetta_enabled":true,"clipboard_enabled":false,"dns_port":10053,"dns_domain":"bloodcrate.local","forwarded_ports":[],"port_conflicts":[]}"#
+    let info_opt = parse_status_json(std.bytes.of_str(st_json).view_of())
+    assert info_opt is .Some(_)
+    if info_opt is .Some(info) {
+        assert !info.clipboard_enabled
+        let en = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.En)
+        let es = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.Es)
+        let en_joined = std.text.join(en, "\n")
+        let es_joined = std.text.join(es, "\n")
+        assert en_joined.contains("Clipboard bridge: disabled")
+        assert es_joined.contains("Puente de portapapeles: deshabilitado")
+    }
+}

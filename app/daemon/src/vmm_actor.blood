@@ -11,6 +11,7 @@ pub enum VmmActorOp {
     Trim,
     ListPorts,
     SyncClock,
+    SetRosetta { enabled: bool, restart: bool },
     Status,
 }
 
@@ -183,6 +184,20 @@ pub fn VmmClient.sync_clock(c: VmmClient) -> Result<(), str> needs { std.sys.Net
     }
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct RosettaToggleReq {
+    pub enabled: bool,
+    pub restart: bool,
+}
+
+pub fn VmmClient.set_rosetta(c: VmmClient, req: RosettaToggleReq) -> Result<bool, str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.SetRosetta { enabled: req.enabled, restart: req.restart }) {
+        .TrimOk { bytes } => Result<bool, str>.Ok(bytes > 0u64),
+        .Err { message } => Result<bool, str>.Err(message),
+        _ => Result<bool, str>.Err("unexpected_reply"),
+    }
+}
+
 pub fn VmmClient.status(c: VmmClient) -> DaemonStatusInfo needs { std.sys.Net } {
     match c.call(VmmActorOp.Status) {
         .Status { info } => info,
@@ -282,6 +297,23 @@ pub fn run_vmm_actor(
                             sync_guest_clock_on_sup(sup)
                         }
                         VmmActorReply.Ok
+                    },
+                    .SetRosetta { enabled, restart } => {
+                        let was_running = sup.set_rosetta_enabled(enabled)
+                        if restart && was_running && cfg.enabled {
+                            match sup.restart() {
+                                .Ok(()) => {
+                                    bal_state.current_target_mib = cfg.memory_mib
+                                    bal_state.idle_shrink_ticks = 0u32
+                                    sync_guest_clock_on_sup(sup)
+                                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
+                                    VmmActorReply.TrimOk { bytes: 0u64 }
+                                },
+                                .Err(message) => VmmActorReply.Err { message },
+                            }
+                        } else {
+                            VmmActorReply.TrimOk { bytes: if was_running { 1u64 } else { 0u64 } }
+                        }
                     },
                     .Status => VmmActorReply.Status { info: sup.status() },
                 }

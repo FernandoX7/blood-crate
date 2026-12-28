@@ -60,6 +60,13 @@ pub fn VmmSupervisor.generation(sup: VmmSupervisor) -> u64 {
     std.sync.Shared.with_mutex(sup.state, |mut st| st.generation)
 }
 
+pub fn VmmSupervisor.set_rosetta_enabled(sup: VmmSupervisor, enabled: bool) -> bool {
+    std.sync.Shared.with_mutex(sup.state, |mut st| {
+        st.cfg.enable_rosetta = enabled
+        st.desired_running && st.vmm_pid > 0i32
+    })
+}
+
 /// Checks whether the supervised `bloodcrate-vmm` child process is still alive (reaping zombie exit if dead).
 pub fn VmmSupervisor.is_vmm_alive(sup: VmmSupervisor) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
@@ -438,6 +445,7 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
         docker_sock: cfg.docker_sock.clone(),
         disk_path: cfg.disk_path.clone(),
         dns_port: cfg.dns_port,
+        rosetta_enabled: cfg.enable_rosetta,
     }
     if !cfg.enabled || cfg.vmm_sock.is_empty() {
         return info

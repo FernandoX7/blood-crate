@@ -145,6 +145,7 @@ pub struct StartOpts {
     pub cpus: u32,
     pub memory_mib: u64,
     pub no_rosetta: bool,
+    pub no_clipboard: bool,
     pub dns_port: u16,
     pub symlink_docker_sock: bool,
     pub docker_sock_link: Option<str>,
@@ -220,6 +221,9 @@ pub fn cmd_start(
     ]
     if opts.no_rosetta {
         args.push("--no-rosetta")
+    }
+    if opts.no_clipboard {
+        args.push("--no-clipboard")
     }
     if opts.symlink_docker_sock {
         args.push("--symlink-docker-sock")

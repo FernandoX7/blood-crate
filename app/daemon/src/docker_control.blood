@@ -39,6 +39,8 @@ pub fn encode_status_json(info: DaemonStatusInfo) -> Vec<u8> {
     w.field_bool("net_up", info.net_up)
     w.field_bool("docker_ready", info.docker_ready)
     w.field_bool("rosetta_enabled", info.rosetta_enabled)
+    w.field_bool("clipboard_enabled", info.clipboard_enabled)
+    w.field_bool("ssh_agent_configured", info.ssh_agent_configured)
     w.field_str("guest_ip", info.guest_ip)
     w.field_str("docker_sock", info.docker_sock)
     w.field_str("disk_path", info.disk_path)
@@ -75,10 +77,12 @@ pub fn ok_json_response() -> http.Outcome {
 
 pub fn handle_bloodcrate_control(
     route_id: u32,
+    req: http.Request,
     sup: VmmClient,
     machines: MachineClient,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
+    hostsvc_cfg: HostSvcConfig,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
 ) -> http.Outcome needs {
@@ -93,10 +97,42 @@ pub fn handle_bloodcrate_control(
         let (fwd, conf) = ports_store.status_ports()
         info.forwarded_ports = move fwd
         info.port_conflicts = move conf
+        info.clipboard_enabled = hostsvc_cfg.clipboard_enabled()
+        info.ssh_agent_configured = !hostsvc_cfg.ssh_auth_sock().is_empty()
         return http.Outcome.Reply(http.Response.bytes(200u16, encode_status_json(info)).with_content_type("application/json"))
     }
     if route_id == RT_BC_DNS {
         return http.Outcome.Reply(http.Response.bytes(200u16, encode_dns_json(dns_store)).with_content_type("application/json"))
+    }
+    if route_id == RT_BC_CLIPBOARD {
+        let enabled = extract_json_bool(req.body_bytes(), "enabled")
+        hostsvc_cfg.set_clipboard_enabled(enabled)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("clipboard_enabled", enabled)
+        w.end_object()
+        return http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+    }
+    if route_id == RT_BC_ROSETTA {
+        let body = req.body_bytes()
+        let enabled = extract_json_bool(body, "enabled")
+        let restart = extract_json_bool(body, "restart")
+        return match sup.set_rosetta(RosettaToggleReq { enabled, restart }) {
+            .Ok(restart_req) => {
+                if restart {
+                    ports_store.trigger_sync()
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_bool("rosetta_enabled", enabled)
+                w.field_bool("restart_required", restart_req)
+                w.end_object()
+                http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+            },
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+        }
     }
     if route_id == RT_BC_VM_START {
         return match sup.start() {

@@ -137,6 +137,7 @@ pub fn main() -> u8 {
             dns_port,
             ssh_auth_sock,
             enable_clipboard,
+            clipboard_file,
         } = move env
         defer sup.release()
         defer {
@@ -227,7 +228,15 @@ pub fn main() -> u8 {
         defer ports_store.release()
         let dns_store = DnsZoneStore.new()
         defer dns_store.release()
-        let hostsvc_cfg = HostSvcConfig.new(ssh_auth_sock, enable_clipboard)
+        let hostsvc_cfg = if clipboard_file.is_empty() {
+            HostSvcConfig.new(ssh_auth_sock, enable_clipboard)
+        } else {
+            HostSvcConfig.with_backend(
+                ssh_auth_sock,
+                enable_clipboard,
+                ClipBackend.IsolatedFile { path: move clipboard_file, delay_ms: 0u64 },
+            )
+        }
         defer hostsvc_cfg.release()
         let stop_bg = std.sync.Atomic.new<bool>(false)
         let vmm_cli = VmmClient.new(sup.config(), vmm_ch.sink())

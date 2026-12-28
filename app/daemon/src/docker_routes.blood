@@ -21,6 +21,8 @@ priv const RT_CONTAINERS_STOP: u32 = 34u32
 priv const RT_V_CONTAINERS_STOP: u32 = 35u32
 priv const RT_CONTAINERS_DELETE: u32 = 36u32
 priv const RT_V_CONTAINERS_DELETE: u32 = 37u32
+priv const RT_CONTAINERS_RESTART: u32 = 46u32
+priv const RT_V_CONTAINERS_RESTART: u32 = 47u32
 priv const RT_CONTAINERS_JSON: u32 = 38u32
 priv const RT_V_CONTAINERS_JSON: u32 = 39u32
 priv const RT_CONTAINERS_LOGS: u32 = 40u32
@@ -44,6 +46,8 @@ pub const RT_BC_VM_RESTART: u32 = 73u32
 pub const RT_BC_VM_TRIM: u32 = 74u32
 pub const RT_BC_DAEMON_STOP: u32 = 75u32
 pub const RT_BC_DNS: u32 = 76u32
+pub const RT_BC_CLIPBOARD: u32 = 68u32
+pub const RT_BC_ROSETTA: u32 = 69u32
 priv const RT_BC_SHELL: u32 = 77u32
 priv const RT_CATCH_GET: u32 = 90u32
 priv const RT_CATCH_POST: u32 = 91u32
@@ -74,6 +78,8 @@ priv fn is_container_lifecycle_route(route_id: u32) -> bool {
         || route_id == RT_V_CONTAINERS_START
         || route_id == RT_CONTAINERS_STOP
         || route_id == RT_V_CONTAINERS_STOP
+        || route_id == RT_CONTAINERS_RESTART
+        || route_id == RT_V_CONTAINERS_RESTART
         || route_id == RT_CONTAINERS_DELETE
         || route_id == RT_V_CONTAINERS_DELETE
 }
@@ -314,6 +320,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     add_pair(mut b, http.Method.Post, "/containers/create", RT_CONTAINERS_CREATE, RT_V_CONTAINERS_CREATE, wp)?
     add_pair(mut b, http.Method.Post, "/containers/{id}/start", RT_CONTAINERS_START, RT_V_CONTAINERS_START, wp)?
     add_pair(mut b, http.Method.Post, "/containers/{id}/stop", RT_CONTAINERS_STOP, RT_V_CONTAINERS_STOP, wp)?
+    add_pair(mut b, http.Method.Post, "/containers/{id}/restart", RT_CONTAINERS_RESTART, RT_V_CONTAINERS_RESTART, wp)?
     add_pair(mut b, http.Method.Delete, "/containers/{id}", RT_CONTAINERS_DELETE, RT_V_CONTAINERS_DELETE, wp)?
     add_pair(mut b, http.Method.Get, "/containers/json", RT_CONTAINERS_JSON, RT_V_CONTAINERS_JSON, wp)?
     add_pair(mut b, http.Method.Get, "/containers/{id}/json", RT_CONTAINERS_INSPECT, RT_V_CONTAINERS_INSPECT, wp)?
@@ -327,6 +334,8 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 
     b.add(http.Method.Get, "/_bloodcrate/status", RT_BC_STATUS, wp)?
     b.add(http.Method.Get, "/_bloodcrate/dns", RT_BC_DNS, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/clipboard", RT_BC_CLIPBOARD, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/rosetta", RT_BC_ROSETTA, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/start", RT_BC_VM_START, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/stop", RT_BC_VM_STOP, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/restart", RT_BC_VM_RESTART, wp)?
@@ -375,8 +384,8 @@ pub layer DockerWorkerHandler(
     std.sys.Poll,
 } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, sup, machines, ports_store, dns_store, server_handle, locale)
+        if meta.route_id >= RT_BC_CLIPBOARD && meta.route_id <= RT_BC_DNS {
+            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, locale)
         }
         if is_machine_control_route(meta.route_id) {
             return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
@@ -421,8 +430,8 @@ pub layer DockerExchange(
         {
             return handle_upgrade_request(meta, req, machines, upgrades, pipe_tbl, tty_cache, hostsvc_cfg, locale)
         }
-        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, sup, machines, ports_store, dns_store, server_handle, locale)
+        if meta.route_id >= RT_BC_CLIPBOARD && meta.route_id <= RT_BC_DNS {
+            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, locale)
         }
         if is_machine_control_route(meta.route_id) {
             return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)

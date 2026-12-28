@@ -126,6 +126,8 @@ pub enum BcrateCmd {
         memory_mib: u64 = 2048u64,
         @cli.Command(long: "no-rosetta", help: "Disable Apple Silicon Rosetta x86_64 emulation")
         no_rosetta: bool = false,
+        @cli.Command(long: "no-clipboard", help: "Disable guest-to-host macOS clipboard bridge")
+        no_clipboard: bool = false,
         @cli.Command(long: "dns-port", default: "10053", help: "Local UDP DNS responder port")
         dns_port: u16 = 10053u16,
         @cli.Command(long: "symlink-docker-sock", help: "Symlink /var/run/docker.sock to BloodCrate")
@@ -289,11 +291,12 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 ne
     bloodcrate_sys_darwin.DarwinNative,
 } {
     match parsed_cmd {
-        .Start { cpus, memory_mib, no_rosetta, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
+        .Start { cpus, memory_mib, no_rosetta, no_clipboard, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
             cmd_start(StartOpts {
                 cpus,
                 memory_mib,
                 no_rosetta,
+                no_clipboard,
                 dns_port,
                 symlink_docker_sock,
                 docker_sock_link: docker_sock_link.clone(),

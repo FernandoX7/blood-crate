@@ -17,6 +17,14 @@ pub fn close_hostsvc_tunnel_job(move job: HostSvcTunnelJob) needs { std.sys.Net 
 priv struct HostSvcCfgInner {
     ssh_auth_sock: str = "",
     clipboard_enabled: bool = true,
+    clip_file_path: str = "",
+    clip_delay_ms: u64 = 0u64,
+}
+
+/// Clipboard storage backend: production macOS pasteboard or isolated regular file for testing.
+pub enum ClipBackend {
+    SystemPb,
+    IsolatedFile { path: str, delay_ms: u64 },
 }
 
 /// Shareable configuration for the host-services bridge (`SSH_AUTH_SOCK` + bounded clipboard policy).
@@ -25,10 +33,24 @@ pub struct HostSvcConfig {
 }
 
 pub fn HostSvcConfig.new(ssh_auth_sock: str, clipboard_enabled: bool) -> HostSvcConfig {
+    HostSvcConfig.with_backend(ssh_auth_sock, clipboard_enabled, ClipBackend.SystemPb)
+}
+
+pub fn HostSvcConfig.with_backend(
+    ssh_auth_sock: str,
+    clipboard_enabled: bool,
+    backend: ClipBackend,
+) -> HostSvcConfig {
+    let (clip_file_path, clip_delay_ms): (str, u64) = match backend {
+        .SystemPb => ("", 0u64),
+        .IsolatedFile { path, delay_ms } => (path.clone(), delay_ms),
+    }
     HostSvcConfig {
         state: std.sync.Shared.new_mutex<HostSvcCfgInner>(HostSvcCfgInner {
             ssh_auth_sock: ssh_auth_sock.clone(),
             clipboard_enabled,
+            clip_file_path,
+            clip_delay_ms,
         }),
     }
 }
@@ -48,6 +70,25 @@ pub fn HostSvcConfig.ssh_auth_sock(c: HostSvcConfig) -> str {
 
 pub fn HostSvcConfig.clipboard_enabled(c: HostSvcConfig) -> bool {
     std.sync.Shared.with_mutex(c.state, |mut st| st.clipboard_enabled)
+}
+
+pub fn HostSvcConfig.set_clipboard_enabled(c: HostSvcConfig, enabled: bool) {
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        st.clipboard_enabled = enabled
+    })
+}
+
+pub fn HostSvcConfig.clip_backend(c: HostSvcConfig) -> ClipBackend {
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        if st.clip_file_path.is_empty() {
+            ClipBackend.SystemPb
+        } else {
+            ClipBackend.IsolatedFile {
+                path: st.clip_file_path.clone(),
+                delay_ms: st.clip_delay_ms,
+            }
+        }
+    })
 }
 
 /// Validates that `path` refers to an existing Unix domain socket before adopting it as active `SSH_AUTH_SOCK`.
@@ -71,6 +112,28 @@ pub fn HostSvcConfig.try_update_ssh_auth_sock(c: HostSvcConfig, path: str) -> bo
     true
 }
 
+pub enum ClipWorkerReq {
+    Get { tun_idx: u64, tun_gen: u64, conn_id: u32 },
+    Set { data: Vec<u8> },
+}
+
+pub struct ClipWorkerResp {
+    pub tun_idx: u64,
+    pub tun_gen: u64,
+    pub conn_id: u32,
+    pub data: Option<Vec<u8>>,
+}
+
+priv fn cap_clip_vec(move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() > bloodcrate_wire.MAX_CLIPBOARD_BYTES {
+        let capped = std.bytes.Bytes.with_capacity(bloodcrate_wire.MAX_CLIPBOARD_BYTES)
+        capped.push_bytes(raw.view_of()[0u64..bloodcrate_wire.MAX_CLIPBOARD_BYTES])
+        std.bytes.Bytes.into_vec(move capped)
+    } else {
+        move raw
+    }
+}
+
 pub fn run_host_pbpaste() -> Option<Vec<u8>> needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/pbpaste")
     cmd.timeout_ns = 2000000000u64
@@ -84,14 +147,7 @@ pub fn run_host_pbpaste() -> Option<Vec<u8>> needs { std.sys.Process } {
             if out.timed_out || !(out.status is .Code { code: 0u8 }) {
                 return Option<Vec<u8>>.None
             }
-            let raw = std.bytes.of_str(out.stdout)
-            if raw.len() > bloodcrate_wire.MAX_CLIPBOARD_BYTES {
-                let capped = std.bytes.Bytes.with_capacity(bloodcrate_wire.MAX_CLIPBOARD_BYTES)
-                capped.push_bytes(raw.view_of()[0u64..bloodcrate_wire.MAX_CLIPBOARD_BYTES])
-                Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move capped))
-            } else {
-                Option<Vec<u8>>.Some(move raw)
-            }
+            Option<Vec<u8>>.Some(cap_clip_vec(std.bytes.of_str(out.stdout)))
         },
         .Err(_) => Option<Vec<u8>>.None,
     }
@@ -118,5 +174,175 @@ pub fn run_host_pbcopy(data: [u8]) needs { std.sys.Process } {
         let _ = try { let _ = child.close()?; true } catch { std.sys.IoError { .. } => false }
     } else {
         child.abort()
+    }
+}
+
+priv fn exec_clip_get(cfg: HostSvcConfig) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    if !cfg.clipboard_enabled() {
+        return Option<Vec<u8>>.None
+    }
+    match cfg.clip_backend() {
+        .SystemPb => run_host_pbpaste(),
+        .IsolatedFile { path, delay_ms } => {
+            if delay_ms > 0u64 {
+                poll_sleep_ms(delay_ms)
+            }
+            let raw = try {
+                std.sys.Fs.read_regular_bounded(path, bloodcrate_wire.MAX_CLIPBOARD_BYTES)?
+            } catch {
+                std.sys.IoError { .. } => return Option<Vec<u8>>.None,
+            }
+            Option<Vec<u8>>.Some(cap_clip_vec(std.bytes.Bytes.into_vec(move raw)))
+        },
+    }
+}
+
+priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    if !cfg.clipboard_enabled() {
+        return
+    }
+    let capped_len = if data.len() > bloodcrate_wire.MAX_CLIPBOARD_BYTES {
+        bloodcrate_wire.MAX_CLIPBOARD_BYTES
+    } else {
+        data.len()
+    }
+    let slice = data[0u64..capped_len]
+    match cfg.clip_backend() {
+        .SystemPb => run_host_pbcopy(slice),
+        .IsolatedFile { path, delay_ms } => {
+            if delay_ms > 0u64 {
+                poll_sleep_ms(delay_ms)
+            }
+            let out = std.bytes.Bytes.with_capacity(slice.len())
+            out.push_bytes(slice)
+            let _ = try {
+                std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+/// Dedicated off-loop clipboard worker so slow or hung macOS pasteboard calls never stall
+/// concurrent `SSH_AUTH_SOCK` agent traffic on the `AF_VSOCK:5005` poll reactor.
+pub fn run_clipboard_worker(
+    req_ch: std.sync.Channel<ClipWorkerReq>,
+    resp_sink: std.sync.Sink<ClipWorkerResp>,
+    cfg: HostSvcConfig,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        match req_ch.recv_timeout(100000000u64) {
+            .Ok(req) => match req {
+                .Get { tun_idx, tun_gen, conn_id } => {
+                    let data = exec_clip_get(cfg)
+                    let _ = resp_sink.try_send(ClipWorkerResp {
+                        tun_idx,
+                        tun_gen,
+                        conn_id,
+                        data: move data,
+                    })
+                },
+                .Set { data } => {
+                    exec_clip_set(cfg, data.view_of())
+                },
+            },
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+pub struct HostTunnelSlot {
+    pub active: bool = false,
+    pub gen: u64 = 0u64,
+    pub vm_key: str = "",
+    pub fd: i32 = -1i32,
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+}
+
+pub struct HostClientSlot {
+    pub active: bool = false,
+    pub tun_idx: u64 = 0u64,
+    pub conn_id: u32 = 0u32,
+    pub is_clip_set: bool = false,
+    pub created_ns: u64 = 0u64,
+    pub fd: i32 = -1i32,
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub clip_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub r_eof: bool = false,
+    pub w_closed: bool = false,
+    pub peer_half_closed: bool = false,
+    pub w_shutdown: bool = false,
+    pub peer_closed: bool = false,
+}
+
+pub fn close_host_client(
+    mut poller: std.sys.Poller,
+    mut c: HostClientSlot,
+    mut tunnels: Vec<HostTunnelSlot>,
+    send_close: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !c.active {
+        return
+    }
+    if !c.is_clip_set && c.fd >= 0i32 {
+        let _ = sync_raw_fd_interest(mut poller, c.fd, 0u64, mut c.reg, false, false)
+        std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    }
+    if send_close && c.tun_idx < tunnels.len() && tunnels[c.tun_idx].active {
+        bloodcrate_wire.encode_hostsvc_close(c.conn_id, mut tunnels[c.tun_idx].tx)
+    }
+    c.active = false
+    c.tun_idx = 0u64
+    c.conn_id = 0u32
+    c.is_clip_set = false
+    c.created_ns = 0u64
+    c.fd = -1i32
+    c.tx.clear()
+    c.clip_buf.clear()
+    c.r_eof = false
+    c.w_closed = false
+    c.peer_half_closed = false
+    c.w_shutdown = false
+    c.peer_closed = false
+}
+
+pub fn maybe_shutdown_host_client_write(mut c: HostClientSlot) needs { std.sys.Net } {
+    if c.peer_half_closed && !c.w_shutdown && c.tx.is_empty() && c.fd >= 0i32 && !c.is_clip_set {
+        let fd = std.os.from_raw(c.fd)
+        let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move fd)
+        c.w_shutdown = true
+    }
+}
+
+pub fn close_host_tunnel(
+    mut poller: std.sys.Poller,
+    tun_idx: u64,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if tun_idx >= tunnels.len() || !tunnels[tun_idx].active {
+        return
+    }
+    let _ = sync_raw_fd_interest(mut poller, tunnels[tun_idx].fd, 0u64, mut tunnels[tun_idx].reg, false, false)
+    if tunnels[tun_idx].fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(tunnels[tun_idx].fd))
+    }
+    tunnels[tun_idx].active = false
+    tunnels[tun_idx].vm_key = ""
+    tunnels[tun_idx].fd = -1i32
+    tunnels[tun_idx].rx.clear()
+    tunnels[tun_idx].tx.clear()
+    for i in 0u64..clients.len() {
+        if clients[i].active && clients[i].tun_idx == tun_idx {
+            close_host_client(mut poller, mut clients[i], mut tunnels, false)
+        }
     }
 }

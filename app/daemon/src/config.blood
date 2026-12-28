@@ -16,6 +16,7 @@ pub struct DaemonOpts {
     pub balloon_min_mib: u64 = 256u64,
     pub enable_rosetta: bool = true,
     pub enable_clipboard: bool = true,
+    pub clipboard_file: str = "",
     pub dns_port: u16 = bloodcrate_core.DEFAULT_DNS_PORT,
     pub no_vmm: bool = false,
     pub symlink_docker_sock: bool = false,
@@ -129,6 +130,7 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
             || a == "--balloon-min-mib"
             || a == "--dns-port"
             || a == "--docker-sock-link"
+            || a == "--clipboard-file"
         {
             if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
                 return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
@@ -168,6 +170,8 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
                 }
             } else if a == "--docker-sock-link" {
                 opts.docker_sock_link = v
+            } else if a == "--clipboard-file" {
+                opts.clipboard_file = v
             }
             i = i + 2u64
         } else {
@@ -188,6 +192,7 @@ pub struct DaemonEnv {
     pub dns_port: u16,
     pub ssh_auth_sock: str,
     pub enable_clipboard: bool,
+    pub clipboard_file: str,
 }
 
 priv fn localize_vmm_start_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
@@ -302,5 +307,6 @@ pub fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Resu
         dns_port: opts.dns_port,
         ssh_auth_sock: move ssh_auth_sock,
         enable_clipboard: opts.enable_clipboard,
+        clipboard_file: opts.clipboard_file.clone(),
     })
 }

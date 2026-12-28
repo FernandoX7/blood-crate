@@ -19,6 +19,8 @@ pub struct StatusInfo {
     pub net_up: bool = false,
     pub docker_ready: bool = false,
     pub rosetta_enabled: bool = false,
+    pub clipboard_enabled: bool = true,
+    pub ssh_agent_configured: bool = false,
     pub guest_ip: str = "",
     pub docker_sock: str = "",
     pub disk_path: str = "",
@@ -120,6 +122,8 @@ pub fn parse_status_json(body: [u8]) -> Option<StatusInfo> {
             net_up: cur.bool_or("net_up", false)?,
             docker_ready: cur.bool_or("docker_ready", false)?,
             rosetta_enabled: cur.bool_or("rosetta_enabled", false)?,
+            clipboard_enabled: cur.bool_or("clipboard_enabled", true)?,
+            ssh_agent_configured: cur.bool_or("ssh_agent_configured", false)?,
             guest_ip: cur.str_or("guest_ip", "")?,
             docker_sock: cur.str_or("docker_sock", "")?,
             disk_path: cur.str_or("disk_path", "")?,
@@ -284,6 +288,11 @@ pub fn format_status_lines(
         lines.push(bloodcrate_l10n.t(locale, "cli.status_rosetta_on"))
     } else {
         lines.push(bloodcrate_l10n.t(locale, "cli.status_rosetta_off"))
+    }
+    if info.clipboard_enabled {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_clipboard_on"))
+    } else {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_clipboard_off"))
     }
     if info.dns_port > 0u64 {
         let dp_s = info.dns_port

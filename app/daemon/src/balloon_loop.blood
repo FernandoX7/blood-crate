@@ -19,6 +19,8 @@ pub struct DaemonStatusInfo {
     pub net_up: bool = false,
     pub docker_ready: bool = false,
     pub rosetta_enabled: bool = false,
+    pub clipboard_enabled: bool = true,
+    pub ssh_agent_configured: bool = false,
     pub guest_ip: str = "",
     pub docker_sock: str = "",
     pub disk_path: str = "",

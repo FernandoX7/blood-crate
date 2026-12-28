@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn read_hostsvc_frame_wait(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Option<bloodcrate_wire.HostSvcFrame> needs { std.sys.Net, std.sys.Poll } {
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    while std.perf.now_ns() < deadline {
+        let dec = try { bloodcrate_wire.try_decode_hostsvc_frame(mut rx)? } catch {
+            bloodcrate_wire.WireError.Truncated
+            | bloodcrate_wire.WireError.BadMagic
+            | bloodcrate_wire.WireError.FrameTooLarge
+            | bloodcrate_wire.WireError.Malformed => return Option<bloodcrate_wire.HostSvcFrame>.None
+        }
+        if dec is .Some(fr) {
+            return Option<bloodcrate_wire.HostSvcFrame>.Some(move fr)
+        }
+        let step = try {
+            Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut rx, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+            std.sys.IoError { .. } => Result<u64, u8>.Err(2u8),
+        }
+        match step {
+            .Ok(0u64) => return Option<bloodcrate_wire.HostSvcFrame>.None,
+            .Ok(_) => (),
+            .Err(1u8) => poll_sleep_ms(5u64),
+            .Err(_) => return Option<bloodcrate_wire.HostSvcFrame>.None,
+        }
+    }
+    Option<bloodcrate_wire.HostSvcFrame>.None
+}
+
+test "hostsvc_clipboard_offload_never_stalls_concurrent_ssh_agent_and_roundtrips_isolated" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-clip-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let clip_file = std.path.join(base, "clipboard.dat")
+        std.sys.write_text(clip_file, "INITIAL_ISOLATED_CLIP")?
+
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 777u64) % 1000000u64
+        let agent_sock = "/tmp/bc-agclip-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(agent_sock)
+        defer { let _ = remove_sock_quiet(agent_sock) }
+
+        let listener = std.sys.Unix.listen(agent_sock, 8i32)?
+        let listener_raw = std.os.into_raw(move listener)
+        let (tun_host, tun_guest) = std.sys.Unix.pair_nonblocking()?
+
+        // 350 ms artificial clipboard delay proves SSH agent traffic is never stalled by clipboard I/O.
+        let cfg = HostSvcConfig.with_backend(
+            "",
+            true,
+            ClipBackend.IsolatedFile { path: clip_file.clone(), delay_ms: 350u64 },
+        )
+        defer cfg.release()
+        assert cfg.try_update_ssh_auth_sock(agent_sock)
+
+        let ch = std.sync.Channel.new<HostSvcTunnelJob>(4u64)
+        defer std.sync.Channel.close_drain(move ch) { move j => close_hostsvc_tunnel_job(move j) }
+        let stop = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let agent_srv = fork {
+                let lfd = std.os.from_raw(listener_raw)
+                defer std.sys.Net.close_quiet(move lfd)
+                let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(lfd)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+                match move cli_opt {
+                    .None => (),
+                    .Some(cli) => {
+                        defer std.sys.Net.close_quiet(move cli)
+                        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+                        let got = poll_read_exact(cli, 4u64, 2000u64)
+                        if got is .Some(_) {
+                            let _ = try { send_all_blocking(cli, "FAST_SSH_OK")?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    },
+                }
+            }
+            let bridge_t = fork {
+                let c = cfg.share()
+                defer c.release()
+                run_hostsvc_bridge(ch, c, stop)
+            }
+
+            let ok = try {
+                let sink = ch.sink()
+                match sink.try_send(HostSvcTunnelJob { vm_key: "m:clip", vsock_fd: move tun_host }) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_hostsvc_tunnel_job(move item),
+                }
+                std.sync.Sink.release(move sink)
+
+                // Send slow CLIP_GET (conn 10) AND immediate SSH_AGENT request (conn 11) back-to-back.
+                let out = std.bytes.Bytes.new()
+                bloodcrate_wire.encode_hostsvc_open(10u32, bloodcrate_wire.HOSTSVC_KIND_CLIP_GET, mut out)
+                bloodcrate_wire.encode_hostsvc_open(11u32, bloodcrate_wire.HOSTSVC_KIND_SSH_AGENT, mut out)
+                bloodcrate_wire.encode_hostsvc_data(11u32, b"PING", mut out)
+                bloodcrate_wire.encode_hostsvc_halfclose(11u32, mut out)
+                let t0 = std.perf.now_ns()
+                send_all_blocking(tun_guest, out.view_of())?
+
+                let rx = std.bytes.Bytes.new()
+                let ssh_reply = ""
+                let ssh_ms: u64 = 9999u64
+                let clip_reply = ""
+                let clip_closed = false
+                for _step in 0u64..8u64 {
+                    if !ssh_reply.is_empty() && clip_closed {
+                        break
+                    }
+                    let .Some(fr) = read_hostsvc_frame_wait(tun_guest, mut rx, 3000u64) else { break }
+                    match move fr {
+                        .Data { conn_id: 11u32, payload } => {
+                            ssh_reply = std.text.from_utf8_lossy(payload.view_of())
+                            ssh_ms = (std.perf.now_ns() - t0) / 1000000u64
+                        },
+                        .Data { conn_id: 10u32, payload } => {
+                            clip_reply = std.text.from_utf8_lossy(payload.view_of())
+                        },
+                        .Close { conn_id: 10u32 } => {
+                            clip_closed = true
+                        },
+                        _ => (),
+                    }
+                }
+                // SSH agent must finish well before the 350 ms clipboard delay!
+                let nonblock_ok = ssh_reply == "FAST_SSH_OK" && ssh_ms < 220u64 && clip_reply == "INITIAL_ISOLATED_CLIP" && clip_closed
+
+                // Non-destructive isolated CLIP_SET -> CLIP_GET round-trip.
+                let out2 = std.bytes.Bytes.new()
+                bloodcrate_wire.encode_hostsvc_open(20u32, bloodcrate_wire.HOSTSVC_KIND_CLIP_SET, mut out2)
+                bloodcrate_wire.encode_hostsvc_data(20u32, b"ROUNDTRIP_CLIP_V2", mut out2)
+                bloodcrate_wire.encode_hostsvc_close(20u32, mut out2)
+                bloodcrate_wire.encode_hostsvc_open(21u32, bloodcrate_wire.HOSTSVC_KIND_CLIP_GET, mut out2)
+                send_all_blocking(tun_guest, out2.view_of())?
+
+                let rt_reply = ""
+                let rt_closed = false
+                for _step in 0u64..8u64 {
+                    if rt_closed { break }
+                    let .Some(fr) = read_hostsvc_frame_wait(tun_guest, mut rx, 3000u64) else { break }
+                    match move fr {
+                        .Data { conn_id: 21u32, payload } => rt_reply = std.text.from_utf8_lossy(payload.view_of()),
+                        .Close { conn_id: 21u32 } => rt_closed = true,
+                        _ => (),
+                    }
+                }
+                let roundtrip_ok = rt_reply == "ROUNDTRIP_CLIP_V2" && rt_closed
+
+                // Live toggle: disabling clipboard immediately returns empty Close on CLIP_GET.
+                cfg.set_clipboard_enabled(false)
+                let out3 = std.bytes.Bytes.new()
+                bloodcrate_wire.encode_hostsvc_open(30u32, bloodcrate_wire.HOSTSVC_KIND_CLIP_GET, mut out3)
+                send_all_blocking(tun_guest, out3.view_of())?
+                let disabled_empty = match read_hostsvc_frame_wait(tun_guest, mut rx, 1000u64) {
+                    .Some(.Close { conn_id: 30u32 }) => true,
+                    _ => false,
+                }
+                nonblock_ok && roundtrip_ok && disabled_empty
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            std.sys.Net.close_quiet(move tun_guest)
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move bridge_t)
+            std.tasks.Task.join_ok(move agent_srv)
+            assert ok
+        }
+    }
+}
+
+test "daemon_args_support_no_clipboard_and_clipboard_file" {
+    let loc = bloodcrate_l10n.Locale.En
+    let parsed = parse_daemon_args(["--no-clipboard", "--clipboard-file", "/tmp/bc-test-clip.dat"], loc)
+    match move parsed {
+        .Ok(o) => {
+            assert !o.enable_clipboard
+            assert o.clipboard_file == "/tmp/bc-test-clip.dat"
+        },
+        .Err(_) => assert false,
+    }
+}

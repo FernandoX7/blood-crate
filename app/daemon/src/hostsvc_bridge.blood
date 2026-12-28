@@ -8,111 +8,29 @@ priv const HS_CLI_TOKEN_BASE: u64 = 1200u64
 priv const MAX_HS_BUF: u64 = 131072u64
 priv const CLIP_SET_TIMEOUT_NS: u64 = 10000000000u64
 
-priv struct HostTunnelSlot {
-    active: bool = false,
-    vm_key: str = "",
-    fd: i32 = -1i32,
-    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
-}
-
-priv struct HostClientSlot {
-    active: bool = false,
-    tun_idx: u64 = 0u64,
-    conn_id: u32 = 0u32,
-    is_clip_set: bool = false,
-    created_ns: u64 = 0u64,
-    fd: i32 = -1i32,
-    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    clip_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
-    reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
-    r_eof: bool = false,
-    w_closed: bool = false,
-    peer_half_closed: bool = false,
-    w_shutdown: bool = false,
-    peer_closed: bool = false,
-}
-
-priv fn close_host_client(
-    mut poller: std.sys.Poller,
-    mut c: HostClientSlot,
-    mut tunnels: Vec<HostTunnelSlot>,
-    send_close: bool,
-) needs { std.sys.Net, std.sys.Poll } {
-    if !c.active {
-        return
-    }
-    if !c.is_clip_set && c.fd >= 0i32 {
-        let _ = sync_raw_fd_interest(mut poller, c.fd, 0u64, mut c.reg, false, false)
-        std.sys.Net.close_quiet(std.os.from_raw(c.fd))
-    }
-    if send_close && c.tun_idx < tunnels.len() && tunnels[c.tun_idx].active {
-        bloodcrate_wire.encode_hostsvc_close(c.conn_id, mut tunnels[c.tun_idx].tx)
-    }
-    c.active = false
-    c.tun_idx = 0u64
-    c.conn_id = 0u32
-    c.is_clip_set = false
-    c.created_ns = 0u64
-    c.fd = -1i32
-    c.tx.clear()
-    c.clip_buf.clear()
-    c.r_eof = false
-    c.w_closed = false
-    c.peer_half_closed = false
-    c.w_shutdown = false
-    c.peer_closed = false
-}
-
-priv fn maybe_shutdown_host_client_write(mut c: HostClientSlot) needs { std.sys.Net } {
-    if c.peer_half_closed && !c.w_shutdown && c.tx.is_empty() && c.fd >= 0i32 && !c.is_clip_set {
-        let fd = std.os.from_raw(c.fd)
-        let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
-        let _ = std.os.into_raw(move fd)
-        c.w_shutdown = true
-    }
-}
-
-priv fn close_host_tunnel(
-    mut poller: std.sys.Poller,
-    tun_idx: u64,
-    mut tunnels: Vec<HostTunnelSlot>,
-    mut clients: Vec<HostClientSlot>,
-) needs { std.sys.Net, std.sys.Poll } {
-    if tun_idx >= tunnels.len() || !tunnels[tun_idx].active {
-        return
-    }
-    let _ = sync_raw_fd_interest(mut poller, tunnels[tun_idx].fd, 0u64, mut tunnels[tun_idx].reg, false, false)
-    if tunnels[tun_idx].fd >= 0i32 {
-        std.sys.Net.close_quiet(std.os.from_raw(tunnels[tun_idx].fd))
-    }
-    tunnels[tun_idx].active = false
-    tunnels[tun_idx].vm_key = ""
-    tunnels[tun_idx].fd = -1i32
-    tunnels[tun_idx].rx.clear()
-    tunnels[tun_idx].tx.clear()
-    for i in 0u64..clients.len() {
-        if clients[i].active && clients[i].tun_idx == tun_idx {
-            close_host_client(mut poller, mut clients[i], mut tunnels, false)
-        }
-    }
-}
-
 priv fn handle_tunnel_open(
     tun_idx: u64,
     conn_id: u32,
     kind: u8,
     cfg: HostSvcConfig,
+    clip_req: std.sync.Sink<ClipWorkerReq>,
+    mut clip_pending: u64,
     mut tunnels: Vec<HostTunnelSlot>,
     mut clients: Vec<HostClientSlot>,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Unix } {
     if kind == bloodcrate_wire.HOSTSVC_KIND_CLIP_GET {
         if cfg.clipboard_enabled() {
-            if run_host_pbpaste() is .Some(bytes) {
-                if !bytes.is_empty() {
-                    bloodcrate_wire.encode_hostsvc_data(conn_id, bytes.view_of(), mut tunnels[tun_idx].tx)
-                }
+            let sent = match clip_req.try_send(ClipWorkerReq.Get {
+                tun_idx,
+                tun_gen: tunnels[tun_idx].gen,
+                conn_id,
+            }) {
+                .Ok(()) => true,
+                .Err(.Full { .. }) | .Err(.Closed { .. }) => false,
+            }
+            if sent {
+                clip_pending = clip_pending + 1u64
+                return
             }
         }
         bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
@@ -194,9 +112,11 @@ priv fn step_host_tunnel(
     tun_idx: u64,
     mut poller: std.sys.Poller,
     cfg: HostSvcConfig,
+    clip_req: std.sync.Sink<ClipWorkerReq>,
+    mut clip_pending: u64,
     mut tunnels: Vec<HostTunnelSlot>,
     mut clients: Vec<HostClientSlot>,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
     if !tunnels[tun_idx].active {
         return
     }
@@ -243,7 +163,16 @@ priv fn step_host_tunnel(
             }
             let .Some(fr) = move fr_opt else { break }
             match move fr {
-                .Open { conn_id, kind } => handle_tunnel_open(tun_idx, conn_id, kind, cfg, mut tunnels, mut clients),
+                .Open { conn_id, kind } => handle_tunnel_open(
+                    tun_idx,
+                    conn_id,
+                    kind,
+                    cfg,
+                    clip_req,
+                    mut clip_pending,
+                    mut tunnels,
+                    mut clients,
+                ),
                 .Data { conn_id, payload } => {
                     for i in 0u64..clients.len() {
                         if clients[i].active && clients[i].tun_idx == tun_idx && clients[i].conn_id == conn_id {
@@ -277,7 +206,12 @@ priv fn step_host_tunnel(
                     for i in 0u64..clients.len() {
                         if clients[i].active && clients[i].tun_idx == tun_idx && clients[i].conn_id == conn_id {
                             if clients[i].is_clip_set {
-                                run_host_pbcopy(clients[i].clip_buf.view_of())
+                                if cfg.clipboard_enabled() {
+                                    let data_buf = std.mem.replace<std.bytes.Bytes>(mut clients[i].clip_buf, std.bytes.Bytes.new())
+                                    let _ = clip_req.try_send(ClipWorkerReq.Set {
+                                        data: std.bytes.Bytes.into_vec(move data_buf),
+                                    })
+                                }
                                 close_host_client(mut poller, mut clients[i], mut tunnels, false)
                             } else {
                                 clients[i].peer_closed = true
@@ -361,13 +295,74 @@ priv fn step_host_client(
     }
 }
 
-/// Non-blocking `std.sys.Poll` bridge multiplexing `SSH_AUTH_SOCK` agent forwarding and bounded clipboard
-/// services across the Docker VM and all running Linux machines over `AF_VSOCK:5005`.
+/// Non-blocking `std.sys.Poll` bridge multiplexing `SSH_AUTH_SOCK` agent forwarding and offloaded
+/// bounded clipboard services across the Docker VM and all running Linux machines over `AF_VSOCK:5005`.
 pub fn run_hostsvc_bridge(
     ch: std.sync.Channel<HostSvcTunnelJob>,
     cfg: HostSvcConfig,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let clip_req_ch = std.sync.Channel.new<ClipWorkerReq>(16u64)
+    defer std.sync.Channel.release(move clip_req_ch)
+    let clip_resp_ch = std.sync.Channel.new<ClipWorkerResp>(16u64)
+    defer std.sync.Channel.release(move clip_resp_ch)
+    let clip_req_sink = clip_req_ch.sink()
+    defer std.sync.Sink.release(move clip_req_sink)
+
+    scope {
+        let clip_task = fork {
+            let c_cfg = cfg.share()
+            let r_sink = clip_resp_ch.sink()
+            defer c_cfg.release()
+            defer std.sync.Sink.release(move r_sink)
+            run_clipboard_worker(clip_req_ch, r_sink, c_cfg, stop_flag)
+        }
+        run_hostsvc_poll_loop(ch, cfg, clip_req_sink, clip_resp_ch, stop_flag)
+        std.sync.Channel.close(clip_req_ch)
+        std.tasks.Task.join_ok(move clip_task)
+    }
+}
+
+priv fn drain_clip_responses(
+    clip_resp_ch: std.sync.Channel<ClipWorkerResp>,
+    mut clip_pending: u64,
+    mut poller: std.sys.Poller,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        match clip_resp_ch.try_recv() {
+            .Ok(resp) => {
+                if clip_pending > 0u64 {
+                    clip_pending = clip_pending - 1u64
+                }
+                if resp.tun_idx < tunnels.len()
+                    && tunnels[resp.tun_idx].active
+                    && tunnels[resp.tun_idx].gen == resp.tun_gen
+                {
+                    if resp.data is .Some(bytes) {
+                        if !bytes.is_empty() {
+                            bloodcrate_wire.encode_hostsvc_data(resp.conn_id, bytes.view_of(), mut tunnels[resp.tun_idx].tx)
+                        }
+                    }
+                    bloodcrate_wire.encode_hostsvc_close(resp.conn_id, mut tunnels[resp.tun_idx].tx)
+                    if !flush_hs_tx(tunnels[resp.tun_idx].fd, mut tunnels[resp.tun_idx].tx) {
+                        close_host_tunnel(mut poller, resp.tun_idx, mut tunnels, mut clients)
+                    }
+                }
+            },
+            .Err(.Empty) | .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn run_hostsvc_poll_loop(
+    ch: std.sync.Channel<HostSvcTunnelJob>,
+    cfg: HostSvcConfig,
+    clip_req_sink: std.sync.Sink<ClipWorkerReq>,
+    clip_resp_ch: std.sync.Channel<ClipWorkerResp>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return
     }
@@ -384,8 +379,11 @@ pub fn run_hostsvc_bridge(
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
     let ch_closed = false
+    let next_gen: u64 = 1u64
+    let clip_pending: u64 = 0u64
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
+        drain_clip_responses(clip_resp_ch, mut clip_pending, mut poller, mut tunnels, mut clients)
         while !ch_closed {
             match ch.try_recv() {
                 .Ok(job) => {
@@ -405,6 +403,8 @@ pub fn run_hostsvc_bridge(
                     if free_idx < tunnels.len() {
                         let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
                         tunnels[free_idx].active = true
+                        tunnels[free_idx].gen = next_gen
+                        next_gen = next_gen + 1u64
                         tunnels[free_idx].vm_key = vm_key
                         tunnels[free_idx].fd = std.os.into_raw(move vsock_fd)
                         tunnels[free_idx].rx.clear()
@@ -457,7 +457,13 @@ pub fn run_hostsvc_bridge(
         if ch_closed && active_t == 0u64 {
             break
         }
-        let wait_ns: u64 = if active_t == 0u64 { 50000000u64 } else { 20000000u64 }
+        let wait_ns: u64 = if clip_pending > 0u64 {
+            5000000u64
+        } else if active_t == 0u64 {
+            50000000u64
+        } else {
+            20000000u64
+        }
         let n_ev = try {
             std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
         } catch {
@@ -469,7 +475,16 @@ pub fn run_hostsvc_bridge(
         for ev in events {
             let tok = ev.token.raw
             if tok >= HS_TUN_TOKEN_BASE && tok < HS_TUN_TOKEN_BASE + MAX_HS_TUNNELS {
-                step_host_tunnel(ev, tok - HS_TUN_TOKEN_BASE, mut poller, cfg, mut tunnels, mut clients)
+                step_host_tunnel(
+                    ev,
+                    tok - HS_TUN_TOKEN_BASE,
+                    mut poller,
+                    cfg,
+                    clip_req_sink,
+                    mut clip_pending,
+                    mut tunnels,
+                    mut clients,
+                )
             } else if tok >= HS_CLI_TOKEN_BASE && tok < HS_CLI_TOKEN_BASE + MAX_HS_CLIENTS {
                 step_host_client(ev, tok - HS_CLI_TOKEN_BASE, mut tunnels, mut clients)
             }
