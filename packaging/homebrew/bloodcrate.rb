@@ -10,10 +10,10 @@ cask "bloodcrate" do
       verified: "github.com/bloodcrate/blood-crate/"
   name "BloodCrate"
   desc "Lightweight Linux VM runtime and Docker-compatible container engine"
-  homepage "https://bloodcrate.com"
+  homepage "https://bloodcrate.com/"
 
   depends_on arch: :arm64
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "BloodCrate.app"
   binary "#{appdir}/BloodCrate.app/Contents/MacOS/bcrate"

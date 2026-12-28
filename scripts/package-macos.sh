@@ -41,9 +41,15 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
     --no-smoke) RUN_SMOKE=0; shift ;;
-    --version) VERSION="${2:-}"; shift 2 ;;
-    --build-version) BUILD_VERSION="${2:-}"; shift 2 ;;
-    --out-dir) OUT_DIR="${2:-}"; shift 2 ;;
+    --version)
+      [ $# -ge 2 ] || { echo "package-macos: --version requires a value" >&2; exit 1; }
+      VERSION="$2"; shift 2 ;;
+    --build-version)
+      [ $# -ge 2 ] || { echo "package-macos: --build-version requires a value" >&2; exit 1; }
+      BUILD_VERSION="$2"; shift 2 ;;
+    --out-dir)
+      [ $# -ge 2 ] || { echo "package-macos: --out-dir requires a value" >&2; exit 1; }
+      OUT_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "package-macos: unknown option: $1" >&2; exit 1 ;;
   esac
@@ -63,6 +69,10 @@ if [ -z "$VERSION" ]; then
 fi
 if [ -z "$BUILD_VERSION" ]; then
   BUILD_VERSION="$VERSION"
+fi
+if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || ! [[ "$BUILD_VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+  echo "package-macos: invalid version string (allowed: [0-9A-Za-z._+-]): version='$VERSION' build='$BUILD_VERSION'" >&2
+  exit 1
 fi
 
 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
@@ -187,8 +197,28 @@ for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
   fi
 done
 
+NOTARY_ARGS=()
 if [ "$SIGN_MODE" = "developer-id" ]; then
-  echo "  [spctl] enforcing Gatekeeper assessment for Developer ID signature"
+  if [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]; then
+    NOTARY_ARGS=(--keychain-profile "$APPLE_NOTARY_KEYCHAIN_PROFILE")
+  elif [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+    NOTARY_ARGS=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
+    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+  fi
+fi
+
+NOTARIZED=0
+if [ "$SIGN_MODE" = "developer-id" ] && [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
+  echo "  [notarytool] notarizing and stapling BloodCrate.app before DMG assembly (offline ticket inside DMG)..."
+  APP_ZIP="$WORK_TMP/BloodCrate-${VERSION}-arm64-app.zip"
+  ditto -c -k --keepParent "$APP_DIR" "$APP_ZIP"
+  xcrun notarytool submit "$APP_ZIP" "${NOTARY_ARGS[@]}" --wait
+  xcrun stapler staple "$APP_DIR"
+  xcrun stapler validate "$APP_DIR"
+  spctl --assess --type execute --verbose=4 "$APP_DIR"
+elif [ "$SIGN_MODE" = "developer-id" ]; then
+  echo "  [notarytool] Developer ID signed; skipped notarization and Gatekeeper enforcement because no APPLE_NOTARY_* credentials were set"
 else
   echo "  [spctl] informational Gatekeeper check (ad-hoc signature expected to report unnotarized):"
   spctl --assess --type execute --verbose=4 "$APP_DIR" 2>&1 || true
@@ -211,32 +241,17 @@ hdiutil create \
   -imagekey zlib-level=9 \
   "$DMG_PATH" >/dev/null
 
-NOTARIZED=0
 if [ "$SIGN_MODE" = "developer-id" ]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
   codesign --verify --strict --verbose=2 "$DMG_PATH"
-
-  NOTARY_ARGS=()
-  if [ -n "${APPLE_NOTARY_KEYCHAIN_PROFILE:-}" ]; then
-    NOTARY_ARGS=(--keychain-profile "$APPLE_NOTARY_KEYCHAIN_PROFILE")
-  elif [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
-    NOTARY_ARGS=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
-  fi
 
   if [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
     echo "  [notarytool] submitting $DMG_NAME and waiting for Apple notarization..."
     xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
     xcrun stapler staple "$DMG_PATH"
     xcrun stapler validate "$DMG_PATH"
-    xcrun stapler staple "$APP_DIR"
-    xcrun stapler validate "$APP_DIR"
-    spctl --assess --type execute --verbose=4 "$APP_DIR"
     spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
     NOTARIZED=1
-  else
-    echo "  [notarytool] Developer ID signed; skipped notarization because no APPLE_NOTARY_* credentials were set"
   fi
 fi
 

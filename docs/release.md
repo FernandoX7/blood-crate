@@ -78,10 +78,9 @@ When `APPLE_SIGNING_IDENTITY` and notarization credentials are present, `scripts
 
 1. Inside-out Developer ID signing with `--options runtime --timestamp` (`bloodcrate-vmm` with `entitlements/vmm.entitlements`, then `bloodcrate-daemon` and `bcrate`, then outer `BloodCrate.app`).
 2. Strict verification via `codesign --verify --deep --strict --verbose=2`.
-3. Signed `BloodCrate-<version>-arm64.dmg` creation and `xcrun notarytool submit --wait`.
-4. Offline ticket stapling and validation via `xcrun stapler staple` + `xcrun stapler validate` on both the `.dmg` and `.app`.
-5. Gatekeeper verification via `spctl --assess --type execute` and `spctl --assess --type open`.
-6. Deterministic `SHA256SUMS.txt` generation.
+3. Zip submission (`ditto -c -k --keepParent`) of `BloodCrate.app` to `xcrun notarytool submit --wait`, followed by `xcrun stapler staple` + `xcrun stapler validate` + `spctl --assess --type execute` on `BloodCrate.app` BEFORE assembling the `.dmg` so the `.app` shipped inside the `.dmg` carries an offline notarization ticket.
+4. Signed `BloodCrate-<version>-arm64.dmg` creation containing the stapled `BloodCrate.app`, followed by `xcrun notarytool submit --wait`, `xcrun stapler staple`, `xcrun stapler validate`, and `spctl --assess --type open` on the `.dmg`.
+5. Deterministic `SHA256SUMS.txt` generation.
 
 ## 5. GitHub Release & Homebrew Cask Publishing
 
@@ -91,11 +90,13 @@ When `APPLE_SIGNING_IDENTITY` and notarization credentials are present, `scripts
 4. Update [packaging/homebrew/bloodcrate.rb](../packaging/homebrew/bloodcrate.rb) (or the Homebrew tap repository) with:
    - `version "0.1.0"`
    - `sha256 "<exact hash from SHA256SUMS.txt>"`
-5. Verify the Cask syntax and local installation before publishing:
+5. Verify the Cask syntax, Homebrew RuboCop style, and tap audit before publishing:
 
 ```sh
 ruby -c packaging/homebrew/bloodcrate.rb
-brew audit --cask --strict packaging/homebrew/bloodcrate.rb
+# Copy into a Casks/ directory (or your Homebrew tap) to run Homebrew's Cask RuboCop cops and strict audit:
+brew style Casks/bloodcrate.rb
+brew audit --cask --strict bloodcrate/tap/bloodcrate
 ```
 
 ## 6. Public-Repository CI Flip Checklist
