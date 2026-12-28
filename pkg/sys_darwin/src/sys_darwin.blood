@@ -14,6 +14,12 @@ pub shareable extern service DarwinNative {
     fn isatty(fd: i32) -> i32 = "bc_darwin_isatty"
     fn tty_set_raw(fd: i32) -> i32 = "bc_darwin_tty_set_raw"
     fn tty_restore(fd: i32) -> i32 = "bc_darwin_tty_restore"
+    fn tty_get_winsize(fd: i32, mut rows: u16, mut cols: u16) -> i32 = "bc_darwin_tty_get_winsize"
+    fn winch_watch_open() -> i32 = "bc_darwin_winch_watch_open"
+    fn winch_watch_close(read_fd: i32) = "bc_darwin_winch_watch_close"
+    fn mempressure_start() -> i32 = "bc_darwin_mempressure_start"
+    fn mempressure_level() -> i32 = "bc_darwin_mempressure_level"
+    fn mempressure_stop() = "bc_darwin_mempressure_stop"
     fn spawn_detached(exe: std.ffi.CStr, argv_nul: [u8], log_path: std.ffi.CStr) -> i32 = "bc_darwin_spawn_detached"
     fn waitpid_nonblock(pid: i32) -> i32 = "bc_darwin_waitpid_nonblock"
     fn pid_alive(pid: i32) -> i32 = "bc_darwin_pid_alive"
@@ -176,6 +182,39 @@ pub fn enter_raw_tty(raw_fd: i32) -> i32 needs { DarwinNative } {
 
 pub fn restore_tty(raw_fd: i32) -> i32 needs { DarwinNative } {
     DarwinNative.tty_restore(raw_fd)
+}
+
+pub fn get_tty_winsize(raw_fd: i32) -> Option<(u16, u16)> needs { DarwinNative } {
+    let rows: u16 = 0u16
+    let cols: u16 = 0u16
+    if DarwinNative.tty_get_winsize(raw_fd, mut rows, mut cols) == 0i32 && rows > 0u16 && cols > 0u16 {
+        Option<(u16, u16)>.Some((rows, cols))
+    } else {
+        Option<(u16, u16)>.None
+    }
+}
+
+pub fn open_winch_watch() -> Option<i32> needs { DarwinNative } {
+    let raw = DarwinNative.winch_watch_open()
+    if raw >= 0i32 { Option<i32>.Some(raw) } else { Option<i32>.None }
+}
+
+pub fn close_winch_watch(read_fd: i32) needs { DarwinNative } {
+    if read_fd >= 0i32 {
+        DarwinNative.winch_watch_close(read_fd)
+    }
+}
+
+pub fn start_mempressure_monitor() -> i32 needs { DarwinNative } {
+    DarwinNative.mempressure_start()
+}
+
+pub fn mempressure_level() -> i32 needs { DarwinNative } {
+    DarwinNative.mempressure_level()
+}
+
+pub fn stop_mempressure_monitor() needs { DarwinNative } {
+    DarwinNative.mempressure_stop()
 }
 
 pub fn spawn_detached(exe: str, args: [str], log_path: str) -> Result<i32, i32> needs { DarwinNative } {

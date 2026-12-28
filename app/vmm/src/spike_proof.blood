@@ -127,7 +127,7 @@ pub fn run_spike_proof(
     sleep_poll_ms(1000u64)
     let alloc_fp = bloodcrate_sys_darwin.self_phys_footprint_bytes() ?? 0u64
     match alloc_resp {
-        .MemResult { allocated_mb, mem_available_kb, mem_total_kb } => {
+        .MemResult { allocated_mb, mem_available_kb, mem_total_kb, .. } => {
             print_line("METRIC balloon_stage=allocated pid=$pid alloc_mb=$allocated_mb phys_footprint_bytes=$alloc_fp guest_avail_kb=$mem_available_kb guest_total_kb=$mem_total_kb")
         },
         _ => {

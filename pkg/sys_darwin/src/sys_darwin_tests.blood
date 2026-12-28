@@ -59,6 +59,54 @@ test "scm_rights_send_and_recv_fd_roundtrip" {
     }
 }
 
+test "symlink_create_and_replace_target" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-sym-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let target1 = std.path.join(base, "sock1")
+        let target2 = std.path.join(base, "sock2")
+        let link_p = std.path.join(base, "docker.sock")
+        std.sys.write_text(target1, "one")?
+        std.sys.write_text(target2, "two")?
+
+        assert create_symlink(target1, link_p) == 0i32
+        assert std.sys.Fs.read_link(link_p)? == target1
+        // Replacing an existing symlink must succeed atomically without EEXIST.
+        assert create_symlink(target2, link_p) == 0i32
+        assert std.sys.Fs.read_link(link_p)? == target2
+        assert std.sys.Fs.read_text(link_p)? == "two"
+    }
+}
+
+test "mempressure_and_winch_watch_lifecycle" {
+    if !std.os.macos() {
+        return
+    }
+    provide { DarwinNative } {
+        assert start_mempressure_monitor() == 0i32
+        let lvl = mempressure_level()
+        assert lvl >= 0i32 && lvl <= 2i32
+        stop_mempressure_monitor()
+
+        let w_opt = open_winch_watch()
+        let .Some(wfd) = w_opt else { assert false; return }
+        assert wfd >= 0i32
+        // Opening a second concurrent watcher returns None (-EBUSY) cleanly.
+        assert open_winch_watch() is .None
+        close_winch_watch(wfd)
+
+        // Non-tty fd returns ENOTTY on raw enter and 0 on idempotent restore.
+        assert enter_raw_tty(-1i32) < 0i32
+        assert restore_tty(-1i32) == 0i32
+    }
+}
+
 test "spawn_detached_and_waitpid" {
     if !std.os.macos() {
         return

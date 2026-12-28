@@ -6,7 +6,7 @@ Package {
         symbols: ["bc_vz_*"]
         common: Link { include_dirs: ["mac"] }
         macos: Link {
-            c_sources: ["mac/vz_bridge.m"]
+            c_sources: ["mac/vz_bridge.m", "mac/vz_rosetta.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["Virtualization", "Foundation"]
         }

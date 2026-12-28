@@ -13,6 +13,15 @@
 
 #include "vz_bridge.h"
 
+extern BOOL bc_vz_add_virtiofs_share(
+    NSMutableArray<VZDirectorySharingDeviceConfiguration *> *arr,
+    const char *dir_path,
+    const char *tag,
+    char *err_buf,
+    size_t err_cap
+);
+extern BOOL bc_vz_try_attach_rosetta(NSMutableArray<VZDirectorySharingDeviceConfiguration *> *arr);
+
 @interface BcAsyncGate : NSObject
 - (BOOL)claimFinish;
 @end
@@ -84,50 +93,11 @@ static BOOL bc_wait_gate(dispatch_semaphore_t sem, BcAsyncGate *gate, uint32_t t
     return YES;
 }
 
-static BOOL bc_add_virtiofs_share(
-    NSMutableArray<VZDirectorySharingDeviceConfiguration *> *arr,
-    const char *dir_path,
-    const char *tag,
-    char *err_buf,
-    size_t err_cap
-) {
-    if (dir_path == NULL || dir_path[0] == '\0') {
-        return YES;
-    }
-    if (tag == NULL || tag[0] == '\0') {
-        bc_copy_err(err_buf, err_cap, "share_dir specified with empty share_tag");
-        return NO;
-    }
-    struct stat st;
-    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        bc_copy_err(err_buf, err_cap, "share_dir does not exist or is not a directory");
-        return NO;
-    }
-    NSString *dirNs = bc_nsstring_utf8(dir_path);
-    NSString *tagNs = bc_nsstring_utf8(tag);
-    if (dirNs == nil || tagNs == nil) {
-        bc_copy_err(err_buf, err_cap, "invalid UTF-8 in share_dir or share_tag");
-        return NO;
-    }
-    NSError *tagErr = nil;
-    if (![VZVirtioFileSystemDeviceConfiguration validateTag:tagNs error:&tagErr]) {
-        bc_copy_nserror(err_buf, err_cap, tagErr);
-        return NO;
-    }
-    VZSharedDirectory *sharedDir =
-        [[VZSharedDirectory alloc] initWithURL:[NSURL fileURLWithPath:dirNs] readOnly:NO];
-    VZSingleDirectoryShare *share = [[VZSingleDirectoryShare alloc] initWithDirectory:sharedDir];
-    VZVirtioFileSystemDeviceConfiguration *fsCfg =
-        [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:tagNs];
-    fsCfg.share = share;
-    [arr addObject:fsCfg];
-    return YES;
-}
-
 @interface BcVmBox : NSObject
 @property (nonatomic, strong) VZVirtualMachine *vm;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, assign) int consoleWriteFd;
+@property (nonatomic, assign) BOOL rosettaAttached;
 - (instancetype)initWithConsoleReadFd:(int)readFd;
 - (int)takeConsoleReadFd;
 @end
@@ -182,11 +152,15 @@ uint64_t bc_vz_vm_create(
         }
 
         NSMutableArray<VZDirectorySharingDeviceConfiguration *> *fsDevices = [NSMutableArray array];
-        if (!bc_add_virtiofs_share(fsDevices, share_dir, share_tag, err_buf, err_cap)
-            || !bc_add_virtiofs_share(fsDevices, home_dir, "hosthome", err_buf, err_cap)
-            || !bc_add_virtiofs_share(fsDevices, tmp_dir, "hosttmp", err_buf, err_cap)
-            || !bc_add_virtiofs_share(fsDevices, tmpdir_dir, "hosttmpdir", err_buf, err_cap)) {
+        if (!bc_vz_add_virtiofs_share(fsDevices, share_dir, share_tag, err_buf, err_cap)
+            || !bc_vz_add_virtiofs_share(fsDevices, home_dir, "hosthome", err_buf, err_cap)
+            || !bc_vz_add_virtiofs_share(fsDevices, tmp_dir, "hosttmp", err_buf, err_cap)
+            || !bc_vz_add_virtiofs_share(fsDevices, tmpdir_dir, "hosttmpdir", err_buf, err_cap)) {
             return 0;
+        }
+        BOOL rosettaAttached = NO;
+        if ((flags & BC_VZ_FLAG_ENABLE_ROSETTA) != 0) {
+            rosettaAttached = bc_vz_try_attach_rosetta(fsDevices);
         }
 
         VZVirtioBlockDeviceConfiguration *blkCfg = nil;
@@ -291,6 +265,7 @@ uint64_t bc_vz_vm_create(
         box.vm = vm;
         box.queue = queue;
         box.consoleWriteFd = in_pipe[1];
+        box.rosettaAttached = rosettaAttached;
 
         return (uint64_t)(uintptr_t)CFBridgingRetain(box);
     }
@@ -432,6 +407,16 @@ uint64_t bc_vz_vm_get_balloon_target(uint64_t handle) {
             }
         });
         return target;
+    }
+}
+
+int32_t bc_vz_vm_rosetta_enabled(uint64_t handle) {
+    if (handle == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        BcVmBox *box = (__bridge BcVmBox *)(void *)(uintptr_t)handle;
+        return box.rosettaAttached ? 1 : 0;
     }
 }
 

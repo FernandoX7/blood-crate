@@ -75,6 +75,15 @@ uint64_t bc_vz_vm_get_balloon_target(uint64_t handle) {
     return 0;
 }
 
+int32_t bc_vz_rosetta_availability(void) {
+    return BC_VZ_ROSETTA_NOT_SUPPORTED;
+}
+
+int32_t bc_vz_vm_rosetta_enabled(uint64_t handle) {
+    (void)handle;
+    return 0;
+}
+
 int32_t bc_vz_vm_stop(uint64_t handle, uint32_t timeout_ms) {
     (void)handle;
     (void)timeout_ms;

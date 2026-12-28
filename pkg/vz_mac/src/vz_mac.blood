@@ -3,6 +3,14 @@ namespace bloodcrate_vz_mac
 
 priv const FLAG_DISK_RO: u32 = 1u32
 priv const FLAG_ENABLE_NAT: u32 = 2u32
+priv const FLAG_ENABLE_ROSETTA: u32 = 4u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RosettaAvailability {
+    NotSupported,
+    NotInstalled,
+    Installed,
+}
 
 pub extern service VzNative {
     fn vm_create(
@@ -25,6 +33,8 @@ pub extern service VzNative {
     fn connect_vsock(handle: u64, port: u32, timeout_ms: u32, mut err_buf: [u8]) -> i32 = "bc_vz_vm_connect_vsock"
     fn set_balloon_target(handle: u64, target_bytes: u64) -> i32 = "bc_vz_vm_set_balloon_target"
     fn get_balloon_target(handle: u64) -> u64 = "bc_vz_vm_get_balloon_target"
+    fn rosetta_availability() -> i32 = "bc_vz_rosetta_availability"
+    fn vm_rosetta_enabled(handle: u64) -> i32 = "bc_vz_vm_rosetta_enabled"
     fn vm_stop(handle: u64, timeout_ms: u32) -> i32 = "bc_vz_vm_stop"
     fn vm_destroy(handle: u64) = "bc_vz_vm_destroy"
 }
@@ -55,6 +65,7 @@ pub struct VzCreateSpec {
     pub disk_path: str = "",
     pub disk_read_only: bool = false,
     pub enable_nat: bool = false,
+    pub enable_rosetta: bool = false,
     pub home_dir: str = "",
     pub tmp_dir: str = "",
     pub tmpdir_dir: str = "",
@@ -95,6 +106,9 @@ pub fn VzVm.create(spec: VzCreateSpec) -> VzVm needs { VzNative } fails { VzErro
         }
         if spec.enable_nat {
             flags = flags | FLAG_ENABLE_NAT
+        }
+        if spec.enable_rosetta {
+            flags = flags | FLAG_ENABLE_ROSETTA
         }
         let err_buf = std.bytes.Bytes.zeroed(512u64)
         let h = VzNative.vm_create(
@@ -153,6 +167,21 @@ pub fn VzVm.set_balloon_target(vm: VzVm, target_bytes: u64) needs { VzNative } f
 
 pub fn VzVm.get_balloon_target(vm: VzVm) -> u64 needs { VzNative } {
     VzNative.get_balloon_target(vm.handle)
+}
+
+pub fn rosetta_availability() -> RosettaAvailability needs { VzNative } {
+    let raw = VzNative.rosetta_availability()
+    if raw == 2i32 {
+        RosettaAvailability.Installed
+    } else if raw == 1i32 {
+        RosettaAvailability.NotInstalled
+    } else {
+        RosettaAvailability.NotSupported
+    }
+}
+
+pub fn VzVm.rosetta_enabled(vm: VzVm) -> bool needs { VzNative } {
+    VzNative.vm_rosetta_enabled(vm.handle) != 0i32
 }
 
 pub fn VzVm.stop_and_destroy(move vm: VzVm, timeout_ms: u32) needs { VzNative } {

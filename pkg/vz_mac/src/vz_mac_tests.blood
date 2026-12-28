@@ -88,3 +88,12 @@ test "vz_rejects_missing_kernel_cleanly" {
         assert bad_disk
     }
 }
+
+test "rosetta_availability_probe_never_traps" {
+    provide { VzNative } {
+        let avail = rosetta_availability()
+        assert avail == RosettaAvailability.Installed
+            || avail == RosettaAvailability.NotInstalled
+            || avail == RosettaAvailability.NotSupported
+    }
+}

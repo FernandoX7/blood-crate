@@ -81,6 +81,36 @@ int32_t bc_darwin_tty_restore(int32_t fd) {
     return -ENOSYS;
 }
 
+int32_t bc_darwin_tty_get_winsize(int32_t fd, uint16_t *rows_out, uint16_t *cols_out) {
+    (void)fd;
+    if (rows_out != NULL) {
+        *rows_out = 0;
+    }
+    if (cols_out != NULL) {
+        *cols_out = 0;
+    }
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_winch_watch_open(void) {
+    return -ENOSYS;
+}
+
+void bc_darwin_winch_watch_close(int32_t read_fd) {
+    (void)read_fd;
+}
+
+int32_t bc_darwin_mempressure_start(void) {
+    return 0;
+}
+
+int32_t bc_darwin_mempressure_level(void) {
+    return 0;
+}
+
+void bc_darwin_mempressure_stop(void) {
+}
+
 int32_t bc_darwin_spawn_detached(const char *exe, const uint8_t *argv_nul, size_t argv_len, const char *log_path) {
     (void)exe;
     (void)argv_nul;

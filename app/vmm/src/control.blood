@@ -323,6 +323,7 @@ priv fn handle_control_client(
                 cpus: cfg.cpus,
                 memory_mib: cfg.memory_mib,
                 balloon_target_mib: target_mib,
+                rosetta_enabled: vm.rosetta_enabled(),
             })
             false
         },

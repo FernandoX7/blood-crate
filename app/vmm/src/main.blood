@@ -10,6 +10,7 @@ priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 pub struct CliOpts {
     pub cfg: bloodcrate_core.VmConfig,
     pub spike_proof: bool = false,
+    pub check_rosetta: bool = false,
     pub wait_marker: str = "BLOODCRATE_GUEST_READY",
     pub wait_timeout_ms: u64 = 15000u64,
     pub alloc_mb: u32 = 384u32,
@@ -85,11 +86,17 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
         } else if a == "--spike-proof" {
             opts.spike_proof = true
             i = i + 1u64
+        } else if a == "--check-rosetta" {
+            opts.check_rosetta = true
+            i = i + 1u64
         } else if a == "--disk-ro" {
             opts.cfg.disk_read_only = true
             i = i + 1u64
         } else if a == "--nat" {
             opts.cfg.enable_nat = true
+            i = i + 1u64
+        } else if a == "--rosetta" {
+            opts.cfg.enable_rosetta = true
             i = i + 1u64
         } else if !is_value_flag(a) {
             return Result<CliOpts, str>.Err("unknown argument: $a")
@@ -297,6 +304,7 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
             disk_path: opts.cfg.disk_path.clone(),
             disk_read_only: opts.cfg.disk_read_only,
             enable_nat: opts.cfg.enable_nat,
+            enable_rosetta: opts.cfg.enable_rosetta,
             home_dir: opts.cfg.home_dir.clone(),
             tmp_dir: opts.cfg.tmp_dir.clone(),
             tmpdir_dir: opts.cfg.tmpdir_dir.clone(),
@@ -379,10 +387,21 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
         let args = std.os.args()
         match parse_args(args) {
-            .Ok(opts) => run_vmm(opts),
+            .Ok(opts) => {
+                if opts.check_rosetta {
+                    match bloodcrate_vz_mac.rosetta_availability() {
+                        .Installed => print_line("installed"),
+                        .NotInstalled => print_line("not_installed"),
+                        .NotSupported => print_line("not_supported"),
+                    }
+                    0u8
+                } else {
+                    run_vmm(opts)
+                }
+            },
             .Err(msg) => {
                 if msg == "help" {
-                    print_line("bloodcrate-vmm --kernel PATH --initrd PATH [--disk PATH] [--nat] [--control-sock SOCK] [--spike-proof]")
+                    print_line("bloodcrate-vmm --kernel PATH --initrd PATH [--disk PATH] [--nat] [--rosetta] [--control-sock SOCK] [--spike-proof] [--check-rosetta]")
                     0u8
                 } else {
                     print_line("vmm: $msg")

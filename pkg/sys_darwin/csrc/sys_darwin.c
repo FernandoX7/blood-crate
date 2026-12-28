@@ -11,15 +11,11 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <termios.h>
 #include <unistd.h>
 
 #include "sys_darwin.h"
 
 extern char **environ;
-
-static struct termios g_saved_termios;
-static int g_saved_termios_valid = 0;
 
 int32_t bc_darwin_getpid(void) {
     return (int32_t)getpid();
@@ -240,39 +236,6 @@ int32_t bc_darwin_open_log_append(const char *path) {
         return -errno;
     }
     return (int32_t)fd;
-}
-
-int32_t bc_darwin_isatty(int32_t fd) {
-    return isatty((int)fd) ? 1 : 0;
-}
-
-int32_t bc_darwin_tty_set_raw(int32_t fd) {
-    if (!isatty((int)fd)) {
-        return -ENOTTY;
-    }
-    struct termios orig;
-    if (tcgetattr((int)fd, &orig) != 0) {
-        return -errno;
-    }
-    g_saved_termios = orig;
-    g_saved_termios_valid = 1;
-    struct termios raw = orig;
-    cfmakeraw(&raw);
-    if (tcsetattr((int)fd, TCSANOW, &raw) != 0) {
-        return -errno;
-    }
-    return 0;
-}
-
-int32_t bc_darwin_tty_restore(int32_t fd) {
-    if (!g_saved_termios_valid || !isatty((int)fd)) {
-        return 0;
-    }
-    g_saved_termios_valid = 0;
-    if (tcsetattr((int)fd, TCSANOW, &g_saved_termios) != 0) {
-        return -errno;
-    }
-    return 0;
 }
 
 int32_t bc_darwin_spawn_detached(
