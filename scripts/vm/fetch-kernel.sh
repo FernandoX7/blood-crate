@@ -62,7 +62,10 @@ off, sz = struct.unpack_from("<II", zimg, 8)
 img = gzip.decompress(zimg[off : off + sz])
 if img[56:60] != b"ARMd":
     raise SystemExit("extracted kernel missing ARM64 Image magic")
-pathlib.Path(sys.argv[2]).write_bytes(img)
+dst = pathlib.Path(sys.argv[2])
+tmp = dst.with_suffix(".tmp")
+tmp.write_bytes(img)
+tmp.replace(dst)
 print(f"[fetch-kernel] extracted ARM64 Image ({len(img)} bytes)")
 PY
 
@@ -76,7 +79,8 @@ for rel in \
 do
   src="$TMP_DIR/lib/modules/$KVER/$rel"
   base="$(basename "$rel" .gz)"
-  gzip -dc "$src" > "$MOD_DIR/$base"
+  gzip -dc "$src" > "$MOD_DIR/$base.tmp"
+  mv "$MOD_DIR/$base.tmp" "$MOD_DIR/$base"
 done
 
 echo "[fetch-kernel] ready: $KERNEL_DIR/Image + 6 modules"

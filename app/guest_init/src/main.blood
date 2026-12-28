@@ -6,6 +6,7 @@ priv const TOKEN_CLIENT: u64 = 2u64
 priv const VSOCK_PORT: u32 = 5000u32
 priv const READ_CHUNK: u64 = 4096u64
 priv const MAX_RX_BYTES: u64 = bloodcrate_wire.MAX_FRAME_BYTES + bloodcrate_wire.FRAME_HEADER_BYTES
+priv const MAX_TX_BYTES: u64 = 131072u64
 
 priv fn log_line(msg: str) needs { bloodcrate_sys_linux.LinuxNative } {
     let out = std.bytes.Bytes.new()
@@ -182,7 +183,7 @@ priv fn serve_client(
         if write_closed || (read_eof && tx.is_empty()) {
             break
         }
-        let want_read = !read_eof && !shutdown_requested
+        let want_read = !read_eof && !shutdown_requested && tx.len() < MAX_TX_BYTES
         let want_write = !tx.is_empty() && !write_closed
         if !sync_client_interest(mut poller, client, mut reg, want_read, want_write) {
             break
@@ -207,14 +208,11 @@ priv fn serve_client(
                     write_closed = true
                 }
             }
-            if (ev.readable || ev.hangup) && !read_eof {
-                while true {
-                    if rx.len() > MAX_RX_BYTES {
-                        read_eof = true
-                        write_closed = true
-                        break
-                    }
-                    let io = bloodcrate_sys_linux.try_read_fd(client, mut scratch.slice_mut(0u64, READ_CHUNK))
+            if (ev.readable || ev.hangup) && !read_eof && !shutdown_requested && tx.len() < MAX_TX_BYTES {
+                while rx.len() < MAX_RX_BYTES {
+                    let room = MAX_RX_BYTES - rx.len()
+                    let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+                    let io = bloodcrate_sys_linux.try_read_fd(client, mut scratch.slice_mut(0u64, want))
                     match io {
                         .Bytes(n) => {
                             rx.push_bytes(scratch.view_range(0u64, n))
@@ -232,7 +230,7 @@ priv fn serve_client(
                         },
                     }
                 }
-                while !write_closed {
+                while !write_closed && !shutdown_requested {
                     let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
                         bloodcrate_wire.WireError.Truncated
                         | bloodcrate_wire.WireError.BadMagic
@@ -381,6 +379,7 @@ pub fn main() -> u8 {
                 .Err(_) => continue,
             }
         }
+        let _ = bloodcrate_sys_linux.poweroff()
         0u8
     }
 }

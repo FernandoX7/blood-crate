@@ -39,7 +39,12 @@ fetch_and_verify() {
   fi
 }
 
-if [ -f "$SYSROOT/usr/lib/libc.a" ] && [ -f "$SYSROOT/usr/lib/crtbeginT.o" ] && [ -f "$SYSROOT/usr/include/linux/vm_sockets.h" ]; then
+if [ -f "$SYSROOT/usr/lib/libc.a" ] \
+  && [ -f "$SYSROOT/usr/lib/crtbeginT.o" ] \
+  && [ -f "$SYSROOT/usr/lib/crtend.o" ] \
+  && [ -f "$SYSROOT/usr/lib/libgcc.a" ] \
+  && [ -f "$SYSROOT/usr/lib/libgcc_eh.a" ] \
+  && [ -f "$SYSROOT/usr/include/linux/vm_sockets.h" ]; then
   echo "[musl-sysroot] ready: $SYSROOT"
   exit 0
 fi
