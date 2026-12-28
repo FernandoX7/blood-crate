@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const BCMA1_HEADER_BYTES: u64 = 20u64
+pub const BCMA1_EXTENT_HDR_BYTES: u64 = 16u64
+pub const BCMA1_TRAILER_BYTES: u64 = 8u64
+pub const BCMA1_MAX_META_BYTES: u64 = 65536u64
+pub const BCMA1_MAX_DISK_BYTES: u64 = 1099511627776u64
+pub const BCMA1_MAX_EXTENT_CHUNK: u64 = 4194304u64
+priv const BCMA1_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const BCMA1_FNV_PRIME: u64 = 1099511628211u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BcmaError {
+    Truncated,
+    BadMagic,
+    MetaTooLarge,
+    DiskTooLarge,
+    InvalidExtent,
+    BadChecksum,
+    TrailingBytes,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BcmaHeader {
+    pub meta_len: u32,
+    pub logical_size: u64,
+}
+
+priv fn bcma_read_be32(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1u64].to_u32()
+    let b2 = data[at + 2u64].to_u32()
+    let b3 = data[at + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn bcma_read_be64(data: [u8], at: u64) -> u64 {
+    let hi = bcma_read_be32(data, at).to_u64()
+    let lo = bcma_read_be32(data, at + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+@overflow(wrap)
+priv fn bcma_fnv1a_update(h0: u64, data: [u8]) -> u64 {
+    let h = h0
+    for i in 0u64..data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * BCMA1_FNV_PRIME
+    }
+    h
+}
+
+/// Validates a 20-byte `BCMA1` sparse machine archive header (`magic[8] | meta_len_be32 | logical_size_be64`).
+pub fn parse_bcma1_header(raw: [u8]) -> BcmaHeader fails { BcmaError } {
+    if raw.len() < BCMA1_HEADER_BYTES {
+        fail BcmaError.Truncated
+    }
+    if raw[0u64] != 66u8
+        || raw[1u64] != 67u8
+        || raw[2u64] != 77u8
+        || raw[3u64] != 65u8
+        || raw[4u64] != 49u8
+        || raw[5u64] != 0u8
+        || raw[6u64] != 0u8
+        || raw[7u64] != 0u8
+    {
+        fail BcmaError.BadMagic
+    }
+    let meta_len = bcma_read_be32(raw, 8u64)
+    let logical_size = bcma_read_be64(raw, 12u64)
+    if meta_len.to_u64() > BCMA1_MAX_META_BYTES {
+        fail BcmaError.MetaTooLarge
+    }
+    if logical_size > BCMA1_MAX_DISK_BYTES {
+        fail BcmaError.DiskTooLarge
+    }
+    BcmaHeader { meta_len, logical_size }
+}
+
+/// Validates a `BCMA1` archive buffer or prefix (`is_complete = true` enforces full extent stream,
+/// FNV-1a 64-bit trailer checksum, and zero trailing bytes; `false` validates the header and any
+/// complete extent headers present in the bounded prefix without rejecting truncated tails).
+pub fn validate_bcma1_archive(raw: [u8], is_complete: bool) -> BcmaHeader fails { BcmaError } {
+    let hdr = parse_bcma1_header(raw)?
+    let meta_len = hdr.meta_len.to_u64()
+    if raw.len() - BCMA1_HEADER_BYTES < meta_len {
+        if is_complete {
+            fail BcmaError.Truncated
+        }
+        return hdr
+    }
+    let pos = BCMA1_HEADER_BYTES + meta_len
+    let hash = bcma_fnv1a_update(BCMA1_FNV_OFFSET, raw[0u64..pos])
+    let prev_end: u64 = 0u64
+    let saw_end = false
+
+    while pos <= raw.len() {
+        if raw.len() - pos < BCMA1_EXTENT_HDR_BYTES {
+            if is_complete {
+                fail BcmaError.Truncated
+            }
+            return hdr
+        }
+        let ehdr = raw[pos..(pos + BCMA1_EXTENT_HDR_BYTES)]
+        hash = bcma_fnv1a_update(hash, ehdr)
+        let off = bcma_read_be64(ehdr, 0u64)
+        let len = bcma_read_be64(ehdr, 8u64)
+        pos = pos + BCMA1_EXTENT_HDR_BYTES
+        if off == 0u64 && len == 0u64 {
+            saw_end = true
+            break
+        }
+        if len == 0u64
+            || len > BCMA1_MAX_EXTENT_CHUNK
+            || off < prev_end
+            || off > hdr.logical_size
+            || len > hdr.logical_size - off
+        {
+            fail BcmaError.InvalidExtent
+        }
+        if raw.len() - pos < len {
+            if is_complete {
+                fail BcmaError.Truncated
+            }
+            return hdr
+        }
+        hash = bcma_fnv1a_update(hash, raw[pos..(pos + len)])
+        pos = pos + len
+        prev_end = off + len
+    }
+
+    if !saw_end {
+        if is_complete {
+            fail BcmaError.Truncated
+        }
+        return hdr
+    }
+    if raw.len() - pos < BCMA1_TRAILER_BYTES {
+        if is_complete {
+            fail BcmaError.Truncated
+        }
+        return hdr
+    }
+    let want_hash = bcma_read_be64(raw, pos)
+    pos = pos + BCMA1_TRAILER_BYTES
+    if want_hash != hash {
+        fail BcmaError.BadChecksum
+    }
+    if pos != raw.len() {
+        fail BcmaError.TrailingBytes
+    }
+    hdr
+}

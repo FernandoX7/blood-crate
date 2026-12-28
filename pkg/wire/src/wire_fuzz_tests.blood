@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+priv fn split_feed_extract(raw: [u8], split_at: u64) -> Option<Vec<u8>> fails { WireError } {
+    let rx = std.bytes.Bytes.new()
+    let cut = if split_at > raw.len() { raw.len() } else { split_at }
+    if cut > 0u64 {
+        rx.push_bytes(raw[0u64..cut])
+    }
+    let first = try_extract_frame(mut rx)?
+    if first is .Some(p) {
+        return Option<Vec<u8>>.Some(move p)
+    }
+    if cut < raw.len() {
+        rx.push_bytes(raw[cut..raw.len()])
+    }
+    try_extract_frame(mut rx)?
+}
+
+@tag("fuzz")
+test "fuzz_wire_frame_and_bind_decoders" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(192u64)
+    let split_at = t.pick(raw.len() + 1u64)
+
+    // 1. Direct arbitrary bytes into frame extractor and all 4 bind.Pack decoders.
+    let extracted = try { split_feed_extract(raw.view_of(), split_at)? } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => Option<Vec<u8>>.None,
+    }
+    if extracted is .Some(payload) {
+        let p = payload.view_of()
+        let _ = try { let _ = decode_request(p)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+        let _ = try { let _ = decode_response(p)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+        let _ = try { let _ = decode_vmm_command(p)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+        let _ = try { let _ = decode_vmm_reply(p)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+    }
+
+    // 2. Valid WIRE_MAGIC header + fuzzed length/payload so fuzzer penetrates bind.Pack directly.
+    let framed = std.bytes.Bytes.with_capacity(8u64 + raw.len())
+    framed.push_u32_be(WIRE_MAGIC)
+    let declared_len: u32 = if t.bool() { raw.len().to_u32() } else { t.draw<u32>() }
+    framed.push_u32_be(declared_len)
+    framed.push_bytes(raw.view_of())
+    let _ = try {
+        if try_extract_frame(mut framed)? is .Some(p2) {
+            let s2 = p2.view_of()
+            let _ = try { let _ = decode_request(s2)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+            let _ = try { let _ = decode_response(s2)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+            let _ = try { let _ = decode_vmm_command(s2)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+            let _ = try { let _ = decode_vmm_reply(s2)?; true } catch { WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false }
+        }
+        true
+    } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false
+    }
+    assert framed.len() <= 8u64 + raw.len()
+}
+
+@tag("fuzz")
+test "fuzz_wire_bsh1_bfw1_bex1_hostsvc_codecs" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(160u64)
+    let raw_len = raw.len()
+
+    // BSH1 shell frame decoder on raw bytes.
+    let rx_sh = std.bytes.Bytes.from_vec(raw.clone())
+    for _step in 0u64..8u64 {
+        let res = try { try_decode_shell_frame(mut rx_sh)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => break,
+        }
+        if res is .None { break }
+    }
+
+    // BFW1 forward target decoder on raw bytes and magic-prefixed bytes.
+    let _ = try { let _ = decode_fwd_target(raw.view_of())?; true } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false
+    }
+    let bfw = std.bytes.Bytes.with_capacity(4u64 + raw.len())
+    bfw.push_str(FWD_FRAME_MAGIC)
+    bfw.push_bytes(raw.view_of())
+    let _ = try { let _ = decode_fwd_target(bfw.view_of())?; true } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false
+    }
+
+    // BEX1 request, client frame, and server frame decoders.
+    let rx_er = std.bytes.Bytes.with_capacity(8u64 + raw.len())
+    if t.bool() {
+        rx_er.push_str(EXEC_FRAME_MAGIC)
+        rx_er.push_u32_be(if t.bool() { raw.len().to_u32() } else { t.draw<u32>() })
+    }
+    rx_er.push_bytes(raw.view_of())
+    let _ = try { let _ = try_decode_exec_request(mut rx_er)?; true } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false
+    }
+
+    let rx_ec = std.bytes.Bytes.from_vec(raw.clone())
+    for _step in 0u64..8u64 {
+        let res = try { try_decode_exec_client_frame(mut rx_ec)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => break,
+        }
+        if res is .None { break }
+    }
+
+    let rx_es = std.bytes.Bytes.from_vec(raw.clone())
+    for _step in 0u64..8u64 {
+        let res = try { try_decode_exec_server_frame(mut rx_es)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => break,
+        }
+        if res is .None { break }
+    }
+
+    // HostSvc multiplexer decoder.
+    let rx_hs = std.bytes.Bytes.from_vec(move raw)
+    for _step in 0u64..8u64 {
+        let res = try { try_decode_hostsvc_frame(mut rx_hs)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => break,
+        }
+        if res is .None { break }
+    }
+    assert rx_sh.len() <= raw_len && rx_ec.len() <= raw_len && rx_es.len() <= raw_len && rx_hs.len() <= raw_len
+}
+
+@tag("fuzz")
+test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
+    // 1. GuestRequest Ping / SyncClock roundtrip across arbitrary split point.
+    let seq = t.draw<u64>()
+    let msg = t.utf8(64u64)
+    let req = if t.bool() {
+        GuestRequest.Ping { seq, payload: msg }
+    } else {
+        GuestRequest.SyncClock {
+            epoch_secs: t.draw<i64>(),
+            tz_offset_secs: t.int_span(-50400i64, 50400i64),
+            tz_name: t.ascii(32u64),
+        }
+    }
+    let wreq = encode_request(req)?
+    let split = t.pick(wreq.len() + 1u64)
+    let .Some(p_req) = split_feed_extract(wreq.view_of(), split)? else { assert false }
+    assert decode_request(p_req.view_of())? == req
+
+    // 2. ShellFrame (BSH1) roundtrip.
+    let sbuf = std.bytes.Bytes.new()
+    let rows = t.draw<u16>()
+    let cols = t.draw<u16>()
+    let sdata = t.bytes(80u64)
+    encode_shell_resize(rows, cols, mut sbuf)
+    encode_shell_data(sdata.view_of(), mut sbuf)
+    let .Some(sh0) = try_decode_shell_frame(mut sbuf)? else { assert false }
+    assert sh0 == ShellFrame.Resize { rows, cols }
+    if !sdata.is_empty() {
+        let .Some(sh1) = try_decode_shell_frame(mut sbuf)? else { assert false }
+        assert sh1 == ShellFrame.Data { payload: move sdata }
+    }
+    assert sbuf.is_empty()
+
+    // 3. FwdTarget (BFW1) roundtrip for valid non-zero port.
+    let fam = if t.bool() { FWD_FAMILY_IPV4 } else { FWD_FAMILY_IPV6_LOOPBACK }
+    let port = t.uint_span(1u64, 65535u64).to_u16()
+    let ft = FwdTarget { family: fam, ipv4_be: t.draw<u32>(), port }
+    let fwire = encode_fwd_target(ft)
+    assert decode_fwd_target(fwire.view_of())? == ft
+
+    // 4. BEX1 ExecRequest + ExecServerFrame roundtrip.
+    let er = ExecRequest {
+        argv: [t.ascii(24u64), t.utf8(24u64)],
+        env: [t.ascii(24u64)],
+        cwd: t.ascii(32u64),
+        tty: t.bool(),
+        rows,
+        cols,
+    }
+    let er_wire = encode_exec_request(er)?
+    let er_rx = std.bytes.Bytes.from_vec(move er_wire)
+    let .Some(er_dec) = try_decode_exec_request(mut er_rx)? else { assert false }
+    assert er_dec == er
+    assert er_rx.is_empty()
+
+    let exit_code = t.draw<i32>()
+    let esbuf = std.bytes.Bytes.new()
+    let edata = t.bytes(64u64)
+    encode_exec_server_stream(EXEC_SRV_STDOUT, edata.view_of(), mut esbuf)
+    encode_exec_server_exit(exit_code, mut esbuf)
+    if !edata.is_empty() {
+        let .Some(f0) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
+        assert f0 == ExecServerFrame.Stdout { payload: move edata }
+    }
+    let .Some(f_exit) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
+    assert f_exit == ExecServerFrame.Exit { code: exit_code }
+    assert esbuf.is_empty()
+
+    // 5. HostSvcFrame roundtrip.
+    let cid = t.draw<u32>()
+    let kind_ix = t.pick(3u64)
+    let kind: u8 = if kind_ix == 0u64 { HOSTSVC_KIND_SSH_AGENT } else if kind_ix == 1u64 { HOSTSVC_KIND_CLIP_GET } else { HOSTSVC_KIND_CLIP_SET }
+    let hdata = t.bytes(64u64)
+    let hbuf = std.bytes.Bytes.new()
+    encode_hostsvc_open(cid, kind, mut hbuf)
+    encode_hostsvc_data(cid, hdata.view_of(), mut hbuf)
+    encode_hostsvc_close(cid, mut hbuf)
+    let .Some(h0) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
+    assert h0 == HostSvcFrame.Open { conn_id: cid, kind }
+    if !hdata.is_empty() {
+        let .Some(h1) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
+        assert h1 == HostSvcFrame.Data { conn_id: cid, payload: move hdata }
+    }
+    let .Some(h2) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
+    assert h2 == HostSvcFrame.Close { conn_id: cid }
+    assert hbuf.is_empty()
+}
+
+test "wire_max_frame_and_u32_max_overflow_boundaries" {
+    // u32.MAX frame length in try_extract_frame must fail with FrameTooLarge, never overflow 8 + payload_len.
+    let rx = std.bytes.Bytes.new()
+    rx.push_u32_be(WIRE_MAGIC)
+    rx.push_u32_be(0xFFFF_FFFFu32)
+    let got_u32max = try { let _ = try_extract_frame(mut rx)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert got_u32max
+
+    // BEX1 zero length and MAX_EXEC_REQ_BYTES + 1 both rejected.
+    let er0 = std.bytes.Bytes.new()
+    er0.push_str(EXEC_FRAME_MAGIC)
+    er0.push_u32_be(0u32)
+    let rej_er0 = try { let _ = try_decode_exec_request(mut er0)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert rej_er0
+
+    let er_big = std.bytes.Bytes.new()
+    er_big.push_str(EXEC_FRAME_MAGIC)
+    er_big.push_u32_be((MAX_EXEC_REQ_BYTES + 1u64).to_u32())
+    let rej_er_big = try { let _ = try_decode_exec_request(mut er_big)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert rej_er_big
+
+    // HostSvc MAX_HOSTSVC_DATA_CHUNK + 1 and u32.MAX rejected cleanly.
+    let hs_big = std.bytes.Bytes.new()
+    hs_big.push_byte(HOSTSVC_OP_DATA)
+    hs_big.push_u32_be(1u32)
+    hs_big.push_u32_be(0xFFFF_FFFFu32)
+    let rej_hs_big = try { let _ = try_decode_hostsvc_frame(mut hs_big)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert rej_hs_big
+
+    // Shell data frame > MAX_SHELL_DATA_CHUNK rejected cleanly.
+    let sh_big = std.bytes.Bytes.new()
+    sh_big.push_byte(SHELL_FRAME_DATA)
+    sh_big.push_byte(0xFFu8)
+    sh_big.push_byte(0xFFu8)
+    let rej_sh_big = try { let _ = try_decode_shell_frame(mut sh_big)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert rej_sh_big
+}

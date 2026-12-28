@@ -73,8 +73,16 @@ pub fn parse_containers_net_json(body: [u8]) -> ParsedContainersNet {
             }
             let cid = el.str_or("Id", "")?
             if cid.len() >= 12u64 {
-                let short_lbl = bloodcrate_core.sanitize_dns_label(cid[0u64..12u64].clone())
-                push_dns_unique(mut dns, short_lbl, bloodcrate_core.IPV4_LOOPBACK_BE)
+                let cut: u64 = 12u64
+                if cut < cid.len() {
+                    while cut > 0u64 && (cid.byte(cut) & 0xC0u8) == 0x80u8 {
+                        cut = cut - 1u64
+                    }
+                }
+                if cut > 0u64 {
+                    let short_lbl = bloodcrate_core.sanitize_dns_label(cid[0u64..cut].clone())
+                    push_dns_unique(mut dns, short_lbl, bloodcrate_core.IPV4_LOOPBACK_BE)
+                }
             }
             if el.opt_field("Names")? is .Some(names_c) {
                 if names_c.kind()? == std.json.Kind.Array {

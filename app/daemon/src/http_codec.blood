@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
+priv const MAX_DAEMON_CHUNK_LINE_BYTES: u64 = 4096u64
+
 pub struct UpstreamHead {
     pub status: u16 = 200u16,
     pub content_type: str = "",
@@ -89,7 +91,16 @@ pub fn ChunkDecoder.feed(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.
     }
     while !dec.done && !dec.failed {
         if dec.state == 0u8 {
-            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else {
+                if dec.buf.len() > MAX_DAEMON_CHUNK_LINE_BYTES {
+                    dec.failed = true
+                }
+                break
+            }
+            if eol > MAX_DAEMON_CHUNK_LINE_BYTES {
+                dec.failed = true
+                break
+            }
             let .Some(sz) = parse_hex_u64(dec.buf.view_range(0u64, eol)) else {
                 dec.failed = true
                 break
@@ -124,7 +135,16 @@ pub fn ChunkDecoder.feed(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.
             dec.buf.consume(2u64)
             dec.state = 0u8
         } else {
-            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else {
+                if dec.buf.len() > MAX_DAEMON_CHUNK_LINE_BYTES {
+                    dec.failed = true
+                }
+                break
+            }
+            if eol > MAX_DAEMON_CHUNK_LINE_BYTES {
+                dec.failed = true
+                break
+            }
             dec.buf.consume(eol + 2u64)
             if eol == 0u64 {
                 dec.done = true

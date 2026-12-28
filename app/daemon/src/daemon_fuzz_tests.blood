@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn make_chunked_stream(parts: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        if p.is_empty() { continue }
+        out.push_hex(p.len(), 0u64, std.enc.Case.Lower)
+        out.push_str("\r\n")
+        out.push_bytes(p.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@tag("fuzz")
+test "fuzz_daemon_http_chunk_path_query_and_json" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(200u64)
+    let split = t.pick(raw.len() + 1u64)
+
+    // 1. Upstream HTTP/1.1 head parser on raw bytes and HTTP/1.1-prefixed headers.
+    let _ = parse_upstream_head(raw.view_of())
+    let hbuf = std.bytes.Bytes.with_capacity(16u64 + raw.len())
+    hbuf.push_str("HTTP/1.1 ")
+    hbuf.push_bytes(raw.view_of())
+    hbuf.push_str("\r\n\r\n")
+    let _ = parse_upstream_head(hbuf.view_of())
+    let _ = find_header_end(raw.view_of())
+    let _ = find_crlf(raw.view_of(), t.pick(raw.len() + 1u64))
+
+    // 2. ChunkDecoder on arbitrary bytes across random split boundary + roundtrip property.
+    let dec = ChunkDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let v = raw.view_of()
+    dec.feed(v[0u64..split], mut out)
+    dec.feed(v[split..v.len()], mut out)
+
+    let p1 = t.bytes(48u64)
+    let p2 = t.bytes(48u64)
+    let expected = std.bytes.Bytes.with_capacity(p1.len() + p2.len())
+    expected.push_bytes(p1.view_of())
+    expected.push_bytes(p2.view_of())
+    let valid_chunked = make_chunked_stream([p1, p2])
+    let sp2 = t.pick(valid_chunked.len() + 1u64)
+    let dec2 = ChunkDecoder.new()
+    let out2 = std.bytes.Bytes.new()
+    let cv = valid_chunked.view_of()
+    dec2.feed(cv[0u64..sp2], mut out2)
+    dec2.feed(cv[sp2..cv.len()], mut out2)
+    assert dec2.done && !dec2.failed
+    assert out2.view_of() == expected.view_of()
+
+    // 3. Request builder, path/query extractors, and Docker JSON parsers.
+    let _ = build_upstream_http_request(
+        http.Method.Post,
+        t.bytes(64u64).view_of(),
+        t.bytes(48u64).view_of(),
+        t.bytes(96u64).view_of(),
+        t.bytes(32u64).view_of(),
+        t.bool(),
+    )
+    let _ = extract_container_id_from_path(raw.view_of())
+    let _ = extract_machine_name_from_path(raw.view_of())
+    let _ = extract_query_name_param(raw.view_of())
+    let _ = parse_containers_net_json(raw.view_of())
+    let _ = extract_json_bool(raw.view_of(), "Tty")
+    let _ = extract_json_str(raw.view_of(), "Id")
+    let _ = extract_inspect_tty(raw.view_of())
+
+    // Structured container JSON with fuzzed UTF-8 Id/Names/Ports.
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.begin_object()
+    w.field_str("Id", t.utf8(32u64))
+    w.key("Names")
+    w.begin_array()
+    w.str(t.utf8(32u64))
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    let _ = parse_containers_net_json(w.finish_bytes().view_of())
+}
+
+@tag("fuzz")
+test "fuzz_daemon_bind_rewrite_and_canonicalization" (_seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let roots = bloodcrate_core.HostMountRoots {
+            home_dir: "/var/fakehome/dev",
+            tmp_dir: "/private/tmp",
+            tmpdir_dir: "/private/var/folders/aa/T",
+            ssh_auth_sock: "/private/tmp/agent.sock",
+        }
+        let raw = t.bytes(192u64)
+        let _ = rewrite_container_create_body(raw.view_of(), roots)
+
+        let bind_src = t.utf8(48u64)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("HostConfig")
+        w.begin_object()
+        w.key("Binds")
+        w.begin_array()
+        w.str("$bind_src:/work:ro")
+        w.end_array()
+        w.key("Mounts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("Type", "bind")
+        w.field_str("Source", bind_src)
+        w.field_str("Target", "/mnt/t")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        let out = rewrite_container_create_body(w.finish_bytes().view_of(), roots)
+        assert !out.is_empty()
+    }
+}
+
+test "bcma1_native_c_import_rejects_corrupted_truncated_and_oversized_archives" (seed: u64) {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let td = std.r#test.TempDir.with_prefix("bc-bcma-fuzz-")?
+        defer { let _ = try { std.r#test.TempDir.close(move td)?; true } catch { std.sys.IoError { .. } => false } }
+        let rng = std.rand.seeded(seed + 9001u64)
+
+        for i in 0u64..16u64 {
+            let arch = td.join("bad-$i.bcma")?
+            let disk = td.join("out-$i.raw")?
+            let buf = std.bytes.Bytes.new()
+            if i == 0u64 {
+                // Truncated magic
+                buf.push_str("BCMA1")
+            } else if i == 1u64 {
+                // Oversized meta_len (> 64 KiB)
+                buf.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+                buf.push_u32_be(131072u32)
+                buf.push_u64_be(4096u64)
+            } else if i == 2u64 {
+                // Oversized logical_size (> 1 TiB)
+                buf.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+                buf.push_u32_be(0u32)
+                buf.push_u64_be(0xFFFF_FFFF_FFFF_FFFFu64)
+            } else if i == 3u64 {
+                // Non-monotonic / overlapping extent beyond logical_size
+                buf.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+                buf.push_u32_be(0u32)
+                buf.push_u64_be(4096u64)
+                buf.push_u64_be(4096u64)
+                buf.push_u64_be(16u64)
+            } else {
+                // Seeded pseudo-random corrupted archive with valid magic prefix
+                buf.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+                let n = rng.range_u64(0u64, 128u64)
+                for _k in 0u64..n {
+                    buf.push_byte((rng.next() & 0xFFu64).to_u8())
+                }
+            }
+            std.sys.Fs.write_atomic(arch, buf.view_of())?
+            assert bloodcrate_sys_darwin.import_sparse_archive(arch, disk).is_err()
+        }
+    }
+}
+
+test "regression_utf8_container_id_deep_json_and_oversized_chunk_line" {
+    // 1. Regressions for VM fuzzer findings: exact 12-byte Id and multi-byte UTF-8 Id straddling byte 12.
+    let exact12_json = "[{\"Id\":\"abcdef123456\",\"Names\":[\"/app\"]}]"
+    let parsed12 = parse_containers_net_json(std.bytes.of_str(exact12_json).view_of())
+    assert parsed12.dns_records.len() >= 1u64
+    let utf8_id_json = "[{\"Id\":\"01234567890\u{00E9}\u{00E9}\",\"Names\":[\"/app\"]}]"
+    let parsed = parse_containers_net_json(std.bytes.of_str(utf8_id_json).view_of())
+    assert parsed.dns_records.len() >= 1u64
+
+    // 2. Deeply nested JSON (80 levels) exceeds MAX_JSON_REWRITE_DEPTH and falls back cleanly without stack overflow.
+    provide { std.sys.MemFs } {
+        let deep = std.bytes.Bytes.with_capacity(180u64)
+        for _i in 0u64..80u64 { deep.push_byte(91u8) }
+        for _i in 0u64..80u64 { deep.push_byte(93u8) }
+        let out = rewrite_container_create_body(deep.view_of(), bloodcrate_core.HostMountRoots {})
+        assert out.len() == deep.len()
+    }
+
+    // 3. Oversized chunk-size line without CRLF fails cleanly instead of buffering unbounded memory.
+    let dec = ChunkDecoder.new()
+    let out = std.bytes.Bytes.new()
+    let junk = std.bytes.Bytes.with_capacity(5000u64)
+    for _i in 0u64..5000u64 { junk.push_byte(48u8) }
+    dec.feed(junk.view_of(), mut out)
+    assert dec.failed
+}

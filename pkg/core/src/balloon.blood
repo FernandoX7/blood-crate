@@ -77,7 +77,11 @@ pub fn step_balloon_policy(
     mut st: BalloonPolicyState,
     sample: BalloonSample,
 ) -> Option<u64> {
-    if config.memory_mib < MIN_MEMORY_MIB || config.balloon_min_mib < MIN_MEMORY_MIB || config.balloon_min_mib > config.memory_mib {
+    if config.memory_mib < MIN_MEMORY_MIB
+        || config.memory_mib > MAX_MEMORY_MIB
+        || config.balloon_min_mib < MIN_MEMORY_MIB
+        || config.balloon_min_mib > config.memory_mib
+    {
         return Option<u64>.None
     }
     if sample.mem_total_kb == 0u64 {

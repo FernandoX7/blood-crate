@@ -404,6 +404,38 @@ pub fn store_export_machine(
     }
 }
 
+priv fn preflight_bcma1_archive_file(archive_path: str) -> bool needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind != std.sys.FileKind.File || st.len < bloodcrate_core.BCMA1_HEADER_BYTES {
+        return false
+    }
+    let cap = bloodcrate_core.BCMA1_HEADER_BYTES + bloodcrate_core.BCMA1_MAX_META_BYTES + 64u64
+    let want = if st.len < cap { st.len } else { cap }
+    let prefix = try { std.sys.Fs.read_exact_at(fd, 0u64, want)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    try {
+        let _ = bloodcrate_core.validate_bcma1_archive(prefix.view_of(), st.len <= cap)?
+        true
+    } catch {
+        bloodcrate_core.BcmaError.Truncated
+        | bloodcrate_core.BcmaError.BadMagic
+        | bloodcrate_core.BcmaError.MetaTooLarge
+        | bloodcrate_core.BcmaError.DiskTooLarge
+        | bloodcrate_core.BcmaError.InvalidExtent
+        | bloodcrate_core.BcmaError.BadChecksum
+        | bloodcrate_core.BcmaError.TrailingBytes => false,
+    }
+}
+
 pub fn store_import_machine(
     root_dir: str,
     raw_name: str,
@@ -421,6 +453,9 @@ pub fn store_import_machine(
     let mp = bloodcrate_core.machine_paths(root_dir, name)
     if (try std.sys.Fs.exists(mp.meta_json)).ok() ?? false {
         return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
+    }
+    if !preflight_bcma1_archive_file(archive_path) {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_io")
     }
     ensure_dir_quiet(mp.dir)
     ensure_dir_quiet(mp.snapshots_dir)

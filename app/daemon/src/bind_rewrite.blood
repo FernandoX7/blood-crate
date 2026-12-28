@@ -113,13 +113,19 @@ priv fn rewrite_bind_entry(entry: str, roots: bloodcrate_core.HostMountRoots, re
     "$translated$rest"
 }
 
+priv const MAX_JSON_REWRITE_DEPTH: u64 = 64u64
+
 priv fn copy_json_value(
     c: std.json.Cursor,
     mut w: std.json.Writer,
     in_host_config: bool,
     roots: bloodcrate_core.HostMountRoots,
     resolve_symlinks: bool,
-) needs { std.sys.Fs } fails { std.json.Bad } {
+    depth: u64,
+) -> bool needs { std.sys.Fs } fails { std.json.Bad } {
+    if depth > MAX_JSON_REWRITE_DEPTH {
+        return false
+    }
     let k = c.kind()?
     match k {
         .Null => w.null(),
@@ -131,7 +137,9 @@ priv fn copy_json_value(
             let iter = c
             while true {
                 let .Some(el) = iter.next_elem()? else { break }
-                copy_json_value(el, mut w, false, roots, resolve_symlinks)?
+                if !copy_json_value(el, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                    return false
+                }
             }
             w.end_array()
         },
@@ -143,7 +151,9 @@ priv fn copy_json_value(
                 let fname = f.key_str()?
                 w.key(fname)
                 if !in_host_config && fname == "HostConfig" && f.value.kind()? == std.json.Kind.Object {
-                    copy_json_value(f.value, mut w, true, roots, resolve_symlinks)?
+                    if !copy_json_value(f.value, mut w, true, roots, resolve_symlinks, depth + 1u64)? {
+                        return false
+                    }
                 } else if in_host_config && fname == "Binds" && f.value.kind()? == std.json.Kind.Array {
                     w.begin_array()
                     let b_it = f.value
@@ -151,8 +161,8 @@ priv fn copy_json_value(
                         let .Some(el) = b_it.next_elem()? else { break }
                         if el.kind()? == std.json.Kind.Str {
                             w.str(rewrite_bind_entry(el.as_str()?, roots, resolve_symlinks))
-                        } else {
-                            copy_json_value(el, mut w, false, roots, resolve_symlinks)?
+                        } else if !copy_json_value(el, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                            return false
                         }
                     }
                     w.end_array()
@@ -176,26 +186,27 @@ priv fn copy_json_value(
                                     if mk == "Source" && mf.value.kind()? == std.json.Kind.Str {
                                         let src = mf.value.as_str()?
                                         w.str(translate_bind_src(src, roots, resolve_symlinks))
-                                    } else {
-                                        copy_json_value(mf.value, mut w, false, roots, resolve_symlinks)?
+                                    } else if !copy_json_value(mf.value, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                                        return false
                                     }
                                 }
                                 w.end_object()
-                            } else {
-                                copy_json_value(el, mut w, false, roots, resolve_symlinks)?
+                            } else if !copy_json_value(el, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                                return false
                             }
-                        } else {
-                            copy_json_value(el, mut w, false, roots, resolve_symlinks)?
+                        } else if !copy_json_value(el, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                            return false
                         }
                     }
                     w.end_array()
-                } else {
-                    copy_json_value(f.value, mut w, false, roots, resolve_symlinks)?
+                } else if !copy_json_value(f.value, mut w, false, roots, resolve_symlinks, depth + 1u64)? {
+                    return false
                 }
             }
             w.end_object()
         },
     }
+    true
 }
 
 /// Rewrites macOS host paths inside `POST /containers/create` (`HostConfig.Binds` and `HostConfig.Mounts`)
@@ -211,8 +222,7 @@ pub fn rewrite_container_create_body(
     let cur = std.json.Cursor.new(body)
     let w = std.json.Writer.with_capacity(body.len() + 128u64)
     let ok = try {
-        copy_json_value(cur, mut w, false, eff_roots, true)?
-        true
+        copy_json_value(cur, mut w, false, eff_roots, true, 0u64)?
     } catch {
         std.json.Bad { .. } => false
     }

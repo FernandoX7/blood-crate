@@ -26,6 +26,18 @@ priv fn hex_val(b: u8) -> Option<u32> {
     }
 }
 
+priv fn is_ascii_hex_len(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len {
+        return false
+    }
+    for i in 0u64..expected_len {
+        if hex_val(s.byte(i)) is .None {
+            return false
+        }
+    }
+    true
+}
+
 priv fn parse_hex_u16(s: str) -> Option<u16> {
     if s.is_empty() || s.len() > 4u64 {
         return Option<u16>.None
@@ -140,7 +152,7 @@ pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<
             continue
         }
         if is_v6 {
-            if addr_hex.len() == 32u64 && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
+            if is_ascii_hex_len(addr_hex, 32u64) && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
                 insert_sorted_unique_u16(mut all_ports, port)
             } else if addr_hex.eq_ignore_ascii_case(IPV6_ANY_HEX) || addr_hex.eq_ignore_ascii_case(IPV6_LOOPBACK_HEX) {
                 insert_sorted_unique_u16(mut v6_lo_ports, port)
@@ -240,7 +252,7 @@ pub fn parse_container_netns_listen_ports(
                 }
             } else if addr_hex.eq_ignore_ascii_case(IPV6_ANY_HEX) {
                 insert_sorted_unique_u16(mut out, port)
-            } else if addr_hex.len() == 32u64 && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
+            } else if is_ascii_hex_len(addr_hex, 32u64) && addr_hex[0u64..24u64].eq_ignore_ascii_case(IPV6_V4MAPPED_PFX) {
                 let tail = addr_hex[24u64..32u64]
                 if parse_proc_ipv4_le_to_be(tail) is .Some(ip_be) {
                     if ip_be == 0u32 || ip_be == container_ipv4_be {

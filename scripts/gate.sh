@@ -43,8 +43,9 @@ blood lint --dead \
 echo "==> [4/7] blood test (dev)"
 blood test
 
-echo "==> [5/7] blood test --release --guard"
-blood test --release --guard
+echo "==> [5/7] blood test --release --guard + VM fuzz regression lane"
+blood test --release --guard --skip-tag fuzz
+blood test --tag fuzz --fuzz 100
 
 echo "==> [6/7] macOS build + entitlements codesign + C stub -Werror check"
 STUB_TMP="$(mktemp -d)"

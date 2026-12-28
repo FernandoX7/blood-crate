@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+priv fn build_dns_query_wire(id: u16, rd: bool, qname: str, qtype: u16, qclass: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(((id >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((id & 0xFFu16).to_u8())
+    let flags: u16 = if rd { 0x0100u16 } else { 0u16 }
+    out.push_byte(((flags >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((flags & 0xFFu16).to_u8())
+    out.push_bytes([0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let pos: u64 = 0u64
+    let n = qname.len()
+    while pos < n {
+        let start = pos
+        while pos < n && qname.byte(pos) != 46u8 {
+            pos = pos + 1u64
+        }
+        let llen = pos - start
+        if llen > 0u64 && llen <= 63u64 {
+            out.push_byte(llen.to_u8())
+            for k in start..pos {
+                out.push_byte(qname.byte(k))
+            }
+        }
+        if pos < n { pos = pos + 1u64 }
+    }
+    out.push_byte(0u8)
+    out.push_byte(((qtype >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((qtype & 0xFFu16).to_u8())
+    out.push_byte(((qclass >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((qclass & 0xFFu16).to_u8())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@tag("fuzz")
+test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(200u64)
+    let zone = DnsZoneSnapshot {
+        guest_ipv4_be: 0xC0A84002u32,
+        containers: [DnsContainerRecord { label: "web", ipv4_be: IPV4_LOOPBACK_BE }],
+        machines: [DnsContainerRecord { label: "dev", ipv4_be: 0xC0A84009u32 }],
+    }
+
+    // 1. Arbitrary UDP datagrams never trap and always emit well-formed RFC 1035 headers when accepted.
+    if parse_dns_query(raw.view_of()) is .Some(q) {
+        let lk = resolve_bloodcrate_dns(q, zone)
+        if !q.qname.ends_with(".bloodcrate.local") && q.qname != DEFAULT_DNS_DOMAIN {
+            assert lk == DnsLookup.Refused
+        }
+        let resp = build_dns_response(q, lk)
+        assert resp.len() >= 12u64
+        assert (resp[2u64] & 0x84u8) == 0x84u8
+    }
+
+    // 2. Structured query property test (arbitrary labels + qtypes).
+    let label = sanitize_dns_label(t.ascii(40u64))
+    let qname = if label.is_empty() {
+        "vm.bloodcrate.local"
+    } else if t.bool() {
+        "$label.bloodcrate.local"
+    } else {
+        "$label.example.com"
+    }
+    let txid = t.draw<u16>()
+    let qt = if t.bool() { DNS_QTYPE_A } else if t.bool() { DNS_QTYPE_AAAA } else { t.draw<u16>() }
+    let wire = build_dns_query_wire(txid, t.bool(), qname, qt, DNS_QCLASS_IN)
+    let parsed2 = parse_dns_query(wire.view_of())
+    assert parsed2 is .Some(_)
+    if parsed2 is .Some(q2) {
+        assert q2.id == txid
+        let lk2 = resolve_bloodcrate_dns(q2, zone)
+        if qname.ends_with(".example.com") {
+            assert lk2 == DnsLookup.Refused
+        }
+        let r2 = build_dns_response(q2, lk2)
+        assert r2.len() >= 12u64 + q2.question_wire.len()
+    }
+}
+
+@tag("fuzz")
+test "fuzz_meminfo_balloon_and_proc_net_parsers" (_seed: u64, mut t: std.Tape) {
+    let text = t.utf8(200u64)
+    let key = if t.bool() { "MemAvailable:" } else { t.ascii(16u64) }
+    let _ = parse_meminfo_kb(text, key)
+    let _ = parse_ipv4_be(t.utf8(32u64))
+    let (v4_p, v6_p) = parse_proc_net_tcp_listen(text, t.bool())
+    assert v4_p.len() <= text.len() && v6_p.len() <= text.len()
+    let _ = parse_proc_fib_trie_local_ipv4(text)
+    let _ = parse_container_netns_listen_ports(text, t.utf8(160u64), t.draw<u32>())
+
+    // Adaptive balloon policy must never overflow or return a target outside [balloon_min_mib, memory_mib].
+    let cfg = BalloonPolicyConfig {
+        memory_mib: t.draw<u64>(),
+        balloon_min_mib: t.draw<u64>(),
+    }
+    let st = BalloonPolicyState {
+        current_target_mib: t.draw<u64>(),
+        idle_shrink_ticks: t.draw<u32>(),
+    }
+    let sample = BalloonSample {
+        mem_total_kb: t.draw<u64>(),
+        mem_available_kb: t.draw<u64>(),
+        mem_cached_kb: t.draw<u64>(),
+        host_pressure: host_mem_pressure_from_code(t.int_span(-1i64, 3i64).to_i32()),
+    }
+    let next_opt = step_balloon_policy(cfg, mut st, sample)
+    let in_bounds = match next_opt {
+        .Some(next) => next >= cfg.balloon_min_mib && next <= cfg.memory_mib,
+        .None => true,
+    }
+    assert in_bounds
+}
+
+@tag("fuzz")
+test "fuzz_paths_machines_tz_and_bcma1_validator" (_seed: u64, mut t: std.Tape) {
+    // 1. POSIX path normalization idempotence & VirtioFS host translation.
+    let raw_p = t.utf8(120u64)
+    let abs_p = if t.bool() { "/$raw_p" } else { raw_p }
+    let n1 = normalize_posix_path(abs_p)
+    let n2 = normalize_posix_path(n1)
+    assert n1 == n2
+    let roots = HostMountRoots {
+        home_dir: "/var/fakehome/dev",
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: "/private/var/folders/aa/T",
+        ssh_auth_sock: "/private/tmp/agent.sock",
+    }
+    let _ = translate_host_path_to_guest(abs_p, roots)
+
+    // 2. Machine/snapshot validators, metadata JSON, timezone parser/formatter.
+    let _ = validate_machine_name(t.utf8(48u64))
+    let _ = validate_snapshot_name(t.utf8(48u64))
+    let _ = normalize_distro(t.utf8(32u64))
+    let _ = parse_machine_meta_json(t.bytes(160u64).view_of())
+    let _ = extract_iana_timezone_from_localtime_link(t.utf8(96u64))
+    let _ = format_posix_tz_from_offset(t.draw<i64>())
+
+    // 3. BCMA1 sparse archive validator on raw bytes and magic-prefixed near-valid headers/extents.
+    let raw_bcma = t.bytes(192u64)
+    let _ = try { let _ = validate_bcma1_archive(raw_bcma.view_of(), t.bool())?; true } catch {
+        BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.BadChecksum | BcmaError.TrailingBytes => false,
+    }
+    let prefixed = std.bytes.Bytes.with_capacity(8u64 + raw_bcma.len())
+    prefixed.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+    prefixed.push_bytes(raw_bcma.view_of())
+    let _ = try { let _ = validate_bcma1_archive(prefixed.view_of(), t.bool())?; true } catch {
+        BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.BadChecksum | BcmaError.TrailingBytes => false,
+    }
+}
+
+test "regression_utf8_tcp6_i64_min_tz_balloon_max_and_bcma1_boundaries" {
+    // 1. 32-byte UTF-8 string straddling byte 24 in /proc/net/tcp6 must not trap with utf8_boundary.
+    // "00000000000000000000000" (23 ASCII) + "é" (2 bytes: 23..25) + "0000000" (7 ASCII) = 32 bytes.
+    let bad_tcp6 = "sl  local_address rem_address st\n   0: 00000000000000000000000\u{00E9}0000000:0050 00000000000000000000000000000000:0000 0A\n"
+    let (v4, v6) = parse_proc_net_tcp_listen(bad_tcp6, true)
+    assert v4.is_empty() && v6.is_empty()
+    let cports = parse_container_netns_listen_ports("", bad_tcp6, 0xAC110002u32)
+    assert cports.is_empty()
+
+    // 2. format_posix_tz_from_offset(i64.MIN) must not trap on integer_overflow.
+    let tz_min = format_posix_tz_from_offset(std.i64.MIN)
+    assert tz_min.starts_with("UTC+")
+
+    // 3. step_balloon_policy rejects memory_mib > MAX_MEMORY_MIB without arithmetic overflow.
+    let huge_cfg = BalloonPolicyConfig { memory_mib: std.u64.MAX, balloon_min_mib: 256u64 }
+    let huge_st = BalloonPolicyState { current_target_mib: std.u64.MAX - 16u64, idle_shrink_ticks: 0u32 }
+    let sample = BalloonSample { mem_total_kb: 1048576u64, mem_available_kb: 1024u64, mem_cached_kb: 0u64, host_pressure: HostMemPressure.Normal }
+    assert step_balloon_policy(huge_cfg, mut huge_st, sample) is .None
+
+    // 4. BCMA1 valid minimal archive roundtrip + bad magic / meta / disk / extent / checksum / trailing rejections.
+    let ok_arch = std.bytes.Bytes.new()
+    ok_arch.push_bytes([66u8, 67u8, 77u8, 65u8, 49u8, 0u8, 0u8, 0u8])
+    ok_arch.push_u32_be(2u32)
+    ok_arch.push_u64_be(4096u64)
+    ok_arch.push_str("{}")
+    ok_arch.push_u64_be(0u64)
+    ok_arch.push_u64_be(4u64)
+    ok_arch.push_str("DATA")
+    ok_arch.push_u64_be(0u64)
+    ok_arch.push_u64_be(0u64)
+    let h = bcma_fnv1a_update(BCMA1_FNV_OFFSET, ok_arch.view_of())
+    ok_arch.push_u64_be(h)
+    let parsed = validate_bcma1_archive(ok_arch.view_of(), true)?
+    assert parsed.meta_len == 2u32 && parsed.logical_size == 4096u64
+
+    // Flip 1 bit in trailer -> BadChecksum.
+    let bad_csum = std.bytes.Bytes.with_capacity(ok_arch.len())
+    bad_csum.push_bytes(ok_arch.view_range(0u64, ok_arch.len() - 1u64))
+    bad_csum.push_byte(ok_arch.view_of()[ok_arch.len() - 1u64] ^ 1u8)
+    let got_bad_csum = try { let _ = validate_bcma1_archive(bad_csum.view_of(), true)?; false } catch {
+        BcmaError.BadChecksum => true,
+        BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.TrailingBytes => false,
+    }
+    assert got_bad_csum
+
+    // Trailing extra byte -> TrailingBytes.
+    ok_arch.push_byte(0u8)
+    let got_trailing = try { let _ = validate_bcma1_archive(ok_arch.view_of(), true)?; false } catch {
+        BcmaError.TrailingBytes => true,
+        BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.BadChecksum => false,
+    }
+    assert got_trailing
+}
