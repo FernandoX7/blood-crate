@@ -164,11 +164,14 @@ static id bc_load_menubar_template_image(Class img_cls, const char *tooltip) {
                 bc_nsstring("MenuBarTemplate"), bc_nsstring("pdf"));
             if (res_path != nil) {
                 id raw = ((id (*)(Class, SEL))objc_msgSend)(img_cls, sel_registerName("alloc"));
-                id img = ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("initByReferencingFile:"), res_path);
+                id img = ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("initWithContentsOfFile:"), res_path);
                 if (img != nil) {
                     BcSize sz = { 18.0, 18.0 };
                     ((void (*)(id, SEL, BcSize))objc_msgSend)(img, sel_registerName("setSize:"), sz);
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
+                    ((void (*)(id, SEL, id))objc_msgSend)(
+                        img, sel_registerName("setAccessibilityDescription:"),
+                        bc_nsstring(tooltip != NULL ? tooltip : "BloodCrate"));
                     return ((id (*)(id, SEL))objc_msgSend)(img, sel_registerName("autorelease"));
                 }
             }

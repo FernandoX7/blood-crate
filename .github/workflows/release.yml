@@ -154,6 +154,8 @@ jobs:
           data = json.loads(pathlib.Path("dist/signed/signing-result.json").read_text(encoding="utf-8"))
           if data.get("status") != "ok" or data.get("diagnostic_code") != "OK":
               sys.exit(f"signing result not ok: {data}")
+          if not data.get("syspolicy_distribution_verified"):
+              sys.exit("syspolicy distribution verification flag missing")
           if not data.get("mounted_dmg_app_byte_equal"):
               sys.exit("mounted DMG byte-equality flag missing")
           print("signing-result.json verified:", data["diagnostic_code"])
