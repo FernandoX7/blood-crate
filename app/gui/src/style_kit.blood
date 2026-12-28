@@ -271,7 +271,7 @@ pub fn draw_metric_card(
     let cap_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro() })
     let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_display() })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
-    v.col(key, ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+    v.col(key, ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_METRIC_CARD_MIN_H, gap: TOK_SPACE_XS }) { mut v =>
         v.text("cap", spec.title, cap_st)
         v.text("val", spec.value, val_st)
         if !spec.subtitle.is_empty() {

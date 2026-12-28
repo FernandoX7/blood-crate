@@ -68,7 +68,8 @@ pub fn prepare_unix_socket_path(
 
 pub fn resolve_default_vmm_bin() -> str needs { std.sys.Fs, std.sys.Process } {
     let self_opt = try {
-        Option<str>.Some(std.sys.Process.self_path()?)
+        let raw = std.sys.Process.self_path()?
+        Option<str>.Some((try std.sys.Fs.resolve(raw)).ok() ?? raw)
     } catch {
         std.sys.IoError { .. } => Option<str>.None,
     }

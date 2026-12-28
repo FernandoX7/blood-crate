@@ -162,6 +162,9 @@ pub fn cmd_doctor(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 n
         write_line(bloodcrate_l10n.t(locale, "cli.doctor_all_ok"))
         0u8
     } else {
+        if !file_exists(kernel) || !file_exists(initrd) || !file_exists(rootfs) {
+            write_line(bloodcrate_l10n.t(locale, "cli.doctor_hint_bootstrap"))
+        }
         write_line(bloodcrate_l10n.format_count(locale, "cli.doctor_summary", issues))
         1u8
     }

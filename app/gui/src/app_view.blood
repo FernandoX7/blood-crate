@@ -37,7 +37,12 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     let loc = state.locale
     let root_st = v.style(ui.Style { bg: Option<ui.Color>.Some(pal.bg_window) })
     let side_st = v.style(ui.Style {
-        pad: ui.Insets.all(TOK_SPACE_MD),
+        pad: ui.Insets {
+            left: TOK_SPACE_MD,
+            top: TOK_SIDEBAR_TOP_INSET,
+            right: TOK_SPACE_MD,
+            bottom: TOK_SPACE_MD,
+        },
         bg: Option<ui.Color>.Some(pal.bg_sidebar),
         border_w: TOK_BORDER_HAIRLINE,
         border: Option<ui.Color>.Some(pal.border_subtle),
@@ -138,7 +143,21 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
                         draw_action_btn(mut v, "td", bloodcrate_l10n.t(loc, "gui.action_dismiss"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.DismissToast)
                     }
                 }
-                if !state.snap.telemetry.connected {
+                if state.bootstrapping {
+                    let st_key = if state.bootstrap_stage_key.is_empty() {
+                        "gui.bootstrap_stage_starting"
+                    } else {
+                        state.bootstrap_stage_key
+                    }
+                    draw_info_banner(
+                        mut v,
+                        "boot_b",
+                        bloodcrate_l10n.t(loc, "gui.bootstrap_banner_title"),
+                        bloodcrate_l10n.t(loc, st_key),
+                        StatusTone.Info,
+                        pal,
+                    )
+                } else if !state.snap.telemetry.connected {
                     v.row("offline", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                         draw_info_banner(
                             mut v,

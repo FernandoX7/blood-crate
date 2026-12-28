@@ -173,7 +173,14 @@ pub fn draw_settings_pane(
                 draw_action_btn(mut v, "rst", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.RestartVm)
                 draw_action_btn(mut v, "stp", bloodcrate_l10n.t(loc, "gui.action_stop_runtime"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.StopRuntime)
             } else {
-                draw_action_btn(mut v, "srt", bloodcrate_l10n.t(loc, "gui.action_start_runtime"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.StartRuntime)
+                draw_action_btn(
+                    mut v,
+                    "srt",
+                    bloodcrate_l10n.t(loc, "gui.action_start_runtime"),
+                    BtnSpec { variant: ActionVariant.Primary, disabled: state.bootstrapping },
+                    pal,
+                    GuiMsg.StartRuntime,
+                )
             }
         }
     }

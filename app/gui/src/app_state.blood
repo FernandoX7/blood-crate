@@ -34,6 +34,8 @@ pub struct AppState {
     pub snap_name_input: str = "",
     pub storage_sub_tab: u64 = 0u64,
     pub compacting: bool = false,
+    pub bootstrapping: bool = false,
+    pub bootstrap_stage_key: str = "",
     pub toast: ToastNotice = ToastNotice {},
     pub last_menubar_bytes: Vec<u8> = [],
     pub menubar_dirty: bool = true,
@@ -54,6 +56,8 @@ priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str
     if detail == "eof" { return bloodcrate_l10n.t(loc, "cli.err_shell_eof") }
     if detail == "timeout" { return bloodcrate_l10n.t(loc, "cli.err_shell_timeout") }
     if detail == "http_head" { return bloodcrate_l10n.t(loc, "cli.err_shell_protocol") }
+    if detail == "bootstrap_script_missing" { return bloodcrate_l10n.t(loc, "cli.bootstrap_script_missing") }
+    if detail == "bootstrap_failed" { return bloodcrate_l10n.t(loc, "daemon.err_vmm_missing_paths") }
     if detail.starts_with("http_") && detail.len() > 5u64 {
         return bloodcrate_l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
     }
@@ -103,6 +107,10 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             s.snap = snap.clone()
             reconcile_selections(mut s)
             s.menubar_dirty = true
+        },
+        .BootstrapProgress { active, stage_key } => {
+            s.bootstrapping = active
+            s.bootstrap_stage_key = stage_key.clone()
         },
         .Toast { is_err, key, detail } => {
             let txt = if detail.is_empty() {
@@ -375,7 +383,11 @@ pub fn update_app(
                 out_cmds.push(BackendCmd.RunCompact { target: "all" })
             }
         },
-        .StartRuntime => out_cmds.push(BackendCmd.StartRuntime),
+        .StartRuntime => {
+            if !s.bootstrapping {
+                out_cmds.push(BackendCmd.StartRuntime)
+            }
+        },
         .StopRuntime => out_cmds.push(BackendCmd.StopRuntime),
         .RestartVm => out_cmds.push(BackendCmd.RestartVm),
         .ToggleClipboard => {

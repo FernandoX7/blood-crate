@@ -3,6 +3,7 @@ namespace bloodcrate_gui
 
 pub struct BackendConfig {
     pub root_dir: str,
+    pub cache_root: str = "",
     pub docker_sock: str,
     pub daemon_log: str,
     pub home_dir: str,
@@ -79,22 +80,19 @@ priv fn install_ssh_config(cfg: BackendConfig, machines: [MachineItem]) -> Resul
 }
 
 pub fn resolve_sibling_tool(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch {
-        std.sys.IoError { .. } => Option<str>.None,
-    }
-    if self_opt is .Some(self_p) {
-        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
-        if parent_opt is .Some(dir) {
-            let sibling = std.path.join(dir, name)
-            if file_exists_quiet(sibling) {
-                return sibling
-            }
+    if resolve_gui_self_dir() is .Some(dir) {
+        let sibling = std.path.join(dir, name)
+        if file_exists_quiet(sibling) {
+            return sibling
         }
     }
     fallback.clone()
 }
 
-priv fn handle_start_runtime(cfg: BackendConfig) -> Result<(), str> needs {
+priv fn handle_start_runtime(
+    cfg: BackendConfig,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) -> Result<bool, str> needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -104,20 +102,29 @@ priv fn handle_start_runtime(cfg: BackendConfig) -> Result<(), str> needs {
 } {
     if gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/start", b"", 15000u64) is .Ok(r) {
         if r.status == 200u16 {
-            return Result<(), str>.Ok(())
+            return Result<bool, str>.Ok(false)
         }
-        return Result<(), str>.Err(extract_err_detail(r))
+        return Result<bool, str>.Err(extract_err_detail(r))
     }
     let daemon_bin = resolve_sibling_tool("bloodcrate-daemon", "dist/bloodcrate-daemon")
     if !file_exists_quiet(daemon_bin) {
-        return Result<(), str>.Err(daemon_bin)
+        return Result<bool, str>.Err(daemon_bin)
+    }
+    let ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink) {
+        .Ok(ran) => ran,
+        .Err(detail) => {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return Result<bool, str>.Err("bootstrap:$detail")
+        },
     }
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "run"))?; true } catch { std.sys.IoError { .. } => false }
     let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "logs"))?; true } catch { std.sys.IoError { .. } => false }
     let args: Vec<str> = ["--data-dir", cfg.root_dir.clone()]
-    match bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), cfg.daemon_log) {
-        .Ok(_) => Result<(), str>.Ok(()),
-        .Err(code) => Result<(), str>.Err("spawn_$code"),
+    let spawn_res = bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), cfg.daemon_log)
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+    match spawn_res {
+        .Ok(_) => Result<bool, str>.Ok(ran_bootstrap),
+        .Err(code) => Result<bool, str>.Err("spawn_$code"),
     }
 }
 
@@ -134,9 +141,22 @@ priv fn exec_backend_mutation(
     bloodcrate_sys_darwin.DarwinNative,
 } {
     match cmd {
-        .StartRuntime => match handle_start_runtime(cfg) {
-            .Ok(()) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" }),
-            .Err(d) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: d }),
+        .StartRuntime => match handle_start_runtime(cfg, ev_sink) {
+            .Ok(ran_boot) => {
+                let k = if ran_boot { "gui.toast_bootstrap_ready" } else { "gui.toast_ok" }
+                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: k, detail: "" })
+            },
+            .Err(d) => {
+                if d.starts_with("bootstrap:") && d.len() > 10u64 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast {
+                        is_err: true,
+                        key: "gui.toast_bootstrap_failed",
+                        detail: d[10u64..d.len()].clone(),
+                    })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: d })
+                }
+            },
         },
         .StopRuntime => {
             match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/stop", b"", 15000u64) {

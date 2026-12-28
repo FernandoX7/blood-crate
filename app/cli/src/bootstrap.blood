@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+pub fn resolve_self_dir() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let raw = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return Option<str>.None,
+    }
+    let canon = (try std.sys.Fs.resolve(raw)).ok() ?? raw
+    try { Option<str>.Some(std.path.parent(canon)?) } catch { std.NotFound => Option<str>.None }
+}
+
+pub fn resolve_vm_script(script_name: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let rel = std.path.join("scripts/vm", script_name)
+    if resolve_self_dir() is .Some(d1) {
+        let p2 = try { Option<str>.Some(std.path.parent(d1)?) } catch { std.NotFound => Option<str>.None }
+        if p2 is .Some(d2) {
+            let res_cand = std.path.join(std.path.join(d2, "Resources"), rel)
+            if file_exists(res_cand) {
+                return Option<str>.Some(res_cand)
+            }
+            let src_cand = std.path.join(d2, rel)
+            if file_exists(src_cand) {
+                return Option<str>.Some(src_cand)
+            }
+        }
+    }
+    if file_exists(rel) {
+        return Option<str>.Some(rel)
+    }
+    Option<str>.None
+}
+
+pub fn resolve_bundled_guest_init(cache_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOODCRATE_GUEST_INIT") is .Some(v) {
+        if !v.is_empty() && file_exists(v) {
+            return Option<str>.Some(v)
+        }
+    }
+    if resolve_self_dir() is .Some(d1) {
+        let p2 = try { Option<str>.Some(std.path.parent(d1)?) } catch { std.NotFound => Option<str>.None }
+        if p2 is .Some(d2) {
+            let bundled = std.path.join(std.path.join(std.path.join(d2, "Resources"), "guest"), "guest_init")
+            if file_exists(bundled) {
+                return Option<str>.Some(bundled)
+            }
+            let dist_bin = std.path.join(std.path.join(d2, "dist"), "guest_init")
+            if file_exists(dist_bin) {
+                return Option<str>.Some(dist_bin)
+            }
+        }
+    }
+    let cached = std.path.join(std.path.join(cache_root, "guest"), "guest_init")
+    if file_exists(cached) {
+        return Option<str>.Some(cached)
+    }
+    Option<str>.None
+}
+
+pub fn truncate_utf8_detail(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    while end > 0u64 && (text.byte(end) & 0xC0u8) == 0x80u8 {
+        end = end - 1u64
+    }
+    text[0u64..end].clone()
+}
+
+pub fn extract_script_error_line(stderr: str, stdout: str) -> str {
+    let last = ""
+    for line in stderr.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            last = t
+        }
+    }
+    if last.is_empty() {
+        for line in stdout.lines() {
+            let t = line.trim()
+            if !t.is_empty() {
+                last = t
+            }
+        }
+    }
+    truncate_utf8_detail(last, 220u64)
+}
+
+priv fn run_bootstrap_script(
+    env_pairs: [str],
+    script_path: str,
+    script_args: [str],
+    locale: bloodcrate_l10n.Locale,
+) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = []
+    for kv in env_pairs {
+        args.push(kv.clone())
+    }
+    args.push("/bin/bash")
+    args.push(script_path.clone())
+    for sa in script_args {
+        args.push(sa.clone())
+    }
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = move args
+    cmd.timeout_ns = 300000000000u64
+    let res = try {
+        Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing")),
+    }
+    match move res {
+        .Ok(out) => {
+            if out.status is .Code { code: 0u8 } {
+                Result<(), str>.Ok(())
+            } else {
+                let detail = extract_script_error_line(out.stderr, out.stdout)
+                if detail.is_empty() {
+                    Result<(), str>.Err(script_path.clone())
+                } else {
+                    Result<(), str>.Err(detail)
+                }
+            }
+        },
+        .Err(e) => Result<(), str>.Err(e),
+    }
+}
+
+pub fn ensure_runtime_bootstrapped(
+    locale: bloodcrate_l10n.Locale,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cache = resolve_abs_user_path(resolve_cache_root())
+    let kernel = std.path.join(std.path.join(cache, "kernel"), "Image")
+    let initrd = std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz")
+    let rootfs = std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw")
+    let need_kernel = !file_exists(kernel)
+    let need_initrd = !file_exists(initrd)
+    let need_rootfs = !file_exists(rootfs)
+    if !need_kernel && !need_initrd && !need_rootfs {
+        return Result<(), str>.Ok(())
+    }
+
+    write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_preparing"))
+    let vmm_bin = resolve_sibling_bin("bloodcrate-vmm", "dist/bloodcrate-vmm")
+    let guest_bin_opt = resolve_bundled_guest_init(cache)
+
+    if need_kernel {
+        let .Some(fk) = resolve_vm_script("fetch-kernel.sh") else {
+            return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+        }
+        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_kernel"))
+        let env_k: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
+        run_bootstrap_script(env_k.view_of(), fk, [], locale)?
+    }
+
+    if need_initrd {
+        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_initrd"))
+        let packed = false
+        if resolve_vm_script("pack-initramfs.sh") is .Some(pi) {
+            if guest_bin_opt is .Some(gb) {
+                let env_p: Vec<str> = [
+                    "BLOODCRATE_CACHE_DIR=$cache",
+                    "BLOODCRATE_GUEST_INIT=$gb",
+                ]
+                let pargs: Vec<str> = [initrd.clone()]
+                run_bootstrap_script(env_p.view_of(), pi, pargs.view_of(), locale)?
+                packed = true
+            }
+        }
+        if !packed {
+            let .Some(bi) = resolve_vm_script("build-guest-initramfs.sh") else {
+                return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+            }
+            let env_b: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
+            run_bootstrap_script(env_b.view_of(), bi, [], locale)?
+        }
+    }
+
+    if need_rootfs {
+        let .Some(br) = resolve_vm_script("build-rootfs.sh") else {
+            return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+        }
+        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_rootfs"))
+        let env_r: Vec<str> = [
+            "BLOODCRATE_CACHE_DIR=$cache",
+            "BLOODCRATE_KERNEL=$kernel",
+            "BLOODCRATE_INITRD=$initrd",
+        ]
+        if file_exists(vmm_bin) {
+            env_r.push("BLOODCRATE_VMM_BIN=$vmm_bin")
+        }
+        if guest_bin_opt is .Some(gb) {
+            env_r.push("BLOODCRATE_GUEST_INIT=$gb")
+        }
+        let rargs: Vec<str> = [rootfs.clone()]
+        run_bootstrap_script(env_r.view_of(), br, rargs.view_of(), locale)?
+    }
+
+    if !file_exists(kernel) || !file_exists(initrd) || !file_exists(rootfs) {
+        return Result<(), str>.Err(bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths"))
+    }
+    write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_ready"))
+    Result<(), str>.Ok(())
+}

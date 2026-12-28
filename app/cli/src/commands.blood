@@ -50,19 +50,10 @@ pub fn resolve_cache_root() -> str needs { std.sys.Env } {
 }
 
 pub fn resolve_sibling_bin(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let self_opt = try {
-        Option<str>.Some(std.sys.Process.self_path()?)
-    } catch {
-        std.sys.IoError { .. } => Option<str>.None,
-    }
-    if self_opt is .Some(self_p) {
-        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
-        if parent_opt is .Some(dir) {
-            let sibling = std.path.join(dir, name)
-            let ex = try { std.sys.Fs.exists(sibling)? } catch { std.sys.IoError { .. } => false }
-            if ex {
-                return sibling
-            }
+    if resolve_self_dir() is .Some(dir) {
+        let sibling = std.path.join(dir, name)
+        if file_exists(sibling) {
+            return sibling
         }
     }
     fallback.clone()
@@ -207,6 +198,14 @@ pub fn cmd_start(
     if !file_exists(daemon_bin) {
         write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", daemon_bin))
         return 1u8
+    }
+
+    match ensure_runtime_bootstrapped(locale) {
+        .Ok(()) => (),
+        .Err(detail) => {
+            write_line(bloodcrate_l10n.t1(locale, "cli.bootstrap_failed", "detail", detail))
+            return 1u8
+        },
     }
 
     write_line(bloodcrate_l10n.t(locale, "cli.start_starting"))

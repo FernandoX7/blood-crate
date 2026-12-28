@@ -70,22 +70,25 @@ pub fn parse_telemetry_json(body: [u8]) -> Option<RuntimeTelemetry> {
 priv fn format_container_ports(el: std.json.Cursor) -> str fails { std.json.Bad } {
     let .Some(arr) = el.opt_field("Ports")? else { return "" }
     if arr.kind()? != std.json.Kind.Array { return "" }
+    let seen: Vec<str> = []
     let out = std.bytes.Bytes.new()
     let it = arr
-    let count: u64 = 0u64
-    while count < 4u64 {
+    while seen.len() < 4u64 {
         let .Some(p) = it.next_elem()? else { break }
         if p.kind()? != std.json.Kind.Object { continue }
         let priv_p = p.u64_or("PrivatePort", 0u64)?
         let pub_p = p.u64_or("PublicPort", 0u64)?
         if priv_p == 0u64 { continue }
-        if !out.is_empty() { out.push_str(", ") }
-        if pub_p > 0u64 {
-            out.push_str("$pub_p->$priv_p")
+        let entry = if pub_p > 0u64 { "$pub_p->$priv_p" } else { "$priv_p" }
+        let dup = for s in seen {
+            if s == entry { break true }
         } else {
-            out.push_str("$priv_p")
+            false
         }
-        count = count + 1u64
+        if dup { continue }
+        if !out.is_empty() { out.push_str(", ") }
+        out.push_str(entry)
+        seen.push(entry)
     }
     (try out.to_str()).ok() ?? ""
 }

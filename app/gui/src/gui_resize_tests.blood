@@ -211,3 +211,34 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
         }
     }
 }
+
+test "gui_bootstrap_progress_state_and_window_arg_parsing" {
+    let opts = parse_gui_args(["--tab", "machines", "--width", "880", "--height", "580", "--theme", "light", "--locale", "es"])
+    assert opts.initial_tab == GuiTab.Machines
+    assert opts.window_w == TOK_WINDOW_MIN_W
+    assert opts.window_h == TOK_WINDOW_MIN_H
+    assert opts.theme == ThemeMode.Light
+
+    let small = parse_gui_args(["--width", "300", "--height", "200"])
+    assert small.window_w == TOK_WINDOW_MIN_W
+    assert small.window_h == TOK_WINDOW_MIN_H
+
+    let st = AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark)
+    apply_backend_event(mut st, BackendEvent.BootstrapProgress {
+        active: true,
+        stage_key: "gui.bootstrap_stage_kernel",
+    })
+    assert st.bootstrapping
+    assert st.bootstrap_stage_key == "gui.bootstrap_stage_kernel"
+    assert truncate_gui_utf8("abc\u{00E9}def", 4u64) == "abc"
+
+    let out_cmds: Vec<BackendCmd> = []
+    let cmds = ui.Cmds.new<GuiMsg>()
+    update_app(mut st, GuiMsg.StartRuntime, mut cmds, mut out_cmds)
+    assert out_cmds.is_empty()
+
+    apply_backend_event(mut st, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+    assert !st.bootstrapping
+    update_app(mut st, GuiMsg.StartRuntime, mut cmds, mut out_cmds)
+    assert out_cmds.len() == 1u64
+}

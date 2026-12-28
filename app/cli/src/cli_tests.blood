@@ -371,3 +371,12 @@ test "cli_start_no_clipboard_flag_and_status_clipboard_lines_en_es" {
         assert es_joined.contains("Puente de portapapeles: deshabilitado")
     }
 }
+
+test "cli_bootstrap_error_extraction_and_utf8_truncation" {
+    assert extract_script_error_line("line1\n  [fetch-kernel] SHA-256 mismatch  \n\n", "ignored") == "[fetch-kernel] SHA-256 mismatch"
+    assert extract_script_error_line("   \n", "stdout fallback\n") == "stdout fallback"
+    let utf8_str = "abc\u{00E9}\u{00E9}\u{00E9}"
+    let cut = truncate_utf8_detail(utf8_str, 4u64)
+    assert cut == "abc"
+    assert truncate_utf8_detail("short", 10u64) == "short"
+}

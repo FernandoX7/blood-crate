@@ -180,6 +180,7 @@ pub enum BackendCmd {
 
 pub enum BackendEvent {
     Snapshot(DashboardSnapshot),
+    BootstrapProgress { active: bool, stage_key: str },
     Toast { is_err: bool, key: str, detail: str },
     CompactDone { ok: bool, reclaimed_bytes: u64, err_detail: str },
     LogChunk { stream_id: u64, container_id: str, reset: bool, text: str },

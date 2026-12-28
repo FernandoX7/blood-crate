@@ -82,7 +82,7 @@ test "design_tokens_motion_and_json_parsers_work_across_edge_cases" {
     }
     assert parse_telemetry_json(b"not-json") is .None
 
-    let c_json = r#"[{"Id":"abc123456789ffff","Image":"nginx:alpine","State":"running","Status":"Up 5s","Names":["/api"],"Ports":[{"PrivatePort":80,"PublicPort":8080}]}]"#
+    let c_json = r#"[{"Id":"abc123456789ffff","Image":"nginx:alpine","State":"running","Status":"Up 5s","Names":["/api"],"Ports":[{"PrivatePort":80,"PublicPort":8080},{"PrivatePort":80,"PublicPort":8080}]}]"#
     let ctrs = parse_containers_list(std.bytes.of_str(c_json).view_of(), "bloodcrate.local")
     assert ctrs.len() == 1u64
     assert ctrs[0u64].name == "api"

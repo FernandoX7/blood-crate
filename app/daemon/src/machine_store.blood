@@ -53,7 +53,7 @@ pub struct UnifiedDfReport {
 }
 
 pub fn resolve_bcrate_bin_path() -> str needs { std.sys.Fs, std.sys.Process } {
-    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option<str>.None }
+    let self_opt = try { let raw = std.sys.Process.self_path()?; Option<str>.Some((try std.sys.Fs.resolve(raw)).ok() ?? raw) } catch { std.sys.IoError { .. } => Option<str>.None }
     if self_opt is .Some(self_p) {
         let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
         if parent_opt is .Some(dir) {
@@ -69,7 +69,7 @@ pub fn resolve_bcrate_bin_path() -> str needs { std.sys.Fs, std.sys.Process } {
 
 priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
     let direct = "scripts/vm/fetch-distro-rootfs.sh"
-    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option<str>.None }
+    let self_opt = try { let raw = std.sys.Process.self_path()?; Option<str>.Some((try std.sys.Fs.resolve(raw)).ok() ?? raw) } catch { std.sys.IoError { .. } => Option<str>.None }
     if self_opt is .Some(self_p) {
         let p1 = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
         if p1 is .Some(d1) {

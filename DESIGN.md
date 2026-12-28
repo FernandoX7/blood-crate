@@ -104,6 +104,7 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `border_hairline` | `1.0` | Standard hairline border and divider thickness |
 | `border_focus_w` | `2.0` | Focused control outline thickness |
 | `sidebar_width` | `220.0` | Fixed left navigation sidebar width |
+| `sidebar_top_inset` | `28.0` | Top safe-area inset below macOS window traffic lights in sidebar |
 | `topbar_height` | `48.0` | Top workspace header height |
 | `row_height` | `44.0` | Standard container/machine list row height |
 | `input_height` | `32.0` | Single-line input field height |
@@ -121,10 +122,8 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `field_width_sm` | `120.0` | Compact form field width |
 | `field_width_md` | `190.0` | Standard name/snapshot input field width |
 | `field_width_lg` | `280.0` | Wide command/filter input field width |
-| `col_w_name` | `180.0` | Primary entity name column width |
-| `col_w_meta` | `150.0` | Secondary metadata column width |
-| `col_w_status` | `110.0` | Status badge column width |
 | `col_w_size` | `110.0` | Storage size column width |
+| `metric_card_min_h` | `96.0` | Uniform minimum height for Storage summary metric cards |
 | `term_char_advance_pt` | `7.2` | Monospace terminal glyph advance width at 12 pt (`SF Mono`) |
 | `term_chrome_overhead_pt` | `132.0` | Combined terminal drawer header, hint, command bar, padding, and gaps |
 | `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
