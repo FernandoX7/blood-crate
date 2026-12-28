@@ -16,6 +16,7 @@ owns:
   - scripts/run-spike-proofs.sh
   - scripts/verify-e2e.sh
   - scripts/verify-e2e-net.sh
+  - scripts/verify-e2e-machines.sh
 reads:
   - workspace.blood
   - package.lock

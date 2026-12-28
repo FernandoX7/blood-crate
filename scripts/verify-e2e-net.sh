@@ -278,7 +278,7 @@ DNS_ES="$(LANG=es_MX.UTF-8 "$ROOT/dist/bcr" dns)"
 printf '%s\n' "$DNS_EN" | grep -q "BloodCrate Local DNS"
 printf '%s\n' "$DNS_ES" | grep -q "DNS local de BloodCrate"
 
-echo "==> [E2E-Net 3/5] Verifying VirtioFS symlinks/spaces/:ro, I/O benchmark, and Rosetta x86_64"
+echo "==> [E2E-Net 3/5] Verifying VirtioFS symlinks/spaces/:ro/new-leaf, I/O benchmark, and Rosetta x86_64"
 VFS_DIR="$(mktemp -d "$ROOT/.e2e-vfs-dir with space.XXXXXX")"
 VFS_LINK="${VFS_DIR}.link"
 ln -s "$VFS_DIR" "$VFS_LINK"
@@ -287,6 +287,14 @@ SYM_OUT="$(docker run --rm -v "$VFS_LINK:/mnt/ro:ro" alpine sh -c 'cat /mnt/ro/d
 if ! printf '%s\n' "$SYM_OUT" | grep -q 'SYMLINK_SPACE_OK' || ! printf '%s\n' "$SYM_OUT" | grep -q 'READONLY_OK'; then
   rm -rf "$VFS_LINK" "$VFS_DIR"
   echo "error: VirtioFS symlink+space+:ro bind failed: $SYM_OUT" >&2
+  exit 1
+fi
+# Non-existent bind-mount leaf under a macOS symlink must walk up to the nearest existing ancestor.
+docker run --rm -v "$VFS_LINK/new-leaf-sub:/mnt/new" alpine sh -c 'echo NEW_LEAF_OK > /mnt/new/probe.txt'
+LEAF_BACK="$(cat "$VFS_DIR/new-leaf-sub/probe.txt" 2>/dev/null || true)"
+if [ "$LEAF_BACK" != "NEW_LEAF_OK" ]; then
+  rm -rf "$VFS_LINK" "$VFS_DIR"
+  echo "error: non-existent bind-leaf symlink rewrite failed (got='$LEAF_BACK')" >&2
   exit 1
 fi
 VFS_METRICS="$(docker run --rm -v "$VFS_DIR:/bench" alpine sh -c '
@@ -316,16 +324,24 @@ echo "    VirtioFS symlink+space+:ro verified; benchmark: ${VFS_METRICS}"
 
 ROS_AVAIL="$("$ROOT/dist/bloodcrate-vmm" --check-rosetta 2>/dev/null || echo not_supported)"
 if [ "$ROS_AVAIL" = "installed" ]; then
+  # Use a dedicated amd64 tag so native arm64 alpine:latest is never overwritten and reruns stay offline.
+  if [ "$(docker image inspect --format '{{.Architecture}}' bloodcrate-e2e-amd64:alpine 2>/dev/null || true)" != "amd64" ]; then
+    docker pull --platform linux/amd64 alpine:3.21 >/dev/null
+    docker tag alpine:3.21 bloodcrate-e2e-amd64:alpine
+    docker rmi alpine:3.21 >/dev/null 2>&1 || true
+  fi
   T0="$(now_ms)"
-  AMD64_ARCH="$(docker run --rm --platform linux/amd64 alpine uname -m)"
+  AMD64_ARCH="$(docker run --rm --platform linux/amd64 bloodcrate-e2e-amd64:alpine uname -m)"
   T_ROS=$(( $(now_ms) - T0 ))
   if [ "$AMD64_ARCH" != "x86_64" ]; then
     echo "error: Rosetta linux/amd64 expected x86_64, got '$AMD64_ARCH'" >&2
     exit 1
   fi
-  echo "    Rosetta x86_64 emulation verified: uname -m -> '$AMD64_ARCH' (${T_ROS} ms)"
-  # Restore native arm64 alpine:latest tag so subsequent runs stay native aarch64.
-  docker pull --platform linux/arm64 alpine:latest >/dev/null
+  if [ "$(docker image inspect --format '{{.Architecture}}' alpine:latest 2>/dev/null || true)" != "arm64" ]; then
+    echo "error: alpine:latest architecture was unexpectedly altered from arm64" >&2
+    exit 1
+  fi
+  echo "    Rosetta x86_64 emulation verified offline-safe: uname -m -> '$AMD64_ARCH' (${T_ROS} ms)"
 else
   echo "    Rosetta not installed on host ($ROS_AVAIL); clean non-fatal fallback verified"
 fi
