@@ -4,16 +4,72 @@ set -euo pipefail
 
 # Reproducibly assembles a pinned-SHA-256 Alpine v3.22 ARM64 ext4 rootfs image containing
 # containerd + runc + dockerd + iptables + kmod + iproute2 outside Git.
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [ -L "$SCRIPT_PATH" ]; do
+  LINK_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+  SCRIPT_PATH="$(readlink "$SCRIPT_PATH")"
+  case "$SCRIPT_PATH" in
+    /*) ;;
+    *) SCRIPT_PATH="$LINK_DIR/$SCRIPT_PATH" ;;
+  esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
+ROOT="$(cd -P "$SCRIPT_DIR/../.." && pwd)"
+FETCH_KERNEL_SCRIPT="$SCRIPT_DIR/fetch-kernel.sh"
+PACK_INITRD_SCRIPT="$SCRIPT_DIR/pack-initramfs.sh"
+BUILD_INITRD_SCRIPT="$SCRIPT_DIR/build-guest-initramfs.sh"
+
+IS_APP_BUNDLE=0
+BUNDLE_VMM=""
+BUNDLE_GUEST_INIT=""
+if [ "$(basename "$ROOT")" = "Resources" ] && [ "$(basename "$(dirname "$ROOT")")" = "Contents" ] && [ ! -f "$ROOT/workspace.blood" ]; then
+  IS_APP_BUNDLE=1
+  BUNDLE_VMM="$(dirname "$ROOT")/MacOS/bloodcrate-vmm"
+  BUNDLE_GUEST_INIT="$ROOT/guest/guest_init"
+fi
+
+abs_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
+
+is_exec_file() {
+  [ -f "$1" ] && [ -x "$1" ]
+}
+
+CACHE_ROOT="$(abs_path "${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}")"
+export BLOODCRATE_CACHE_DIR="$CACHE_ROOT"
 DL_DIR="$CACHE_ROOT/downloads/rootfs-apks"
 KERNEL_APK_NAME="linux-virt-6.12.123-r0.apk"
 KERNEL_APK_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea"
 KERNEL_APK="$CACHE_ROOT/downloads/$KERNEL_APK_NAME"
-KERNEL_IMG="$CACHE_ROOT/kernel/Image"
-INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
-VMM_BIN="$ROOT/dist/bloodcrate-vmm"
-OUT_IMG="${1:-$CACHE_ROOT/rootfs/rootfs.raw}"
+
+KERNEL_EXPLICIT=0
+if [ -n "${BLOODCRATE_KERNEL:-}" ]; then
+  KERNEL_IMG="$(abs_path "$BLOODCRATE_KERNEL")"
+  KERNEL_EXPLICIT=1
+else
+  KERNEL_IMG="$CACHE_ROOT/kernel/Image"
+fi
+INITRD_EXPLICIT=0
+if [ -n "${BLOODCRATE_INITRD:-}" ]; then
+  INITRD="$(abs_path "$BLOODCRATE_INITRD")"
+  INITRD_EXPLICIT=1
+else
+  INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
+fi
+VMM_BIN_EXPLICIT=0
+if [ -n "${BLOODCRATE_VMM_BIN:-}" ]; then
+  VMM_BIN="$(abs_path "$BLOODCRATE_VMM_BIN")"
+  VMM_BIN_EXPLICIT=1
+elif [ "$IS_APP_BUNDLE" -eq 1 ]; then
+  VMM_BIN="$BUNDLE_VMM"
+else
+  VMM_BIN="$ROOT/dist/bloodcrate-vmm"
+fi
+OUT_IMG="$(abs_path "${1:-$CACHE_ROOT/rootfs/rootfs.raw}")"
 DISK_GIB="${BLOODCRATE_DISK_GIB:-16}"
 FORCE_REBUILD="${BLOODCRATE_REBUILD_ROOTFS:-0}"
 
@@ -62,15 +118,83 @@ if [ -f "$OUT_IMG" ] && [ "$FORCE_REBUILD" != "1" ]; then
   exit 0
 fi
 
-"$ROOT/scripts/vm/fetch-kernel.sh"
-if [ ! -f "$INITRD" ]; then
-  "$ROOT/scripts/vm/build-guest-initramfs.sh"
+has_prebuilt_guest_init() {
+  if [ -n "${BLOODCRATE_GUEST_INIT:-}" ]; then
+    [ -f "$BLOODCRATE_GUEST_INIT" ]
+    return
+  fi
+  [ -n "$BUNDLE_GUEST_INIT" ] && [ -f "$BUNDLE_GUEST_INIT" ] && return 0
+  [ -f "$CACHE_ROOT/guest/guest_init" ] && return 0
+  [ -f "$ROOT/dist/guest_init" ] && return 0
+  return 1
+}
+
+if [ "$VMM_BIN_EXPLICIT" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
+  echo "[build-rootfs] configured BLOODCRATE_VMM_BIN is not an executable file: $VMM_BIN" >&2
+  exit 1
 fi
-if [ ! -x "$VMM_BIN" ]; then
-  cd "$ROOT"
-  mkdir -p "$ROOT/dist"
-  blood build --release --opt 3 bloodcrate_vmm.main -o "$VMM_BIN"
-  "$ROOT/scripts/codesign-vmm.sh" "$VMM_BIN"
+if [ "$IS_APP_BUNDLE" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
+  echo "[build-rootfs] missing bundled bloodcrate-vmm at $VMM_BIN (set BLOODCRATE_VMM_BIN or reinstall BloodCrate.app)" >&2
+  exit 1
+fi
+if [ "$KERNEL_EXPLICIT" -eq 1 ] && [ ! -f "$KERNEL_IMG" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_KERNEL does not exist: $KERNEL_IMG" >&2
+  exit 1
+fi
+if [ "$INITRD_EXPLICIT" -eq 1 ] && [ ! -f "$INITRD" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_INITRD does not exist: $INITRD" >&2
+  exit 1
+fi
+if [ -n "${BLOODCRATE_GUEST_INIT:-}" ] && [ ! -f "$BLOODCRATE_GUEST_INIT" ]; then
+  echo "[build-rootfs] configured BLOODCRATE_GUEST_INIT does not exist: $BLOODCRATE_GUEST_INIT" >&2
+  exit 1
+fi
+if [ ! -f "$INITRD" ]; then
+  if ! (is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init) && ! (is_exec_file "$BUILD_INITRD_SCRIPT" && [ -f "$ROOT/workspace.blood" ]); then
+    echo "[build-rootfs] missing guest initramfs at $INITRD and no bundled guest_init or source checkout found" >&2
+    exit 1
+  fi
+fi
+if ! is_exec_file "$VMM_BIN" && { [ ! -f "$ROOT/workspace.blood" ] || ! is_exec_file "$ROOT/scripts/codesign-vmm.sh"; }; then
+  echo "[build-rootfs] missing bloodcrate-vmm at $VMM_BIN (set BLOODCRATE_VMM_BIN to an executable bloodcrate-vmm binary)" >&2
+  exit 1
+fi
+
+if [ "$KERNEL_EXPLICIT" -eq 0 ]; then
+  if is_exec_file "$FETCH_KERNEL_SCRIPT"; then
+    "$FETCH_KERNEL_SCRIPT"
+  elif [ ! -f "$KERNEL_IMG" ]; then
+    echo "[build-rootfs] missing helper script $FETCH_KERNEL_SCRIPT and cached kernel image ($KERNEL_IMG)" >&2
+    exit 1
+  fi
+fi
+if [ ! -f "$KERNEL_IMG" ]; then
+  echo "[build-rootfs] missing kernel image at $KERNEL_IMG" >&2
+  exit 1
+fi
+
+if [ ! -f "$INITRD" ]; then
+  if is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init; then
+    "$PACK_INITRD_SCRIPT" "$INITRD"
+  else
+    "$BUILD_INITRD_SCRIPT"
+  fi
+fi
+if [ ! -f "$INITRD" ]; then
+  echo "[build-rootfs] guest initramfs was not produced at $INITRD" >&2
+  exit 1
+fi
+if ! is_exec_file "$VMM_BIN"; then
+  if ! command -v blood >/dev/null 2>&1; then
+    echo "[build-rootfs] missing bloodcrate-vmm at $VMM_BIN and blood toolchain is not in PATH (set BLOODCRATE_VMM_BIN)" >&2
+    exit 1
+  fi
+  (
+    cd "$ROOT"
+    mkdir -p "$ROOT/dist"
+    blood build --release --opt 3 bloodcrate_vmm.main -o "$VMM_BIN"
+    "$ROOT/scripts/codesign-vmm.sh" "$VMM_BIN"
+  )
 fi
 
 mkdir -p "$(dirname "$KERNEL_APK")" "$DL_DIR" "$(dirname "$OUT_IMG")"
@@ -233,13 +357,7 @@ echo "[bootstrap] ext4 rootfs complete"
 EOF
 chmod 0755 "$BOOTROOT/bootstrap.sh"
 
-python3 - "$TMP_IMG" "$DISK_GIB" <<'PY'
-import pathlib, sys
-dst = pathlib.Path(sys.argv[1])
-gib = int(sys.argv[2])
-with open(dst, "wb") as f:
-    f.truncate(gib * 1024 * 1024 * 1024)
-PY
+dd if=/dev/zero of="$TMP_IMG" bs=1048576 count=0 seek=$((DISK_GIB * 1024)) 2>/dev/null
 
 echo "[build-rootfs] booting short-lived ARM64 Linux VM to populate ${DISK_GIB} GiB APFS sparse ext4 image..."
 "$VMM_BIN" \

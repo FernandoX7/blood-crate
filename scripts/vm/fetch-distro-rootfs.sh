@@ -16,13 +16,23 @@ done
 SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)"
 ROOT="$(cd -P "$SCRIPT_DIR/../.." && pwd)"
 FETCH_KERNEL_SCRIPT="$SCRIPT_DIR/fetch-kernel.sh"
+PACK_INITRD_SCRIPT="$SCRIPT_DIR/pack-initramfs.sh"
 BUILD_INITRD_SCRIPT="$SCRIPT_DIR/build-guest-initramfs.sh"
 IS_APP_BUNDLE=0
 BUNDLE_VMM=""
+BUNDLE_GUEST_INIT=""
 if [ "$(basename "$ROOT")" = "Resources" ] && [ "$(basename "$(dirname "$ROOT")")" = "Contents" ] && [ ! -f "$ROOT/workspace.blood" ]; then
   IS_APP_BUNDLE=1
   BUNDLE_VMM="$(dirname "$ROOT")/MacOS/bloodcrate-vmm"
+  BUNDLE_GUEST_INIT="$ROOT/guest/guest_init"
 fi
+
+abs_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
 DISTRO_RAW="${1:-}"
 if [ -z "$DISTRO_RAW" ]; then
   echo "Usage: $0 <alpine|debian|ubuntu> [out_img]" >&2
@@ -37,7 +47,8 @@ case "$DISTRO" in
     ;;
 esac
 
-CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
+CACHE_ROOT="$(abs_path "${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}")"
+export BLOODCRATE_CACHE_DIR="$CACHE_ROOT"
 DL_ROOTFS="$CACHE_ROOT/downloads/rootfs-apks"
 DL_MACHINE="$CACHE_ROOT/downloads/machine-apks"
 DL_DISTRO="$CACHE_ROOT/downloads/distro-images"
@@ -46,28 +57,28 @@ KERNEL_APK_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea
 KERNEL_APK="$CACHE_ROOT/downloads/$KERNEL_APK_NAME"
 KERNEL_EXPLICIT=0
 if [ -n "${BLOODCRATE_KERNEL:-}" ]; then
-  KERNEL_IMG="$BLOODCRATE_KERNEL"
+  KERNEL_IMG="$(abs_path "$BLOODCRATE_KERNEL")"
   KERNEL_EXPLICIT=1
 else
   KERNEL_IMG="$CACHE_ROOT/kernel/Image"
 fi
 INITRD_EXPLICIT=0
 if [ -n "${BLOODCRATE_INITRD:-}" ]; then
-  INITRD="$BLOODCRATE_INITRD"
+  INITRD="$(abs_path "$BLOODCRATE_INITRD")"
   INITRD_EXPLICIT=1
 else
   INITRD="$CACHE_ROOT/guest/initramfs.cpio.gz"
 fi
 VMM_BIN_EXPLICIT=0
 if [ -n "${BLOODCRATE_VMM_BIN:-}" ]; then
-  VMM_BIN="$BLOODCRATE_VMM_BIN"
+  VMM_BIN="$(abs_path "$BLOODCRATE_VMM_BIN")"
   VMM_BIN_EXPLICIT=1
 elif [ "$IS_APP_BUNDLE" -eq 1 ]; then
   VMM_BIN="$BUNDLE_VMM"
 else
   VMM_BIN="$ROOT/dist/bloodcrate-vmm"
 fi
-OUT_IMG="${2:-$CACHE_ROOT/machines/base-${DISTRO}.raw}"
+OUT_IMG="$(abs_path "${2:-$CACHE_ROOT/machines/base-${DISTRO}.raw}")"
 DISK_GIB="${BLOODCRATE_MACHINE_DISK_GIB:-16}"
 FORCE_REBUILD="${BLOODCRATE_REBUILD_DISTRO:-0}"
 
@@ -130,6 +141,17 @@ is_exec_file() {
   [ -f "$1" ] && [ -x "$1" ]
 }
 
+has_prebuilt_guest_init() {
+  if [ -n "${BLOODCRATE_GUEST_INIT:-}" ]; then
+    [ -f "$BLOODCRATE_GUEST_INIT" ]
+    return
+  fi
+  [ -n "$BUNDLE_GUEST_INIT" ] && [ -f "$BUNDLE_GUEST_INIT" ] && return 0
+  [ -f "$CACHE_ROOT/guest/guest_init" ] && return 0
+  [ -f "$ROOT/dist/guest_init" ] && return 0
+  return 1
+}
+
 if [ "$VMM_BIN_EXPLICIT" -eq 1 ] && ! is_exec_file "$VMM_BIN"; then
   echo "[fetch-distro] configured BLOODCRATE_VMM_BIN is not an executable file: $VMM_BIN" >&2
   exit 1
@@ -146,9 +168,13 @@ if [ "$INITRD_EXPLICIT" -eq 1 ] && [ ! -f "$INITRD" ]; then
   echo "[fetch-distro] configured BLOODCRATE_INITRD does not exist: $INITRD" >&2
   exit 1
 fi
-if [ ! -f "$INITRD" ] && { ! is_exec_file "$BUILD_INITRD_SCRIPT" || [ ! -f "$ROOT/workspace.blood" ]; }; then
+if [ -n "${BLOODCRATE_GUEST_INIT:-}" ] && [ ! -f "$BLOODCRATE_GUEST_INIT" ]; then
+  echo "[fetch-distro] configured BLOODCRATE_GUEST_INIT does not exist: $BLOODCRATE_GUEST_INIT" >&2
+  exit 1
+fi
+if [ ! -f "$INITRD" ] && ! (is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init) && ! (is_exec_file "$BUILD_INITRD_SCRIPT" && [ -f "$ROOT/workspace.blood" ]); then
   echo "[fetch-distro] missing guest initramfs at $INITRD" >&2
-  echo "[fetch-distro] prebuilt initramfs is required outside a BloodCrate source checkout (build via ./scripts/vm/build-guest-initramfs.sh from source, set BLOODCRATE_INITRD, or set BLOODCRATE_CACHE_DIR to a populated cache)" >&2
+  echo "[fetch-distro] reinstall BloodCrate.app, build via ./scripts/vm/build-guest-initramfs.sh from source, set BLOODCRATE_INITRD, or set BLOODCRATE_CACHE_DIR to a populated cache" >&2
   exit 1
 fi
 if ! is_exec_file "$VMM_BIN" && { [ ! -f "$ROOT/workspace.blood" ] || ! is_exec_file "$ROOT/scripts/codesign-vmm.sh"; }; then
@@ -170,7 +196,11 @@ if [ ! -f "$KERNEL_IMG" ]; then
 fi
 
 if [ ! -f "$INITRD" ]; then
-  "$BUILD_INITRD_SCRIPT"
+  if is_exec_file "$PACK_INITRD_SCRIPT" && has_prebuilt_guest_init; then
+    "$PACK_INITRD_SCRIPT" "$INITRD"
+  else
+    "$BUILD_INITRD_SCRIPT"
+  fi
 fi
 if [ ! -f "$INITRD" ]; then
   echo "[fetch-distro] guest initramfs was not produced at $INITRD" >&2
@@ -346,13 +376,7 @@ echo "[bootstrap-$DISTRO] ext4 base image complete"
 EOF
 chmod 0755 "$BOOTROOT/bootstrap.sh"
 
-python3 - "$TMP_IMG" "$DISK_GIB" <<'PY'
-import pathlib, sys
-dst = pathlib.Path(sys.argv[1])
-gib = int(sys.argv[2])
-with open(dst, "wb") as f:
-    f.truncate(gib * 1024 * 1024 * 1024)
-PY
+dd if=/dev/zero of="$TMP_IMG" bs=1048576 count=0 seek=$((DISK_GIB * 1024)) 2>/dev/null
 
 echo "[fetch-distro] assembling ${DISK_GIB} GiB APFS sparse ext4 base image for $DISTRO..."
 "$VMM_BIN" \

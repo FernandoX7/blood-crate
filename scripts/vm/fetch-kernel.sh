@@ -3,7 +3,13 @@
 set -euo pipefail
 
 # Downloads and extracts a pinned Alpine v3.22 ARM64 linux-virt kernel Image and required boot modules.
-CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
+abs_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
+CACHE_ROOT="$(abs_path "${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}")"
 DL_DIR="$CACHE_ROOT/downloads"
 KERNEL_DIR="$CACHE_ROOT/kernel"
 MOD_DIR="$KERNEL_DIR/modules"
@@ -78,22 +84,38 @@ for rel in "${BOOT_MODS[@]}"; do
 done
 tar -xzf "$APK" -C "$TMP_DIR" "${TAR_ENTRIES[@]}" 2>/dev/null || true
 
-python3 - "$TMP_DIR/boot/vmlinuz-virt" "$KERNEL_DIR/Image" <<'PY'
-import gzip, pathlib, struct, sys
+/usr/bin/perl -e '
+  use strict;
+  use warnings;
+  my ($src, $dst) = @ARGV;
+  open my $fh, "<:raw", $src or die "open $src: $!\n";
+  local $/;
+  my $zimg = <$fh>;
+  close $fh;
+  die "unexpected kernel header: expected EFI zimg\n"
+    unless length($zimg) >= 16 && substr($zimg, 4, 4) eq "zimg";
+  my ($off, $sz) = unpack("VV", substr($zimg, 8, 8));
+  die "corrupt zimg payload bounds\n" if $sz == 0 || $off + $sz > length($zimg);
+  open my $out, ">:raw", $dst or die "open $dst: $!\n";
+  print $out substr($zimg, $off, $sz);
+  close $out or die "close $dst: $!\n";
+' "$TMP_DIR/boot/vmlinuz-virt" "$TMP_DIR/vmlinuz-payload.gz"
 
-zimg = pathlib.Path(sys.argv[1]).read_bytes()
-if zimg[4:8] != b"zimg":
-    raise SystemExit("unexpected kernel header: expected EFI zimg")
-off, sz = struct.unpack_from("<II", zimg, 8)
-img = gzip.decompress(zimg[off : off + sz])
-if img[56:60] != b"ARMd":
-    raise SystemExit("extracted kernel missing ARM64 Image magic")
-dst = pathlib.Path(sys.argv[2])
-tmp = dst.with_suffix(".tmp")
-tmp.write_bytes(img)
-tmp.replace(dst)
-print(f"[fetch-kernel] extracted ARM64 Image ({len(img)} bytes)")
-PY
+gzip -dc "$TMP_DIR/vmlinuz-payload.gz" > "$KERNEL_DIR/Image.tmp"
+IMG_BYTES="$(/usr/bin/perl -e '
+  use strict;
+  use warnings;
+  my ($path) = @ARGV;
+  open my $fh, "<:raw", $path or die "open $path: $!\n";
+  my $hdr = "";
+  read($fh, $hdr, 64) == 64 or die "extracted kernel image too short\n";
+  die "extracted kernel missing ARM64 Image magic\n" unless substr($hdr, 56, 4) eq "ARMd";
+  my $sz = -s $fh;
+  close $fh;
+  print $sz;
+' "$KERNEL_DIR/Image.tmp")"
+mv "$KERNEL_DIR/Image.tmp" "$KERNEL_DIR/Image"
+echo "[fetch-kernel] extracted ARM64 Image (${IMG_BYTES} bytes)"
 
 for rel in "${BOOT_MODS[@]}"; do
   src="$TMP_DIR/lib/modules/$KVER/$rel"
