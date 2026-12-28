@@ -142,7 +142,11 @@ pub fn clone_disk_apfs(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs
 }
 
 pub fn read_machine_meta(root_dir: str, name: str) -> Option<bloodcrate_core.MachineMeta> needs { std.sys.Fs } {
-    let mp = bloodcrate_core.machine_paths(root_dir, name)
+    let norm = match bloodcrate_core.validate_machine_name(name) {
+        .Ok(n) => n,
+        .Err(_) => return Option<bloodcrate_core.MachineMeta>.None,
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, norm)
     let raw = try { std.sys.Fs.read_regular_bounded(mp.meta_json, 16384u64)? } catch {
         std.sys.IoError { .. } => return Option<bloodcrate_core.MachineMeta>.None,
     }
@@ -150,7 +154,11 @@ pub fn read_machine_meta(root_dir: str, name: str) -> Option<bloodcrate_core.Mac
 }
 
 pub fn list_machine_snapshots(root_dir: str, name: str) -> Vec<SnapshotInfo> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
-    let mp = bloodcrate_core.machine_paths(root_dir, name)
+    let norm = match bloodcrate_core.validate_machine_name(name) {
+        .Ok(n) => n,
+        .Err(_) => return [],
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, norm)
     let entries = try { std.sys.Fs.list(mp.snapshots_dir)? } catch {
         std.sys.IoError { .. } => return [],
     }

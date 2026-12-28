@@ -26,6 +26,7 @@ priv struct VmmSupervisorState {
     cfg: VmmSupervisorConfig,
     desired_running: bool = false,
     vmm_pid: i32 = -1i32,
+    generation: u64 = 0u64,
     last_recover_ns: u64 = 0u64,
     mem: LiveMemTelemetry = LiveMemTelemetry {},
 }
@@ -53,6 +54,25 @@ pub fn VmmSupervisor.release(move sup: VmmSupervisor) {
 
 pub fn VmmSupervisor.config(sup: VmmSupervisor) -> VmmSupervisorConfig {
     std.sync.Shared.with_mutex(sup.state, |mut st| st.cfg.clone())
+}
+
+pub fn VmmSupervisor.generation(sup: VmmSupervisor) -> u64 {
+    std.sync.Shared.with_mutex(sup.state, |mut st| st.generation)
+}
+
+/// Checks whether the supervised `bloodcrate-vmm` child process is still alive (reaping zombie exit if dead).
+pub fn VmmSupervisor.is_vmm_alive(sup: VmmSupervisor) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = sup.config()
+    if !cfg.enabled { return true }
+    let pid = std.sync.Shared.with_mutex(sup.state, |mut st| st.vmm_pid)
+    if pid > 0i32 {
+        return bloodcrate_sys_darwin.waitpid_nonblock(pid) != 1i32 && bloodcrate_sys_darwin.pid_alive(pid)
+    }
+    if cfg.vmm_sock.is_empty() { return false }
+    match vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Status, 500u64) {
+        .Ok((rep, opt_f)) => { close_opt_fd(move opt_f); rep is .Status { running: true, .. } },
+        .Err(_) => false,
+    }
 }
 
 pub fn VmmSupervisor.record_mem_telemetry(sup: VmmSupervisor, mem: LiveMemTelemetry) {
@@ -178,6 +198,9 @@ pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
                     if pid > 0u32 {
                         st.vmm_pid = pid.to_i32()
                     }
+                    if st.generation == 0u64 {
+                        st.generation = 1u64
+                    }
                 })
                 return Result<(), str>.Ok(())
             }
@@ -189,6 +212,7 @@ pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
     std.sync.Shared.with_mutex(sup.state, |mut st| {
         st.desired_running = true
         st.vmm_pid = pid
+        st.generation = st.generation + 1u64
         st.last_recover_ns = std.perf.now_ns()
     })
     if !wait_vmm_ready(cfg.vmm_sock, pid, 20000u64) {
@@ -261,6 +285,26 @@ pub fn VmmSupervisor.restart(sup: VmmSupervisor) -> Result<(), str> needs {
     sup.start()
 }
 
+pub fn VmmSupervisor.connect_vsock_no_recover(sup: VmmSupervisor, port: u32) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = sup.config()
+    if !cfg.enabled || cfg.vmm_sock.is_empty() { return Result<std.os.Fd, str>.Err("vmm_disabled") }
+    let vc_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.ConnectVsock { port }, 5000u64)
+    match move vc_res {
+        .Ok((rep, opt_f)) => {
+            if rep is .VsockReady { .. } {
+                match move opt_f {
+                    .Some(vfd) => return Result<std.os.Fd, str>.Ok(move vfd),
+                    .None => (),
+                }
+            } else {
+                close_opt_fd(move opt_f)
+            }
+        },
+        .Err(_) => (),
+    }
+    Result<std.os.Fd, str>.Err("vsock_connect_failed")
+}
+
 pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.os.Fd, str> needs {
     std.sys.Fs,
     std.sys.Net,
@@ -274,18 +318,8 @@ pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.
         return Result<std.os.Fd, str>.Err("vmm_disabled")
     }
     for attempt in 0u64..2u64 {
-        let vc_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.ConnectVsock { port }, 5000u64)
-        match move vc_res {
-            .Ok((rep, opt_f)) => {
-                if rep is .VsockReady { .. } {
-                    match move opt_f {
-                        .Some(vfd) => return Result<std.os.Fd, str>.Ok(move vfd),
-                        .None => (),
-                    }
-                } else {
-                    close_opt_fd(move opt_f)
-                }
-            },
+        match sup.connect_vsock_no_recover(port) {
+            .Ok(vfd) => return Result<std.os.Fd, str>.Ok(move vfd),
             .Err(_) => (),
         }
         let want = std.sync.Shared.with_mutex(sup.state, |mut st| st.desired_running)

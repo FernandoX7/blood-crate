@@ -219,7 +219,11 @@ pub fn handle_machine_control_route(
     if route_id == RT_BC_MACHINES_CREATE {
         let name = extract_json_str(body, "name") ?? ""
         let distro = extract_json_str(body, "distro") ?? "alpine"
-        let cpus = extract_json_u64(body, "cpus").to_u32()
+        let cpus_u64 = extract_json_u64(body, "cpus")
+        if cpus_u64 > bloodcrate_core.MAX_CPUS.to_u64() {
+            return machine_err_response("machine_invalid", locale)
+        }
+        let cpus = cpus_u64.to_u32()
         let memory_mib = extract_json_u64(body, "memory_mib")
         return match machines.call(MachineActorOp.Create { name, distro, cpus, memory_mib }, 240000000000u64) {
             .Created { name: cn, distro: cd, elapsed_ms } => {
@@ -344,4 +348,46 @@ pub fn handle_machine_control_route(
         }
     }
     http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
+}
+
+/// Validates machine existence and running state synchronously before upgrading `shell`/`exec`/`proxy` streams.
+pub fn prepare_machine_upgrade(
+    route_id: u32,
+    path_bytes: [u8],
+    machines: MachineClient,
+    upgrades: PendingUpgradeTable,
+    tty_cache: ContainerTtyCache,
+    locale: bloodcrate_l10n.Locale,
+) -> http.Outcome needs { std.sys.Fs } {
+    let raw_name = extract_machine_name_from_path(path_bytes)
+    let mname = match bloodcrate_core.validate_machine_name(raw_name) {
+        .Ok(n) => n,
+        .Err(_) => return machine_err_response("machine_invalid", locale),
+    }
+    if !machines.is_running(mname) {
+        let root = machines.root_dir()
+        if !root.is_empty() && read_machine_meta(root, mname) is .None {
+            return machine_err_response("machine_not_found", locale)
+        }
+        return machine_err_response("machine_not_running", locale)
+    }
+    let .Some(head) = build_101_response_head("tcp", "") else {
+        return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+    }
+    let (vport, vinit): (u32, Vec<u8>) = if route_id == RT_BC_MACHINE_EXEC {
+        (bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT, [])
+    } else if route_id == RT_BC_MACHINE_PROXY {
+        let hdr = bloodcrate_wire.encode_fwd_target(bloodcrate_wire.FwdTarget {
+            family: bloodcrate_wire.FWD_FAMILY_IPV4,
+            ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE,
+            port: 22u16,
+        })
+        (bloodcrate_core.DEFAULT_VSOCK_FWD_PORT, move hdr)
+    } else {
+        (bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT, [])
+    }
+    let .Some(flight) = upgrades.insert_target(true, mname, vport, move vinit, "", [], tty_cache) else {
+        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
+    }
+    http.Outcome.Upgrade { head: move head, flight }
 }

@@ -214,10 +214,12 @@ pub fn run_vmm_actor(
     }
     let last_balloon_ns = std.perf.now_ns()
     let last_clock_ns = std.perf.now_ns()
-    let hostsvc_attached = false
+    let attached_gen: u64 = 0u64
     if cfg.enabled {
         sync_guest_clock_on_sup(sup)
-        hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
+        if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+            attached_gen = sup.generation()
+        }
     }
 
     while true {
@@ -226,7 +228,18 @@ pub fn run_vmm_actor(
                 let VmmActorReq { op, reply } = move req
                 let ans = match op {
                     .ConnectVsock { port } => match sup.connect_vsock(port) {
-                        .Ok(fd) => VmmActorReply.Connected { raw_fd: std.os.into_raw(move fd) },
+                        .Ok(fd) => {
+                            let cur_gen = sup.generation()
+                            if cfg.enabled && cur_gen > 0u64 && cur_gen != attached_gen {
+                                bal_state.current_target_mib = cfg.memory_mib
+                                bal_state.idle_shrink_ticks = 0u32
+                                sync_guest_clock_on_sup(sup)
+                                if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+                                    attached_gen = cur_gen
+                                }
+                            }
+                            VmmActorReply.Connected { raw_fd: std.os.into_raw(move fd) }
+                        },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Start => match sup.start() {
@@ -234,14 +247,14 @@ pub fn run_vmm_actor(
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
                             sync_guest_clock_on_sup(sup)
-                            hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
+                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Stop => match sup.stop() {
                         .Ok(()) => {
-                            hostsvc_attached = false
+                            attached_gen = 0u64
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
@@ -251,7 +264,7 @@ pub fn run_vmm_actor(
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
                             sync_guest_clock_on_sup(sup)
-                            hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
+                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
@@ -283,7 +296,7 @@ pub fn run_vmm_actor(
                     bal_state.current_target_mib = cfg.memory_mib
                     bal_state.idle_shrink_ticks = 0u32
                     sync_guest_clock_on_sup(sup)
-                    hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
+                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
                     write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
                 }
             },
@@ -293,8 +306,9 @@ pub fn run_vmm_actor(
         if cfg.enabled && now >= last_balloon_ns && (now - last_balloon_ns) >= 1500000000u64 {
             last_balloon_ns = now
             run_adaptive_balloon_tick(sup, mut bal_state)
-            if !hostsvc_attached && attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
-                hostsvc_attached = true
+            let cur_gen = sup.generation()
+            if cur_gen > 0u64 && cur_gen != attached_gen && attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+                attached_gen = cur_gen
                 sync_guest_clock_on_sup(sup)
             }
         }

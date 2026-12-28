@@ -267,12 +267,14 @@ pub fn main() -> u8 {
                 }
                 let machine_task = fork {
                     let c = vmm_cli.share()
+                    let mc = machines_cli.share()
                     let ds = dns_store.share()
                     let hs_tun_s = hostsvc_ch.sink()
                     defer c.release()
+                    defer mc.release()
                     defer ds.release()
                     defer std.sync.Sink.release(move hs_tun_s)
-                    run_machine_actor(machine_cfg, machine_ch, c, ds, hs_tun_s)
+                    run_machine_actor(machine_cfg, machine_ch, c, mc, ds, hs_tun_s)
                 }
                 let hostsvc_task = fork {
                     let hsc = hostsvc_cfg.share()

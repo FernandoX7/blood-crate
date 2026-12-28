@@ -70,9 +70,15 @@ pub fn drop_machine_reply(move rep: MachineActorReply) needs { std.sys.Net } {
     }
 }
 
+priv struct MachineRuntimeIndex {
+    root_dir: str = "",
+    running: Vec<str> = [],
+}
+
 /// Shareable pure-Blood (zero-FFI) client talking to `run_machine_actor`.
 pub struct MachineClient {
     priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<MachineActorReq>>>>,
+    priv idx: std.sync.Shared<std.sync.Mutex<MachineRuntimeIndex>>,
 }
 
 pub fn MachineClient.new(move sink: std.sync.Sink<MachineActorReq>) -> MachineClient {
@@ -80,11 +86,39 @@ pub fn MachineClient.new(move sink: std.sync.Sink<MachineActorReq>) -> MachineCl
         sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<MachineActorReq>>>(
             Option<std.sync.Sink<MachineActorReq>>.Some(move sink)
         ),
+        idx: std.sync.Shared.new_mutex<MachineRuntimeIndex>(MachineRuntimeIndex {}),
     }
 }
 
 pub fn MachineClient.share(c: MachineClient) -> MachineClient {
-    MachineClient { sink: c.sink.share() }
+    MachineClient { sink: c.sink.share(), idx: c.idx.share() }
+}
+
+pub fn MachineClient.set_root_dir(c: MachineClient, root_dir: str) {
+    std.sync.Shared.with_mutex(c.idx, |mut st| {
+        st.root_dir = root_dir.clone()
+    })
+}
+
+pub fn MachineClient.root_dir(c: MachineClient) -> str {
+    std.sync.Shared.with_mutex(c.idx, |mut st| st.root_dir.clone())
+}
+
+pub fn MachineClient.set_running(c: MachineClient, move names: Vec<str>) {
+    std.sync.Shared.with_mutex(c.idx, |mut st| {
+        st.running = move names
+    })
+}
+
+pub fn MachineClient.is_running(c: MachineClient, name: str) -> bool {
+    std.sync.Shared.with_mutex(c.idx, |mut st| {
+        for n in st.running {
+            if n == name {
+                return true
+            }
+        }
+        false
+    })
 }
 
 pub fn MachineClient.close_sink(c: MachineClient) {
@@ -98,13 +132,14 @@ pub fn MachineClient.close_sink(c: MachineClient) {
 }
 
 pub fn MachineClient.release(move c: MachineClient) {
-    let MachineClient { sink } = move c
+    let MachineClient { sink, idx } = move c
     std.sync.Shared.release_mutex_with(move sink, |move opt| {
         match move opt {
             .Some(s) => std.sync.Sink.release(move s),
             .None => (),
         }
     })
+    std.sync.Shared.release_mutex(move idx)
 }
 
 pub fn MachineClient.call(c: MachineClient, move op: MachineActorOp, timeout_ns: u64) -> MachineActorReply needs { std.sys.Net } {
@@ -164,7 +199,8 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
                     out.images_count = out.images_count + 1u64
-                    let sz = el.u64_or("Size", 0u64)?
+                    let sz_raw = el.i64_or("Size", 0i64)?
+                    let sz = if sz_raw > 0i64 { sz_raw.to_u64() } else { 0u64 }
                     let cnt = el.i64_or("Containers", 0i64)?
                     out.images_size = out.images_size + sz
                     if cnt <= 0i64 {
@@ -179,7 +215,10 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
                     out.containers_count = out.containers_count + 1u64
-                    out.containers_size = out.containers_size + el.u64_or("SizeRw", 0u64)?
+                    let srw = el.i64_or("SizeRw", 0i64)?
+                    if srw > 0i64 {
+                        out.containers_size = out.containers_size + srw.to_u64()
+                    }
                 }
             }
         }
@@ -190,9 +229,11 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                     let .Some(el) = it.next_elem()? else { break }
                     out.volumes_count = out.volumes_count + 1u64
                     if el.opt_field("UsageData")? is .Some(ud) {
-                        let sz = ud.i64_or("Size", 0i64)?
-                        if sz > 0i64 {
-                            out.volumes_size = out.volumes_size + sz.to_u64()
+                        if ud.kind()? == std.json.Kind.Object {
+                            let sz = ud.i64_or("Size", 0i64)?
+                            if sz > 0i64 {
+                                out.volumes_size = out.volumes_size + sz.to_u64()
+                            }
                         }
                     }
                 }
@@ -204,7 +245,8 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
                     out.buildcache_count = out.buildcache_count + 1u64
-                    let sz = el.u64_or("Size", 0u64)?
+                    let sz_raw = el.i64_or("Size", 0i64)?
+                    let sz = if sz_raw > 0i64 { sz_raw.to_u64() } else { 0u64 }
                     let in_use = el.bool_or("InUse", false)?
                     out.buildcache_size = out.buildcache_size + sz
                     if !in_use {

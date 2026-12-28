@@ -18,16 +18,86 @@ priv fn find_running_idx(running: [ManagedMachine], name: str) -> Option<u64> {
     Option<u64>.None
 }
 
-priv fn publish_machine_dns(running: [ManagedMachine], dns_store: DnsZoneStore) {
+priv fn sync_running_views(running: [ManagedMachine], machines_cli: MachineClient, dns_store: DnsZoneStore) {
     let recs: Vec<bloodcrate_core.DnsContainerRecord> = []
+    let names: Vec<str> = []
     for m in running {
+        names.push(m.name.clone())
         let lbl = bloodcrate_core.sanitize_dns_label(m.name)
         if !lbl.is_empty() {
             let ip = bloodcrate_core.parse_ipv4_be(m.guest_ip) ?? bloodcrate_core.IPV4_LOOPBACK_BE
             recs.push(bloodcrate_core.DnsContainerRecord { label: lbl, ipv4_be: ip })
         }
     }
+    machines_cli.set_running(move names)
     dns_store.update_machines(move recs)
+}
+
+priv fn reap_dead_machines(
+    mut running: Vec<ManagedMachine>,
+    vmm_enabled: bool,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    if !vmm_enabled || running.is_empty() {
+        return false
+    }
+    let any_dead = false
+    let kept: Vec<ManagedMachine> = []
+    let prev = std.mem.replace<Vec<ManagedMachine>>(mut running, [])
+    for m in move prev {
+        if m.sup.is_vmm_alive() {
+            kept.push(move m)
+        } else {
+            let _ = m.sup.stop()
+            m.sup.release()
+            any_dead = true
+        }
+    }
+    for m in move kept {
+        running.push(move m)
+    }
+    any_dead
+}
+
+priv fn run_start_op(
+    cfg: MachineActorConfig,
+    name: str,
+    mut running: Vec<ManagedMachine>,
+    machines_cli: MachineClient,
+    dns_store: DnsZoneStore,
+    hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+) -> MachineActorReply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    if reap_dead_machines(mut running, cfg.vmm_enabled) {
+        sync_running_views(running.view_of(), machines_cli, dns_store)
+    }
+    let .Some(meta) = read_machine_meta(cfg.root_dir, name) else {
+        return MachineActorReply.Err { code: "machine_not_found" }
+    }
+    if find_running_idx(running.view_of(), meta.name) is .Some(ri) {
+        return MachineActorReply.Started { name: meta.name, guest_ip: running[ri].guest_ip.clone() }
+    }
+    let mp = bloodcrate_core.machine_paths(cfg.root_dir, meta.name)
+    let sup = VmmSupervisor.new(VmmSupervisorConfig {
+        enabled: cfg.vmm_enabled, vmm_bin: cfg.vmm_bin.clone(), kernel_path: cfg.kernel_path.clone(), initrd_path: cfg.initrd_path.clone(),
+        disk_path: mp.disk_path, cmdline: bloodcrate_core.build_machine_cmdline(meta.name),
+        vmm_sock: mp.vmm_sock, vmm_pid_file: mp.vmm_pid, console_log: mp.console_log,
+        home_dir: cfg.home_dir.clone(), tmp_dir: cfg.tmp_dir.clone(), tmpdir_dir: cfg.tmpdir_dir.clone(),
+        cpus: meta.cpus, memory_mib: meta.memory_mib, balloon_min_mib: meta.balloon_min_mib, enable_rosetta: cfg.enable_rosetta,
+    })
+    match sup.start() {
+        .Ok(()) => {
+            let gip = if cfg.vmm_enabled { wait_machine_guest_ready(sup, 15000u64) } else { "" }
+            sync_guest_clock_on_sup(sup)
+            let attached = if cfg.vmm_enabled { attach_hostsvc_tunnel_for_sup(sup, "m:${meta.name}", hostsvc_sink) } else { false }
+            running.push(ManagedMachine {
+                name: meta.name.clone(), sup: move sup,
+                bal_state: bloodcrate_core.BalloonPolicyState { current_target_mib: meta.memory_mib, idle_shrink_ticks: 0u32 },
+                guest_ip: gip.clone(), hostsvc_attached: attached,
+            })
+            sync_running_views(running.view_of(), machines_cli, dns_store)
+            MachineActorReply.Started { name: meta.name, guest_ip: gip }
+        },
+        .Err(code) => { sup.release(); MachineActorReply.Err { code } },
+    }
 }
 
 priv fn build_machine_list(
@@ -123,14 +193,51 @@ priv fn compact_one_disk(
     DiskCompactResult { name: name.clone(), before_bytes: before, after_bytes: after, reclaimed_bytes: reclaimed, trimmed_bytes: trimmed }
 }
 
-priv fn stop_and_remove_running(mut running: Vec<ManagedMachine>, name: str) -> bool needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+priv fn run_compact_op(
+    cfg: MachineActorConfig,
+    target: str,
+    vmm_cli: VmmClient,
+    running: [ManagedMachine],
+) -> MachineActorReply needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    let results: Vec<DiskCompactResult> = []
+    let want_all = target.is_empty() || target == "all"
+    let want_docker = want_all || target == "docker"
+    let norm_target = if want_docker {
+        ""
+    } else {
+        match bloodcrate_core.validate_machine_name(target) {
+            .Ok(n) => n,
+            .Err(_) => return MachineActorReply.Err { code: "machine_invalid" },
+        }
+    }
+    if want_docker && !cfg.docker_disk_path.is_empty() && ((try std.sys.Fs.exists(cfg.docker_disk_path)).ok() ?? false) {
+        let before = stat_alloc_bytes(cfg.docker_disk_path)
+        let dst = vmm_cli.status()
+        let tr = if dst.vm_running { vmm_cli.run_trim() } else { Result<u64, str>.Ok(0u64) }
+        results.push(compact_one_disk("docker", cfg.docker_disk_path, before, dst.vm_running, tr))
+    }
+    let matched_machine = false
+    for mname in list_stored_machine_names(cfg.root_dir) {
+        if !want_all && mname != norm_target {
+            continue
+        }
+        matched_machine = true
+        let mp = bloodcrate_core.machine_paths(cfg.root_dir, mname)
+        let before = stat_alloc_bytes(mp.disk_path)
+        if find_running_idx(running, mname) is .Some(ri) {
+            results.push(compact_one_disk(mname, mp.disk_path, before, true, running[ri].sup.run_trim()))
+        } else {
+            results.push(compact_one_disk(mname, mp.disk_path, before, false, Result<u64, str>.Ok(0u64)))
+        }
+    }
+    if !want_all && !want_docker && !matched_machine {
+        MachineActorReply.Err { code: "machine_not_found" }
+    } else {
+        MachineActorReply.CompactDone { items: move results }
+    }
+}
+
+priv fn stop_and_remove_running(mut running: Vec<ManagedMachine>, name: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let found = false
     let kept: Vec<ManagedMachine> = []
     let prev = std.mem.replace<Vec<ManagedMachine>>(mut running, [])
@@ -143,9 +250,7 @@ priv fn stop_and_remove_running(mut running: Vec<ManagedMachine>, name: str) -> 
             kept.push(move m)
         }
     }
-    for m in move kept {
-        running.push(move m)
-    }
+    for m in move kept { running.push(move m) }
     found
 }
 
@@ -155,17 +260,11 @@ pub fn run_machine_actor(
     cfg: MachineActorConfig,
     ch: std.sync.Channel<MachineActorReq>,
     vmm_cli: VmmClient,
+    machines_cli: MachineClient,
     dns_store: DnsZoneStore,
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
-) needs {
-    std.sys.Clock,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    machines_cli.set_root_dir(cfg.root_dir)
     let running: Vec<ManagedMachine> = []
     let last_tick_ns = std.perf.now_ns()
     let last_clock_ns = std.perf.now_ns()
@@ -196,174 +295,102 @@ pub fn run_machine_actor(
                             .Err(code) => MachineActorReply.Err { code },
                         }
                     },
-                    .Start { name } => {
-                        let .Some(meta) = read_machine_meta(cfg.root_dir, name) else {
-                            let _ = reply.try_send(MachineActorReply.Err { code: "machine_not_found" })
-                            std.sync.Sink.release(move reply)
-                            continue
-                        }
-                        if find_running_idx(running.view_of(), meta.name) is .Some(ri) {
-                            MachineActorReply.Started { name: meta.name, guest_ip: running[ri].guest_ip.clone() }
-                        } else {
-                            let mp = bloodcrate_core.machine_paths(cfg.root_dir, meta.name)
-                            let sup = VmmSupervisor.new(VmmSupervisorConfig {
-                                enabled: cfg.vmm_enabled,
-                                vmm_bin: cfg.vmm_bin.clone(),
-                                kernel_path: cfg.kernel_path.clone(),
-                                initrd_path: cfg.initrd_path.clone(),
-                                disk_path: mp.disk_path,
-                                cmdline: bloodcrate_core.build_machine_cmdline(meta.name),
-                                vmm_sock: mp.vmm_sock,
-                                vmm_pid_file: mp.vmm_pid,
-                                console_log: mp.console_log,
-                                home_dir: cfg.home_dir.clone(),
-                                tmp_dir: cfg.tmp_dir.clone(),
-                                tmpdir_dir: cfg.tmpdir_dir.clone(),
-                                cpus: meta.cpus,
-                                memory_mib: meta.memory_mib,
-                                balloon_min_mib: meta.balloon_min_mib,
-                                enable_rosetta: cfg.enable_rosetta,
-                            })
-                            match sup.start() {
-                                .Ok(()) => {
-                                    let gip = if cfg.vmm_enabled { wait_machine_guest_ready(sup, 15000u64) } else { "" }
-                                    sync_guest_clock_on_sup(sup)
-                                    let attached = if cfg.vmm_enabled {
-                                        attach_hostsvc_tunnel_for_sup(sup, "m:${meta.name}", hostsvc_sink)
-                                    } else {
-                                        false
-                                    }
-                                    running.push(ManagedMachine {
-                                        name: meta.name.clone(),
-                                        sup: move sup,
-                                        bal_state: bloodcrate_core.BalloonPolicyState { current_target_mib: meta.memory_mib, idle_shrink_ticks: 0u32 },
-                                        guest_ip: gip.clone(),
-                                        hostsvc_attached: attached,
-                                    })
-                                    publish_machine_dns(running.view_of(), dns_store)
-                                    MachineActorReply.Started { name: meta.name, guest_ip: gip }
-                                },
-                                .Err(code) => {
-                                    sup.release()
-                                    MachineActorReply.Err { code }
-                                },
-                            }
-                        }
-                    },
-                    .Stop { name } => {
-                        if read_machine_meta(cfg.root_dir, name) is .None {
-                            MachineActorReply.Err { code: "machine_not_found" }
-                        } else {
-                            let _ = stop_and_remove_running(mut running, name)
-                            publish_machine_dns(running.view_of(), dns_store)
+                    .Start { name } => run_start_op(cfg, name, mut running, machines_cli, dns_store, hostsvc_sink),
+                    .Stop { name } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => {
+                            let _ = stop_and_remove_running(mut running, meta.name)
+                            sync_running_views(running.view_of(), machines_cli, dns_store)
                             MachineActorReply.Ok
-                        }
+                        },
                     },
-                    .Delete { name } => {
-                        let .Some(meta) = read_machine_meta(cfg.root_dir, name) else {
-                            let _ = reply.try_send(MachineActorReply.Err { code: "machine_not_found" })
-                            std.sync.Sink.release(move reply)
-                            continue
-                        }
-                        let _ = stop_and_remove_running(mut running, meta.name)
-                        publish_machine_dns(running.view_of(), dns_store)
-                        let mp = bloodcrate_core.machine_paths(cfg.root_dir, meta.name)
-                        let _ = try { std.sys.Fs.remove_tree(mp.dir)?; true } catch { std.sys.IoError { .. } => false }
-                        remove_path_quiet(mp.vmm_sock)
-                        remove_path_quiet(mp.vmm_pid)
-                        sync_managed_ssh_config(cfg.root_dir, cfg.is_default_root)
-                        MachineActorReply.Ok
+                    .Delete { name } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => {
+                            let _ = stop_and_remove_running(mut running, meta.name)
+                            sync_running_views(running.view_of(), machines_cli, dns_store)
+                            let mp = bloodcrate_core.machine_paths(cfg.root_dir, meta.name)
+                            let _ = try { std.sys.Fs.remove_tree(mp.dir)?; true } catch { std.sys.IoError { .. } => false }
+                            remove_path_quiet(mp.vmm_sock)
+                            remove_path_quiet(mp.vmm_pid)
+                            sync_managed_ssh_config(cfg.root_dir, cfg.is_default_root)
+                            MachineActorReply.Ok
+                        },
                     },
-                    .Clone { source, target } => {
-                        if find_running_idx(running.view_of(), source) is .Some(_) {
+                    .Clone { source, target } => match bloodcrate_core.validate_machine_name(source) {
+                        .Err(_) => MachineActorReply.Err { code: "machine_invalid" },
+                        .Ok(src_norm) => if find_running_idx(running.view_of(), src_norm) is .Some(_) {
                             MachineActorReply.Err { code: "machine_running" }
                         } else {
-                            match store_clone_machine(cfg.root_dir, source, target, epoch_s, cfg.is_default_root) {
+                            match store_clone_machine(cfg.root_dir, src_norm, target, epoch_s, cfg.is_default_root) {
                                 .Ok(_) => MachineActorReply.Ok,
                                 .Err(code) => MachineActorReply.Err { code },
                             }
-                        }
+                        },
                     },
-                    .SnapshotList { name } => {
-                        if read_machine_meta(cfg.root_dir, name) is .None {
-                            MachineActorReply.Err { code: "machine_not_found" }
-                        } else {
-                            MachineActorReply.Snapshots { items: list_machine_snapshots(cfg.root_dir, name) }
-                        }
+                    .SnapshotList { name } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => MachineActorReply.Snapshots { items: list_machine_snapshots(cfg.root_dir, meta.name) },
                     },
-                    .SnapshotCreate { name, snapshot } => {
-                        match store_snapshot_create(cfg.root_dir, name, snapshot) {
-                            .Ok(_) => MachineActorReply.Ok,
-                            .Err(code) => MachineActorReply.Err { code },
-                        }
-                    },
-                    .SnapshotRestore { name, snapshot } => {
-                        if find_running_idx(running.view_of(), name) is .Some(_) {
+                    .SnapshotCreate { name, snapshot } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => if find_running_idx(running.view_of(), meta.name) is .Some(_) {
                             MachineActorReply.Err { code: "machine_running" }
                         } else {
-                            match store_snapshot_restore(cfg.root_dir, name, snapshot) {
+                            match store_snapshot_create(cfg.root_dir, meta.name, snapshot) {
+                                .Ok(_) => MachineActorReply.Ok,
+                                .Err(code) => MachineActorReply.Err { code },
+                            }
+                        },
+                    },
+                    .SnapshotRestore { name, snapshot } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => if find_running_idx(running.view_of(), meta.name) is .Some(_) {
+                            MachineActorReply.Err { code: "machine_running" }
+                        } else {
+                            match store_snapshot_restore(cfg.root_dir, meta.name, snapshot) {
                                 .Ok(()) => MachineActorReply.Ok,
                                 .Err(code) => MachineActorReply.Err { code },
                             }
-                        }
+                        },
                     },
-                    .SnapshotDelete { name, snapshot } => {
-                        match store_snapshot_delete(cfg.root_dir, name, snapshot) {
-                            .Ok(()) => MachineActorReply.Ok,
-                            .Err(code) => MachineActorReply.Err { code },
-                        }
+                    .SnapshotDelete { name, snapshot } => match store_snapshot_delete(cfg.root_dir, name, snapshot) {
+                        .Ok(()) => MachineActorReply.Ok,
+                        .Err(code) => MachineActorReply.Err { code },
                     },
-                    .Export { name, output } => {
-                        if find_running_idx(running.view_of(), name) is .Some(_) {
+                    .Export { name, output } => match read_machine_meta(cfg.root_dir, name) {
+                        .None => MachineActorReply.Err { code: "machine_not_found" },
+                        .Some(meta) => if find_running_idx(running.view_of(), meta.name) is .Some(_) {
                             MachineActorReply.Err { code: "machine_running" }
                         } else {
-                            match store_export_machine(cfg.root_dir, name, output) {
+                            match store_export_machine(cfg.root_dir, meta.name, output) {
                                 .Ok(bytes) => MachineActorReply.Exported { bytes },
                                 .Err(code) => MachineActorReply.Err { code },
                             }
-                        }
+                        },
                     },
-                    .Import { name, input } => {
-                        match store_import_machine(cfg.root_dir, name, input, epoch_s, cfg.is_default_root) {
-                            .Ok(_) => MachineActorReply.Ok,
-                            .Err(code) => MachineActorReply.Err { code },
-                        }
+                    .Import { name, input } => match store_import_machine(cfg.root_dir, name, input, epoch_s, cfg.is_default_root) {
+                        .Ok(_) => MachineActorReply.Ok,
+                        .Err(code) => MachineActorReply.Err { code },
                     },
                     .ConnectVsock { name, port } => {
-                        if find_running_idx(running.view_of(), name) is .Some(ri) {
-                            match running[ri].sup.connect_vsock(port) {
-                                .Ok(fd) => MachineActorReply.Connected { raw_fd: std.os.into_raw(move fd) },
-                                .Err(code) => MachineActorReply.Err { code },
+                        let norm = match bloodcrate_core.validate_machine_name(name) { .Ok(n) => n, .Err(_) => "" }
+                        if find_running_idx(running.view_of(), norm) is .Some(ri) {
+                            if cfg.vmm_enabled && !running[ri].sup.is_vmm_alive() {
+                                let _ = stop_and_remove_running(mut running, norm)
+                                sync_running_views(running.view_of(), machines_cli, dns_store)
+                                MachineActorReply.Err { code: "machine_not_running" }
+                            } else {
+                                match running[ri].sup.connect_vsock_no_recover(port) {
+                                    .Ok(fd) => MachineActorReply.Connected { raw_fd: std.os.into_raw(move fd) },
+                                    .Err(code) => MachineActorReply.Err { code },
+                                }
                             }
                         } else {
                             MachineActorReply.Err { code: "machine_not_running" }
                         }
                     },
-                    .Compact { target } => {
-                        let results: Vec<DiskCompactResult> = []
-                        let want_all = target.is_empty() || target == "all"
-                        if (want_all || target == "docker") && !cfg.docker_disk_path.is_empty() && ((try std.sys.Fs.exists(cfg.docker_disk_path)).ok() ?? false) {
-                            let before = stat_alloc_bytes(cfg.docker_disk_path)
-                            let dst = vmm_cli.status()
-                            let tr = if dst.vm_running { vmm_cli.run_trim() } else { Result<u64, str>.Ok(0u64) }
-                            results.push(compact_one_disk("docker", cfg.docker_disk_path, before, dst.vm_running, tr))
-                        }
-                        let names = list_stored_machine_names(cfg.root_dir)
-                        for mname in names {
-                            if !want_all && mname != target {
-                                continue
-                            }
-                            let mp = bloodcrate_core.machine_paths(cfg.root_dir, mname)
-                            let before = stat_alloc_bytes(mp.disk_path)
-                            if find_running_idx(running.view_of(), mname) is .Some(ri) {
-                                let tr = running[ri].sup.run_trim()
-                                results.push(compact_one_disk(mname, mp.disk_path, before, true, tr))
-                            } else {
-                                results.push(compact_one_disk(mname, mp.disk_path, before, false, Result<u64, str>.Ok(0u64)))
-                            }
-                        }
-                        MachineActorReply.CompactDone { items: move results }
-                    },
+                    .Compact { target } => run_compact_op(cfg, target, vmm_cli, running.view_of()),
                     .Df => {
                         let dst = vmm_cli.status()
                         let ddf = if dst.vm_running && dst.docker_ready { fetch_docker_system_df(vmm_cli) } else { DockerDfStats {} }
@@ -402,7 +429,7 @@ pub fn run_machine_actor(
                             let _ = m.sup.stop()
                             m.sup.release()
                         }
-                        publish_machine_dns(running.view_of(), dns_store)
+                        sync_running_views(running.view_of(), machines_cli, dns_store)
                         MachineActorReply.Ok
                     },
                 }
@@ -412,13 +439,17 @@ pub fn run_machine_actor(
                 }
                 std.sync.Sink.release(move reply)
             },
-            .Err(.Timeout) => (),
+            .Err(.Timeout) => {
+                if reap_dead_machines(mut running, cfg.vmm_enabled) {
+                    sync_running_views(running.view_of(), machines_cli, dns_store)
+                }
+            },
             .Err(.Closed) => break,
         }
         let now = std.perf.now_ns()
         if !running.is_empty() && now >= last_tick_ns && (now - last_tick_ns) >= 2000000000u64 {
             last_tick_ns = now
-            let dns_dirty = false
+            let dns_dirty = reap_dead_machines(mut running, cfg.vmm_enabled)
             for i in 0u64..running.len() {
                 let sup_s = running[i].sup.share()
                 run_adaptive_balloon_tick(sup_s, mut running[i].bal_state)
@@ -438,7 +469,7 @@ pub fn run_machine_actor(
                 sup_s.release()
             }
             if dns_dirty {
-                publish_machine_dns(running.view_of(), dns_store)
+                sync_running_views(running.view_of(), machines_cli, dns_store)
             }
         }
         if !running.is_empty() && now >= last_clock_ns && (now - last_clock_ns) >= 30000000000u64 {
@@ -453,5 +484,6 @@ pub fn run_machine_actor(
         let _ = m.sup.stop()
         m.sup.release()
     }
+    machines_cli.set_running([])
     dns_store.update_machines([])
 }

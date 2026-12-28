@@ -246,15 +246,21 @@ test "machine_store_apfs_clone_snapshot_export_import_and_docker_df_parse" {
         assert ssh_cfg.contains("Host dev1.bloodcrate.local")
         assert ssh_cfg.contains("Host dev3.bloodcrate.local")
 
-        let df_raw = r#"{"Images":[{"Size":8000000,"Containers":1},{"Size":4000000,"Containers":0}],"Containers":[{"SizeRw":12345}],"Volumes":[{"UsageData":{"Size":65536}}],"BuildCache":[{"Size":99999,"InUse":false}]}"#
+        let df_raw = r#"{"Images":[{"Size":8000000,"Containers":1},{"Size":4000000,"Containers":0},{"Size":-1,"Containers":-1}],"Containers":[{"SizeRw":12345},{"SizeRw":-1}],"Volumes":[{"UsageData":{"Size":65536}},{"UsageData":null}],"BuildCache":[{"Size":99999,"InUse":false}]}"#
         let df = parse_docker_df_json(df_raw)
         assert df.available
-        assert df.images_count == 2u64
+        assert df.images_count == 3u64
         assert df.images_size == 12000000u64
         assert df.images_reclaimable == 4000000u64
-        assert df.containers_count == 1u64
+        assert df.containers_count == 2u64
+        assert df.volumes_count == 2u64
         assert df.volumes_size == 65536u64
         assert df.buildcache_reclaimable == 99999u64
+
+        // Verify read_machine_meta normalizes uppercase names and rejects traversal paths.
+        assert read_machine_meta(root, "DEV1") is .Some(_)
+        assert read_machine_meta(root, "../escape") is .None
+        assert read_machine_meta(root, "bad/name") is .None
     }
 }
 
@@ -316,6 +322,8 @@ test "hostsvc_bridge_forwards_ssh_agent_frames_over_unix_socket" {
                 let out = std.bytes.Bytes.new()
                 bloodcrate_wire.encode_hostsvc_open(1u32, bloodcrate_wire.HOSTSVC_KIND_SSH_AGENT, mut out)
                 bloodcrate_wire.encode_hostsvc_data(1u32, [0u8, 0u8, 0u8, 1u8, 11u8], mut out)
+                // Half-close write immediately after sending request; host must still deliver full reply.
+                bloodcrate_wire.encode_hostsvc_halfclose(1u32, mut out)
                 send_all_blocking(tun_guest, out.view_of())?
 
                 let rx_opt = poll_read_exact(tun_guest, 22u64, 2500u64)
