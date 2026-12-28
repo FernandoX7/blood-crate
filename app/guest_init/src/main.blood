@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_guest_init
 
-priv const TOKEN_LISTENER: u64 = 1u64
-priv const TOKEN_CLIENT: u64 = 2u64
-priv const VSOCK_PORT: u32 = 5000u32
-priv const READ_CHUNK: u64 = 4096u64
-priv const MAX_RX_BYTES: u64 = bloodcrate_wire.MAX_FRAME_BYTES + bloodcrate_wire.FRAME_HEADER_BYTES
-priv const MAX_TX_BYTES: u64 = 131072u64
+priv const VSOCK_RPC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_PORT
+priv const VSOCK_DOCKER_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
+priv const VSOCK_SHELL_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
+priv const SIGTERM_NUM: i32 = 15i32
+priv const RESTART_BACKOFF_NS: u64 = 2000000000u64
 
 priv fn log_line(msg: str) needs { bloodcrate_sys_linux.LinuxNative } {
     let out = std.bytes.Bytes.new()
@@ -26,256 +25,6 @@ priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.P
     }
 }
 
-priv fn read_meminfo() -> (u64, u64) needs { bloodcrate_sys_linux.LinuxNative } {
-    let got = bloodcrate_sys_linux.read_file_bounded("/proc/meminfo", 8192u64)
-    match got {
-        .Ok(raw) => {
-            let text = std.text.from_utf8_lossy(raw.view_of())
-            let avail = bloodcrate_core.parse_meminfo_kb(text, "MemAvailable:") ?? 0u64
-            let total = bloodcrate_core.parse_meminfo_kb(text, "MemTotal:") ?? 0u64
-            (avail, total)
-        },
-        .Err(_) => (0u64, 0u64),
-    }
-}
-
-priv fn handle_request(
-    move req: bloodcrate_wire.GuestRequest,
-    boot_ns: u64,
-    mut alloc_mb: u32,
-    mut should_shutdown: bool,
-) -> bloodcrate_wire.GuestResponse needs { bloodcrate_sys_linux.LinuxNative } {
-    match req {
-        .Ping { seq, payload } => {
-            let now = std.perf.now_ns()
-            let elapsed_ms = if now >= boot_ns { (now - boot_ns) / 1000000u64 } else { 0u64 }
-            bloodcrate_wire.GuestResponse.Pong { seq, echo: payload, guest_uptime_ms: elapsed_ms }
-        },
-        .VirtioFsProbe { path } => {
-            let got = bloodcrate_sys_linux.read_file_bounded(path, 4096u64)
-            match got {
-                .Ok(raw) => {
-                    let text = std.text.from_utf8_lossy(raw.view_of())
-                    bloodcrate_wire.GuestResponse.VirtioFsResult { ok: true, content: text, error_code: 0i32 }
-                },
-                .Err(code) => bloodcrate_wire.GuestResponse.VirtioFsResult { ok: false, content: "", error_code: code },
-            }
-        },
-        .AllocMem { megabytes, fill_byte } => {
-            let rc = bloodcrate_sys_linux.alloc_pages(megabytes, fill_byte)
-            if rc < 0i64 {
-                bloodcrate_wire.GuestResponse.Error { code: (-rc).to_i32(), message: "alloc_pages failed" }
-            } else {
-                alloc_mb = megabytes
-                let (avail, total) = read_meminfo()
-                bloodcrate_wire.GuestResponse.MemResult {
-                    allocated_mb: alloc_mb,
-                    mem_available_kb: avail,
-                    mem_total_kb: total,
-                }
-            }
-        },
-        .FreeMem => {
-            let _ = bloodcrate_sys_linux.free_pages()
-            alloc_mb = 0u32
-            let (avail, total) = read_meminfo()
-            bloodcrate_wire.GuestResponse.MemResult {
-                allocated_mb: 0u32,
-                mem_available_kb: avail,
-                mem_total_kb: total,
-            }
-        },
-        .MemInfo => {
-            let (avail, total) = read_meminfo()
-            bloodcrate_wire.GuestResponse.MemResult {
-                allocated_mb: alloc_mb,
-                mem_available_kb: avail,
-                mem_total_kb: total,
-            }
-        },
-        .Shutdown => {
-            should_shutdown = true
-            bloodcrate_wire.GuestResponse.Ack
-        },
-    }
-}
-
-priv fn flush_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { bloodcrate_sys_linux.LinuxNative } {
-    while !tx.is_empty() {
-        let step = bloodcrate_sys_linux.try_write_fd(fd, tx.view_of())
-        match step {
-            .Bytes(n) => tx.consume(n),
-            .WouldBlock => return true,
-            .Interrupted => continue,
-            .Eof => return false,
-            .Error { .. } => return false,
-        }
-    }
-    true
-}
-
-priv fn sync_client_interest(
-    mut poller: std.sys.Poller,
-    fd: std.os.Fd,
-    mut current: Option<std.sys.Interest>,
-    want_read: bool,
-    want_write: bool,
-) -> bool needs { std.sys.Poll } {
-    let desired = if want_read && want_write {
-        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Readable).with(.Writable))
-    } else if want_read {
-        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Readable))
-    } else if want_write {
-        Option<std.sys.Interest>.Some(std.sys.Interest.of(.Writable))
-    } else {
-        Option<std.sys.Interest>.None
-    }
-    if desired == current {
-        return true
-    }
-    let ok = match (current, desired) {
-        (.None, .Some(next)) => try {
-            std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_CLIENT }, next)?
-            true
-        } catch { std.sys.IoError { .. } => false },
-        (.Some(_), .Some(next)) => try {
-            std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOKEN_CLIENT }, next)?
-            true
-        } catch { std.sys.IoError { .. } => false },
-        (.Some(_), .None) => try {
-            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
-            true
-        } catch { std.sys.IoError { .. } => false },
-        (.None, .None) => true,
-    }
-    if ok {
-        current = desired
-    }
-    ok
-}
-
-priv fn serve_client(
-    move client: std.os.Fd,
-    boot_ns: u64,
-    mut alloc_mb: u32,
-) -> bool needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
-    defer bloodcrate_sys_linux.close_owned_fd(move client)
-    let poller = try { std.sys.Poll.open()? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    defer {
-        let _ = close_poller_quiet(mut poller)
-    }
-
-    let rx = std.bytes.Bytes.with_capacity(8192u64)
-    let tx = std.bytes.Bytes.with_capacity(8192u64)
-    let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
-    let reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None
-    let read_eof = false
-    let write_closed = false
-    let shutdown_requested = false
-
-    while true {
-        if shutdown_requested && tx.is_empty() {
-            return true
-        }
-        if write_closed || (read_eof && tx.is_empty()) {
-            break
-        }
-        let want_read = !read_eof && !shutdown_requested && tx.len() < MAX_TX_BYTES
-        let want_write = !tx.is_empty() && !write_closed
-        if !sync_client_interest(mut poller, client, mut reg, want_read, want_write) {
-            break
-        }
-
-        let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(500000000u64))?
-        } catch {
-            std.sys.IoError { .. } => break
-        }
-
-        if n_ev == 0u64 {
-            continue
-        }
-
-        for ev in events {
-            if ev.token.raw != TOKEN_CLIENT {
-                continue
-            }
-            if ev.writable && !tx.is_empty() && !write_closed {
-                if !flush_tx(client, mut tx) {
-                    write_closed = true
-                }
-            }
-            if (ev.readable || ev.hangup) && !read_eof && !shutdown_requested && tx.len() < MAX_TX_BYTES {
-                while rx.len() < MAX_RX_BYTES {
-                    let room = MAX_RX_BYTES - rx.len()
-                    let want = if room < READ_CHUNK { room } else { READ_CHUNK }
-                    let io = bloodcrate_sys_linux.try_read_fd(client, mut scratch.slice_mut(0u64, want))
-                    match io {
-                        .Bytes(n) => {
-                            rx.push_bytes(scratch.view_range(0u64, n))
-                        },
-                        .WouldBlock => break,
-                        .Interrupted => continue,
-                        .Eof => {
-                            read_eof = true
-                            break
-                        },
-                        .Error { .. } => {
-                            read_eof = true
-                            write_closed = true
-                            break
-                        },
-                    }
-                }
-                while !write_closed && !shutdown_requested {
-                    let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
-                        bloodcrate_wire.WireError.Truncated
-                        | bloodcrate_wire.WireError.BadMagic
-                        | bloodcrate_wire.WireError.FrameTooLarge
-                        | bloodcrate_wire.WireError.Malformed => {
-                            read_eof = true
-                            write_closed = true
-                            Option<Vec<u8>>.None
-                        }
-                    }
-                    let .Some(payload) = maybe else { break }
-                    let resp = try {
-                        let req = bloodcrate_wire.decode_request(payload.view_of())?
-                        handle_request(move req, boot_ns, mut alloc_mb, mut shutdown_requested)
-                    } catch {
-                        bloodcrate_wire.WireError.Truncated
-                        | bloodcrate_wire.WireError.BadMagic
-                        | bloodcrate_wire.WireError.FrameTooLarge
-                        | bloodcrate_wire.WireError.Malformed =>
-                            bloodcrate_wire.GuestResponse.Error { code: 22i32, message: "malformed frame" }
-                    }
-                    let encoded = try { bloodcrate_wire.encode_response(resp)? } catch {
-                        bloodcrate_wire.WireError.Truncated
-                        | bloodcrate_wire.WireError.BadMagic
-                        | bloodcrate_wire.WireError.FrameTooLarge
-                        | bloodcrate_wire.WireError.Malformed => break
-                    }
-                    tx.push_bytes(encoded.view_of())
-                }
-                if !tx.is_empty() && !write_closed {
-                    if !flush_tx(client, mut tx) {
-                        write_closed = true
-                    }
-                }
-            }
-            if ev.error {
-                read_eof = true
-                write_closed = true
-            }
-        }
-    }
-    let _ = sync_client_interest(mut poller, client, mut reg, false, false)
-    shutdown_requested
-}
-
 priv fn mount_or_log(source: str, target: str, fstype: str) needs { bloodcrate_sys_linux.LinuxNative } {
     let rc = bloodcrate_sys_linux.mount_fs(source, target, fstype, 0u64, "")
     if rc != 0i32 {
@@ -283,7 +32,7 @@ priv fn mount_or_log(source: str, target: str, fstype: str) needs { bloodcrate_s
     }
 }
 
-priv fn load_virtio_modules() needs { bloodcrate_sys_linux.LinuxNative } {
+priv fn load_boot_modules() needs { bloodcrate_sys_linux.LinuxNative } {
     let mods: Vec<str> = [
         "/lib/modules/vsock.ko",
         "/lib/modules/vmw_vsock_virtio_transport_common.ko",
@@ -291,63 +40,235 @@ priv fn load_virtio_modules() needs { bloodcrate_sys_linux.LinuxNative } {
         "/lib/modules/fuse.ko",
         "/lib/modules/virtiofs.ko",
         "/lib/modules/virtio_balloon.ko",
+        "/lib/modules/virtio_blk.ko",
+        "/lib/modules/crc16.ko",
+        "/lib/modules/crc32c_generic.ko",
+        "/lib/modules/libcrc32c.ko",
+        "/lib/modules/mbcache.ko",
+        "/lib/modules/jbd2.ko",
+        "/lib/modules/ext4.ko",
+        "/lib/modules/failover.ko",
+        "/lib/modules/net_failover.ko",
+        "/lib/modules/virtio_net.ko",
+        "/lib/modules/overlay.ko",
     ]
     for m in mods {
-        let rc = bloodcrate_sys_linux.load_kernel_module(m)
-        if rc != 0i32 {
-            log_line("module $m rc=$rc")
+        if bloodcrate_sys_linux.path_exists(m) {
+            let rc = bloodcrate_sys_linux.load_kernel_module(m)
+            if rc != 0i32 {
+                log_line("module $m rc=$rc")
+            }
         }
+    }
+}
+
+priv fn read_cmdline() -> str needs { bloodcrate_sys_linux.LinuxNative } {
+    match bloodcrate_sys_linux.read_file_bounded("/proc/cmdline", 4096u64) {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of()),
+        .Err(_) => "",
+    }
+}
+
+priv fn run_rootfs_bootstrap() -> u8 needs { bloodcrate_sys_linux.LinuxNative } {
+    let vfs_rc = bloodcrate_sys_linux.mount_fs("bloodcrate", "/mnt/host", "virtiofs", 0u64, "")
+    if vfs_rc != 0i32 {
+        log_line("BLOODCRATE_BOOTSTRAP_ERR virtiofs=$vfs_rc")
+        let _ = bloodcrate_sys_linux.poweroff()
+        return 1u8
+    }
+    let _ = bloodcrate_sys_linux.ms_move("/proc", "/mnt/host/proc")
+    let _ = bloodcrate_sys_linux.ms_move("/sys", "/mnt/host/sys")
+    let _ = bloodcrate_sys_linux.ms_move("/dev", "/mnt/host/dev")
+    let sw = bloodcrate_sys_linux.switch_root("/mnt/host")
+    if sw != 0i32 {
+        log_line("BLOODCRATE_BOOTSTRAP_ERR switch_root=$sw")
+        let _ = bloodcrate_sys_linux.poweroff()
+        return 1u8
+    }
+    mount_or_log("tmpfs", "/tmp", "tmpfs")
+    mount_or_log("tmpfs", "/run", "tmpfs")
+    let rc = bloodcrate_sys_linux.run_shell_wait("/bin/sh /bootstrap.sh", 300000u32)
+    if rc == 0i32 {
+        log_line("BLOODCRATE_BOOTSTRAP_DONE")
+    } else {
+        log_line("BLOODCRATE_BOOTSTRAP_ERR rc=$rc")
+    }
+    let _ = bloodcrate_sys_linux.poweroff()
+    if rc == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn read_eth0_ip() -> str needs { bloodcrate_sys_linux.LinuxNative } {
+    match bloodcrate_sys_linux.read_file_bounded("/run/bloodcrate-ip", 128u64) {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of()).trim(),
+        .Err(_) => "",
+    }
+}
+
+priv fn start_containerd() -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+    if !bloodcrate_sys_linux.path_exists("/usr/bin/containerd") {
+        return -1i32
+    }
+    bloodcrate_sys_linux.spawn_shell_bg(
+        "exec /usr/bin/containerd --state /run/containerd --root /var/lib/containerd",
+        "/var/log/containerd.log",
+    )
+}
+
+priv fn start_dockerd() -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+    if !bloodcrate_sys_linux.path_exists("/usr/bin/dockerd") {
+        return -1i32
+    }
+    bloodcrate_sys_linux.spawn_shell_bg(
+        "for i in $(seq 1 50); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.05; done; exec /usr/bin/dockerd -H unix:///run/docker.sock --containerd=/run/containerd/containerd.sock",
+        "/var/log/dockerd.log",
+    )
+}
+
+priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcrate_sys_linux.LinuxNative } {
+    let m_rc = bloodcrate_sys_linux.mount_fs("/dev/vda", "/mnt/root", "ext4", 1024u64, "")
+    if m_rc != 0i32 {
+        log_line("mount /dev/vda failed rc=$m_rc")
+        return m_rc
+    }
+    let _ = bloodcrate_sys_linux.ms_move("/proc", "/mnt/root/proc")
+    let _ = bloodcrate_sys_linux.ms_move("/sys", "/mnt/root/sys")
+    let _ = bloodcrate_sys_linux.ms_move("/dev", "/mnt/root/dev")
+    let sw_rc = bloodcrate_sys_linux.switch_root("/mnt/root")
+    if sw_rc != 0i32 {
+        log_line("switch_root /mnt/root failed rc=$sw_rc")
+        return sw_rc
+    }
+    state.disk_mounted = true
+
+    mount_or_log("devpts", "/dev/pts", "devpts")
+    mount_or_log("tmpfs", "/dev/shm", "tmpfs")
+    mount_or_log("tmpfs", "/run", "tmpfs")
+    mount_or_log("tmpfs", "/tmp", "tmpfs")
+    mount_or_log("cgroup2", "/sys/fs/cgroup", "cgroup2")
+
+    // Mount all optional VirtioFS host shares (quietly ignore unattached tags).
+    let vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", 0u64, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_HOME_TAG, "/mnt/hosthome", "virtiofs", 0u64, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMP_TAG, "/mnt/hosttmp", "virtiofs", 0u64, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMPDIR_TAG, "/mnt/hosttmpdir", "virtiofs", 0u64, "")
+
+    let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/net/ipv4/ip_forward", "1\n")
+    let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/kernel/hostname", "bloodcrate\n")
+
+    // Load netfilter/bridge modules and bring up lo + eth0 via VirtioNet DHCP.
+    let net_cmd = "modprobe -a overlay bridge br_netfilter veth nf_tables iptable_nat iptable_filter xt_MASQUERADE xt_addrtype xt_conntrack xt_nat 2>/dev/null || true; ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up; if [ -d /sys/class/net/eth0 ]; then ip link set eth0 up 2>/dev/null || ifconfig eth0 up; udhcpc -i eth0 -q -n -t 5 -T 1 -s /usr/share/udhcpc/default.script >/var/log/udhcpc.log 2>&1 || true; ip -4 -o addr show dev eth0 | awk '{split($4,a,\"/\"); print a[1]; exit}' > /run/bloodcrate-ip 2>/dev/null || true; fi"
+    let _ = bloodcrate_sys_linux.run_shell_wait(net_cmd, 15000u32)
+    state.ip_addr = read_eth0_ip()
+    state.net_up = !state.ip_addr.is_empty()
+
+    // Ensure /etc/resolv.conf has a usable fallback if DHCP did not populate one.
+    if !bloodcrate_sys_linux.path_exists("/etc/resolv.conf") {
+        let _ = bloodcrate_sys_linux.write_file_bytes("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+    }
+
+    state.containerd_pid = start_containerd()
+    state.dockerd_pid = start_dockerd()
+    log_line("rootfs=ok ip=${state.ip_addr} containerd_pid=${state.containerd_pid} dockerd_pid=${state.dockerd_pid}")
+    vfs_rc
+}
+
+pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.LinuxNative } {
+    let restart_containerd = false
+    let restart_dockerd = false
+    while true {
+        let pid = bloodcrate_sys_linux.reap_one()
+        if pid <= 0i32 {
+            break
+        }
+        if state.disk_mounted && pid == state.containerd_pid {
+            state.containerd_pid = -1i32
+            restart_containerd = true
+        } else if state.disk_mounted && pid == state.dockerd_pid {
+            state.dockerd_pid = -1i32
+            restart_dockerd = true
+        }
+    }
+    if !state.disk_mounted || (!restart_containerd && !restart_dockerd) {
+        return
+    }
+    let now = std.perf.now_ns()
+    if now >= state.last_restart_ns && (now - state.last_restart_ns) < RESTART_BACKOFF_NS {
+        return
+    }
+    state.last_restart_ns = now
+    if restart_containerd && state.containerd_pid <= 0i32 {
+        state.containerd_pid = start_containerd()
+        log_line("restarted containerd pid=${state.containerd_pid}")
+    }
+    if restart_dockerd && state.dockerd_pid <= 0i32 {
+        state.dockerd_pid = start_dockerd()
+        log_line("restarted dockerd pid=${state.dockerd_pid}")
+    }
+}
+
+priv fn stop_supervised_daemons(state: RuntimeState) needs { bloodcrate_sys_linux.LinuxNative } {
+    if state.dockerd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGTERM_NUM)
+    }
+    if state.containerd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.containerd_pid, SIGTERM_NUM)
+    }
+    if state.dockerd_pid > 1i32 || state.containerd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.run_shell_wait("sleep 0.4; sync", 2000u32)
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, bloodcrate_sys_linux.LinuxNative } {
-        let boot_ns = std.perf.now_ns()
+        let state = RuntimeState { boot_ns: std.perf.now_ns() }
         mount_or_log("proc", "/proc", "proc")
         mount_or_log("sysfs", "/sys", "sysfs")
         mount_or_log("devtmpfs", "/dev", "devtmpfs")
         mount_or_log("tmpfs", "/tmp", "tmpfs")
 
-        load_virtio_modules()
+        load_boot_modules()
 
-        let vfs_rc = bloodcrate_sys_linux.mount_fs("bloodcrate", "/mnt/host", "virtiofs", 0u64, "")
-        let listener_res = bloodcrate_sys_linux.vsock_listen(VSOCK_PORT, 16i32)
-        let listener = match move listener_res {
+        let cmdline = read_cmdline()
+        if cmdline.contains("bloodcrate_bootstrap=1") {
+            return run_rootfs_bootstrap()
+        }
+
+        let vfs_rc: i32 = -1i32
+        if bloodcrate_sys_linux.path_exists("/dev/vda") {
+            vfs_rc = setup_persistent_rootfs(mut state)
+        } else {
+            vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", 0u64, "")
+        }
+
+        let rpc_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_RPC_PORT, 32i32) {
             .Ok(fd) => move fd,
             .Err(code) => {
-                log_line("vsock listen failed errno=$code")
+                log_line("vsock rpc listen failed errno=$code")
                 let _ = bloodcrate_sys_linux.poweroff()
                 return 1u8
             },
         }
-        defer bloodcrate_sys_linux.close_owned_fd(move listener)
+        defer bloodcrate_sys_linux.close_owned_fd(move rpc_listener)
 
-        let poller = try { std.sys.Poll.open()? } catch {
-            std.sys.IoError { .. } => {
-                log_line("poll open failed")
+        let docker_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_DOCKER_PORT, 64i32) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                log_line("vsock docker listen failed errno=$code")
                 let _ = bloodcrate_sys_linux.poweroff()
                 return 1u8
-            }
+            },
         }
-        defer {
-            let _ = close_poller_quiet(mut poller)
+        defer bloodcrate_sys_linux.close_owned_fd(move docker_listener)
+
+        let shell_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_SHELL_PORT, 16i32) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                log_line("vsock shell listen failed errno=$code")
+                let _ = bloodcrate_sys_linux.poweroff()
+                return 1u8
+            },
         }
-        let reg = try {
-            std.sys.Poll.register_fd(
-                mut poller,
-                listener.borrow(),
-                std.sys.Token { raw: TOKEN_LISTENER },
-                std.sys.Interest.of(.Readable),
-            )?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !reg {
-            log_line("poll register failed")
-            let _ = bloodcrate_sys_linux.poweroff()
-            return 1u8
-        }
+        defer bloodcrate_sys_linux.close_owned_fd(move shell_listener)
 
         if vfs_rc == 0i32 {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=ok")
@@ -355,31 +276,10 @@ pub fn main() -> u8 {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=err:$vfs_rc")
         }
 
-        let alloc_mb: u32 = 0u32
-        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
-        while true {
-            let n = try {
-                std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(1000000000u64))?
-            } catch {
-                std.sys.IoError { .. } => break
-            }
-            if n == 0u64 {
-                continue
-            }
-            let accepted = bloodcrate_sys_linux.vsock_accept(listener)
-            match move accepted {
-                .Ok(client) => {
-                    let do_shutdown = serve_client(move client, boot_ns, mut alloc_mb)
-                    if do_shutdown {
-                        log_line("BLOODCRATE_GUEST_SHUTDOWN")
-                        let _ = bloodcrate_sys_linux.poweroff()
-                        return 0u8
-                    }
-                },
-                .Err(_) => continue,
-            }
-        }
+        let rc = run_guest_reactor(rpc_listener, docker_listener, shell_listener, mut state)
+        log_line("BLOODCRATE_GUEST_SHUTDOWN")
+        stop_supervised_daemons(state)
         let _ = bloodcrate_sys_linux.poweroff()
-        0u8
+        rc
     }
 }

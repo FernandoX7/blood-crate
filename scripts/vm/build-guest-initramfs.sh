@@ -31,7 +31,7 @@ echo "[guest-initramfs] static guest_init size: ${BIN_BYTES} bytes"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/tmp" "$STAGE/mnt/host" "$STAGE/lib/modules"
+mkdir -p "$STAGE/proc" "$STAGE/sys" "$STAGE/dev" "$STAGE/tmp" "$STAGE/run" "$STAGE/mnt/host" "$STAGE/mnt/root" "$STAGE/lib/modules"
 cp "$GUEST_BIN" "$STAGE/init"
 chmod 0755 "$STAGE/init"
 cp "$KERNEL_MODS"/*.ko "$STAGE/lib/modules/"

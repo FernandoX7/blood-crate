@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 set -euo pipefail
 
-# Downloads and extracts a pinned Alpine v3.22 ARM64 linux-virt kernel Image and required modules.
+# Downloads and extracts a pinned Alpine v3.22 ARM64 linux-virt kernel Image and required boot modules.
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 DL_DIR="$CACHE_ROOT/downloads"
 KERNEL_DIR="$CACHE_ROOT/kernel"
@@ -13,16 +13,41 @@ KERNEL_PKG="linux-virt-6.12.123-r0.apk"
 KERNEL_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea"
 KVER="6.12.123-0-virt"
 
+BOOT_MODS=(
+  "kernel/net/vmw_vsock/vsock.ko.gz"
+  "kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz"
+  "kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz"
+  "kernel/fs/fuse/fuse.ko.gz"
+  "kernel/fs/fuse/virtiofs.ko.gz"
+  "kernel/drivers/virtio/virtio_balloon.ko.gz"
+  "kernel/drivers/block/virtio_blk.ko.gz"
+  "kernel/lib/crc16.ko.gz"
+  "kernel/crypto/crc32c_generic.ko.gz"
+  "kernel/lib/libcrc32c.ko.gz"
+  "kernel/fs/mbcache.ko.gz"
+  "kernel/fs/jbd2/jbd2.ko.gz"
+  "kernel/fs/ext4/ext4.ko.gz"
+  "kernel/net/core/failover.ko.gz"
+  "kernel/drivers/net/net_failover.ko.gz"
+  "kernel/drivers/net/virtio_net.ko.gz"
+  "kernel/fs/overlayfs/overlay.ko.gz"
+)
+
 mkdir -p "$DL_DIR" "$MOD_DIR"
 
-if [ -f "$KERNEL_DIR/Image" ] \
-  && [ -f "$MOD_DIR/vsock.ko" ] \
-  && [ -f "$MOD_DIR/vmw_vsock_virtio_transport_common.ko" ] \
-  && [ -f "$MOD_DIR/vmw_vsock_virtio_transport.ko" ] \
-  && [ -f "$MOD_DIR/fuse.ko" ] \
-  && [ -f "$MOD_DIR/virtiofs.ko" ] \
-  && [ -f "$MOD_DIR/virtio_balloon.ko" ]; then
-  echo "[fetch-kernel] ready: $KERNEL_DIR/Image"
+all_ready=1
+if [ ! -f "$KERNEL_DIR/Image" ]; then
+  all_ready=0
+fi
+for rel in "${BOOT_MODS[@]}"; do
+  base="$(basename "$rel" .gz)"
+  if [ ! -f "$MOD_DIR/$base" ]; then
+    all_ready=0
+    break
+  fi
+done
+if [ "$all_ready" -eq 1 ]; then
+  echo "[fetch-kernel] ready: $KERNEL_DIR/Image (${#BOOT_MODS[@]} modules)"
   exit 0
 fi
 
@@ -43,14 +68,11 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-tar -xzf "$APK" -C "$TMP_DIR" \
-  "boot/vmlinuz-virt" \
-  "lib/modules/$KVER/kernel/net/vmw_vsock/vsock.ko.gz" \
-  "lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz" \
-  "lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz" \
-  "lib/modules/$KVER/kernel/fs/fuse/fuse.ko.gz" \
-  "lib/modules/$KVER/kernel/fs/fuse/virtiofs.ko.gz" \
-  "lib/modules/$KVER/kernel/drivers/virtio/virtio_balloon.ko.gz" 2>/dev/null || true
+TAR_ENTRIES=("boot/vmlinuz-virt")
+for rel in "${BOOT_MODS[@]}"; do
+  TAR_ENTRIES+=("lib/modules/$KVER/$rel")
+done
+tar -xzf "$APK" -C "$TMP_DIR" "${TAR_ENTRIES[@]}" 2>/dev/null || true
 
 python3 - "$TMP_DIR/boot/vmlinuz-virt" "$KERNEL_DIR/Image" <<'PY'
 import gzip, pathlib, struct, sys
@@ -69,18 +91,11 @@ tmp.replace(dst)
 print(f"[fetch-kernel] extracted ARM64 Image ({len(img)} bytes)")
 PY
 
-for rel in \
-  "kernel/net/vmw_vsock/vsock.ko.gz" \
-  "kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz" \
-  "kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz" \
-  "kernel/fs/fuse/fuse.ko.gz" \
-  "kernel/fs/fuse/virtiofs.ko.gz" \
-  "kernel/drivers/virtio/virtio_balloon.ko.gz"
-do
+for rel in "${BOOT_MODS[@]}"; do
   src="$TMP_DIR/lib/modules/$KVER/$rel"
   base="$(basename "$rel" .gz)"
   gzip -dc "$src" > "$MOD_DIR/$base.tmp"
   mv "$MOD_DIR/$base.tmp" "$MOD_DIR/$base"
 done
 
-echo "[fetch-kernel] ready: $KERNEL_DIR/Image + 6 modules"
+echo "[fetch-kernel] ready: $KERNEL_DIR/Image + ${#BOOT_MODS[@]} modules"

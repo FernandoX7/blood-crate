@@ -2,23 +2,41 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/reboot.h>
 #include <linux/reboot.h>
 #include <linux/vm_sockets.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "sys_linux.h"
 
-static void *g_alloc_ptr = NULL;
-static size_t g_alloc_len = 0;
+struct bc_fstrim_range {
+    uint64_t start;
+    uint64_t len;
+    uint64_t minlen;
+};
+
+#define BC_FITRIM _IOWR('X', 121, struct bc_fstrim_range)
+
+static char *const BC_DEFAULT_ENVP[] = {
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME=/root",
+    "TERM=xterm-256color",
+    NULL
+};
 
 static void bc_mkdir_p(const char *path) {
     if (path == NULL || path[0] == '\0') {
@@ -50,6 +68,36 @@ int32_t bc_linux_mount(const char *source, const char *target, const char *fstyp
         if (errno == EBUSY) {
             return 0;
         }
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t bc_linux_ms_move(const char *source, const char *target) {
+    if (source == NULL || target == NULL) {
+        return -EINVAL;
+    }
+    bc_mkdir_p(target);
+    if (mount(source, target, NULL, MS_MOVE, NULL) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t bc_linux_switch_root(const char *new_root) {
+    if (new_root == NULL || new_root[0] == '\0') {
+        return -EINVAL;
+    }
+    if (chdir(new_root) != 0) {
+        return -errno;
+    }
+    if (mount(".", "/", NULL, MS_MOVE, NULL) != 0) {
+        return -errno;
+    }
+    if (chroot(".") != 0) {
+        return -errno;
+    }
+    if (chdir("/") != 0) {
         return -errno;
     }
     return 0;
@@ -90,7 +138,7 @@ int32_t bc_linux_vsock_listen(uint32_t port, int32_t backlog) {
         close(fd);
         return -saved;
     }
-    if (listen(fd, backlog > 0 ? backlog : 16) != 0) {
+    if (listen(fd, backlog > 0 ? backlog : 64) != 0) {
         int saved = errno;
         close(fd);
         return -saved;
@@ -107,6 +155,42 @@ int32_t bc_linux_vsock_accept(int32_t listen_fd) {
         return -errno;
     }
     return fd;
+}
+
+int32_t bc_linux_unix_connect_nonblock(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return -EINVAL;
+    }
+    size_t n = strlen(path);
+    struct sockaddr_un addr;
+    if (n >= sizeof(addr.sun_path)) {
+        return -ENAMETOOLONG;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, n + 1);
+    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (errno != EINPROGRESS && errno != EAGAIN) {
+            int saved = errno;
+            close(fd);
+            return -saved;
+        }
+    }
+    return fd;
+}
+
+int32_t bc_linux_shutdown_write(int32_t fd) {
+    if (fd < 0) {
+        return 0;
+    }
+    if (shutdown((int)fd, SHUT_WR) != 0) {
+        return -errno;
+    }
+    return 0;
 }
 
 int64_t bc_linux_fd_read_nonblock(int32_t fd, uint8_t *buf, size_t len) {
@@ -159,23 +243,22 @@ int32_t bc_linux_close_fd(int32_t fd) {
     return 0;
 }
 
-int64_t bc_linux_free_pages(void) {
-    if (g_alloc_ptr == NULL || g_alloc_len == 0) {
+int64_t bc_linux_free_pages_slot(uint64_t ptr_raw, uint64_t len) {
+    if (ptr_raw == 0 || len == 0) {
         return 0;
     }
-    size_t freed = g_alloc_len;
-    (void)madvise(g_alloc_ptr, freed, MADV_DONTNEED);
-    (void)munmap(g_alloc_ptr, freed);
-    g_alloc_ptr = NULL;
-    g_alloc_len = 0;
-    return (int64_t)freed;
+    void *ptr = (void *)(uintptr_t)ptr_raw;
+    (void)madvise(ptr, (size_t)len, MADV_DONTNEED);
+    (void)munmap(ptr, (size_t)len);
+    return (int64_t)len;
 }
 
-int64_t bc_linux_alloc_pages(uint32_t megabytes, uint8_t fill_byte) {
-    if (megabytes == 0 || megabytes > 4096) {
+int64_t bc_linux_alloc_pages_slot(uint32_t megabytes, uint8_t fill_byte, uint64_t *out_ptr, uint64_t *out_len) {
+    if (out_ptr == NULL || out_len == NULL || megabytes == 0 || megabytes > 4096) {
         return -EINVAL;
     }
-    (void)bc_linux_free_pages();
+    *out_ptr = 0;
+    *out_len = 0;
     size_t bytes = (size_t)megabytes * 1024u * 1024u;
     void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
@@ -190,8 +273,8 @@ int64_t bc_linux_alloc_pages(uint32_t megabytes, uint8_t fill_byte) {
         p[off] = v;
         p[off + 2048u] = (uint8_t)(v ^ 0x5Au);
     }
-    g_alloc_ptr = mem;
-    g_alloc_len = bytes;
+    *out_ptr = (uint64_t)(uintptr_t)mem;
+    *out_len = (uint64_t)bytes;
     return (int64_t)bytes;
 }
 
@@ -221,6 +304,208 @@ int64_t bc_linux_read_file(const char *path, uint8_t *buf, size_t cap) {
     }
     close(fd);
     return (int64_t)total;
+}
+
+int32_t bc_linux_write_file(const char *path, const uint8_t *buf, size_t len) {
+    if (path == NULL) {
+        return -EINVAL;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return -errno;
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved = errno;
+            close(fd);
+            return -saved;
+        }
+        if (n == 0) {
+            break;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return 0;
+}
+
+int32_t bc_linux_path_exists(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    return access(path, F_OK) == 0 ? 1 : 0;
+}
+
+int32_t bc_linux_fstrim(const char *mount_path, uint64_t *trimmed_bytes_out) {
+    if (trimmed_bytes_out != NULL) {
+        *trimmed_bytes_out = 0;
+    }
+    if (mount_path == NULL || mount_path[0] == '\0') {
+        return -EINVAL;
+    }
+    int fd = open(mount_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    struct bc_fstrim_range range;
+    range.start = 0;
+    range.len = UINT64_MAX;
+    range.minlen = 0;
+    int rc = 0;
+    if (ioctl(fd, BC_FITRIM, &range) != 0) {
+        rc = -errno;
+    } else if (trimmed_bytes_out != NULL) {
+        *trimmed_bytes_out = range.len;
+    }
+    close(fd);
+    return rc;
+}
+
+int32_t bc_linux_spawn_shell_bg(const char *cmd, const char *log_path) {
+    if (cmd == NULL || cmd[0] == '\0') {
+        return -EINVAL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -errno;
+    }
+    if (pid == 0) {
+        (void)setsid();
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, 0);
+            if (dn > 2) close(dn);
+        }
+        if (log_path != NULL && log_path[0] != '\0') {
+            int lf = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (lf >= 0) {
+                (void)dup2(lf, 1);
+                (void)dup2(lf, 2);
+                if (lf > 2) close(lf);
+            }
+        }
+        char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        _exit(127);
+    }
+    return (int32_t)pid;
+}
+
+int32_t bc_linux_run_shell_wait(const char *cmd, uint32_t timeout_ms) {
+    if (cmd == NULL || cmd[0] == '\0') {
+        return -EINVAL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        return -errno;
+    }
+    if (pid == 0) {
+        char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
+        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        _exit(127);
+    }
+    uint32_t waited = 0;
+    for (;;) {
+        int status = 0;
+        pid_t got = waitpid(pid, &status, WNOHANG);
+        if (got == pid) {
+            if (WIFEXITED(status)) {
+                return WEXITSTATUS(status);
+            }
+            return 128 + WTERMSIG(status);
+        }
+        if (got < 0) {
+            return -errno;
+        }
+        if (timeout_ms > 0 && waited >= timeout_ms) {
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            return -ETIMEDOUT;
+        }
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+        (void)nanosleep(&ts, NULL);
+        waited += 20u;
+    }
+}
+
+int32_t bc_linux_open_pty_shell(int32_t *child_pid_out) {
+    if (child_pid_out != NULL) {
+        *child_pid_out = -1;
+    }
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (master < 0) {
+        return -errno;
+    }
+    int unlock = 0;
+    if (ioctl(master, TIOCSPTLCK, &unlock) != 0) {
+        int saved = errno;
+        close(master);
+        return -saved;
+    }
+    unsigned int ptn = 0;
+    if (ioctl(master, TIOCGPTN, &ptn) != 0) {
+        int saved = errno;
+        close(master);
+        return -saved;
+    }
+    char slave_path[64];
+    snprintf(slave_path, sizeof(slave_path), "/dev/pts/%u", ptn);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int saved = errno;
+        close(master);
+        return -saved;
+    }
+    if (pid == 0) {
+        close(master);
+        (void)setsid();
+        int slave = open(slave_path, O_RDWR);
+        if (slave < 0) {
+            _exit(126);
+        }
+        (void)ioctl(slave, TIOCSCTTY, 0);
+        (void)dup2(slave, 0);
+        (void)dup2(slave, 1);
+        (void)dup2(slave, 2);
+        if (slave > 2) {
+            close(slave);
+        }
+        char *argv[] = { "-sh", NULL };
+        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
+        _exit(127);
+    }
+    if (child_pid_out != NULL) {
+        *child_pid_out = (int32_t)pid;
+    }
+    return master;
+}
+
+int32_t bc_linux_reap_one(int32_t *exit_code_out) {
+    int status = 0;
+    pid_t got = waitpid(-1, &status, WNOHANG);
+    if (got <= 0) {
+        return 0;
+    }
+    if (exit_code_out != NULL) {
+        *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    }
+    return (int32_t)got;
+}
+
+int32_t bc_linux_kill_pid(int32_t pid, int32_t sig) {
+    if (pid <= 1) {
+        return -EINVAL;
+    }
+    if (kill((pid_t)pid, (int)sig) != 0) {
+        return -errno;
+    }
+    return 0;
 }
 
 int64_t bc_linux_write_console(const uint8_t *buf, size_t len) {

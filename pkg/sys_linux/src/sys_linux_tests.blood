@@ -14,6 +14,10 @@ test "stub_returns_enosys_on_macos" {
                 },
                 .Err(code) => assert code > 0i32,
             }
+            let slot = AllocSlot {}
+            assert alloc_pages_slot(mut slot, 1u32, 0x5Au8) < 0i64
+            assert free_pages_slot(mut slot) == 0i64
+            assert fstrim_mount("/").is_err()
         } else {
             let rc = mount_fs("", "", "", 0u64, "")
             assert rc <= 0i32
