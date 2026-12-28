@@ -10,8 +10,14 @@ pub enum BcrateCmd {
         cpus: u32 = 2u32,
         @cli.Command(long: "memory-mib", default: "2048", help: "VM memory in MiB")
         memory_mib: u64 = 2048u64,
+        @cli.Command(long: "no-rosetta", help: "Disable Apple Silicon Rosetta x86_64 emulation")
+        no_rosetta: bool = false,
+        @cli.Command(long: "dns-port", default: "10053", help: "Local UDP DNS responder port")
+        dns_port: u16 = 10053u16,
         @cli.Command(long: "symlink-docker-sock", help: "Symlink /var/run/docker.sock to BloodCrate")
         symlink_docker_sock: bool = false,
+        @cli.Command(long: "docker-sock-link", help: "Override Docker socket symlink path")
+        docker_sock_link: Option<str> = Option<str>.None,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -39,6 +45,15 @@ pub enum BcrateCmd {
     },
     @cli.Command(help: "Open an interactive shell inside the Linux VM")
     Shell {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Inspect or configure local *.bloodcrate.local DNS resolver")
+    Dns {
+        @cli.Command(long: "setup", help: "Write macOS /etc/resolver/bloodcrate.local")
+        setup: bool = false,
+        @cli.Command(long: "resolver-path", help: "Override resolver file path")
+        resolver_path: Option<str> = Option<str>.None,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -74,14 +89,23 @@ priv fn dispatch(cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
     bloodcrate_sys_darwin.DarwinNative,
 } {
     match cmd {
-        .Start { cpus, memory_mib, symlink_docker_sock, data_dir } => {
-            cmd_start(cpus, memory_mib, symlink_docker_sock, data_dir, locale)
+        .Start { cpus, memory_mib, no_rosetta, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
+            cmd_start(StartOpts {
+                cpus,
+                memory_mib,
+                no_rosetta,
+                dns_port,
+                symlink_docker_sock,
+                docker_sock_link: docker_sock_link.clone(),
+                data_dir: data_dir.clone(),
+            }, locale)
         },
         .Stop { data_dir } => cmd_stop(data_dir, locale),
         .Status { data_dir } => cmd_status(data_dir, locale),
         .Ps { all, data_dir } => cmd_ps(all, data_dir, locale),
         .Images { data_dir } => cmd_images(data_dir, locale),
         .Shell { data_dir } => cmd_shell(data_dir, locale),
+        .Dns { setup, resolver_path, data_dir } => cmd_dns(setup, resolver_path, data_dir, locale),
         .Doctor { data_dir } => cmd_doctor(data_dir, locale),
         .Version { data_dir } => cmd_version(data_dir, locale),
     }

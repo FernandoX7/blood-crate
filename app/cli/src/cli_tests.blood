@@ -11,10 +11,30 @@ test "cli_parses_all_subcommands" {
         }
     }
     match start_cmd {
-        .Start { cpus, memory_mib, symlink_docker_sock, data_dir } => {
+        .Start { cpus, memory_mib, no_rosetta, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
             assert cpus == 4u32
             assert memory_mib == 4096u64
+            assert !no_rosetta
+            assert dns_port == 10053u16
             assert symlink_docker_sock
+            assert docker_sock_link is .None
+            assert data_dir is .None
+        },
+        _ => assert false,
+    }
+
+    let dns_cmd = try {
+        cli.parse<BcrateCmd>(["dns", "--setup", "--resolver-path", "/tmp/bc-resolver-test"])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    match dns_cmd {
+        .Dns { setup, resolver_path, data_dir } => {
+            assert setup
+            assert (resolver_path ?? "") == "/tmp/bc-resolver-test"
             assert data_dir is .None
         },
         _ => assert false,
@@ -36,7 +56,7 @@ test "cli_parses_all_subcommands" {
         _ => assert false,
     }
 
-    let cmds: Vec<str> = ["stop", "status", "images", "shell", "doctor", "version"]
+    let cmds: Vec<str> = ["stop", "status", "images", "shell", "dns", "doctor", "version"]
     for name in cmds {
         let parsed_ok = try {
             let _ = cli.parse<BcrateCmd>([name.clone()])?
@@ -49,35 +69,50 @@ test "cli_parses_all_subcommands" {
 }
 
 test "status_parse_and_format_en_es" {
-    let raw = std.bytes.of_str(r#"{"version":"0.1.0","daemon_pid":123,"vm_running":true,"vm_pid":456,"vm_uptime_ms":2500,"cpus":2,"memory_mib":2048,"balloon_target_mib":256,"disk_mounted":true,"net_up":true,"docker_ready":true,"guest_ip":"192.168.64.5","docker_sock":"/tmp/docker.sock","disk_path":"/tmp/rootfs.raw"}"#)
+    let raw = std.bytes.of_str(r#"{"version":"0.1.0","daemon_pid":123,"vm_running":true,"vm_pid":456,"vm_uptime_ms":2500,"cpus":2,"memory_mib":2048,"balloon_min_mib":256,"balloon_target_mib":512,"guest_mem_total_mib":1980,"guest_mem_available_mib":1640,"guest_mem_cached_mib":120,"host_mem_pressure":"normal","disk_mounted":true,"net_up":true,"docker_ready":true,"rosetta_enabled":true,"guest_ip":"192.168.64.5","docker_sock":"/tmp/docker.sock","disk_path":"/tmp/rootfs.raw","dns_port":10053,"dns_domain":"bloodcrate.local","forwarded_ports":[8080,18080],"port_conflicts":[5000]}"#)
     let .Some(info) = parse_status_json(raw.view_of()) else {
         assert false
         return
     }
     assert info.vm_pid == 456u64
     assert info.guest_ip == "192.168.64.5"
+    assert info.rosetta_enabled
+    assert info.dns_port == 10053u64
+    assert info.forwarded_ports_count == 2u64
+    assert info.port_conflicts_count == 1u64
+    assert info.guest_mem_available_mib == 1640u64
 
     let en = format_status_lines(info, Option<u64>.Some(1u64), bloodcrate_l10n.Locale.En)
     let es = format_status_lines(info, Option<u64>.Some(2u64), bloodcrate_l10n.Locale.Es)
-    assert en.len() >= 8u64
+    assert en.len() >= 11u64
     assert en[0u64] == "BloodCrate Runtime Status"
     assert es[0u64] == "Estado del entorno BloodCrate"
 
     let has_en_one = false
+    let has_en_mem = false
+    let has_en_dns = false
+    let has_en_ros = false
+    let has_en_ports = false
     for l in en {
-        if l.contains("1 running container") {
-            has_en_one = true
-        }
+        if l.contains("1 running container") { has_en_one = true }
+        if l.contains("1640 MiB available / 1980 MiB total") { has_en_mem = true }
+        if l.contains("127.0.0.1:10053") { has_en_dns = true }
+        if l.contains("Rosetta x86_64 emulation: enabled") { has_en_ros = true }
+        if l.contains("2 active ports") { has_en_ports = true }
     }
-    assert has_en_one
+    assert has_en_one && has_en_mem && has_en_dns && has_en_ros && has_en_ports
 
     let has_es_two = false
+    let has_es_mem = false
+    let has_es_ros = false
+    let has_es_ports = false
     for l in es {
-        if l.contains("2 contenedores en ejecucion") {
-            has_es_two = true
-        }
+        if l.contains("2 contenedores en ejecucion") { has_es_two = true }
+        if l.contains("1640 MiB disponibles / 1980 MiB totales") { has_es_mem = true }
+        if l.contains("Emulacion Rosetta x86_64: habilitada") { has_es_ros = true }
+        if l.contains("2 puertos activos") { has_es_ports = true }
     }
-    assert has_es_two
+    assert has_es_two && has_es_mem && has_es_ros && has_es_ports
 }
 
 test "ps_and_images_format_en_es" {
@@ -136,4 +171,33 @@ test "pad_col_handles_exact_width_and_multibyte_utf8" {
     assert lines.len() == 3u64
     assert lines[1u64].contains("12345678901234")
     assert lines[1u64].contains("utf8-test")
+}
+
+test "dns_resolver_setup_and_symlink_override_temp_paths" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-cli-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let resolver_file = std.path.join(std.path.join(base, "resolver"), "bloodcrate.local")
+        let rc = cmd_dns(true, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En)
+        assert rc == 0u8
+        let txt = std.sys.Fs.read_text(resolver_file)?
+        assert txt.contains("nameserver 127.0.0.1")
+        assert txt.contains("port 10053")
+
+        let sock1 = std.path.join(base, "s1.sock")
+        let sock2 = std.path.join(base, "s2.sock")
+        let link_p = std.path.join(base, "docker.sock")
+        std.sys.write_text(sock1, "s1")?
+        std.sys.write_text(sock2, "s2")?
+        assert apply_cli_docker_sock_symlink(sock1, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.En)
+        assert std.sys.Fs.read_link(link_p)? == sock1
+        assert apply_cli_docker_sock_symlink(sock2, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.Es)
+        assert std.sys.Fs.read_link(link_p)? == sock2
+    }
 }

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+pub fn apply_cli_docker_sock_symlink(
+    sock_path: str,
+    link_override: Option<str>,
+    locale: bloodcrate_l10n.Locale,
+) -> bool needs { std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative } {
+    let link_path = match link_override {
+        .Some(p) => if p.is_empty() { bloodcrate_core.DEFAULT_DOCKER_SOCK_LINK } else { p },
+        .None => bloodcrate_core.DEFAULT_DOCKER_SOCK_LINK,
+    }
+    let rc = bloodcrate_sys_darwin.create_symlink(sock_path, link_path)
+    if rc == 0i32 {
+        write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
+        true
+    } else {
+        let ecode = -rc
+        let det = bloodcrate_l10n.t1(locale, "cli.err_errno", "code", "$ecode")
+        write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", det))
+        false
+    }
+}
+
+pub fn write_macos_resolver_config(path: str, port: u16) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt = try { Option<str>.Some(std.path.parent(path)?) } catch { std.NotFound => Option<str>.None }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !mk_ok {
+                return Result<(), str>.Err("mkdir")
+            }
+        }
+    }
+    let content = bloodcrate_core.format_macos_resolver_file(port)
+    try {
+        std.sys.write_text(path, content)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("write")
+    }
+}
+
+pub fn cmd_dns(
+    setup: bool,
+    resolver_path: Option<str>,
+    data_dir: Option<str>,
+    locale: bloodcrate_l10n.Locale,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Stdio,
+} {
+    let paths = resolve_paths(data_dir)
+    let port: u16 = match query_status(paths.docker_sock, 1500u64) {
+        .Some(st) => if st.dns_port > 0u64 && st.dns_port <= 65535u64 { st.dns_port.to_u16() } else { bloodcrate_core.DEFAULT_DNS_PORT },
+        .None => bloodcrate_core.DEFAULT_DNS_PORT,
+    }
+    let target = match resolver_path {
+        .Some(p) => if p.is_empty() { bloodcrate_core.DEFAULT_RESOLVER_PATH } else { p },
+        .None => bloodcrate_core.DEFAULT_RESOLVER_PATH,
+    }
+
+    if setup {
+        match write_macos_resolver_config(target, port) {
+            .Ok(()) => {
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("path", target),
+                    bloodcrate_l10n.arg("port", "$port"),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.dns_setup_done", args.view_of()))
+                return 0u8
+            },
+            .Err(_) => {
+                let hint = bloodcrate_l10n.t(locale, "cli.dns_setup_hint")
+                let args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("path", target),
+                    bloodcrate_l10n.arg("detail", hint),
+                ]
+                write_line(bloodcrate_l10n.t_args(locale, "cli.dns_setup_failed", args.view_of()))
+                return 1u8
+            },
+        }
+    }
+
+    write_line(bloodcrate_l10n.t(locale, "cli.dns_header"))
+    write_line(bloodcrate_l10n.t1(locale, "cli.dns_endpoint", "port", "$port"))
+    if file_exists(target) {
+        write_line(bloodcrate_l10n.t1(locale, "cli.dns_resolver_ok", "path", target))
+    } else {
+        write_line(bloodcrate_l10n.t1(locale, "cli.dns_resolver_missing", "path", target))
+        write_line(bloodcrate_l10n.t(locale, "cli.dns_setup_hint"))
+    }
+    0u8
+}

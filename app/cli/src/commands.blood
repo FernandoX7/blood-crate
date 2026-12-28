@@ -107,20 +107,6 @@ pub fn query_status(sock_path: str, timeout_ms: u64) -> Option<StatusInfo> needs
     }
 }
 
-priv fn maybe_create_symlink(sock_path: str, locale: bloodcrate_l10n.Locale) needs {
-    std.sys.Stdio,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
-    let rc = bloodcrate_sys_darwin.create_symlink(sock_path, "/var/run/docker.sock")
-    if rc == 0i32 {
-        write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
-    } else {
-        let ecode = -rc
-        let det = bloodcrate_l10n.t1(locale, "cli.err_errno", "code", "$ecode")
-        write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", det))
-    }
-}
-
 priv fn format_start_ready(locale: bloodcrate_l10n.Locale, ms: u64, socket: str) -> str {
     let args: Vec<bloodcrate_l10n.L10nArg> = [
         bloodcrate_l10n.arg("ms", "$ms"),
@@ -152,11 +138,18 @@ priv fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
     bloodcrate_l10n.t(locale, "cli.err_shell_protocol")
 }
 
+pub struct StartOpts {
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub no_rosetta: bool,
+    pub dns_port: u16,
+    pub symlink_docker_sock: bool,
+    pub docker_sock_link: Option<str>,
+    pub data_dir: Option<str>,
+}
+
 pub fn cmd_start(
-    cpus: u32,
-    memory_mib: u64,
-    symlink_docker_sock: bool,
-    data_dir: Option<str>,
+    opts: StartOpts,
     locale: bloodcrate_l10n.Locale,
 ) -> u8 needs {
     std.sys.Clock,
@@ -169,11 +162,11 @@ pub fn cmd_start(
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    let paths = resolve_paths(data_dir)
+    let paths = resolve_paths(opts.data_dir)
     if query_status(paths.docker_sock, 1500u64) is .Some(st) {
         if st.vm_running && st.docker_ready {
-            if symlink_docker_sock {
-                maybe_create_symlink(paths.docker_sock, locale)
+            if opts.symlink_docker_sock {
+                let _ = apply_cli_docker_sock_symlink(paths.docker_sock, opts.docker_sock_link, locale)
             }
             write_line(bloodcrate_l10n.t1(locale, "cli.start_already_running", "socket", paths.docker_sock))
             return 0u8
@@ -185,8 +178,8 @@ pub fn cmd_start(
             if query_status(paths.docker_sock, 1500u64) is .Some(cur) {
                 if cur.vm_running && cur.docker_ready {
                     let ms = (std.sys.Clock.now() - t0) / 1000000u64
-                    if symlink_docker_sock {
-                        maybe_create_symlink(paths.docker_sock, locale)
+                    if opts.symlink_docker_sock {
+                        let _ = apply_cli_docker_sock_symlink(paths.docker_sock, opts.docker_sock_link, locale)
                     }
                     write_line(format_start_ready(locale, ms, paths.docker_sock))
                     return 0u8
@@ -216,12 +209,23 @@ pub fn cmd_start(
         "--data-dir",
         paths.root_dir.clone(),
         "--cpus",
-        "$cpus",
+        "${opts.cpus}",
         "--memory-mib",
-        "$memory_mib",
+        "${opts.memory_mib}",
+        "--dns-port",
+        "${opts.dns_port}",
     ]
-    if symlink_docker_sock {
+    if opts.no_rosetta {
+        args.push("--no-rosetta")
+    }
+    if opts.symlink_docker_sock {
         args.push("--symlink-docker-sock")
+        if opts.docker_sock_link is .Some(lp) {
+            if !lp.is_empty() {
+                args.push("--docker-sock-link")
+                args.push(lp.clone())
+            }
+        }
     }
     let spawned_pid = match bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), paths.daemon_log) {
         .Ok(pid) => pid,

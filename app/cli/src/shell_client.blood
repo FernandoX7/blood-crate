@@ -2,6 +2,7 @@
 namespace bloodcrate_cli
 
 priv const TOK_STDIN: u64 = 2u64
+priv const TOK_WINCH: u64 = 3u64
 
 priv fn write_stdout_raw(data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let off: u64 = 0u64
@@ -30,6 +31,9 @@ priv fn write_stdout_raw(data: [u8]) needs { std.sys.Poll, bloodcrate_sys_darwin
 }
 
 priv fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bool needs { std.sys.Poll } {
+    if raw_fd < 0i32 {
+        return false
+    }
     let tmp = std.os.from_raw(raw_fd)
     let ok = try {
         std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
@@ -42,6 +46,9 @@ priv fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bo
 }
 
 priv fn deregister_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
+    if raw_fd < 0i32 {
+        return
+    }
     let tmp = std.os.from_raw(raw_fd)
     let _ = try {
         std.sys.Poll.deregister_fd(mut poller, tmp.borrow())?
@@ -50,6 +57,27 @@ priv fn deregister_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.s
         std.sys.IoError { .. } => false
     }
     let _ = std.os.into_raw(move tmp)
+}
+
+priv fn queue_current_winsize(mut to_sock: std.bytes.Bytes) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if bloodcrate_sys_darwin.get_tty_winsize(0i32) is .Some((rows, cols)) {
+        bloodcrate_wire.encode_shell_resize(rows, cols, mut to_sock)
+    } else if bloodcrate_sys_darwin.get_tty_winsize(1i32) is .Some((rows, cols)) {
+        bloodcrate_wire.encode_shell_resize(rows, cols, mut to_sock)
+    }
+}
+
+priv fn drain_winch_pipe(winch_fd: i32) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if winch_fd < 0i32 {
+        return
+    }
+    let drain = std.bytes.Bytes.zeroed(64u64)
+    while true {
+        match bloodcrate_sys_darwin.try_read_raw(winch_fd, mut drain.slice_mut(0u64, 64u64)) {
+            .Bytes(0u64) | .WouldBlock | .Eof | .Error { .. } => break,
+            .Bytes(_) | .Interrupted => continue,
+        }
+    }
 }
 
 pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
@@ -130,6 +158,13 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         }
     }
 
+    let winch_fd: i32 = if raw_tty { bloodcrate_sys_darwin.open_winch_watch() ?? -1i32 } else { -1i32 }
+    defer {
+        if winch_fd >= 0i32 {
+            bloodcrate_sys_darwin.close_winch_watch(winch_fd)
+        }
+    }
+
     if hend + 4u64 < head_buf.len() {
         write_stdout_raw(head_buf.view_range(hend + 4u64, head_buf.len()))
     }
@@ -148,8 +183,19 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         std.sys.IoError { .. } => return Result<(), str>.Err("poll_add_sock")
     }
     let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+    let winch_reg = if winch_fd >= 0i32 { register_raw_fd(mut poller, winch_fd, TOK_WINCH) } else { false }
+    defer {
+        if winch_reg {
+            deregister_raw_fd(mut poller, winch_fd)
+        }
+    }
 
     let to_sock = std.bytes.Bytes.new()
+    to_sock.push_str(bloodcrate_wire.SHELL_FRAME_MAGIC)
+    if raw_tty {
+        queue_current_winsize(mut to_sock)
+    }
+
     let scratch = std.bytes.Bytes.zeroed(4096u64)
     let sock_rx = std.bytes.Bytes.new()
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
@@ -181,9 +227,13 @@ pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
         }
         for i in 0u64..evs.len() {
             let ev = evs[i]
+            if ev.token.raw == TOK_WINCH && winch_reg {
+                drain_winch_pipe(winch_fd)
+                queue_current_winsize(mut to_sock)
+            }
             if ev.token.raw == TOK_STDIN && stdin_open {
                 match bloodcrate_sys_darwin.try_read_raw(0i32, mut scratch.slice_mut(0u64, 4096u64)) {
-                    .Bytes(n) => to_sock.push_bytes(scratch.view_range(0u64, n)),
+                    .Bytes(n) => bloodcrate_wire.encode_shell_data(scratch.view_range(0u64, n), mut to_sock),
                     .Eof | .Error { .. } => {
                         stdin_open = false
                         deregister_raw_fd(mut poller, 0i32)
