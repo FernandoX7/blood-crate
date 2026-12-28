@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const PULL_READ_CHUNK: u64 = 8192u64
+priv const MAX_PULL_STREAMS: u64 = 64u64
+priv const PULL_TOKEN_BASE: u64 = 500u64
+
+priv struct PullEntry {
+    active: bool = false,
+    closing: bool = false,
+    flight_id: u64 = 0u64,
+    fd: i32 = -1i32,
+    is_chunked: bool = false,
+    rem_len: Option<u64> = Option<u64>.None,
+    dec: ChunkDecoder = ChunkDecoder {},
+    pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    done: bool = false,
+}
+
+priv struct PullTableState {
+    next_id: u64 = 1u64,
+    entries: Vec<PullEntry> = [],
+}
+
+pub struct PullStreamTable {
+    priv state: std.sync.Shared<std.sync.Mutex<PullTableState>>,
+}
+
+pub fn PullStreamTable.new() -> PullStreamTable {
+    let entries: Vec<PullEntry> = Vec.with_capacity<PullEntry>(MAX_PULL_STREAMS)
+    for _i in 0u64..MAX_PULL_STREAMS {
+        entries.push(PullEntry {})
+    }
+    PullStreamTable {
+        state: std.sync.Shared.new_mutex<PullTableState>(PullTableState {
+            next_id: 1u64,
+            entries: move entries,
+        }),
+    }
+}
+
+pub fn PullStreamTable.share(t: PullStreamTable) -> PullStreamTable {
+    PullStreamTable { state: t.state.share() }
+}
+
+pub fn PullStreamTable.release(move t: PullStreamTable) {
+    let PullStreamTable { state } = move t
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn PullStreamTable.register(
+    t: PullStreamTable,
+    move fd: std.os.Fd,
+    head: UpstreamHead,
+    move initial: std.bytes.Bytes,
+) -> Option<http.FlightId> needs { std.sys.Net } {
+    let raw = std.os.into_raw(move fd)
+    let pending = std.bytes.Bytes.new()
+    let dec = ChunkDecoder.new()
+    let done = false
+    let rem_len = head.content_length
+    if head.is_chunked {
+        dec.feed(initial.view_of(), mut pending)
+        if dec.done || dec.failed {
+            done = true
+        }
+    } else if rem_len is .Some(cl) {
+        let take = if initial.len() < cl { initial.len() } else { cl }
+        if take > 0u64 {
+            pending.push_bytes(initial.view_range(0u64, take))
+        }
+        let left = cl - take
+        rem_len = Option<u64>.Some(left)
+        if left == 0u64 {
+            done = true
+        }
+    } else if !initial.is_empty() {
+        pending.push_bytes(initial.view_of())
+    }
+
+    let id_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.entries.len() {
+            if !st.entries[i].active && !st.entries[i].closing {
+                let fid = st.next_id
+                st.next_id = st.next_id + 1u64
+                st.entries[i].active = true
+                st.entries[i].closing = false
+                st.entries[i].flight_id = fid
+                st.entries[i].fd = raw
+                st.entries[i].is_chunked = head.is_chunked
+                st.entries[i].rem_len = rem_len
+                st.entries[i].dec = move dec
+                st.entries[i].pending = move pending
+                st.entries[i].done = done
+                return Option<u64>.Some(fid)
+            }
+        }
+        Option<u64>.None
+    })
+    match id_opt {
+        .Some(fid) => Option<http.FlightId>.Some(http.FlightId.new(fid)),
+        .None => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            Option<http.FlightId>.None
+        },
+    }
+}
+
+priv fn recv_raw_nonblock_net(raw_fd: i32, mut tmp: std.bytes.Bytes, max_bytes: u64) -> Result<u64, u8> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let res = try {
+        let n = std.sys.Net.recv_upto(fd, mut tmp, max_bytes)?
+        Result<u64, u8>.Ok(n)
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+        std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+        std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+    }
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+pub fn PullStreamTable.step_pull(
+    t: PullStreamTable,
+    flight: http.FlightId,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs { std.sys.Net } {
+    let fid = flight.raw()
+    let tmp = std.bytes.Bytes.with_capacity(PULL_READ_CHUNK)
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.entries.len() {
+            if !st.entries[i].active || st.entries[i].flight_id != fid {
+                continue
+            }
+            if !st.entries[i].done && st.entries[i].pending.len() < 32768u64 && st.entries[i].fd >= 0i32 {
+                while st.entries[i].pending.len() < 32768u64 {
+                    tmp.clear()
+                    match recv_raw_nonblock_net(st.entries[i].fd, mut tmp, PULL_READ_CHUNK) {
+                        .Ok(0u64) => {
+                            st.entries[i].done = true
+                            break
+                        },
+                        .Ok(n) => {
+                            if st.entries[i].is_chunked {
+                                st.entries[i].dec.feed(tmp.view_range(0u64, n), mut st.entries[i].pending)
+                                if st.entries[i].dec.done || st.entries[i].dec.failed {
+                                    st.entries[i].done = true
+                                    break
+                                }
+                            } else if st.entries[i].rem_len is .Some(rem) {
+                                let take = if n < rem { n } else { rem }
+                                if take > 0u64 {
+                                    st.entries[i].pending.push_bytes(tmp.view_range(0u64, take))
+                                }
+                                let next_rem = rem - take
+                                st.entries[i].rem_len = Option<u64>.Some(next_rem)
+                                if next_rem == 0u64 {
+                                    st.entries[i].done = true
+                                    break
+                                }
+                            } else {
+                                st.entries[i].pending.push_bytes(tmp.view_range(0u64, n))
+                            }
+                        },
+                        .Err(1u8) => break,
+                        .Err(2u8) => continue,
+                        .Err(_) => {
+                            st.entries[i].done = true
+                            break
+                        },
+                    }
+                }
+            }
+
+            if !st.entries[i].pending.is_empty() {
+                out.push_bytes(st.entries[i].pending.view_of())
+                st.entries[i].pending.clear()
+                if st.entries[i].done {
+                    st.entries[i].active = false
+                    st.entries[i].closing = true
+                    return http.PullStep.Done
+                }
+                return http.PullStep.More
+            }
+            if st.entries[i].done {
+                st.entries[i].active = false
+                st.entries[i].closing = true
+                return http.PullStep.Done
+            }
+            return http.PullStep.Wait
+        }
+        http.PullStep.Done
+    })
+}
+
+pub fn PullStreamTable.close_all(t: PullStreamTable) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.entries.len() {
+            if st.entries[i].active || st.entries[i].closing {
+                let raw_fd = st.entries[i].fd
+                st.entries[i].fd = -1i32
+                st.entries[i].active = false
+                st.entries[i].closing = false
+                st.entries[i].pending.clear()
+                if raw_fd >= 0i32 {
+                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                }
+            }
+        }
+    })
+}
+
+/// Wakes the HTTP reactor whenever any active `Outcome.Pull` upstream vsock stream has data ready,
+/// and owns final fd closure after deregistration to prevent fd-reuse races.
+pub fn run_pull_wake_poller(
+    table: PullStreamTable,
+    handle: http.ServerHandle,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let active_fds: Vec<i32> = []
+        let has_ready_buffered = false
+        std.sync.Shared.with_mutex(table.state, |mut st| {
+            for i in 0u64..st.entries.len() {
+                if st.entries[i].closing {
+                    let raw_fd = st.entries[i].fd
+                    st.entries[i].fd = -1i32
+                    st.entries[i].closing = false
+                    st.entries[i].pending.clear()
+                    if raw_fd >= 0i32 {
+                        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                    }
+                } else if st.entries[i].active {
+                    if st.entries[i].done || !st.entries[i].pending.is_empty() {
+                        has_ready_buffered = true
+                    } else if st.entries[i].fd >= 0i32 {
+                        active_fds.push(st.entries[i].fd)
+                    }
+                }
+            }
+        })
+        if has_ready_buffered {
+            handle.wake()
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(10000000u64))? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            continue
+        }
+        if active_fds.is_empty() {
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(20000000u64))? } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            continue
+        }
+        let reg_fds: Vec<i32> = []
+        for idx in 0u64..active_fds.len() {
+            let raw = active_fds[idx]
+            let tmp = std.os.from_raw(raw)
+            let ok = try {
+                std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: PULL_TOKEN_BASE + idx }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = std.os.into_raw(move tmp)
+            if ok {
+                reg_fds.push(raw)
+            }
+        }
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(20000000u64))? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        for raw in reg_fds {
+            let tmp = std.os.from_raw(raw)
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, tmp.borrow())?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = std.os.into_raw(move tmp)
+        }
+        if n_ev > 0u64 {
+            handle.wake()
+        }
+    }
+    table.close_all()
+}

@@ -87,11 +87,13 @@ priv fn pump_fd_duplex(
             }
         }
     }
-    deregister_fd_quiet(mut poller, fd, mut reg)
+    let _ = try { sync_fd_interest(mut poller, fd, std.sys.Token { raw: 7u64 }, mut reg, false, false)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
     tx_done && rx_done && rx_count == total_bytes
 }
 
-test "relay_bidirectional_handles_large_1mb_backpressure" {
+test "relay_mux_handles_large_1mb_backpressure" {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let payload_bytes: u64 = 1310720u64
         let (left_app, left_relay) = std.sys.Unix.pair_nonblocking()?
@@ -106,6 +108,23 @@ test "relay_bidirectional_handles_large_1mb_backpressure" {
         let raw_left_app = std.os.into_raw(move left_app)
         let raw_right_app = std.os.into_raw(move right_app)
 
+        let mux_ch = std.sync.Channel.new<MuxSession>(4u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let sess = MuxSession {
+            left_fd: move left_relay,
+            left_init: [],
+            right_fd: move right_relay,
+            right_init: [],
+        }
+        match mux_ch.try_send(move sess) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_mux_session(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(mux_ch)
+
         scope {
             let t_left = fork {
                 pump_fd_duplex(raw_left_app, 0x3Au8, 0xC5u8, payload_bytes)
@@ -113,19 +132,11 @@ test "relay_bidirectional_handles_large_1mb_backpressure" {
             let t_right = fork {
                 pump_fd_duplex(raw_right_app, 0xC5u8, 0x3Au8, payload_bytes)
             }
-            let empty = std.bytes.Bytes.new()
-            let stats_opt = try {
-                Option<RelayStats>.Some(relay_bidirectional(move left_relay, empty.view_of(), move right_relay, 10000u64)?)
-            } catch {
-                std.sys.IoError { .. } => Option<RelayStats>.None
-            }
+            run_relay_mux(mux_ch)
             let ok_left = std.tasks.Task.join_ok(move t_left)
             let ok_right = std.tasks.Task.join_ok(move t_right)
             assert ok_left
             assert ok_right
-            let .Some(stats) = stats_opt else { assert false }
-            assert stats.left_to_right == payload_bytes
-            assert stats.right_to_left == payload_bytes
         }
     }
 }
@@ -199,7 +210,7 @@ priv fn run_hc_left(raw_fd: i32) -> bool needs { std.sys.Net, std.sys.Poll, bloo
     ok_send && std.text.from_utf8_lossy(reply.view_of()) == "PONG"
 }
 
-test "relay_bidirectional_epipe_and_half_close_do_not_spin" {
+test "relay_mux_epipe_and_half_close_do_not_spin" {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let (left_peer, left_relay) = std.sys.Unix.pair_nonblocking()?
         let rp1 = try { Option<(std.os.Fd, std.os.Fd)>.Some(std.sys.Unix.pair_nonblocking()?) } catch {
@@ -211,16 +222,26 @@ test "relay_bidirectional_epipe_and_half_close_do_not_spin" {
             assert false
         }
         std.sys.Net.close_quiet(move right_peer)
-        let t0 = std.perf.now_ns()
-        let stats_res = try {
-            Option<RelayStats>.Some(relay_bidirectional(move left_relay, "HELLO", move right_relay, 2000u64)?)
-        } catch {
-            std.sys.IoError { .. } => Option<RelayStats>.None
+        let ch1 = std.sync.Channel.new<MuxSession>(2u64)
+        defer std.sync.Channel.close_drain(move ch1) { move s => close_mux_session(move s) }
+        let s1 = MuxSession {
+            left_fd: move left_relay,
+            left_init: std.bytes.of_str("HELLO"),
+            right_fd: move right_relay,
+            right_init: [],
         }
+        match ch1.try_send(move s1) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_mux_session(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(ch1)
+        let t0 = std.perf.now_ns()
+        run_relay_mux(ch1)
         let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
         std.sys.Net.close_quiet(move left_peer)
-        let .Some(stats) = stats_res else { assert false }
-        assert stats.left_to_right == 0u64
         assert elapsed_ms < 250u64
 
         let (hc_left_app, hc_left_relay) = std.sys.Unix.pair_nonblocking()?
@@ -234,40 +255,55 @@ test "relay_bidirectional_epipe_and_half_close_do_not_spin" {
         }
         let raw_hc_right = std.os.into_raw(move hc_right_app)
         let raw_hc_left = std.os.into_raw(move hc_left_app)
+        let ch2 = std.sync.Channel.new<MuxSession>(2u64)
+        defer std.sync.Channel.close_drain(move ch2) { move s => close_mux_session(move s) }
+        let s2 = MuxSession {
+            left_fd: move hc_left_relay,
+            left_init: [],
+            right_fd: move hc_right_relay,
+            right_init: [],
+        }
+        match ch2.try_send(move s2) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_mux_session(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(ch2)
         scope {
             let right_task = fork { run_hc_right(raw_hc_right) }
             let left_task = fork { run_hc_left(raw_hc_left) }
-            let empty = std.bytes.Bytes.new()
-            let hc_opt = try {
-                Option<RelayStats>.Some(relay_bidirectional(move hc_left_relay, empty.view_of(), move hc_right_relay, 3000u64)?)
-            } catch {
-                std.sys.IoError { .. } => Option<RelayStats>.None
-            }
+            run_relay_mux(ch2)
             let rok = std.tasks.Task.join_ok(move right_task)
             let lok = std.tasks.Task.join_ok(move left_task)
             assert rok
             assert lok
-            let .Some(hc_stats) = hc_opt else { assert false }
-            assert hc_stats.left_to_right == 4u64
-            assert hc_stats.right_to_left == 4u64
         }
     }
 }
 
-test "relay_bidirectional_propagates_poll_register_error_immediately" {
+test "relay_mux_drops_invalid_fd_immediately" {
     provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
-        let bad_left = std.os.from_raw(-1i32)
-        let bad_right = std.os.from_raw(-1i32)
-        let empty = std.bytes.Bytes.new()
-        let t0 = std.perf.now_ns()
-        let failed = try {
-            let _ = relay_bidirectional(move bad_left, empty.view_of(), move bad_right, 5000u64)?
-            false
-        } catch {
-            std.sys.IoError { .. } => true
+        let ch = std.sync.Channel.new<MuxSession>(2u64)
+        defer std.sync.Channel.close_drain(move ch) { move s => close_mux_session(move s) }
+        let s = MuxSession {
+            left_fd: std.os.from_raw(-1i32),
+            left_init: [],
+            right_fd: std.os.from_raw(-1i32),
+            right_init: [],
         }
+        match ch.try_send(move s) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_mux_session(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(ch)
+        let t0 = std.perf.now_ns()
+        run_relay_mux(ch)
         let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
-        assert failed
         assert elapsed_ms < 250u64
     }
 }

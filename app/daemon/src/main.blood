@@ -1,6 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
+priv const S_IFMT: u16 = 0xF000u16
+priv const S_IFSOCK: u16 = 0xC000u16
+
+priv struct DaemonOpts {
+    listen_sock: str = "",
+    data_dir: str = "",
+    vmm_bin: str = "",
+    kernel_path: str = "",
+    initrd_path: str = "",
+    disk_path: str = "",
+    cpus: u32 = 2u32,
+    memory_mib: u64 = 2048u64,
+    balloon_min_mib: u64 = 256u64,
+    no_vmm: bool = false,
+    symlink_docker_sock: bool = false,
+    show_help: bool = false,
+}
+
 priv fn write_line(msg: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(msg)
@@ -13,8 +31,13 @@ priv fn write_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv const S_IFMT: u16 = 0xF000u16
-priv const S_IFSOCK: u16 = 0xC000u16
+priv fn detect_daemon_locale() -> bloodcrate_l10n.Locale needs { std.sys.Env } {
+    bloodcrate_l10n.detect_locale(
+        std.sys.Env.var("LC_ALL"),
+        std.sys.Env.var("LC_MESSAGES"),
+        std.sys.Env.var("LANG"),
+    )
+}
 
 priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     let _ = try {
@@ -25,18 +48,30 @@ priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn prepare_unix_socket_path(sock_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn prepare_unix_socket_path(
+    sock_path: str,
+    locale: bloodcrate_l10n.Locale,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let st_opt = try {
         Option<std.sys.Stat>.Some(std.sys.Fs.lstat(sock_path)?)
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
-        std.sys.IoError { .. } => return Result<(), str>.Err("failed to stat socket path $sock_path"),
+        std.sys.IoError { .. } => return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stat", "path", sock_path)),
     }
     let .Some(st) = st_opt else {
         return Result<(), str>.Ok(())
     }
     if (st.mode & S_IFMT) != S_IFSOCK {
-        return Result<(), str>.Err("refusing to overwrite non-socket path $sock_path")
+        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_not_sock", "path", sock_path))
     }
     let active = try {
         let probe = std.sys.Unix.connect(sock_path)?
@@ -46,125 +81,351 @@ priv fn prepare_unix_socket_path(sock_path: str) -> Result<(), str> needs { std.
         std.sys.IoError { .. } => false
     }
     if active {
-        return Result<(), str>.Err("socket already active at $sock_path")
+        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_active", "path", sock_path))
     }
     try {
         std.sys.Fs.remove(sock_path)?
         Result<(), str>.Ok(())
     } catch {
-        std.sys.IoError { .. } => Result<(), str>.Err("failed to remove stale socket $sock_path")
+        std.sys.IoError { .. } => Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stale", "path", sock_path))
     }
 }
 
-priv fn serve_unix_socket(sock_path: str) -> u8 needs {
+priv fn resolve_default_vmm_bin() -> str needs { std.sys.Fs, std.sys.Process } {
+    let self_opt = try {
+        Option<str>.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    if self_opt is .Some(self_p) {
+        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
+        if parent_opt is .Some(dir) {
+            let sibling = std.path.join(dir, "bloodcrate-vmm")
+            let ex = try { std.sys.Fs.exists(sibling)? } catch { std.sys.IoError { .. } => false }
+            if ex {
+                return sibling
+            }
+        }
+    }
+    "dist/bloodcrate-vmm"
+}
+
+priv fn resolve_cache_root(home_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODCRATE_CACHE_DIR") is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) {
+        if !v.is_empty() {
+            return std.path.join(v, "bloodcrate")
+        }
+    }
+    std.path.join(std.path.join(home_dir, ".cache"), "bloodcrate")
+}
+
+priv fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Result<DaemonOpts, str> {
+    let opts = DaemonOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            return Result<DaemonOpts, str>.Ok(move opts)
+        } else if a == "--no-vmm" {
+            opts.no_vmm = true
+            i = i + 1u64
+        } else if a == "--symlink-docker-sock" {
+            opts.symlink_docker_sock = true
+            i = i + 1u64
+        } else if a == "--listen"
+            || a == "--data-dir"
+            || a == "--vmm-bin"
+            || a == "--kernel"
+            || a == "--initrd"
+            || a == "--disk"
+            || a == "--cpus"
+            || a == "--memory-mib"
+            || a == "--balloon-min-mib"
+        {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
+            }
+            let v = args[i + 1u64].clone()
+            if a == "--listen" {
+                opts.listen_sock = v
+            } else if a == "--data-dir" {
+                opts.data_dir = v
+            } else if a == "--vmm-bin" {
+                opts.vmm_bin = v
+            } else if a == "--kernel" {
+                opts.kernel_path = v
+            } else if a == "--initrd" {
+                opts.initrd_path = v
+            } else if a == "--disk" {
+                opts.disk_path = v
+            } else if a == "--cpus" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 2u64
+                if n >= 1u64 && n <= 32u64 {
+                    opts.cpus = n.to_u32()
+                }
+            } else if a == "--memory-mib" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 2048u64
+                if n >= 128u64 && n <= 65536u64 {
+                    opts.memory_mib = n
+                }
+            } else if a == "--balloon-min-mib" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 256u64
+                if n >= 128u64 && n <= 65536u64 {
+                    opts.balloon_min_mib = n
+                }
+            }
+            i = i + 2u64
+        } else {
+            return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_unknown_arg", "arg", a))
+        }
+    }
+    Result<DaemonOpts, str>.Ok(move opts)
+}
+
+priv struct DaemonEnv {
+    sup: VmmSupervisor,
+    sock_path: str,
+    daemon_pid_file: str,
+    symlink_docker_sock: bool,
+}
+
+priv fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Result<DaemonEnv, u8> needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
-    std.sys.Clock,
+    std.sys.Process,
     std.sys.Stdio,
-    std.tasks.Tasks,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    match prepare_unix_socket_path(sock_path) {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let paths = if opts.data_dir.is_empty() {
+        bloodcrate_core.runtime_paths_from_home(home)
+    } else {
+        bloodcrate_core.runtime_paths_from_root(opts.data_dir)
+    }
+    ensure_dir_quiet(paths.run_dir)
+    ensure_dir_quiet(paths.data_dir)
+    ensure_dir_quiet(paths.logs_dir)
+
+    let sock_path = if opts.listen_sock.is_empty() { paths.docker_sock.clone() } else { opts.listen_sock.clone() }
+    match prepare_unix_socket_path(sock_path, locale) {
         .Ok(()) => (),
         .Err(msg) => {
-            write_line("daemon: $msg")
-            return 1u8
+            write_line(msg)
+            return Result<DaemonEnv, u8>.Err(1u8)
         },
     }
 
-    let ch = std.sync.Channel.new<UpgradedPayload>(16u64)
-    defer std.sync.Channel.close_drain(move ch) { move p => close_upgraded_payload(move p) }
-    let sink = ch.sink()
-    defer std.sync.Sink.release(move sink)
+    let cache = resolve_cache_root(home)
+    let vmm_bin = if opts.vmm_bin.is_empty() { resolve_default_vmm_bin() } else { opts.vmm_bin.clone() }
+    let kernel = if opts.kernel_path.is_empty() { std.path.join(std.path.join(cache, "kernel"), "Image") } else { opts.kernel_path.clone() }
+    let initrd = if opts.initrd_path.is_empty() { std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz") } else { opts.initrd_path.clone() }
+    let disk = if opts.disk_path.is_empty() { std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw") } else { opts.disk_path.clone() }
+    let tmpdir_val = std.sys.Env.var("TMPDIR") ?? ""
 
-    let bound = try { http.BoundServer.bind_unix(sock_path, http.ServerConfig {})? } catch {
-        std.sys.IoError { .. } => {
-            write_line("daemon: failed to bind $sock_path")
-            return 1u8
+    let sup = VmmSupervisor.new(VmmSupervisorConfig {
+        enabled: !opts.no_vmm,
+        vmm_bin: move vmm_bin,
+        kernel_path: move kernel,
+        initrd_path: move initrd,
+        disk_path: move disk,
+        vmm_sock: paths.vmm_sock.clone(),
+        vmm_pid_file: paths.vmm_pid.clone(),
+        console_log: paths.console_log.clone(),
+        docker_sock: sock_path.clone(),
+        home_dir: home.clone(),
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: move tmpdir_val,
+        cpus: opts.cpus,
+        memory_mib: opts.memory_mib,
+        balloon_min_mib: opts.balloon_min_mib,
+    })
+
+    if !opts.no_vmm {
+        match sup.start() {
+            .Ok(()) => (),
+            .Err(detail) => {
+                sup.release()
+                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", detail))
+                return Result<DaemonEnv, u8>.Err(1u8)
+            },
         }
     }
-    defer remove_path_quiet(sock_path)
-    let (server, handle) = move bound
-    defer handle.release()
 
-    scope {
-        let relay_loop = fork {
-            while true {
-                let got = try { Option<UpgradedPayload>.Some(ch.recv()?) } catch {
-                    std.sync.ChannelClosed => Option<UpgradedPayload>.None
-                }
-                let .Some(payload) = move got else { break }
-                let UpgradedPayload { fd: client_fd, buffered } = move payload
-                let pair_res = try {
-                    Option<(std.os.Fd, std.os.Fd)>.Some(std.sys.Unix.pair_nonblocking()?)
-                } catch {
-                    std.sys.IoError { .. } => Option<(std.os.Fd, std.os.Fd)>.None
-                }
-                match move pair_res {
-                    .Some((left_peer, right_peer)) => {
-                        std.sys.Net.close_quiet(move right_peer)
-                        let _ = try {
-                            let _ = relay_bidirectional(move client_fd, buffered.view_of(), move left_peer, 1000u64)?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false
-                        }
-                    },
-                    .None => std.sys.Net.close_quiet(move client_fd),
-                }
-            }
-        }
-
-        provide {
-            HijackExchange(sink),
-            http.Ticker.None,
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.PipeLane.None,
-        } {
-            let _ = try {
-                server.run_unix()?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-                http.RouteConflict.Duplicate { .. }
-                | http.RouteConflict.AmbiguousParam { .. }
-                | http.RouteConflict.AmbiguousAffix { .. }
-                | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. }
-                | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
-            }
-        }
-        std.sync.Channel.close(ch)
-        std.tasks.Task.join_ok(move relay_loop)
-    }
-    0u8
+    let dpid = bloodcrate_sys_darwin.current_pid()
+    let _ = try { std.sys.write_text(paths.daemon_pid, "$dpid\n")?; true } catch { std.sys.IoError { .. } => false }
+    Result<DaemonEnv, u8>.Ok(DaemonEnv {
+        sup: move sup,
+        sock_path: move sock_path,
+        daemon_pid_file: paths.daemon_pid.clone(),
+        symlink_docker_sock: opts.symlink_docker_sock,
+    })
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let locale = detect_daemon_locale()
         let args = std.os.args()
-        if args.is_empty() {
-            let locale = bloodcrate_l10n.negotiate_locale(std.sys.Env.var("LANG") ?? "en")
-            let banner = bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady)
-            write_line(banner)
-            return 0u8
-        }
-        if args.len() == 1u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
-            write_line("bloodcrate-daemon [--listen /path/to/bloodcrate.sock]")
-            return 0u8
-        }
-        if args[0u64] == "--listen" {
-            if args.len() != 2u64 || args[1u64].is_empty() {
-                write_line("daemon: --listen requires a single socket path")
+        let opts = match parse_daemon_args(args, locale) {
+            .Ok(o) => move o,
+            .Err(msg) => {
+                write_line(msg)
                 return 2u8
-            }
-            return serve_unix_socket(args[1u64])
+            },
         }
-        let bad = args[0u64]
-        write_line("daemon: unknown argument: $bad")
-        2u8
+        if opts.show_help {
+            write_line(bloodcrate_l10n.t(locale, "daemon.usage"))
+            return 0u8
+        }
+        let env = match init_daemon_env(opts, locale) {
+            .Ok(e) => move e,
+            .Err(code) => return code,
+        }
+        let DaemonEnv { sup, sock_path, daemon_pid_file, symlink_docker_sock } = move env
+        defer sup.release()
+        defer remove_path_quiet(daemon_pid_file)
+
+        let server_cfg = http.ServerConfig {
+            config: http.Config {
+                max_body: MAX_DOCKER_REQ_BODY,
+                idle_ms: 300000u64,
+                write_ms: 120000u64,
+            },
+            max_conns: 128u64,
+            drain_ms: 3000u64,
+        }
+        let bound = try { http.BoundServer.bind_unix(sock_path, move server_cfg)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = sup.stop()
+                write_line(bloodcrate_l10n.t1(locale, "daemon.err_bind", "path", sock_path))
+                return 1u8
+            }
+        }
+        defer remove_path_quiet(sock_path)
+        let (server, handle) = move bound
+        defer handle.release()
+
+        if symlink_docker_sock {
+            let rc = bloodcrate_sys_darwin.create_symlink(sock_path, "/var/run/docker.sock")
+            if rc == 0i32 {
+                write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
+            }
+        }
+
+        let max_w = http.WorkerPool.max_workers()
+        let worker_n = if max_w > 4u64 { 4u64 } else { max_w }
+        let wpool_res = try {
+            Result<http.WorkerPool, str>.Ok(http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 64u64 },
+                workers: worker_n,
+                max_response_bytes: 33554432u64,
+            })?)
+        } catch {
+            http.WorkerLimitExceeded { .. } => Result<http.WorkerPool, str>.Err("worker_limit")
+        }
+        let .Ok(wpool) = move wpool_res else {
+            server.close()
+            let _ = sup.stop()
+            return 1u8
+        }
+        defer wpool.release()
+
+        let mux_ch = std.sync.Channel.new<MuxSession>(64u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let mux_sink = mux_ch.sink()
+        defer std.sync.Sink.release(move mux_sink)
+
+        let pulls = PullStreamTable.new()
+        defer pulls.release()
+        let upgrades = PendingUpgradeTable.new()
+        defer upgrades.release()
+        let stop_bg = std.sync.Atomic.new<bool>(false)
+
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(64u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(sup.config(), vmm_ch.sink())
+        defer vmm_cli.release()
+
+        write_line(bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady))
+        write_line(bloodcrate_l10n.t1(locale, "daemon.listening", "socket", sock_path))
+
+        let cli_w = vmm_cli.share()
+        let pulls_w = pulls.share()
+        let h_w = handle.share()
+        let h_ex = handle.share()
+
+        provide {
+            DockerWorkerHandler(cli_w, pulls_w, h_w, locale),
+            http.SseHub.None,
+        } {
+            scope {
+                let actor_task = fork {
+                    let sup_actor = sup.share()
+                    defer sup_actor.release()
+                    run_vmm_actor(sup_actor, vmm_ch, locale)
+                }
+                let worker_task = fork {
+                    let wpool_run = wpool.share()
+                    defer wpool_run.release()
+                    wpool_run.run()
+                }
+                let mux_task = fork {
+                    run_relay_mux(mux_ch)
+                }
+                let wake_task = fork {
+                    let pulls_wake = pulls.share()
+                    let h_wake = handle.share()
+                    defer pulls_wake.release()
+                    defer h_wake.release()
+                    run_pull_wake_poller(pulls_wake, h_wake, stop_bg)
+                }
+
+                provide {
+                    DockerExchange(vmm_cli, pulls, upgrades, mux_sink, h_ex, locale),
+                    http.Ticker.None,
+                    http.WorkerLane.FromPool(wpool),
+                    http.PipeLane.None,
+                } {
+                    let _ = try {
+                        server.run_unix()?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                        http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+                    }
+                }
+                h_ex.release()
+                stop_bg.store(true, std.sync.Ordering.Release)
+                wpool.close()
+                vmm_cli.close_sink()
+                std.sync.Channel.close(vmm_ch)
+                std.sync.Channel.close(mux_ch)
+                std.tasks.Task.join_ok(move worker_task)
+                std.tasks.Task.join_ok(move mux_task)
+                std.tasks.Task.join_ok(move wake_task)
+                std.tasks.Task.join_ok(move actor_task)
+            }
+        }
+        cli_w.release()
+        pulls_w.release()
+        h_w.release()
+
+        upgrades.close_all()
+        pulls.close_all()
+        let _ = sup.stop()
+        0u8
     }
 }

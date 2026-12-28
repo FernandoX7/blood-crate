@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn rewrite_bind_entry(entry: str, home_dir: str, tmp_dir: str, tmpdir_dir: str) -> str {
+    let colon = try { entry.find(":")? } catch { std.NotFound => return entry.clone() }
+    if colon == 0u64 {
+        return entry.clone()
+    }
+    let src = entry[0u64..colon].clone()
+    let rest = entry[colon..entry.len()]
+    let translated = bloodcrate_core.translate_host_path_to_guest(src, home_dir, tmp_dir, tmpdir_dir)
+    "$translated$rest"
+}
+
+priv fn copy_json_value(
+    c: std.json.Cursor,
+    mut w: std.json.Writer,
+    in_host_config: bool,
+    home_dir: str,
+    tmp_dir: str,
+    tmpdir_dir: str,
+) fails { std.json.Bad } {
+    let k = c.kind()?
+    match k {
+        .Null => w.null(),
+        .Bool => w.bool(c.as_bool()?),
+        .Number => w.raw(std.text.from_utf8_lossy(c.raw()?))?,
+        .Str => w.str(c.as_str()?),
+        .Array => {
+            w.begin_array()
+            let iter = c
+            while true {
+                let .Some(el) = iter.next_elem()? else { break }
+                copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+            }
+            w.end_array()
+        },
+        .Object => {
+            w.begin_object()
+            let iter = c
+            while true {
+                let .Some(f) = iter.next_field()? else { break }
+                let fname = f.key_str()?
+                w.key(fname)
+                if !in_host_config && fname == "HostConfig" && f.value.kind()? == std.json.Kind.Object {
+                    copy_json_value(f.value, mut w, true, home_dir, tmp_dir, tmpdir_dir)?
+                } else if in_host_config && fname == "Binds" && f.value.kind()? == std.json.Kind.Array {
+                    w.begin_array()
+                    let b_it = f.value
+                    while true {
+                        let .Some(el) = b_it.next_elem()? else { break }
+                        if el.kind()? == std.json.Kind.Str {
+                            w.str(rewrite_bind_entry(el.as_str()?, home_dir, tmp_dir, tmpdir_dir))
+                        } else {
+                            copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                        }
+                    }
+                    w.end_array()
+                } else if in_host_config && fname == "Mounts" && f.value.kind()? == std.json.Kind.Array {
+                    w.begin_array()
+                    let m_it = f.value
+                    while true {
+                        let .Some(el) = m_it.next_elem()? else { break }
+                        if el.kind()? == std.json.Kind.Object {
+                            let is_bind = match el.opt_str("Type")? {
+                                .Some(t) => t == "bind",
+                                .None => false,
+                            }
+                            if is_bind {
+                                w.begin_object()
+                                let o_it = el
+                                while true {
+                                    let .Some(mf) = o_it.next_field()? else { break }
+                                    let mk = mf.key_str()?
+                                    w.key(mk)
+                                    if mk == "Source" && mf.value.kind()? == std.json.Kind.Str {
+                                        let src = mf.value.as_str()?
+                                        w.str(bloodcrate_core.translate_host_path_to_guest(src, home_dir, tmp_dir, tmpdir_dir))
+                                    } else {
+                                        copy_json_value(mf.value, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                                    }
+                                }
+                                w.end_object()
+                            } else {
+                                copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                            }
+                        } else {
+                            copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                        }
+                    }
+                    w.end_array()
+                } else {
+                    copy_json_value(f.value, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                }
+            }
+            w.end_object()
+        },
+    }
+}
+
+/// Rewrites macOS host paths inside `POST /containers/create` (`HostConfig.Binds` and `HostConfig.Mounts`)
+/// into their VirtioFS guest mountpoints (`/mnt/hosthome`, `/mnt/hosttmp`, `/mnt/hosttmpdir`).
+pub fn rewrite_container_create_body(
+    body: [u8],
+    home_dir: str,
+    tmp_dir: str,
+    tmpdir_dir: str,
+) -> Vec<u8> {
+    if body.is_empty() {
+        return []
+    }
+    let cur = std.json.Cursor.new(body)
+    let w = std.json.Writer.with_capacity(body.len() + 128u64)
+    let ok = try {
+        copy_json_value(cur, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok {
+        std.bytes.Bytes.into_vec(w.finish_bytes())
+    } else {
+        let fallback = std.bytes.Bytes.with_capacity(body.len())
+        fallback.push_bytes(body)
+        std.bytes.Bytes.into_vec(move fallback)
+    }
+}

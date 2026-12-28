@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct VmmSupervisorConfig {
+    pub enabled: bool = true,
+    pub vmm_bin: str = "",
+    pub kernel_path: str = "",
+    pub initrd_path: str = "",
+    pub disk_path: str = "",
+    pub vmm_sock: str = "",
+    pub vmm_pid_file: str = "",
+    pub console_log: str = "",
+    pub docker_sock: str = "",
+    pub home_dir: str = "",
+    pub tmp_dir: str = "",
+    pub tmpdir_dir: str = "",
+    pub cpus: u32 = 2u32,
+    pub memory_mib: u64 = 2048u64,
+    pub balloon_min_mib: u64 = 256u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DaemonStatusInfo {
+    pub daemon_pid: u32 = 0u32,
+    pub vm_running: bool = false,
+    pub vm_pid: u32 = 0u32,
+    pub vm_uptime_ms: u64 = 0u64,
+    pub cpus: u32 = 0u32,
+    pub memory_mib: u64 = 0u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub disk_mounted: bool = false,
+    pub net_up: bool = false,
+    pub docker_ready: bool = false,
+    pub guest_ip: str = "",
+    pub docker_sock: str = "",
+    pub disk_path: str = "",
+}
+
+priv struct VmmSupervisorState {
+    cfg: VmmSupervisorConfig,
+    desired_running: bool = false,
+    vmm_pid: i32 = -1i32,
+    last_recover_ns: u64 = 0u64,
+}
+
+pub struct VmmSupervisor {
+    priv state: std.sync.Shared<std.sync.Mutex<VmmSupervisorState>>,
+}
+
+pub fn VmmSupervisor.new(cfg: VmmSupervisorConfig) -> VmmSupervisor {
+    VmmSupervisor {
+        state: std.sync.Shared.new_mutex<VmmSupervisorState>(VmmSupervisorState {
+            cfg: cfg.clone(),
+        }),
+    }
+}
+
+pub fn VmmSupervisor.share(sup: VmmSupervisor) -> VmmSupervisor {
+    VmmSupervisor { state: sup.state.share() }
+}
+
+pub fn VmmSupervisor.release(move sup: VmmSupervisor) {
+    let VmmSupervisor { state } = move sup
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn VmmSupervisor.config(sup: VmmSupervisor) -> VmmSupervisorConfig {
+    std.sync.Shared.with_mutex(sup.state, |mut st| st.cfg.clone())
+}
+
+priv fn poll_sleep_ms(ms: u64) needs { std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    let _ = try {
+        std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(ms * 1000000u64))?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+priv fn send_all_nonblock(fd: std.os.Fd, data: [u8], timeout_ms: u64) -> bool needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(data)
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    while !tx.is_empty() {
+        match bloodcrate_sys_darwin.try_write_fd(fd, tx.view_of()) {
+            .Bytes(n) => tx.consume(n),
+            .Interrupted => continue,
+            .WouldBlock => {
+                let now = std.perf.now_ns()
+                if now >= deadline {
+                    return false
+                }
+                let rem = deadline - now
+                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+                    std.sys.IoError { .. } => return false
+                }
+            },
+            .Eof | .Error { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn vmm_control_roundtrip(
+    sock_path: str,
+    cmd: bloodcrate_wire.VmmCommand,
+    timeout_ms: u64,
+) -> Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str> needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let fd = try { std.sys.Unix.connect(sock_path)? } catch {
+        std.sys.IoError { .. } => return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("vmm_connect_failed")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(fd)
+
+    let encoded = try { bloodcrate_wire.encode_vmm_command(cmd)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("vmm_encode_failed")
+    }
+    if !send_all_nonblock(fd, encoded.view_of(), timeout_ms) {
+        return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("vmm_send_failed")
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("poll_open_failed")
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("poll_reg_failed")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let got_fd_raw: i32 = -1i32
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+
+    while std.perf.now_ns() < deadline {
+        match bloodcrate_sys_darwin.recv_fd_raw_nonblock(fd, 1024u64) {
+            .Ok((meta, rec_fd)) => {
+                rx.push_bytes(meta.view_of())
+                if rec_fd >= 0i32 {
+                    if got_fd_raw >= 0i32 {
+                        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rec_fd))
+                    } else {
+                        got_fd_raw = rec_fd
+                    }
+                }
+                let frame_opt = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
+                    bloodcrate_wire.WireError.Truncated
+                    | bloodcrate_wire.WireError.BadMagic
+                    | bloodcrate_wire.WireError.FrameTooLarge
+                    | bloodcrate_wire.WireError.Malformed => {
+                        if got_fd_raw >= 0i32 {
+                            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(got_fd_raw))
+                        }
+                        return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("vmm_bad_frame")
+                    }
+                }
+                if frame_opt is .Some(payload) {
+                    let reply_res = try {
+                        Result<bloodcrate_wire.VmmReply, str>.Ok(bloodcrate_wire.decode_vmm_reply(payload.view_of())?)
+                    } catch {
+                        bloodcrate_wire.WireError.Truncated
+                        | bloodcrate_wire.WireError.BadMagic
+                        | bloodcrate_wire.WireError.FrameTooLarge
+                        | bloodcrate_wire.WireError.Malformed => Result<bloodcrate_wire.VmmReply, str>.Err("vmm_decode_failed")
+                    }
+                    match reply_res {
+                        .Ok(rep) => {
+                            let fd_res = if got_fd_raw >= 0i32 {
+                                Option<std.os.Fd>.Some(std.os.from_raw(got_fd_raw))
+                            } else {
+                                Option<std.os.Fd>.None
+                            }
+                            return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Ok((rep, move fd_res))
+                        },
+                        .Err(e) => {
+                            if got_fd_raw >= 0i32 {
+                                bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(got_fd_raw))
+                            }
+                            return Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err(e)
+                        },
+                    }
+                }
+            },
+            .Err(-1i32) => {
+                let now = std.perf.now_ns()
+                if now >= deadline {
+                    break
+                }
+                let rem = deadline - now
+                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+                    std.sys.IoError { .. } => break
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    if got_fd_raw >= 0i32 {
+        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(got_fd_raw))
+    }
+    Result<(bloodcrate_wire.VmmReply, Option<std.os.Fd>), str>.Err("vmm_timeout")
+}
+
+priv fn guest_rpc_call(
+    move fd: std.os.Fd,
+    req: bloodcrate_wire.GuestRequest,
+    timeout_ms: u64,
+) -> Result<bloodcrate_wire.GuestResponse, str> needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(fd)
+    let encoded = try { bloodcrate_wire.encode_request(req)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_encode_failed")
+    }
+    if !send_all_nonblock(fd, encoded.view_of(), timeout_ms) {
+        return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_send_failed")
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return Result<bloodcrate_wire.GuestResponse, str>.Err("poll_open_failed")
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        return Result<bloodcrate_wire.GuestResponse, str>.Err("poll_reg_failed")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    let scratch = std.bytes.Bytes.zeroed(1024u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+
+    while std.perf.now_ns() < deadline {
+        let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
+            bloodcrate_wire.WireError.Truncated
+            | bloodcrate_wire.WireError.BadMagic
+            | bloodcrate_wire.WireError.FrameTooLarge
+            | bloodcrate_wire.WireError.Malformed => return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_bad_frame")
+        }
+        if maybe is .Some(payload) {
+            return try {
+                Result<bloodcrate_wire.GuestResponse, str>.Ok(bloodcrate_wire.decode_response(payload.view_of())?)
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_decode_failed")
+            }
+        }
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+            std.sys.IoError { .. } => break
+        }
+        while rx.len() < 65536u64 {
+            match bloodcrate_sys_darwin.try_read_fd(fd, mut scratch.slice_mut(0u64, 1024u64)) {
+                .Bytes(n) => rx.push_bytes(scratch.view_range(0u64, n)),
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_eof"),
+            }
+        }
+    }
+    Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_timeout")
+}
+
+priv fn spawn_vmm_process(cfg: VmmSupervisorConfig) -> Result<i32, str> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    if cfg.vmm_bin.is_empty() || cfg.kernel_path.is_empty() || cfg.initrd_path.is_empty() {
+        return Result<i32, str>.Err("missing_vmm_paths")
+    }
+    let args: Vec<str> = [
+        "--kernel", cfg.kernel_path.clone(),
+        "--initrd", cfg.initrd_path.clone(),
+        "--nat",
+        "--control-sock", cfg.vmm_sock.clone(),
+        "--cpus", "${cfg.cpus}",
+        "--memory-mib", "${cfg.memory_mib}",
+        "--balloon-min-mib", "${cfg.balloon_min_mib}",
+    ]
+    if !cfg.disk_path.is_empty() {
+        args.push("--disk")
+        args.push(cfg.disk_path.clone())
+    }
+    if !cfg.home_dir.is_empty() {
+        args.push("--home-dir")
+        args.push(cfg.home_dir.clone())
+    }
+    if !cfg.tmp_dir.is_empty() {
+        args.push("--tmp-dir")
+        args.push(cfg.tmp_dir.clone())
+    }
+    if !cfg.tmpdir_dir.is_empty() {
+        args.push("--tmpdir-dir")
+        args.push(cfg.tmpdir_dir.clone())
+    }
+    if !cfg.console_log.is_empty() {
+        args.push("--console-log")
+        args.push(cfg.console_log.clone())
+    }
+    let log_dst = if cfg.console_log.is_empty() { "/dev/null" } else { cfg.console_log }
+    match bloodcrate_sys_darwin.spawn_detached(cfg.vmm_bin, args.view_of(), log_dst) {
+        .Ok(pid) => {
+            if !cfg.vmm_pid_file.is_empty() {
+                let _ = try { std.sys.write_text(cfg.vmm_pid_file, "$pid\n")?; true } catch { std.sys.IoError { .. } => false }
+            }
+            Result<i32, str>.Ok(pid)
+        },
+        .Err(code) => Result<i32, str>.Err("spawn_failed_$code"),
+    }
+}
+
+priv fn close_opt_fd(move opt_f: Option<std.os.Fd>) needs { bloodcrate_sys_darwin.DarwinNative } {
+    match move opt_f {
+        .Some(f) => bloodcrate_sys_darwin.close_owned_fd(move f),
+        .None => (),
+    }
+}
+
+priv fn wait_vmm_ready(sock_path: str, child_pid: i32, timeout_ms: u64) -> bool needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    while std.perf.now_ns() < deadline {
+        if child_pid > 0i32 && bloodcrate_sys_darwin.waitpid_nonblock(child_pid) == 1i32 {
+            return false
+        }
+        let res = vmm_control_roundtrip(sock_path, bloodcrate_wire.VmmCommand.Status, 1000u64)
+        match move res {
+            .Ok((rep, opt_f)) => {
+                close_opt_fd(move opt_f)
+                if rep is .Status { running: true, .. } {
+                    return true
+                }
+            },
+            .Err(_) => (),
+        }
+        poll_sleep_ms(50u64)
+    }
+    false
+}
+
+pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    if !cfg.enabled {
+        return Result<(), str>.Ok(())
+    }
+    // Check if an existing VMM is already responsive.
+    let probe_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Status, 1000u64)
+    match move probe_res {
+        .Ok((rep, opt_f)) => {
+            close_opt_fd(move opt_f)
+            if rep is .Status { running: true, pid, .. } {
+                std.sync.Shared.with_mutex(sup.state, |mut st| {
+                    st.desired_running = true
+                    if pid > 0u32 {
+                        st.vmm_pid = pid.to_i32()
+                    }
+                })
+                return Result<(), str>.Ok(())
+            }
+        },
+        .Err(_) => (),
+    }
+
+    let pid = spawn_vmm_process(cfg)?
+    std.sync.Shared.with_mutex(sup.state, |mut st| {
+        st.desired_running = true
+        st.vmm_pid = pid
+        st.last_recover_ns = std.perf.now_ns()
+    })
+    if !wait_vmm_ready(cfg.vmm_sock, pid, 20000u64) {
+        return Result<(), str>.Err("vmm_boot_timeout")
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn VmmSupervisor.stop(sup: VmmSupervisor) -> Result<(), str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    let prev_pid: i32 = std.sync.Shared.with_mutex(sup.state, |mut st| {
+        st.desired_running = false
+        let p = st.vmm_pid
+        st.vmm_pid = -1i32
+        p
+    })
+    if !cfg.vmm_sock.is_empty() {
+        let sd_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Shutdown, 5000u64)
+        match move sd_res {
+            .Ok((_, opt_f)) => close_opt_fd(move opt_f),
+            .Err(_) => (),
+        }
+    }
+    if prev_pid > 1i32 {
+        let exited = for _i in 0u64..40u64 {
+            let w = bloodcrate_sys_darwin.waitpid_nonblock(prev_pid)
+            if w != 0i32 {
+                break true
+            }
+            poll_sleep_ms(50u64)
+        } else {
+            false
+        }
+        if !exited {
+            let _ = try { std.sys.Process.kill(prev_pid.to_u64(), 15i32)?; true } catch { std.os.Errno { .. } => false }
+            poll_sleep_ms(200u64)
+            let _ = bloodcrate_sys_darwin.waitpid_nonblock(prev_pid)
+        }
+    }
+    if !cfg.vmm_pid_file.is_empty() {
+        remove_path_quiet(cfg.vmm_pid_file)
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn VmmSupervisor.restart(sup: VmmSupervisor) -> Result<(), str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    sup.stop()?
+    poll_sleep_ms(200u64)
+    sup.start()
+}
+
+pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.os.Fd, str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    if !cfg.enabled || cfg.vmm_sock.is_empty() {
+        return Result<std.os.Fd, str>.Err("vmm_disabled")
+    }
+    for attempt in 0u64..2u64 {
+        let vc_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.ConnectVsock { port }, 5000u64)
+        match move vc_res {
+            .Ok((rep, opt_f)) => {
+                if rep is .VsockReady { .. } {
+                    match move opt_f {
+                        .Some(vfd) => return Result<std.os.Fd, str>.Ok(move vfd),
+                        .None => (),
+                    }
+                } else {
+                    close_opt_fd(move opt_f)
+                }
+            },
+            .Err(_) => (),
+        }
+        let want = std.sync.Shared.with_mutex(sup.state, |mut st| st.desired_running)
+        if attempt == 0u64 && want {
+            let _ = sup.recover_if_crashed()
+        } else {
+            break
+        }
+    }
+    Result<std.os.Fd, str>.Err("vsock_connect_failed")
+}
+
+/// Checks if the supervised VMM child exited unexpectedly and respawns it without losing daemon state.
+pub fn VmmSupervisor.recover_if_crashed(sup: VmmSupervisor) -> bool needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    if !cfg.enabled {
+        return false
+    }
+    let (should_check, pid, too_soon) = std.sync.Shared.with_mutex(sup.state, |mut st| {
+        let now = std.perf.now_ns()
+        let recent = now >= st.last_recover_ns && (now - st.last_recover_ns) < 1500000000u64
+        (st.desired_running, st.vmm_pid, recent)
+    })
+    if !should_check || too_soon {
+        return false
+    }
+    let dead = false
+    if pid > 0i32 && bloodcrate_sys_darwin.waitpid_nonblock(pid) == 1i32 {
+        dead = true
+    } else {
+        let st_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Status, 1000u64)
+        match move st_res {
+            .Ok((rep, opt_f)) => {
+                close_opt_fd(move opt_f)
+                if rep is .Status { running: true, .. } {
+                    return false
+                }
+                dead = true
+            },
+            .Err(_) => dead = true,
+        }
+    }
+    if !dead {
+        return false
+    }
+    match sup.start() {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let fd = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)?
+    match guest_rpc_call(move fd, bloodcrate_wire.GuestRequest.RunTrim { path: "/" }, 30000u64)? {
+        .TrimResult { ok: true, trimmed_bytes, .. } => Result<u64, str>.Ok(trimmed_bytes),
+        .TrimResult { error_code, .. } => Result<u64, str>.Err("trim_err_$error_code"),
+        _ => Result<u64, str>.Err("trim_unexpected_reply"),
+    }
+}
+
+pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    let dpid = bloodcrate_sys_darwin.current_pid()
+    let info = DaemonStatusInfo {
+        daemon_pid: if dpid > 0i32 { dpid.to_u32() } else { 0u32 },
+        cpus: cfg.cpus,
+        memory_mib: cfg.memory_mib,
+        balloon_target_mib: cfg.balloon_min_mib,
+        docker_sock: cfg.docker_sock.clone(),
+        disk_path: cfg.disk_path.clone(),
+    }
+    if !cfg.enabled || cfg.vmm_sock.is_empty() {
+        return info
+    }
+    let st_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Status, 1500u64)
+    match move st_res {
+        .Ok((rep, opt_f)) => {
+            close_opt_fd(move opt_f)
+            if rep is .Status { running, pid, uptime_ms, cpus, memory_mib, balloon_target_mib } {
+                info.vm_running = running
+                info.vm_pid = pid
+                info.vm_uptime_ms = uptime_ms
+                info.cpus = cpus
+                info.memory_mib = memory_mib
+                info.balloon_target_mib = balloon_target_mib
+            }
+        },
+        .Err(_) => (),
+    }
+    if info.vm_running {
+        let vfd_res = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)
+        match move vfd_res {
+            .Ok(vfd) => {
+                if guest_rpc_call(move vfd, bloodcrate_wire.GuestRequest.RuntimeStatus, 2000u64) is .Ok(.RuntimeInfo {
+                    disk_mounted,
+                    net_up,
+                    docker_ready,
+                    ip_addr,
+                    ..
+                }) {
+                    info.disk_mounted = disk_mounted
+                    info.net_up = net_up
+                    info.docker_ready = docker_ready
+                    info.guest_ip = ip_addr
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    info
+}

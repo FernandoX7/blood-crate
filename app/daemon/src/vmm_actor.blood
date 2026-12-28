@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+/// Pure-Blood (zero-FFI) request message sent from HTTP workers/Exchange to the VMM supervisor actor.
+@derive(Copy)
+pub enum VmmActorOp {
+    ConnectVsock { port: u32 },
+    Start,
+    Stop,
+    Restart,
+    Trim,
+    Status,
+}
+
+pub enum VmmActorReply {
+    Connected { raw_fd: i32 },
+    Status { info: DaemonStatusInfo },
+    Ok,
+    TrimOk { bytes: u64 },
+    Err { message: str },
+}
+
+pub linear struct VmmActorReq {
+    pub op: VmmActorOp,
+    pub reply: std.sync.Sink<VmmActorReply>,
+}
+
+pub fn close_vmm_actor_req(move req: VmmActorReq) {
+    let VmmActorReq { op: _, reply } = move req
+    std.sync.Sink.release(move reply)
+}
+
+priv fn drop_actor_reply(move rep: VmmActorReply) needs { std.sys.Net } {
+    match move rep {
+        .Connected { raw_fd } => {
+            if raw_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            }
+        },
+        .Status { .. } | .Ok | .TrimOk { .. } | .Err { .. } => (),
+    }
+}
+
+/// Shareable zero-FFI handle communicating with `run_vmm_actor`.
+pub struct VmmClient {
+    priv cfg: std.sync.Shared<VmmSupervisorConfig>,
+    priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<VmmActorReq>>>>,
+}
+
+pub fn VmmClient.new(cfg: VmmSupervisorConfig, move sink: std.sync.Sink<VmmActorReq>) -> VmmClient {
+    VmmClient {
+        cfg: std.sync.Shared.new<VmmSupervisorConfig>(cfg.clone()),
+        sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<VmmActorReq>>>(Option<std.sync.Sink<VmmActorReq>>.Some(move sink)),
+    }
+}
+
+pub fn VmmClient.share(c: VmmClient) -> VmmClient {
+    VmmClient { cfg: c.cfg.share(), sink: c.sink.share() }
+}
+
+pub fn VmmClient.close_sink(c: VmmClient) {
+    std.sync.Shared.with_mutex(c.sink, |mut slot| {
+        let taken = std.mem.replace<Option<std.sync.Sink<VmmActorReq>>>(mut slot, Option<std.sync.Sink<VmmActorReq>>.None)
+        match move taken {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => (),
+        }
+    })
+}
+
+pub fn VmmClient.release(move c: VmmClient) {
+    let VmmClient { cfg, sink } = move c
+    cfg.release()
+    std.sync.Shared.release_mutex_with(move sink, |move opt| {
+        match move opt {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => (),
+        }
+    })
+}
+
+pub fn VmmClient.config(c: VmmClient) -> VmmSupervisorConfig {
+    std.sync.Shared.with(c.cfg, |cfg| cfg.clone())
+}
+
+priv fn VmmClient.call(c: VmmClient, op: VmmActorOp) -> VmmActorReply needs { std.sys.Net } {
+    let rch = std.sync.Channel.new<VmmActorReply>(1u64)
+    defer std.sync.Channel.close_drain(move rch) { move rep => drop_actor_reply(move rep) }
+    let rsink = rch.sink()
+    let req = VmmActorReq { op, reply: move rsink }
+    let sent = std.sync.Shared.with_mutex(c.sink, |mut slot| {
+        match slot {
+            .Some(s) => match s.try_send(move req) {
+                .Ok(()) => true,
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    close_vmm_actor_req(move item)
+                    false
+                },
+            },
+            .None => {
+                close_vmm_actor_req(move req)
+                false
+            },
+        }
+    })
+    if !sent {
+        return VmmActorReply.Err { message: "vmm_actor_unavailable" }
+    }
+    match rch.recv_timeout(30000000000u64) {
+        .Ok(rep) => rep,
+        .Err(_) => VmmActorReply.Err { message: "vmm_actor_timeout" },
+    }
+}
+
+pub fn VmmClient.connect_vsock(c: VmmClient, port: u32) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.ConnectVsock { port }) {
+        .Connected { raw_fd } => {
+            if raw_fd >= 0i32 {
+                Result<std.os.Fd, str>.Ok(std.os.from_raw(raw_fd))
+            } else {
+                Result<std.os.Fd, str>.Err("invalid_fd")
+            }
+        },
+        .Err { message } => Result<std.os.Fd, str>.Err(message),
+        _ => Result<std.os.Fd, str>.Err("unexpected_reply"),
+    }
+}
+
+pub fn VmmClient.start(c: VmmClient) -> Result<(), str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.Start) {
+        .Ok => Result<(), str>.Ok(()),
+        .Err { message } => Result<(), str>.Err(message),
+        _ => Result<(), str>.Err("unexpected_reply"),
+    }
+}
+
+pub fn VmmClient.stop(c: VmmClient) -> Result<(), str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.Stop) {
+        .Ok => Result<(), str>.Ok(()),
+        .Err { message } => Result<(), str>.Err(message),
+        _ => Result<(), str>.Err("unexpected_reply"),
+    }
+}
+
+pub fn VmmClient.restart(c: VmmClient) -> Result<(), str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.Restart) {
+        .Ok => Result<(), str>.Ok(()),
+        .Err { message } => Result<(), str>.Err(message),
+        _ => Result<(), str>.Err("unexpected_reply"),
+    }
+}
+
+pub fn VmmClient.run_trim(c: VmmClient) -> Result<u64, str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.Trim) {
+        .TrimOk { bytes } => Result<u64, str>.Ok(bytes),
+        .Err { message } => Result<u64, str>.Err(message),
+        _ => Result<u64, str>.Err("unexpected_reply"),
+    }
+}
+
+pub fn VmmClient.status(c: VmmClient) -> DaemonStatusInfo needs { std.sys.Net } {
+    match c.call(VmmActorOp.Status) {
+        .Status { info } => info,
+        _ => DaemonStatusInfo {},
+    }
+}
+
+/// Runs inside `main()`'s FFI-authorized task: owns all `VmmSupervisor` lifecycle,
+/// `SCM_RIGHTS` vsock handoff, and automatic VMM crash recovery.
+pub fn run_vmm_actor(
+    sup: VmmSupervisor,
+    ch: std.sync.Channel<VmmActorReq>,
+    locale: bloodcrate_l10n.Locale,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    while true {
+        match ch.recv_timeout(500000000u64) {
+            .Ok(req) => {
+                let VmmActorReq { op, reply } = move req
+                let ans = match op {
+                    .ConnectVsock { port } => match sup.connect_vsock(port) {
+                        .Ok(fd) => VmmActorReply.Connected { raw_fd: std.os.into_raw(move fd) },
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .Start => match sup.start() {
+                        .Ok(()) => VmmActorReply.Ok,
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .Stop => match sup.stop() {
+                        .Ok(()) => VmmActorReply.Ok,
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .Restart => match sup.restart() {
+                        .Ok(()) => VmmActorReply.Ok,
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .Trim => match sup.run_trim() {
+                        .Ok(bytes) => VmmActorReply.TrimOk { bytes },
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .Status => VmmActorReply.Status { info: sup.status() },
+                }
+                match reply.try_send(move ans) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => drop_actor_reply(move item),
+                }
+                std.sync.Sink.release(move reply)
+            },
+            .Err(.Timeout) => {
+                if sup.recover_if_crashed() {
+                    write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
+                }
+            },
+            .Err(.Closed) => break,
+        }
+    }
+}

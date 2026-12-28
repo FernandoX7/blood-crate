@@ -68,11 +68,7 @@ priv fn run_guest_echo(raw_guest_fd: i32) needs { std.sys.Net, std.sys.Poll, blo
                 .Bytes(n) => rx.push_bytes(scratch.view_range(0u64, n)),
                 .WouldBlock => break,
                 .Interrupted => continue,
-                .Eof => {
-                    closed = true
-                    break
-                },
-                .Error { .. } => {
+                .Eof | .Error { .. } => {
                     closed = true
                     break
                 },
@@ -102,32 +98,45 @@ priv fn run_guest_echo(raw_guest_fd: i32) needs { std.sys.Net, std.sys.Poll, blo
     }
 }
 
-priv fn run_relay_worker(
-    ch: std.sync.Channel<UpgradedPayload>,
-    raw_host_fd: i32,
-) -> RelayStats needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
-    let backend_host_end = std.os.from_raw(raw_host_fd)
-    let item = try { ch.recv()? } catch {
-        std.sync.ChannelClosed => {
-            std.sys.Net.close_quiet(move backend_host_end)
-            return RelayStats { left_to_right: 0u64, right_to_left: 0u64 }
+priv fn run_fake_vmm_actor(
+    vmm_ch: std.sync.Channel<VmmActorReq>,
+    raw_backend_fd: i32,
+) needs { std.sys.Net } {
+    let handed_off = false
+    while true {
+        let req = try { vmm_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        let VmmActorReq { op, reply } = move req
+        let rep = match op {
+            .ConnectVsock { .. } => {
+                if !handed_off {
+                    handed_off = true
+                    VmmActorReply.Connected { raw_fd: raw_backend_fd }
+                } else {
+                    VmmActorReply.Err { message: "exhausted" }
+                }
+            },
+            _ => VmmActorReply.Err { message: "unsupported" },
         }
+        let _ = reply.try_send(rep)
+        std.sync.Sink.release(move reply)
     }
-    let UpgradedPayload { fd: client_fd, buffered } = move item
-    try {
-        relay_bidirectional(move client_fd, buffered.view_of(), move backend_host_end, 5000u64)?
-    } catch {
-        std.sys.IoError { .. } => RelayStats { left_to_right: 0u64, right_to_left: 0u64 }
+    if !handed_off {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_backend_fd))
     }
 }
 
-priv fn run_unix_server(
+priv fn run_unix_docker_server(
     sock_path: str,
-    ch: std.sync.Channel<UpgradedPayload>,
+    vmm_cli: VmmClient,
+    mux_ch: std.sync.Channel<MuxSession>,
     ready_ch: std.sync.Channel<http.ServerHandle>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let sink = ch.sink()
-    defer std.sync.Sink.release(move sink)
+    let mux_sink = mux_ch.sink()
+    defer std.sync.Sink.release(move mux_sink)
+    let pulls = PullStreamTable.new()
+    defer pulls.release()
+    let upgrades = PendingUpgradeTable.new()
+    defer upgrades.release()
     let bound = try { http.BoundServer.bind_unix(sock_path, http.ServerConfig {})? } catch {
         e => {
             std.sys.Stdio.eprintln("bind_unix failed: $e")
@@ -136,6 +145,7 @@ priv fn run_unix_server(
         }
     }
     let (server, handle) = move bound
+    let h_ex = handle.share()
     let sent = ready_ch.try_send(handle.share())
     match move sent {
         .Ok(()) => (),
@@ -144,7 +154,7 @@ priv fn run_unix_server(
     }
     defer handle.release()
     provide {
-        HijackExchange(sink),
+        DockerExchange(vmm_cli, pulls, upgrades, mux_sink, h_ex, bloodcrate_l10n.Locale.En),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,
@@ -169,6 +179,9 @@ priv fn run_unix_server(
             },
         }
     }
+    h_ex.release()
+    upgrades.close_all()
+    pulls.close_all()
 }
 
 test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
@@ -181,26 +194,34 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
             let _ = remove_sock_quiet(sock_path)
         }
 
-        let ch = std.sync.Channel.new<UpgradedPayload>(4u64)
-        defer std.sync.Channel.close_drain(move ch) { move p => close_upgraded_payload(move p) }
+        let mux_ch = std.sync.Channel.new<MuxSession>(4u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
         let ready_ch = std.sync.Channel.new<http.ServerHandle>(1u64)
         defer std.sync.Channel.close_drain(move ready_ch) { move h => h.release() }
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(8u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: false }, vmm_ch.sink())
+        defer vmm_cli.release()
 
         let (backend_host_end, backend_guest_end) = std.sys.Unix.pair_nonblocking()?
         let raw_host = std.os.into_raw(move backend_host_end)
         let raw_guest = std.os.into_raw(move backend_guest_end)
 
         scope {
-            let srv_task = fork {
-                run_unix_server(sock_path, ch, ready_ch)
+            let actor_task = fork {
+                run_fake_vmm_actor(vmm_ch, raw_host)
             }
-
+            let srv_task = fork {
+                let cli_s = vmm_cli.share()
+                defer cli_s.release()
+                run_unix_docker_server(sock_path, cli_s, mux_ch, ready_ch)
+            }
             let guest_task = fork {
                 run_guest_echo(raw_guest)
             }
-
-            let relay_task = fork {
-                run_relay_worker(ch, raw_host)
+            let mux_task = fork {
+                run_relay_mux(mux_ch)
             }
 
             let client_ok = try {
@@ -216,12 +237,12 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
                 let ping_resp = recv_until_eof_or_len(ping_cli, 40u64)?
                 let ping_str = std.text.from_utf8_lossy(ping_resp.view_of())
                 assert ping_str.contains("200 OK")
-                assert ping_str.contains("BloodCrate daemon ready")
+                assert ping_str.contains("OK")
 
                 let cli = std.sys.Unix.connect(sock_path)?
                 defer std.sys.Net.close_quiet(move cli)
 
-                let req = "POST /v1.45/containers/demo/attach HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nEARLY-1|"
+                let req = "POST /_bloodcrate/shell HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nEARLY-1|"
                 send_all_blocking(cli, req)?
 
                 let first = recv_until_eof_or_len(cli, 60u64)?
@@ -250,13 +271,14 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
                 std.sys.IoError { .. } | std.sync.ChannelClosed => false
             }
 
-            std.sync.Channel.close(ch)
-            let stats = std.tasks.Task.join_ok(move relay_task)
+            vmm_cli.close_sink()
+            std.sync.Channel.close(vmm_ch)
+            std.sync.Channel.close(mux_ch)
+            std.tasks.Task.join_ok(move mux_task)
             std.tasks.Task.join_ok(move guest_task)
             std.tasks.Task.join_ok(move srv_task)
+            std.tasks.Task.join_ok(move actor_task)
             assert client_ok
-            assert stats.left_to_right == 17u64
-            assert stats.right_to_left >= 22u64
         }
     }
 }

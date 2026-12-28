@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+test "docker_route_table_compiles_without_conflicts" {
+    let b = http.RouterBuilder.new()
+    register_docker_routes(mut b)?
+    let count = b.len()
+    let _router = b.compile()?
+    assert count >= 30u64
+}
+
+test "rewrite_container_create_translates_virtiofs_binds_and_mounts" {
+    let fake_home = "/var/fakehome/dev"
+    let fake_tmp = "/private/tmp"
+    let fake_tmpdir = "/var/folders/xx/yy/T"
+    let input = r#"{"Image":"alpine","Cmd":["ls","/work"],"HostConfig":{"AutoRemove":true,"Binds":["/var/fakehome/dev/proj:/work:rw","/tmp/scratch:/scratch:ro","namedvol:/data"],"Mounts":[{"Type":"bind","Source":"/var/folders/xx/yy/T/ctx","Target":"/ctx","ReadOnly":true},{"Type":"volume","Source":"myvol","Target":"/vol"}]}}"#
+    let rewritten = rewrite_container_create_body(input, fake_home, fake_tmp, fake_tmpdir)
+    let text = std.text.from_utf8_lossy(rewritten.view_of())
+    assert text.contains("/mnt/hosthome/proj:/work:rw")
+    assert text.contains("/mnt/hosttmp/scratch:/scratch:ro")
+    assert text.contains("namedvol:/data")
+    assert text.contains("/mnt/hosttmpdir/ctx")
+    assert text.contains("\"Source\":\"myvol\"")
+    assert text.contains("\"AutoRemove\":true")
+
+    // Invalid JSON falls back safely without trapping.
+    let bad = rewrite_container_create_body("not-json{", fake_home, fake_tmp, fake_tmpdir)
+    assert std.text.from_utf8_lossy(bad.view_of()) == "not-json{"
+}
+
+test "chunk_decoder_handles_incremental_bytes_and_extensions" {
+    let wire = "4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let raw: [u8] = wire
+    let dec = ChunkDecoder.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        dec.feed(raw[i..(i + 1u64)], mut out)
+    }
+    assert dec.done
+    assert !dec.failed
+    assert std.text.from_utf8_lossy(out.view_of()) == "Wikipedia"
+}
+
+test "parse_upstream_head_preserves_upgrade_and_docker_headers" {
+    let raw = "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.51\r\n\r\n"
+    let end_opt = find_header_end(raw)
+    let .Some(end_idx) = end_opt else { assert false }
+    let res = parse_upstream_head(raw[0u64..end_idx])
+    let .Ok(head) = res else { assert false }
+    assert head.status == 101u16
+    assert head.content_type == "application/vnd.docker.raw-stream"
+    assert head.upgrade_proto == "tcp"
+    assert head.headers.len() == 1u64
+}
+
+test "relay_mux_multiplexes_two_concurrent_sessions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let ch = std.sync.Channel.new<MuxSession>(8u64)
+        defer std.sync.Channel.close_drain(move ch) { move s => close_mux_session(move s) }
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+
+        let (a_cli, a_left) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a_cli)
+        errdefer std.sys.Net.close_quiet(move a_left)
+        let (a_right, a_srv) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a_srv)
+        errdefer std.sys.Net.close_quiet(move a_right)
+
+        let (b_cli, b_left) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move b_cli)
+        errdefer std.sys.Net.close_quiet(move b_left)
+        let (b_right, b_srv) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move b_srv)
+        errdefer std.sys.Net.close_quiet(move b_right)
+
+        scope {
+            let mux_task = fork {
+                run_relay_mux(ch)
+            }
+
+            let init_a = std.bytes.Bytes.new()
+            init_a.push_str("A-EARLY|")
+            let rinit_a = std.bytes.Bytes.new()
+            rinit_a.push_str("A-SRV-EARLY|")
+            let s_a = MuxSession {
+                left_fd: move a_left,
+                left_init: std.bytes.Bytes.into_vec(move init_a),
+                right_fd: move a_right,
+                right_init: std.bytes.Bytes.into_vec(move rinit_a),
+            }
+            let s_b = MuxSession {
+                left_fd: move b_left,
+                left_init: [],
+                right_fd: move b_right,
+                right_init: [],
+            }
+            let ok_send = true
+            match sink.try_send(move s_a) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    close_mux_session(move item)
+                    ok_send = false
+                },
+            }
+            match sink.try_send(move s_b) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    close_mux_session(move item)
+                    ok_send = false
+                },
+            }
+
+            let io_ok = try {
+                send_all_blocking(a_cli, "A-LATE")?
+                std.sys.Net.shutdown_write(a_cli)?
+                send_all_blocking(b_cli, "B-HELLO")?
+                std.sys.Net.shutdown_write(b_cli)?
+
+                let got_a_srv = poll_read_exact(a_srv, 14u64, 3000u64) ?? std.bytes.Bytes.new()
+                let a_srv_ok = std.text.from_utf8_lossy(got_a_srv.view_of()) == "A-EARLY|A-LATE"
+                send_all_blocking(a_srv, "A-DONE")?
+                std.sys.Net.shutdown_write(a_srv)?
+
+                let got_b_srv = poll_read_exact(b_srv, 7u64, 3000u64) ?? std.bytes.Bytes.new()
+                let b_srv_ok = std.text.from_utf8_lossy(got_b_srv.view_of()) == "B-HELLO"
+                send_all_blocking(b_srv, "B-ACK")?
+                std.sys.Net.shutdown_write(b_srv)?
+
+                let got_a_cli = poll_read_exact(a_cli, 18u64, 3000u64) ?? std.bytes.Bytes.new()
+                let a_cli_ok = std.text.from_utf8_lossy(got_a_cli.view_of()) == "A-SRV-EARLY|A-DONE"
+
+                let got_b_cli = poll_read_exact(b_cli, 5u64, 3000u64) ?? std.bytes.Bytes.new()
+                let b_cli_ok = std.text.from_utf8_lossy(got_b_cli.view_of()) == "B-ACK"
+                a_srv_ok && b_srv_ok && a_cli_ok && b_cli_ok
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move mux_task)
+            assert ok_send
+            assert io_ok
+        }
+    }
+}

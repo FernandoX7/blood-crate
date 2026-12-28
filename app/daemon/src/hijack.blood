@@ -1,29 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv const TOKEN_LEFT: u64 = 1u64
-priv const TOKEN_RIGHT: u64 = 2u64
 priv const RELAY_CHUNK: u64 = 4096u64
 priv const MAX_RELAY_BUF: u64 = 65536u64
-priv const MAX_TIMEOUT_MS: u64 = 3600000u64
+priv const MAX_MUX_SESSIONS: u64 = 64u64
+priv const MUX_TOKEN_BASE: u64 = 100u64
 
-pub const ROUTE_PING: u32 = 1u32
-pub const ROUTE_ATTACH: u32 = 2u32
-
-@derive(Copy, std.Eq, std.Show)
-pub struct RelayStats {
-    pub left_to_right: u64,
-    pub right_to_left: u64,
+pub linear struct MuxSession {
+    pub left_fd: std.os.Fd,
+    pub left_init: Vec<u8>,
+    pub right_fd: std.os.Fd,
+    pub right_init: Vec<u8>,
 }
 
-pub linear struct UpgradedPayload {
-    pub fd: std.os.Fd,
-    pub buffered: Vec<u8>,
-}
-
-pub fn close_upgraded_payload(move payload: UpgradedPayload) needs { std.sys.Net } {
-    let UpgradedPayload { fd, buffered: _ } = move payload
-    std.sys.Net.close_quiet(move fd)
+pub fn close_mux_session(move session: MuxSession) needs { std.sys.Net } {
+    let MuxSession { left_fd, left_init: _, right_fd, right_init: _ } = move session
+    std.sys.Net.close_quiet(move left_fd)
+    std.sys.Net.close_quiet(move right_fd)
 }
 
 priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
@@ -42,6 +35,15 @@ priv fn shutdown_write_quiet(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     } catch {
         std.sys.IoError { .. } => false
     }
+}
+
+priv fn shutdown_write_raw_quiet(raw_fd: i32) needs { std.sys.Net } {
+    if raw_fd < 0i32 {
+        return
+    }
+    let tmp = std.os.from_raw(raw_fd)
+    let _ = shutdown_write_quiet(tmp)
+    let _ = std.os.into_raw(move tmp)
 }
 
 priv fn sync_fd_interest(
@@ -73,257 +75,302 @@ priv fn sync_fd_interest(
     current = desired
 }
 
-priv fn deregister_fd_quiet(
+priv fn sync_raw_fd_interest(
     mut poller: std.sys.Poller,
-    fd: std.os.Fd,
+    raw_fd: i32,
+    token_raw: u64,
     mut current: Option<std.sys.Interest>,
-) needs { std.sys.Poll } {
-    if current is .Some(_) {
-        let _ = try {
-            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
+    want_read: bool,
+    want_write: bool,
+) -> bool needs { std.sys.Poll } {
+    if raw_fd < 0i32 {
         current = Option<std.sys.Interest>.None
+        return !want_read && !want_write
     }
+    let tmp = std.os.from_raw(raw_fd)
+    let ok = try {
+        sync_fd_interest(mut poller, tmp, std.sys.Token { raw: token_raw }, mut current, want_read, want_write)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move tmp)
+    ok
 }
 
-priv fn drain_nonblock(
-    fd: std.os.Fd,
+priv fn drain_nonblock_raw(
+    raw_fd: i32,
     mut dst: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
 ) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     while dst.len() < MAX_RELAY_BUF {
         let avail = MAX_RELAY_BUF - dst.len()
         let want = if avail < RELAY_CHUNK { avail } else { RELAY_CHUNK }
-        match bloodcrate_sys_darwin.try_read_fd(fd, mut scratch.slice_mut(0u64, want)) {
+        match bloodcrate_sys_darwin.try_read_raw(raw_fd, mut scratch.slice_mut(0u64, want)) {
             .Bytes(n) => dst.push_bytes(scratch.view_range(0u64, n)),
             .WouldBlock => return false,
             .Interrupted => continue,
-            .Eof => return true,
-            .Error { .. } => return true,
+            .Eof | .Error { .. } => return true,
         }
     }
     false
 }
 
-priv fn flush_nonblock(
-    fd: std.os.Fd,
+priv fn flush_nonblock_raw(
+    raw_fd: i32,
     mut src: std.bytes.Bytes,
     mut written_total: u64,
 ) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     while !src.is_empty() {
-        match bloodcrate_sys_darwin.try_write_fd(fd, src.view_of()) {
+        match bloodcrate_sys_darwin.try_write_raw(raw_fd, src.view_of()) {
             .Bytes(n) => {
                 src.consume(n)
                 written_total = written_total + n
             },
             .WouldBlock => return false,
             .Interrupted => continue,
-            .Eof => return true,
-            .Error { .. } => return true,
+            .Eof | .Error { .. } => return true,
         }
     }
     false
 }
 
-/// Relays bidirectional traffic between `left_fd` (detached HTTP Unix socket) and `right_fd`
-/// (backend stream / vsock fd) on a single non-blocking `std.sys.Poll` reactor.
-/// Preserves any pipelined `initial_left_bytes` already read after the HTTP 101 headers,
-/// enforces `MAX_RELAY_BUF` backpressure, and deregisters EOF descriptors to avoid spin loops.
-pub fn relay_bidirectional(
-    move left_fd: std.os.Fd,
-    initial_left_bytes: [u8],
-    move right_fd: std.os.Fd,
-    timeout_ms: u64,
-) -> RelayStats needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move left_fd)
-    defer std.sys.Net.close_quiet(move right_fd)
+priv struct MuxSlot {
+    active: bool = false,
+    left_fd: i32 = -1i32,
+    right_fd: i32 = -1i32,
+    l2r: std.bytes.Bytes = std.bytes.Bytes.new(),
+    r2l: std.bytes.Bytes = std.bytes.Bytes.new(),
+    l_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    r_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    l_eof: bool = false,
+    r_eof: bool = false,
+    l_wclosed: bool = false,
+    r_wclosed: bool = false,
+}
 
-    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(left_fd)
-    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(right_fd)
+priv fn close_mux_slot(mut poller: std.sys.Poller, mut s: MuxSlot) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    if !s.active {
+        return
+    }
+    let _ = sync_raw_fd_interest(mut poller, s.left_fd, 0u64, mut s.l_reg, false, false)
+    let _ = sync_raw_fd_interest(mut poller, s.right_fd, 0u64, mut s.r_reg, false, false)
+    if s.left_fd >= 0i32 {
+        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(s.left_fd))
+    }
+    if s.right_fd >= 0i32 {
+        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(s.right_fd))
+    }
+    s.active = false
+    s.left_fd = -1i32
+    s.right_fd = -1i32
+    s.l2r.clear()
+    s.r2l.clear()
+    s.l_eof = false
+    s.r_eof = false
+    s.l_wclosed = false
+    s.r_wclosed = false
+}
 
-    let poller = std.sys.Poll.open()?
+priv fn step_mux_slot(
+    ev: std.sys.PollEvent,
+    is_left: bool,
+    mut s: MuxSlot,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if !s.active {
+        return
+    }
+    let dummy_total: u64 = 0u64
+    if is_left {
+        if (ev.readable || ev.hangup) && !s.l_eof && !s.r_wclosed && s.l2r.len() < MAX_RELAY_BUF {
+            if drain_nonblock_raw(s.left_fd, mut s.l2r, mut scratch) {
+                s.l_eof = true
+            }
+            if !s.l2r.is_empty() && flush_nonblock_raw(s.right_fd, mut s.l2r, mut dummy_total) {
+                s.r_wclosed = true
+                s.l2r.clear()
+                s.l_eof = true
+            }
+        }
+        if ev.writable && !s.r2l.is_empty() && !s.l_wclosed {
+            if flush_nonblock_raw(s.left_fd, mut s.r2l, mut dummy_total) {
+                s.l_wclosed = true
+                s.r2l.clear()
+                s.r_eof = true
+            }
+        }
+        if ev.error {
+            s.l_eof = true
+            s.l_wclosed = true
+            s.r2l.clear()
+            s.r_eof = true
+        }
+    } else {
+        if (ev.readable || ev.hangup) && !s.r_eof && !s.l_wclosed && s.r2l.len() < MAX_RELAY_BUF {
+            if drain_nonblock_raw(s.right_fd, mut s.r2l, mut scratch) {
+                s.r_eof = true
+            }
+            if !s.r2l.is_empty() && flush_nonblock_raw(s.left_fd, mut s.r2l, mut dummy_total) {
+                s.l_wclosed = true
+                s.r2l.clear()
+                s.r_eof = true
+            }
+        }
+        if ev.writable && !s.l2r.is_empty() && !s.r_wclosed {
+            if flush_nonblock_raw(s.right_fd, mut s.l2r, mut dummy_total) {
+                s.r_wclosed = true
+                s.l2r.clear()
+                s.l_eof = true
+            }
+        }
+        if ev.error {
+            s.r_eof = true
+            s.r_wclosed = true
+            s.l2r.clear()
+            s.l_eof = true
+        }
+    }
+}
+
+/// Multiplexes up to 64 concurrent upgraded HTTP/1.1 hijack sessions (`attach`, `exec`, `session`, `grpc`, `shell`)
+/// on a single non-blocking `std.sys.Poll` reactor without blocking `PoolTasks` workers.
+pub fn run_relay_mux(ch: std.sync.Channel<MuxSession>) needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
     defer {
         let _ = close_poller_quiet(mut poller)
     }
 
-    let l2r = std.bytes.Bytes.with_capacity(8192u64)
-    let r2l = std.bytes.Bytes.with_capacity(8192u64)
-    let l2r_total: u64 = 0u64
-    let r2l_total: u64 = 0u64
-    if !initial_left_bytes.is_empty() {
-        l2r.push_bytes(initial_left_bytes)
+    let slots: Vec<MuxSlot> = Vec.with_capacity<MuxSlot>(MAX_MUX_SESSIONS)
+    for _i in 0u64..MAX_MUX_SESSIONS {
+        slots.push(MuxSlot {})
     }
-
-    let left_read_eof = false
-    let right_read_eof = false
-    let left_write_closed = false
-    let right_write_closed = false
-    let left_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None
-    let right_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None
-
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
     let scratch = std.bytes.Bytes.zeroed(RELAY_CHUNK)
-    let clamped_ms = if timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { timeout_ms }
-    let deadline_ns = std.perf.now_ns() + clamped_ms * 1000000u64
-
-    if !l2r.is_empty() {
-        if flush_nonblock(right_fd, mut l2r, mut l2r_total) {
-            right_write_closed = true
-            l2r.clear()
-            left_read_eof = true
-        }
-    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let ch_closed = false
 
     while true {
-        if left_read_eof && l2r.is_empty() && !right_write_closed {
-            let _ = shutdown_write_quiet(right_fd)
-            right_write_closed = true
+        while !ch_closed {
+            match ch.try_recv() {
+                .Ok(sess) => {
+                    let MuxSession { left_fd, left_init, right_fd, right_init } = move sess
+                    let lraw = std.os.into_raw(move left_fd)
+                    let rraw = std.os.into_raw(move right_fd)
+                    if lraw < 0i32 || rraw < 0i32 {
+                        if lraw >= 0i32 {
+                            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
+                        }
+                        if rraw >= 0i32 {
+                            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
+                        }
+                        continue
+                    }
+                    let ltmp = std.os.from_raw(lraw)
+                    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(ltmp)
+                    let _ = std.os.into_raw(move ltmp)
+                    let rtmp = std.os.from_raw(rraw)
+                    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(rtmp)
+                    let _ = std.os.into_raw(move rtmp)
+                    let placed = for i in 0u64..slots.len() {
+                        if !slots[i].active {
+                            slots[i].active = true
+                            slots[i].left_fd = lraw
+                            slots[i].right_fd = rraw
+                            slots[i].l2r.clear()
+                            slots[i].r2l.clear()
+                            if !left_init.is_empty() {
+                                slots[i].l2r.push_bytes(left_init.view_of())
+                            }
+                            if !right_init.is_empty() {
+                                slots[i].r2l.push_bytes(right_init.view_of())
+                            }
+                            slots[i].l_reg = Option<std.sys.Interest>.None
+                            slots[i].r_reg = Option<std.sys.Interest>.None
+                            slots[i].l_eof = false
+                            slots[i].r_eof = false
+                            slots[i].l_wclosed = false
+                            slots[i].r_wclosed = false
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !placed {
+                        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
+                        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    ch_closed = true
+                    break
+                },
+            }
         }
-        if right_read_eof && r2l.is_empty() && !left_write_closed {
-            let _ = shutdown_write_quiet(left_fd)
-            left_write_closed = true
+
+        let active_count: u64 = 0u64
+        for i in 0u64..slots.len() {
+            if !slots[i].active {
+                continue
+            }
+            if slots[i].l_eof && slots[i].l2r.is_empty() && !slots[i].r_wclosed {
+                shutdown_write_raw_quiet(slots[i].right_fd)
+                slots[i].r_wclosed = true
+            }
+            if slots[i].r_eof && slots[i].r2l.is_empty() && !slots[i].l_wclosed {
+                shutdown_write_raw_quiet(slots[i].left_fd)
+                slots[i].l_wclosed = true
+            }
+            if slots[i].l_wclosed && slots[i].r_wclosed {
+                close_mux_slot(mut poller, mut slots[i])
+                continue
+            }
+            let wl_r = !slots[i].l_eof && !slots[i].r_wclosed && slots[i].l2r.len() < MAX_RELAY_BUF
+            let wl_w = !slots[i].r2l.is_empty() && !slots[i].l_wclosed
+            let wr_r = !slots[i].r_eof && !slots[i].l_wclosed && slots[i].r2l.len() < MAX_RELAY_BUF
+            let wr_w = !slots[i].l2r.is_empty() && !slots[i].r_wclosed
+            if !wl_r && !wl_w && !wr_r && !wr_w {
+                close_mux_slot(mut poller, mut slots[i])
+                continue
+            }
+            let tok_l = MUX_TOKEN_BASE + i * 2u64
+            let tok_r = tok_l + 1u64
+            if !sync_raw_fd_interest(mut poller, slots[i].left_fd, tok_l, mut slots[i].l_reg, wl_r, wl_w)
+                || !sync_raw_fd_interest(mut poller, slots[i].right_fd, tok_r, mut slots[i].r_reg, wr_r, wr_w)
+            {
+                close_mux_slot(mut poller, mut slots[i])
+                continue
+            }
+            active_count = active_count + 1u64
         }
-        if left_write_closed && right_write_closed {
+
+        if ch_closed && active_count == 0u64 {
             break
         }
 
-        let now = std.perf.now_ns()
-        if now >= deadline_ns {
-            break
+        let wait_ns: u64 = if active_count == 0u64 { 20000000u64 } else { 15000000u64 }
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => break
         }
-        let rem = deadline_ns - now
-        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
-
-        let want_l_rd = !left_read_eof && !right_write_closed && l2r.len() < MAX_RELAY_BUF
-        let want_l_wr = !r2l.is_empty() && !left_write_closed
-        let want_r_rd = !right_read_eof && !left_write_closed && r2l.len() < MAX_RELAY_BUF
-        let want_r_wr = !l2r.is_empty() && !right_write_closed
-        if !want_l_rd && !want_l_wr && !want_r_rd && !want_r_wr {
-            break
-        }
-
-        sync_fd_interest(mut poller, left_fd, std.sys.Token { raw: TOKEN_LEFT }, mut left_reg, want_l_rd, want_l_wr)?
-        sync_fd_interest(mut poller, right_fd, std.sys.Token { raw: TOKEN_RIGHT }, mut right_reg, want_r_rd, want_r_wr)?
-
-        let n_ev = std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
         if n_ev == 0u64 {
             continue
         }
-
         for ev in events {
-            if ev.token.raw == TOKEN_LEFT {
-                if (ev.readable || ev.hangup) && !left_read_eof && !right_write_closed && l2r.len() < MAX_RELAY_BUF {
-                    if drain_nonblock(left_fd, mut l2r, mut scratch) {
-                        left_read_eof = true
-                    }
-                    if !l2r.is_empty() && flush_nonblock(right_fd, mut l2r, mut l2r_total) {
-                        right_write_closed = true
-                        l2r.clear()
-                        left_read_eof = true
-                    }
-                }
-                if ev.writable && !r2l.is_empty() && !left_write_closed {
-                    if flush_nonblock(left_fd, mut r2l, mut r2l_total) {
-                        left_write_closed = true
-                        r2l.clear()
-                        right_read_eof = true
-                    }
-                }
-                if ev.error {
-                    left_read_eof = true
-                    left_write_closed = true
-                    r2l.clear()
-                    right_read_eof = true
-                }
-            } else if ev.token.raw == TOKEN_RIGHT {
-                if (ev.readable || ev.hangup) && !right_read_eof && !left_write_closed && r2l.len() < MAX_RELAY_BUF {
-                    if drain_nonblock(right_fd, mut r2l, mut scratch) {
-                        right_read_eof = true
-                    }
-                    if !r2l.is_empty() && flush_nonblock(left_fd, mut r2l, mut r2l_total) {
-                        left_write_closed = true
-                        r2l.clear()
-                        right_read_eof = true
-                    }
-                }
-                if ev.writable && !l2r.is_empty() && !right_write_closed {
-                    if flush_nonblock(right_fd, mut l2r, mut l2r_total) {
-                        right_write_closed = true
-                        l2r.clear()
-                        left_read_eof = true
-                    }
-                }
-                if ev.error {
-                    right_read_eof = true
-                    right_write_closed = true
-                    l2r.clear()
-                    left_read_eof = true
-                }
+            let tok = ev.token.raw
+            if tok >= MUX_TOKEN_BASE && tok < MUX_TOKEN_BASE + MAX_MUX_SESSIONS * 2u64 {
+                let rel = tok - MUX_TOKEN_BASE
+                let idx = rel / 2u64
+                let is_left = (rel % 2u64) == 0u64
+                step_mux_slot(ev, is_left, mut slots[idx], mut scratch)
             }
         }
     }
 
-    deregister_fd_quiet(mut poller, left_fd, mut left_reg)
-    deregister_fd_quiet(mut poller, right_fd, mut right_reg)
-    RelayStats { left_to_right: l2r_total, right_to_left: r2l_total }
-}
-
-priv fn build_upgrade_head() -> Option<http.ResponseHead> {
-    let h = http.ResponseHead.new(101u16)
-    let ok = try {
-        h.headers.set("Connection", "Upgrade")?
-        h.headers.set("Upgrade", "tcp")?
-        true
-    } catch {
-        http.InvalidHeader.EmptyName
-        | http.InvalidHeader.BadNameByte { .. }
-        | http.InvalidHeader.BadValueByte { .. }
-        | http.InvalidHeader.EmptyBearerToken => false
-    }
-    if ok { Option<http.ResponseHead>.Some(move h) } else { Option<http.ResponseHead>.None }
-}
-
-pub layer HijackExchange(sink: std.sync.Sink<UpgradedPayload>): http.Exchange needs { std.sys.Net } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/_ping", ROUTE_PING)?
-        b.add(
-            http.Method.Post,
-            "/v1.45/containers/{id}/attach",
-            ROUTE_ATTACH,
-            http.RoutePolicy { route_kind: http.RouteKind.Upgrade },
-        )?
-    }
-
-    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == ROUTE_PING {
-            let msg = bloodcrate_l10n.format_message(bloodcrate_l10n.Locale.En, bloodcrate_l10n.MessageKey.DaemonReady)
-            return http.Outcome.Reply(http.Response.text(200u16, move msg))
-        }
-        if meta.route_id == ROUTE_ATTACH {
-            if build_upgrade_head() is .Some(head) {
-                return http.Outcome.Upgrade { head: move head }
-            }
-            return http.Outcome.Reply(http.Response.text(500u16, "header error"))
-        }
-        http.Outcome.Reply(http.Response.text(404u16, "not found"))
-    }
-
-    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
-        let (fd, buffered) = http.DetachedConn.into_fd(move detached)
-        let payload = UpgradedPayload { fd: move fd, buffered: std.bytes.Bytes.into_vec(move buffered) }
-        match sink.try_send(move payload) {
-            .Ok(()) => Option<http.DetachedConn>.None,
-            .Err(.Full { item }) => {
-                close_upgraded_payload(move item)
-                Option<http.DetachedConn>.None
-            },
-            .Err(.Closed { item }) => {
-                close_upgraded_payload(move item)
-                Option<http.DetachedConn>.None
-            },
-        }
+    for i in 0u64..slots.len() {
+        close_mux_slot(mut poller, mut slots[i])
     }
 }
