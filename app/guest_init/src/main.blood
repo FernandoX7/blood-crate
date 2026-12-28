@@ -294,7 +294,6 @@ priv fn poll_sleep_guest_ms(ms: u64) needs { std.sys.Poll } {
 priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
     if state.sshd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.sshd_pid, SIGTERM_NUM)
-        state.sshd_pid = -1i32
     }
     if state.dockerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGTERM_NUM)
@@ -303,26 +302,27 @@ priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, b
         let _ = bloodcrate_sys_linux.kill_pid(state.containerd_pid, SIGTERM_NUM)
     }
     let deadline = std.perf.now_ns() + 1500000000u64
-    while (state.dockerd_pid > 1i32 || state.containerd_pid > 1i32) && std.perf.now_ns() < deadline {
+    while (state.sshd_pid > 1i32 || state.dockerd_pid > 1i32 || state.containerd_pid > 1i32) && std.perf.now_ns() < deadline {
         while true {
             let pid = bloodcrate_sys_linux.reap_one()
             if pid <= 0i32 {
                 break
             }
-            if pid == state.dockerd_pid {
+            if pid == state.sshd_pid {
+                state.sshd_pid = -1i32
+            } else if pid == state.dockerd_pid {
                 state.dockerd_pid = -1i32
             } else if pid == state.containerd_pid {
                 state.containerd_pid = -1i32
             }
         }
-        if state.dockerd_pid <= 1i32 && state.containerd_pid <= 1i32 {
+        if state.sshd_pid <= 1i32 && state.dockerd_pid <= 1i32 && state.containerd_pid <= 1i32 {
             break
         }
         poll_sleep_guest_ms(25u64)
     }
     if state.sshd_pid > 1i32 {
-        let _ = bloodcrate_sys_linux.kill_pid(state.sshd_pid, SIGTERM_NUM)
-        state.sshd_pid = -1i32
+        let _ = bloodcrate_sys_linux.kill_pid(state.sshd_pid, SIGKILL_NUM)
     }
     if state.dockerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGKILL_NUM)
@@ -330,7 +330,7 @@ priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, b
     if state.containerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.containerd_pid, SIGKILL_NUM)
     }
-    if state.dockerd_pid > 1i32 || state.containerd_pid > 1i32 {
+    if state.sshd_pid > 1i32 || state.dockerd_pid > 1i32 || state.containerd_pid > 1i32 {
         poll_sleep_guest_ms(50u64)
         while bloodcrate_sys_linux.reap_one() > 0i32 {}
     }

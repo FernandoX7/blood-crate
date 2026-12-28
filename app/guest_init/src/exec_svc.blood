@@ -143,7 +143,7 @@ pub fn accept_exec_clients(
 }
 
 priv fn drain_exec_client_frames(mut s: ExecSlot) needs { bloodcrate_sys_linux.LinuxNative } {
-    while s.started && !s.v_eof && !s.v_wclosed {
+    while s.started && !s.v_eof && !s.v_wclosed && s.in_buf.len() < MAX_EXEC_BUF {
         let fr_opt = try {
             bloodcrate_wire.try_decode_exec_client_frame(mut s.vsock_rx)?
         } catch {
@@ -249,7 +249,7 @@ pub fn step_exec_slot(
                 s.vsock_tx.clear()
             }
         }
-        if (ev.readable || ev.hangup) && !s.v_eof && s.vsock_rx.len() < MAX_EXEC_BUF {
+        if (ev.readable || ev.hangup) && !s.v_eof && s.vsock_rx.len() < MAX_EXEC_BUF && s.in_buf.len() < MAX_EXEC_BUF {
             while s.vsock_rx.len() < MAX_EXEC_BUF {
                 let room = MAX_EXEC_BUF - s.vsock_rx.len()
                 let want = if room < READ_CHUNK { room } else { READ_CHUNK }
@@ -279,6 +279,8 @@ pub fn step_exec_slot(
             if !flush_raw_tx(s.stdin_fd, mut s.in_buf) {
                 s.in_closed = true
                 s.in_buf.clear()
+            } else if !s.vsock_rx.is_empty() && s.in_buf.len() < MAX_EXEC_BUF {
+                drain_exec_client_frames(mut s)
             }
         }
         if ev.error || ev.hangup {
@@ -291,6 +293,8 @@ pub fn step_exec_slot(
             if !flush_raw_tx(s.stdout_fd, mut s.in_buf) {
                 s.in_closed = true
                 s.in_buf.clear()
+            } else if !s.vsock_rx.is_empty() && s.in_buf.len() < MAX_EXEC_BUF {
+                drain_exec_client_frames(mut s)
             }
         }
         if (ev.readable || ev.hangup || ev.error) && !s.out_eof && s.vsock_tx.len() < MAX_EXEC_BUF {
@@ -359,7 +363,7 @@ pub fn sync_exec_slots(
             continue
         }
         let base = TOKEN_EXEC_BASE + i * 4u64
-        let v_r = !slots[i].v_eof && !slots[i].exit_sent && slots[i].vsock_rx.len() < MAX_EXEC_BUF
+        let v_r = !slots[i].v_eof && !slots[i].exit_sent && slots[i].vsock_rx.len() < MAX_EXEC_BUF && slots[i].in_buf.len() < MAX_EXEC_BUF
         let v_w = !slots[i].vsock_tx.is_empty() && !slots[i].v_wclosed
         if !sync_raw_interest(mut poller, slots[i].vsock_fd, base, mut slots[i].v_reg, v_r, v_w) {
             close_exec_slot(mut poller, mut slots[i])

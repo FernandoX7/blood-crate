@@ -81,6 +81,9 @@ pub fn run_host_pbpaste() -> Option<Vec<u8>> needs { std.sys.Process } {
     }
     match move res {
         .Ok(out) => {
+            if out.timed_out || !(out.status is .Code { code: 0u8 }) {
+                return Option<Vec<u8>>.None
+            }
             let raw = std.bytes.of_str(out.stdout)
             if raw.len() > bloodcrate_wire.MAX_CLIPBOARD_BYTES {
                 let capped = std.bytes.Bytes.with_capacity(bloodcrate_wire.MAX_CLIPBOARD_BYTES)

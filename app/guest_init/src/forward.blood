@@ -125,3 +125,32 @@ pub fn ingest_fwd_left_bytes(mut r: RelaySlot, chunk: [u8]) needs { bloodcrate_s
         },
     }
 }
+
+/// Handles client-side EOF (`l_eof`): immediately shuts down write on TCP/Docker relays, and for
+/// PTY shells delivers `^D` (EOT) only after brief PTY output quiescence so BusyBox `ash` startup
+/// or `TCSAFLUSH` never swallows the EOF byte.
+pub fn handle_relay_left_eof(mut r: RelaySlot) needs { bloodcrate_sys_linux.LinuxNative } {
+    if r.relay_kind != RELAY_PTY {
+        let _ = bloodcrate_sys_linux.shutdown_write_raw(r.right_fd)
+        r.r_wclosed = true
+        return
+    }
+    let now = std.perf.now_ns()
+    if r.pty_last_out_ns == 0u64 {
+        r.pty_last_out_ns = now
+        return
+    }
+    let quiet_ns = if now >= r.pty_last_out_ns { now - r.pty_last_out_ns } else { 0u64 }
+    let wait_ns: u64 = if r.pty_eof_sent == 0u8 { 80000000u64 } else { 200000000u64 }
+    if quiet_ns < wait_ns {
+        return
+    }
+    let eot = std.bytes.Bytes.new()
+    eot.push_byte(4u8)
+    let _ = bloodcrate_sys_linux.try_write_raw(r.right_fd, eot.view_of())
+    r.pty_last_out_ns = now
+    r.pty_eof_sent = r.pty_eof_sent + 1u8
+    if r.pty_eof_sent >= 3u8 {
+        r.r_wclosed = true
+    }
+}

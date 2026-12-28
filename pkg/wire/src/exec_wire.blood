@@ -17,6 +17,7 @@ pub const EXEC_SRV_ERROR: u8 = 4u8
 pub const HOSTSVC_OP_OPEN: u8 = 1u8
 pub const HOSTSVC_OP_DATA: u8 = 2u8
 pub const HOSTSVC_OP_CLOSE: u8 = 3u8
+pub const HOSTSVC_OP_HALFCLOSE: u8 = 4u8
 pub const HOSTSVC_KIND_SSH_AGENT: u8 = 1u8
 pub const HOSTSVC_KIND_CLIP_GET: u8 = 2u8
 pub const HOSTSVC_KIND_CLIP_SET: u8 = 3u8
@@ -53,6 +54,7 @@ pub enum HostSvcFrame {
     Open { conn_id: u32, kind: u8 },
     Data { conn_id: u32, payload: Vec<u8> },
     Close { conn_id: u32 },
+    HalfClose { conn_id: u32 },
 }
 
 pub fn encode_exec_request(req: ExecRequest) -> Vec<u8> fails { WireError } {
@@ -269,6 +271,11 @@ pub fn encode_hostsvc_close(conn_id: u32, mut out: std.bytes.Bytes) {
     out.push_u32_be(conn_id)
 }
 
+pub fn encode_hostsvc_halfclose(conn_id: u32, mut out: std.bytes.Bytes) {
+    out.push_byte(HOSTSVC_OP_HALFCLOSE)
+    out.push_u32_be(conn_id)
+}
+
 pub fn try_decode_hostsvc_frame(mut rx: std.bytes.Bytes) -> Option<HostSvcFrame> fails { WireError } {
     if rx.is_empty() {
         return Option<HostSvcFrame>.None
@@ -314,6 +321,14 @@ pub fn try_decode_hostsvc_frame(mut rx: std.bytes.Bytes) -> Option<HostSvcFrame>
         let conn_id = read_u32_be(view, 1u64)
         rx.consume(5u64)
         return Option<HostSvcFrame>.Some(HostSvcFrame.Close { conn_id })
+    }
+    if op == HOSTSVC_OP_HALFCLOSE {
+        if rx.len() < 5u64 {
+            return Option<HostSvcFrame>.None
+        }
+        let conn_id = read_u32_be(view, 1u64)
+        rx.consume(5u64)
+        return Option<HostSvcFrame>.Some(HostSvcFrame.HalfClose { conn_id })
     }
     fail WireError.Malformed
 }

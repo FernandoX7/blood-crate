@@ -35,6 +35,8 @@ pub struct RelaySlot {
     pub r_eof: bool = false,
     pub l_wclosed: bool = false,
     pub r_wclosed: bool = false,
+    pub pty_last_out_ns: u64 = 0u64,
+    pub pty_eof_sent: u8 = 0u8,
 }
 
 pub struct RuntimeState {
@@ -140,6 +142,8 @@ priv fn close_relay_slot(mut poller: std.sys.Poller, mut r: RelaySlot) needs { s
     r.r_eof = false
     r.l_wclosed = false
     r.r_wclosed = false
+    r.pty_last_out_ns = 0u64
+    r.pty_eof_sent = 0u8
 }
 
 priv fn step_relay_slot(
@@ -207,7 +211,7 @@ priv fn step_relay_slot(
                 let room = MAX_BRIDGE_BUF - r.r2l.len()
                 let want = if room < READ_CHUNK { room } else { READ_CHUNK }
                 match bloodcrate_sys_linux.try_read_raw(r.right_fd, mut scratch.slice_mut(0u64, want)) {
-                    .Bytes(n) => r.r2l.push_bytes(scratch.view_range(0u64, n)),
+                    .Bytes(n) => { r.r2l.push_bytes(scratch.view_range(0u64, n)); r.pty_last_out_ns = std.perf.now_ns() },
                     .WouldBlock => break,
                     .Interrupted => continue,
                     .Eof | .Error { .. } => {
@@ -255,6 +259,8 @@ priv fn init_relay_slot(mut slot: RelaySlot, kind: u8, left_raw: i32, right_raw:
     slot.r_eof = false
     slot.l_wclosed = false
     slot.r_wclosed = false
+    slot.pty_last_out_ns = 0u64
+    slot.pty_eof_sent = 0u8
 }
 
 priv fn accept_relay_clients(
@@ -401,14 +407,7 @@ pub fn run_guest_reactor(
                 continue
             }
             if relays[i].l_eof && relays[i].l2r.is_empty() && !relays[i].r_wclosed {
-                if relays[i].relay_kind == RELAY_PTY {
-                    let eot = std.bytes.Bytes.new()
-                    eot.push_byte(4u8)
-                    let _ = bloodcrate_sys_linux.try_write_raw(relays[i].right_fd, eot.view_of())
-                } else {
-                    let _ = bloodcrate_sys_linux.shutdown_write_raw(relays[i].right_fd)
-                }
-                relays[i].r_wclosed = true
+                handle_relay_left_eof(mut relays[i])
             }
             if relays[i].r_eof && relays[i].r2l.is_empty() && !relays[i].l_wclosed {
                 let _ = bloodcrate_sys_linux.shutdown_write_raw(relays[i].left_fd)

@@ -6,6 +6,7 @@ priv const MAX_HS_CLIENTS: u64 = 32u64
 priv const HS_TUN_TOKEN_BASE: u64 = 1100u64
 priv const HS_CLI_TOKEN_BASE: u64 = 1200u64
 priv const MAX_HS_BUF: u64 = 131072u64
+priv const CLIP_SET_TIMEOUT_NS: u64 = 10000000000u64
 
 priv struct HostTunnelSlot {
     active: bool = false,
@@ -21,12 +22,16 @@ priv struct HostClientSlot {
     tun_idx: u64 = 0u64,
     conn_id: u32 = 0u32,
     is_clip_set: bool = false,
+    created_ns: u64 = 0u64,
     fd: i32 = -1i32,
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
     clip_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
     r_eof: bool = false,
     w_closed: bool = false,
+    peer_half_closed: bool = false,
+    w_shutdown: bool = false,
+    peer_closed: bool = false,
 }
 
 priv fn close_host_client(
@@ -49,11 +54,24 @@ priv fn close_host_client(
     c.tun_idx = 0u64
     c.conn_id = 0u32
     c.is_clip_set = false
+    c.created_ns = 0u64
     c.fd = -1i32
     c.tx.clear()
     c.clip_buf.clear()
     c.r_eof = false
     c.w_closed = false
+    c.peer_half_closed = false
+    c.w_shutdown = false
+    c.peer_closed = false
+}
+
+priv fn maybe_shutdown_host_client_write(mut c: HostClientSlot) needs { std.sys.Net } {
+    if c.peer_half_closed && !c.w_shutdown && c.tx.is_empty() && c.fd >= 0i32 && !c.is_clip_set {
+        let fd = std.os.from_raw(c.fd)
+        let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move fd)
+        c.w_shutdown = true
+    }
 }
 
 priv fn close_host_tunnel(
@@ -111,12 +129,16 @@ priv fn handle_tunnel_open(
                 clients[i].tun_idx = tun_idx
                 clients[i].conn_id = conn_id
                 clients[i].is_clip_set = true
+                clients[i].created_ns = std.perf.now_ns()
                 clients[i].fd = -1i32
                 clients[i].clip_buf.clear()
                 clients[i].tx.clear()
                 clients[i].reg = Option<std.sys.Interest>.None
                 clients[i].r_eof = false
                 clients[i].w_closed = false
+                clients[i].peer_half_closed = false
+                clients[i].w_shutdown = false
+                clients[i].peer_closed = false
                 return
             }
         }
@@ -155,12 +177,16 @@ priv fn handle_tunnel_open(
     clients[free_idx].tun_idx = tun_idx
     clients[free_idx].conn_id = conn_id
     clients[free_idx].is_clip_set = false
+    clients[free_idx].created_ns = std.perf.now_ns()
     clients[free_idx].fd = std.os.into_raw(move fd)
     clients[free_idx].tx.clear()
     clients[free_idx].clip_buf.clear()
     clients[free_idx].reg = Option<std.sys.Interest>.None
     clients[free_idx].r_eof = false
     clients[free_idx].w_closed = false
+    clients[free_idx].peer_half_closed = false
+    clients[free_idx].w_shutdown = false
+    clients[free_idx].peer_closed = false
 }
 
 priv fn step_host_tunnel(
@@ -224,14 +250,25 @@ priv fn step_host_tunnel(
                             if clients[i].is_clip_set {
                                 if clients[i].clip_buf.len() + payload.len() <= bloodcrate_wire.MAX_CLIPBOARD_BYTES {
                                     clients[i].clip_buf.push_bytes(payload.view_of())
+                                } else {
+                                    close_host_client(mut poller, mut clients[i], mut tunnels, true)
                                 }
-                            } else if !clients[i].w_closed {
+                            } else if !clients[i].w_closed && !clients[i].w_shutdown {
                                 clients[i].tx.push_bytes(payload.view_of())
                                 if !flush_hs_tx(clients[i].fd, mut clients[i].tx) {
                                     clients[i].w_closed = true
                                     clients[i].tx.clear()
                                 }
                             }
+                            break
+                        }
+                    }
+                },
+                .HalfClose { conn_id } => {
+                    for i in 0u64..clients.len() {
+                        if clients[i].active && clients[i].tun_idx == tun_idx && clients[i].conn_id == conn_id {
+                            clients[i].peer_half_closed = true
+                            maybe_shutdown_host_client_write(mut clients[i])
                             break
                         }
                     }
@@ -243,6 +280,7 @@ priv fn step_host_tunnel(
                                 run_host_pbcopy(clients[i].clip_buf.view_of())
                                 close_host_client(mut poller, mut clients[i], mut tunnels, false)
                             } else {
+                                clients[i].peer_closed = true
                                 clients[i].r_eof = true
                                 if clients[i].tx.is_empty() {
                                     close_host_client(mut poller, mut clients[i], mut tunnels, false)
@@ -288,6 +326,8 @@ priv fn step_host_client(
         if !flush_hs_tx(clients[idx].fd, mut clients[idx].tx) {
             clients[idx].w_closed = true
             clients[idx].tx.clear()
+        } else {
+            maybe_shutdown_host_client_write(mut clients[idx])
         }
     }
     if (ev.readable || ev.hangup) && !clients[idx].r_eof && tunnels[tidx].tx.len() < MAX_HS_BUF {
@@ -379,19 +419,27 @@ pub fn run_hostsvc_bridge(
             }
         }
 
+        let now_ns = std.perf.now_ns()
         for i in 0u64..clients.len() {
-            if !clients[i].active || clients[i].is_clip_set {
+            if !clients[i].active {
                 continue
             }
+            if clients[i].is_clip_set {
+                if now_ns >= clients[i].created_ns && (now_ns - clients[i].created_ns) >= CLIP_SET_TIMEOUT_NS {
+                    close_host_client(mut poller, mut clients[i], mut tunnels, true)
+                }
+                continue
+            }
+            maybe_shutdown_host_client_write(mut clients[i])
             if clients[i].w_closed || (clients[i].r_eof && clients[i].tx.is_empty()) {
-                close_host_client(mut poller, mut clients[i], mut tunnels, true)
+                close_host_client(mut poller, mut clients[i], mut tunnels, !clients[i].peer_closed)
                 continue
             }
             let tidx = clients[i].tun_idx
             let wr = !clients[i].r_eof && tidx < tunnels.len() && tunnels[tidx].active && tunnels[tidx].tx.len() < MAX_HS_BUF
-            let ww = !clients[i].tx.is_empty() && !clients[i].w_closed
+            let ww = !clients[i].tx.is_empty() && !clients[i].w_closed && !clients[i].w_shutdown
             if !sync_raw_fd_interest(mut poller, clients[i].fd, HS_CLI_TOKEN_BASE + i, mut clients[i].reg, wr, ww) {
-                close_host_client(mut poller, mut clients[i], mut tunnels, true)
+                close_host_client(mut poller, mut clients[i], mut tunnels, !clients[i].peer_closed)
             }
         }
         let active_t: u64 = 0u64
