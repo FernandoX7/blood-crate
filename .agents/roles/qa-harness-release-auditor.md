@@ -21,6 +21,7 @@ owns:
   - scripts/verify-e2e-gui.sh
   - scripts/profile-perf.sh
   - scripts/package-macos.sh
+  - scripts/release/
 reads:
   - workspace.blood
   - package.lock

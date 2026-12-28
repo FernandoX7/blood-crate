@@ -1,21 +1,31 @@
 # BloodCrate macOS Release, Signing & Notarization Runbook
 
-This runbook documents the reproducible Apple Silicon macOS packaging, Developer ID signing, Apple notarization, Homebrew Cask release, and public-repository CI activation procedures for BloodCrate.
+This runbook documents reproducible Apple Silicon macOS packaging, zero-toolchain first-run onboarding, branded ULFO DMG assembly, fail-closed ephemeral-keychain Developer ID signing, dual Apple notarization, distribution verification, Homebrew Cask publishing, and public-repository CI activation.
 
 ## 1. Prerequisites
 
-- Apple Silicon Mac (`arm64`) running macOS 13 (Ventura) or newer with Xcode Command Line Tools (`codesign`, `xcrun notarytool`, `xcrun stapler`, `hdiutil`, `plutil`, `otool`, `spctl`).
-- Blood `0.0.25` toolchain matching [workspace.blood](../workspace.blood).
-- For distribution builds only (never committed to Git):
-  - An Apple **Developer ID Application** certificate installed in the login keychain (`security find-identity -v -p codesigning`).
-  - Apple notarization credentials configured via one of:
-    1. Keychain profile (recommended): `xcrun notarytool store-credentials "bloodcrate-notary" ...`
-    2. App Store Connect API key (`APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`)
-    3. Apple ID + team ID + app-specific password (`APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`)
+- Apple Silicon Mac (`arm64`) running macOS 13 (Ventura) or newer (`codesign`, `security`, `xcrun notarytool`, `xcrun stapler`, `hdiutil`, `ditto`, `plutil`, `otool`, `spctl`, and `syspolicy_check` on macOS 14+).
+- Blood `0.0.25` toolchain matching [workspace.blood](../workspace.blood) (build machines only; end-user Macs installing `BloodCrate.app` require zero Blood compiler or musl sysroot).
+- Hash-pinned Python venv for headless `.DS_Store` DMG layout:
+
+```sh
+python3 -m venv "${BLOODCRATE_CACHE_DIR:-$HOME/.cache/bloodcrate}/dmg-venv"
+"${BLOODCRATE_CACHE_DIR:-$HOME/.cache/bloodcrate}/dmg-venv/bin/pip" \
+  install --require-hashes --no-deps -r scripts/release/requirements-dmg.txt
+```
+
+- Distribution signing credentials (supplied via GitHub Environment `bloodcrate-macos-signing` or release shell environment, NEVER committed to Git):
+  - `BLOODCRATE_SIGNING_P12_BASE64`: Base64-encoded Developer ID Application `.p12` certificate + private key.
+  - `BLOODCRATE_SIGNING_P12_PASSWORD`: Export password for the `.p12`.
+  - `BLOODCRATE_NOTARY_KEY_BASE64`: Base64-encoded App Store Connect API `.p8` key.
+  - `BLOODCRATE_NOTARY_KEY_ID`: App Store Connect API Key ID.
+  - `BLOODCRATE_NOTARY_ISSUER_ID`: App Store Connect Issuer UUID.
+  - `--identity`: Exact 40-character SHA-1 fingerprint of the Developer ID Application certificate.
+  - `--team-id`: Exact 10-character Apple Team ID.
 
 ## 2. Pre-Release Verification Gates
 
-Run the complete local verification suite on a clean `main` working tree before cutting a release tag:
+Run the complete local verification suite on a clean `main` working tree before cutting a release:
 
 ```sh
 ./scripts/gate.sh
@@ -27,98 +37,119 @@ blood test --tag fuzz --fuzz 5s
 ./scripts/profile-perf.sh
 ```
 
-Every lane must pass with zero lint findings, zero dead symbols, zero raw design literals, 100% `en`/`es` localization parity, and 100% zero-overlap role ownership.
+Every lane must pass with zero lint findings, zero dead symbols, zero raw design literals, 100% `en`/`es` localization parity, passing release Python unit tests (`test_sign_macos.py`, `test_build_dmg.py`), and 100% zero-overlap role ownership.
 
-## 3. Local Ad-Hoc Bundle & DMG Verification
+## 3. Reproducible Icons, Retina Background & Local Ad-Hoc Verification
 
-Running [scripts/package-macos.sh](../scripts/package-macos.sh) without `APPLE_SIGNING_IDENTITY` builds `-O3` arm64 binaries, verifies Mach-O process-isolation linkage (`otool -L`), assembles `dist/release/BloodCrate.app`, signs inside-out with Hardened Runtime (`--options runtime`) and `com.apple.security.virtualization` scoped strictly to `bloodcrate-vmm`, builds a compressed `UDZO` `.dmg`, generates `SHA256SUMS.txt`, and executes bundle + mounted-DMG smoke checks:
+Regenerate `packaging/macos/AppIcon.icns` and the combined 1x+2x Retina TIFF `packaging/macos/dmg-background.tiff` directly from [DESIGN.md](../DESIGN.md) tokens whenever visual tokens change:
+
+```sh
+python3 scripts/release/generate-assets.py
+```
+
+Run [scripts/package-macos.sh](../scripts/package-macos.sh) for local ad-hoc Hardened Runtime verification builds (produces `BloodCrate.app`, branded **ULFO** `.dmg`, and `SHA256SUMS.txt` in `dist/release/`):
 
 ```sh
 ./scripts/package-macos.sh
 ```
 
-Inspect the generated artifacts in `dist/release/` (ignored by Git and blocked from commits by `.githooks/pre-commit` and `scripts/check-harness.py`):
+### License-Safe Bundle Layout & Least-Privilege Entitlements
 
-- `dist/release/BloodCrate.app`
-- `dist/release/BloodCrate-<version>-arm64.dmg`
-- `dist/release/SHA256SUMS.txt`
-
-### Bundle Layout & Least-Privilege Entitlements
+`BloodCrate.app` is 100% `MIT OR Apache-2.0`. GPL Linux kernel images and `.ko` modules are never bundled inside `.app`; on first run, `bcrate start` or BloodCrate Desktop fetches pinned-SHA-256 Alpine kernel artifacts into `~/.cache/bloodcrate/` and packs `initramfs.cpio.gz` locally in ~1s from our MIT/Apache-2.0 static `guest_init` binary.
 
 ```text
 BloodCrate.app/
   Contents/
-    Info.plist                                  (from packaging/macos/Info.plist.in)
+    Info.plist                                  (from packaging/macos/Info.plist.in + CFBundleIconFile=AppIcon)
     PkgInfo                                     (APPL????)
     MacOS/
-      bloodcrate-gui                            (CFBundleExecutable; Hardened Runtime, no virtualization entitlement)
-      bloodcrate-daemon                         (Hardened Runtime, no virtualization entitlement)
+      bloodcrate-gui                            (CFBundleExecutable; Hardened Runtime, empty entitlements {})
+      bloodcrate-daemon                         (Hardened Runtime, empty entitlements {})
       bloodcrate-vmm                            (Hardened Runtime + com.apple.security.virtualization ONLY)
-      bcrate                                    (Hardened Runtime, no virtualization entitlement)
+      bcrate                                    (Hardened Runtime, empty entitlements {})
       bcr -> bcrate                             (CLI shorthand symlink)
     Resources/
+      AppIcon.icns                              (synced to DESIGN.md palette)
       LICENSE-MIT
       LICENSE-APACHE
-      scripts/vm/fetch-distro-rootfs.sh
-      scripts/vm/fetch-kernel.sh
+      guest/
+        guest_init                              (static aarch64-unknown-linux-musl PID 1, MIT OR Apache-2.0)
+      scripts/vm/
+        fetch-kernel.sh                         (pinned Alpine kernel + 21 .ko modules fetcher)
+        pack-initramfs.sh                       (toolchain-free initramfs packer)
+        build-rootfs.sh                         (bundle-aware pinned Docker ext4 rootfs builder)
+        fetch-distro-rootfs.sh                  (bundle-aware Alpine/Debian/Ubuntu machine image builder)
 ```
 
-All bundled tools resolve sibling executables from `Contents/MacOS/` automatically via `std.sys.Process.self_path()`, and `Contents/Resources/scripts/vm/fetch-distro-rootfs.sh` dereferences symlinks and automatically resolves its sibling `fetch-kernel.sh` and bundled `Contents/MacOS/bloodcrate-vmm` (overridable via `BLOODCRATE_VMM_BIN`, `BLOODCRATE_KERNEL`, and `BLOODCRATE_INITRD`).
+## 4. Fail-Closed Ephemeral-Keychain Signing & Dual Notarization
 
-## 4. Developer ID Signing, Notarization & Stapling
-
-Export your signing identity and notarization credentials in the release shell environment (never store keys, certificates, or tokens inside the repository):
+Production releases MUST use [scripts/release/sign-macos.py](../scripts/release/sign-macos.py) (zero ad-hoc fallback; invoked manually or via [.github/workflows/release.yml](../.github/workflows/release.yml)):
 
 ```sh
-export APPLE_SIGNING_IDENTITY="Developer ID Application: Your Organization (TEAMID)"
-export APPLE_NOTARY_KEYCHAIN_PROFILE="bloodcrate-notary"
-./scripts/package-macos.sh --version 0.1.0
+./scripts/package-macos.sh --version 0.1.0 --unsigned-app-only --out-dir dist/unsigned
+
+"${BLOODCRATE_CACHE_DIR:-$HOME/.cache/bloodcrate}/dmg-venv/bin/python" \
+  scripts/release/sign-macos.py \
+  --app dist/unsigned/BloodCrate.app \
+  --output-dir dist/signed \
+  --version 0.1.0 \
+  --identity "<40-HEX-SHA1-FINGERPRINT>" \
+  --team-id "<10-CHAR-TEAM-ID>"
 ```
 
-When `APPLE_SIGNING_IDENTITY` and notarization credentials are present, `scripts/package-macos.sh` executes:
+`sign-macos.py` enforces the full production sequence:
 
-1. Inside-out Developer ID signing with `--options runtime --timestamp` (`bloodcrate-vmm` with `entitlements/vmm.entitlements`, then `bloodcrate-daemon` and `bcrate`, then outer `BloodCrate.app`).
-2. Strict verification via `codesign --verify --deep --strict --verbose=2`.
-3. Zip submission (`ditto -c -k --keepParent`) of `BloodCrate.app` to `xcrun notarytool submit --wait`, followed by `xcrun stapler staple` + `xcrun stapler validate` + `spctl --assess --type execute` on `BloodCrate.app` BEFORE assembling the `.dmg` so the `.app` shipped inside the `.dmg` carries an offline notarization ticket.
-4. Signed `BloodCrate-<version>-arm64.dmg` creation containing the stapled `BloodCrate.app`, followed by `xcrun notarytool submit --wait`, `xcrun stapler staple`, `xcrun stapler validate`, and `spctl --assess --type open` on the `.dmg`.
-5. Deterministic `SHA256SUMS.txt` generation.
+1. Runs under `umask 077` inside a `0700` temp workspace; decodes base64 `.p12`/`.p8` into `0600` files, verifies Apple's pinned `DeveloperIDG2CA.cer` SHA-256 (`f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a`), creates an ephemeral keychain with `set-key-partition-list -S apple-tool:,apple:,codesign:`, pins exact SHA-1 + Team ID, and restores user keychains + deletes the ephemeral keychain + shreds `.p12`/`.p8` in `finally` and `SIGINT`/`SIGTERM` handlers.
+2. Normalizes `0755`/`0644` permissions, verifies the exact Mach-O inventory (excluding Linux ELF `guest_init`), signs inside-out with `--options runtime --timestamp`, and verifies every Mach-O with `codesign --verify --strict` and XML entitlements parsing (`com.apple.security.virtualization` strictly on `bloodcrate-vmm`, empty `{}` on `bloodcrate-daemon`, `bcrate`, and `bloodcrate-gui`).
+3. **Notary Submission #1 (`.app`):** Zips `BloodCrate.app`, runs `xcrun notarytool submit --wait`, fetches and inspects `notarytool log` (`Accepted` + 0 error issues), runs `xcrun stapler staple` + `validate`, `spctl --assess --type execute`, and `syspolicy_check distribution`, then re-zips the stapled `.app` as `BloodCrate-<version>-arm64.zip`.
+4. **Headless Branded ULFO DMG & Notary Submission #2 (`.dmg`):** Calls [scripts/release/build-dmg.py](../scripts/release/build-dmg.py) (zero AppleScript, `ditto --norsrc --noextattr --noqtn --noacl`, `.VolumeIcon.icns`, Retina TIFF background, programmatic `.DS_Store`, ULFO compression) from the stapled `.app`, signs the `.dmg`, runs a second `notarytool submit` -> `log` -> `stapler staple` + `validate` -> `spctl --assess --type open`.
+5. Mounts the final `.dmg` read-only to verify strict signatures, offline staple, and byte-for-byte `.app` identity against `BloodCrate-<version>-arm64.zip`, then transactionally publishes `BloodCrate-<version>-arm64.dmg`, `BloodCrate-<version>-arm64.zip`, `SHA256SUMS.txt`, and a secret-free allowlisted `signing-result.json`.
 
-## 5. GitHub Release & Homebrew Cask Publishing
+## 5. Distribution, Quarantined Offline & Developer ID Footprint Verification
+
+After Developer ID signing and notarization, verify all three release-day acceptance checks on Apple Silicon macOS:
+
+```sh
+# 1. macOS 14+ distribution policy & Gatekeeper verification
+/usr/bin/syspolicy_check distribution /Applications/BloodCrate.app
+spctl --assess --type execute --verbose=4 /Applications/BloodCrate.app
+xcrun stapler validate /Applications/BloodCrate.app
+xcrun stapler validate dist/signed/BloodCrate-0.1.0-arm64.dmg
+
+# 2. Clean-Mac quarantined offline launch proof (simulates Safari download with network disabled)
+xattr -w com.apple.quarantine "0081;676f0000;Safari;" /Applications/BloodCrate.app
+# Disconnect Wi-Fi / Ethernet, then launch BloodCrate.app and run:
+/Applications/BloodCrate.app/Contents/MacOS/bcrate version
+
+# 3. Developer ID Hardened Runtime VMM phys_footprint <= 10 MiB proof
+# (Confirm whether Developer ID Hardened Runtime preserves MallocSpaceEfficient=1 on bloodcrate-vmm)
+/Applications/BloodCrate.app/Contents/MacOS/bcrate start
+VMM_PID="$(tr -d ' \n' < "$HOME/.bloodcrate/run/vmm.pid")"
+footprint -p "$VMM_PID" -f bytes --noCategories
+vmmap -summary "$VMM_PID" | grep DefaultMallocZone
+/Applications/BloodCrate.app/Contents/MacOS/bcrate stop
+```
+
+## 6. GitHub Release & Homebrew Cask Publishing
 
 1. Verify `pkg/core/src/core.blood` `VERSION` matches the release tag (`vX.Y.Z`).
-2. Tag the release commit (`git tag -s v0.1.0 -m "BloodCrate v0.1.0"`) and push the tag.
-3. Upload `dist/release/BloodCrate-0.1.0-arm64.dmg` and `dist/release/SHA256SUMS.txt` to the GitHub Release.
-4. Update [packaging/homebrew/bloodcrate.rb](../packaging/homebrew/bloodcrate.rb) (or the Homebrew tap repository) with:
-   - `version "0.1.0"`
-   - `sha256 "<exact hash from SHA256SUMS.txt>"`
-5. Verify the Cask syntax, Homebrew RuboCop style, and tap audit before publishing:
+2. Run the manual `workflow_dispatch` [.github/workflows/release.yml](../.github/workflows/release.yml) workflow (or run `sign-macos.py` locally) and verify `signing-result.json` reports `"status": "ok"` and `"diagnostic_code": "OK"`.
+3. Tag the release commit (`git tag -s v0.1.0 -m "BloodCrate v0.1.0"`), push the tag, and attach `BloodCrate-0.1.0-arm64.dmg`, `BloodCrate-0.1.0-arm64.zip`, and `SHA256SUMS.txt` to the GitHub Release.
+4. Update [packaging/homebrew/bloodcrate.rb](../packaging/homebrew/bloodcrate.rb) (and your Homebrew tap `Casks/bloodcrate.rb`) with `version` and exact DMG `sha256` from `SHA256SUMS.txt`, then validate:
 
 ```sh
 ruby -c packaging/homebrew/bloodcrate.rb
-# Copy into a Casks/ directory (or your Homebrew tap) to run Homebrew's Cask RuboCop cops and strict audit:
 brew style Casks/bloodcrate.rb
 brew audit --cask --strict bloodcrate/tap/bloodcrate
 ```
 
-## 6. Public-Repository CI Flip Checklist
+## 7. Public-Repository CI Flip Checklist
 
-While this repository is **private**, `.github/workflows/ci.yml` MUST remain on `workflow_dispatch` only to prevent private macOS runner quota burn (enforced by `scripts/check-harness.py` and `.github/AGENTS.md`).
+While this repository is **private**, ALL workflows under `.github/workflows/` (`ci.yml` and `release.yml`) MUST remain strictly on `workflow_dispatch` only (enforced by `scripts/check-harness.py` and `.github/AGENTS.md`).
 
-**Only after switching the GitHub repository visibility from Private to Public**, perform these exact steps in one dedicated commit:
+**Only after switching the GitHub repository visibility from Private to Public**:
 
-1. Update [.github/workflows/ci.yml](../.github/workflows/ci.yml) trigger block to enable branch pushes and pull requests alongside manual dispatch:
-
-```yaml
-on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
-  workflow_dispatch:
-```
-
-2. Update [scripts/check-harness.py](../scripts/check-harness.py) `check_ci_and_licenses()` to allow `push` and `pull_request` triggers alongside `workflow_dispatch`.
-3. Remove the private-repo CI trigger lines from [docs/stale-claims.txt](stale-claims.txt) and update [.github/AGENTS.md](../.github/AGENTS.md) and root [AGENTS.md](../AGENTS.md) to reflect public-repo CI policy.
-4. Run `./scripts/gate.sh` locally to verify all harness and workflow YAML checks pass, then push and confirm the first GitHub Actions `macos-15` run succeeds cleanly.
+1. Update [.github/workflows/ci.yml](../.github/workflows/ci.yml) trigger block to add `push` (`main`) and `pull_request` (`main`) alongside `workflow_dispatch` (keep `release.yml` strictly on `workflow_dispatch`).
+2. Update [scripts/check-harness.py](../scripts/check-harness.py) `check_ci_and_licenses()` to permit `push`/`pull_request` on `ci.yml` while keeping `release.yml` manual-only.
+3. Remove the private-repo CI trigger lines from [docs/stale-claims.txt](stale-claims.txt) and update [.github/AGENTS.md](../.github/AGENTS.md) and root [AGENTS.md](../AGENTS.md).
+4. Run `./scripts/gate.sh` locally, push, and verify the first public `macos-15` GitHub Actions run passes.

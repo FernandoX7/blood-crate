@@ -7,39 +7,41 @@ cd "$ROOT"
 
 SKIP_BUILD=0
 RUN_SMOKE=1
+UNSIGNED_APP_ONLY=0
 VERSION="${BLOODCRATE_VERSION:-}"
 BUILD_VERSION="${BLOODCRATE_BUILD_VERSION:-}"
 OUT_DIR="${BLOODCRATE_DIST_DIR:-$ROOT/dist/release}"
+CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/package-macos.sh [options]
 
-Assembles BloodCrate.app and BloodCrate-<version>-arm64.dmg with strict
-process-level entitlements and SHA256SUMS.txt.
+Assembles BloodCrate.app (100% MIT OR Apache-2.0, including AppIcon.icns,
+static ARM64 guest_init, and toolchain-free VM bootstrap scripts) and a
+branded ULFO BloodCrate-<version>-arm64.dmg with SHA256SUMS.txt.
 
 Options:
   --skip-build          Reuse existing binaries in dist/ instead of rebuilding
+  --unsigned-app-only   Assemble verified unsigned BloodCrate.app and exit
   --version <ver>       Override bundle version (default: pkg/core VERSION)
   --build-version <ver> Override CFBundleVersion (default: same as --version)
   --out-dir <dir>       Output directory (default: dist/release)
   --no-smoke            Skip local binary launch and mounted DMG smoke checks
   -h, --help            Show this help
 
-Signing & Notarization Environment Variables (never hardcoded):
-  APPLE_SIGNING_IDENTITY          Developer ID Application identity. When unset,
-                                  signs ad-hoc (-) for local verification.
-  APPLE_NOTARY_KEYCHAIN_PROFILE   notarytool keychain profile name, OR:
-  APPLE_API_KEY                   Path to App Store Connect .p8 key file
-  APPLE_API_KEY_ID                App Store Connect API Key ID
-  APPLE_API_ISSUER                App Store Connect Issuer UUID, OR:
-  APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD
+Local Verification Signing (default: ad-hoc):
+  For production distribution signing & dual notarization, use the fail-closed
+  ephemeral-keychain pipeline: scripts/release/sign-macos.py.
+  APPLE_SIGNING_IDENTITY          Optional Developer ID identity for local sign.
+  APPLE_NOTARY_KEYCHAIN_PROFILE   Optional local notarytool keychain profile.
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
+    --unsigned-app-only) UNSIGNED_APP_ONLY=1; shift ;;
     --no-smoke) RUN_SMOKE=0; shift ;;
     --version)
       [ $# -ge 2 ] || { echo "package-macos: --version requires a value" >&2; exit 1; }
@@ -92,7 +94,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [Package 1/6] Building release Apple Silicon binaries (version=${VERSION}, signing=${SIGN_MODE})"
+echo "==> [Package 1/6] Building release Apple Silicon host binaries & static ARM64 guest_init (version=${VERSION})"
 mkdir -p "$ROOT/dist" "$OUT_DIR"
 if [ "$SKIP_BUILD" = "0" ]; then
   blood build --release --opt 3 bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
@@ -100,6 +102,15 @@ if [ "$SKIP_BUILD" = "0" ]; then
   blood build --release --opt 3 bloodcrate_cli.main -o "$ROOT/dist/bcrate"
   ln -sf bcrate "$ROOT/dist/bcr"
   blood build --release --opt 3 bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
+
+  "$ROOT/scripts/vm/setup-musl-sysroot.sh"
+  SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
+  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z \
+    bloodcrate_guest_init.main \
+    --target aarch64-unknown-linux-musl \
+    -o "$ROOT/dist/guest_init"
+elif [ ! -f "$ROOT/dist/guest_init" ] && [ -f "$CACHE_ROOT/guest/guest_init" ]; then
+  cp "$CACHE_ROOT/guest/guest_init" "$ROOT/dist/guest_init"
 fi
 
 for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
@@ -108,8 +119,16 @@ for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
     exit 1
   fi
 done
+if [ ! -f "$ROOT/dist/guest_init" ]; then
+  echo "package-macos: missing static ARM64 guest_init: $ROOT/dist/guest_init" >&2
+  exit 1
+fi
+if [ ! -f "$ROOT/packaging/macos/AppIcon.icns" ] || [ ! -f "$ROOT/packaging/macos/dmg-background.tiff" ]; then
+  echo "package-macos: missing macOS icon or DMG background (run python3 scripts/release/generate-assets.py)" >&2
+  exit 1
+fi
 
-echo "==> [Package 2/6] Verifying Mach-O architecture and process-isolation linkage"
+echo "==> [Package 2/6] Verifying Mach-O isolation linkage & static ARM64 ELF guest_init"
 for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
   finfo="$(file "$ROOT/dist/$bin")"
   if ! grep -q "arm64" <<<"$finfo"; then
@@ -117,6 +136,12 @@ for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
     exit 1
   fi
 done
+guest_info="$(file "$ROOT/dist/guest_init")"
+if ! grep -q "ARM aarch64.*statically linked" <<<"$guest_info"; then
+  echo "package-macos: guest_init is not static aarch64 ELF: $guest_info" >&2
+  exit 1
+fi
+
 vmm_libs="$(otool -L "$ROOT/dist/bloodcrate-vmm")"
 if ! grep -q "Virtualization.framework" <<<"$vmm_libs"; then
   echo "package-macos: bloodcrate-vmm must link Virtualization.framework" >&2
@@ -138,10 +163,10 @@ for helper in bloodcrate-daemon bcrate; do
   done
 done
 
-echo "==> [Package 3/6] Assembling BloodCrate.app bundle"
+echo "==> [Package 3/6] Assembling MIT/Apache-2.0 BloodCrate.app bundle"
 APP_DIR="$OUT_DIR/BloodCrate.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/scripts/vm"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/guest" "$APP_DIR/Contents/Resources/scripts/vm"
 
 sed \
   -e "s/__VERSION__/${VERSION}/g" \
@@ -156,10 +181,25 @@ install -m 755 "$ROOT/dist/bloodcrate-vmm" "$APP_DIR/Contents/MacOS/bloodcrate-v
 install -m 755 "$ROOT/dist/bcrate" "$APP_DIR/Contents/MacOS/bcrate"
 ln -sf bcrate "$APP_DIR/Contents/MacOS/bcr"
 
+install -m 644 "$ROOT/packaging/macos/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 install -m 644 "$ROOT/LICENSE-MIT" "$APP_DIR/Contents/Resources/LICENSE-MIT"
 install -m 644 "$ROOT/LICENSE-APACHE" "$APP_DIR/Contents/Resources/LICENSE-APACHE"
-install -m 755 "$ROOT/scripts/vm/fetch-distro-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+install -m 755 "$ROOT/dist/guest_init" "$APP_DIR/Contents/Resources/guest/guest_init"
 install -m 755 "$ROOT/scripts/vm/fetch-kernel.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-kernel.sh"
+install -m 755 "$ROOT/scripts/vm/pack-initramfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/pack-initramfs.sh"
+install -m 755 "$ROOT/scripts/vm/build-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/build-rootfs.sh"
+install -m 755 "$ROOT/scripts/vm/fetch-distro-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+
+# Enforce zero GPL kernel binaries/modules inside BloodCrate.app.
+if [ -n "$(find "$APP_DIR" \( -name '*.ko' -o -name '*.ko.gz' -o -name 'Image' -o -name 'vmlinuz*' \))" ]; then
+  echo "package-macos: GPL kernel binary/module forbidden inside BloodCrate.app" >&2
+  exit 1
+fi
+
+if [ "$UNSIGNED_APP_ONLY" = "1" ]; then
+  echo "BloodCrate unsigned bundle assembled: $APP_DIR"
+  exit 0
+fi
 
 echo "==> [Package 4/6] Codesigning inside-out (mode=${SIGN_MODE}, Hardened Runtime + scoped VMM entitlement)"
 VMM_ENT="$ROOT/entitlements/vmm.entitlements"
@@ -169,24 +209,22 @@ else
   SIGN_ARGS=(--force --options runtime --sign -)
 fi
 
-# Sign nested helper Mach-O binaries first; only bloodcrate-vmm receives virtualization entitlement.
 codesign "${SIGN_ARGS[@]}" --entitlements "$VMM_ENT" "$APP_DIR/Contents/MacOS/bloodcrate-vmm"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/bloodcrate-daemon"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/bcrate"
-# Sign the bundle last (signs CFBundleExecutable bloodcrate-gui and seals CodeResources).
 codesign "${SIGN_ARGS[@]}" "$APP_DIR"
 
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
-vmm_ent_out="$(codesign -d --entitlements :- "$APP_DIR/Contents/MacOS/bloodcrate-vmm" 2>/dev/null || true)"
+vmm_ent_out="$(codesign -d --entitlements - --xml "$APP_DIR/Contents/MacOS/bloodcrate-vmm" 2>/dev/null || true)"
 if ! grep -q "com.apple.security.virtualization" <<<"$vmm_ent_out"; then
   echo "package-macos: missing com.apple.security.virtualization on bundled bloodcrate-vmm" >&2
   exit 1
 fi
 for unpriv in bloodcrate-daemon bcrate bloodcrate-gui; do
-  unpriv_ent="$(codesign -d --entitlements :- "$APP_DIR/Contents/MacOS/$unpriv" 2>/dev/null || true)"
-  if grep -q "com.apple.security.virtualization" <<<"$unpriv_ent"; then
-    echo "package-macos: unexpected virtualization entitlement on $unpriv" >&2
+  unpriv_ent="$(codesign -d --entitlements - --xml "$APP_DIR/Contents/MacOS/$unpriv" 2>/dev/null || true)"
+  if [ -n "$unpriv_ent" ]; then
+    echo "package-macos: unexpected entitlement on $unpriv" >&2
     exit 1
   fi
 done
@@ -204,14 +242,12 @@ if [ "$SIGN_MODE" = "developer-id" ]; then
     NOTARY_ARGS=(--keychain-profile "$APPLE_NOTARY_KEYCHAIN_PROFILE")
   elif [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
     NOTARY_ARGS=(--key "$APPLE_API_KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
-    NOTARY_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
   fi
 fi
 
 NOTARIZED=0
 if [ "$SIGN_MODE" = "developer-id" ] && [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
-  echo "  [notarytool] notarizing and stapling BloodCrate.app before DMG assembly (offline ticket inside DMG)..."
+  echo "  [notarytool] notarizing and stapling BloodCrate.app before DMG assembly..."
   APP_ZIP="$WORK_TMP/BloodCrate-${VERSION}-arm64-app.zip"
   ditto -c -k --keepParent "$APP_DIR" "$APP_ZIP"
   xcrun notarytool submit "$APP_ZIP" "${NOTARY_ARGS[@]}" --wait
@@ -219,33 +255,38 @@ if [ "$SIGN_MODE" = "developer-id" ] && [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
   xcrun stapler validate "$APP_DIR"
   spctl --assess --type execute --verbose=4 "$APP_DIR"
 elif [ "$SIGN_MODE" = "developer-id" ]; then
-  echo "  [notarytool] Developer ID signed; skipped notarization and Gatekeeper enforcement because no APPLE_NOTARY_* credentials were set"
+  echo "  [notarytool] Developer ID signed; skipped local notarization (use scripts/release/sign-macos.py for release builds)"
 else
   echo "  [spctl] informational Gatekeeper check (ad-hoc signature expected to report unnotarized):"
   spctl --assess --type execute --verbose=4 "$APP_DIR" 2>&1 || true
 fi
 
-echo "==> [Package 5/6] Building compressed DMG and SHA-256 manifest"
+echo "==> [Package 5/6] Building branded ULFO DMG and SHA-256 manifest"
 DMG_NAME="BloodCrate-${VERSION}-arm64.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
-DMG_STAGE="$WORK_TMP/dmg-stage"
-mkdir -p "$DMG_STAGE"
-ditto "$APP_DIR" "$DMG_STAGE/BloodCrate.app"
-ln -s /Applications "$DMG_STAGE/Applications"
 
-rm -f "$DMG_PATH"
-hdiutil create \
-  -volname "BloodCrate" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$DMG_PATH" >/dev/null
+DMG_PY="${BLOODCRATE_DMG_PYTHON:-}"
+if [ -z "$DMG_PY" ] && [ -x "$CACHE_ROOT/dmg-venv/bin/python" ]; then
+  DMG_PY="$CACHE_ROOT/dmg-venv/bin/python"
+elif [ -z "$DMG_PY" ]; then
+  DMG_PY="python3"
+fi
+
+DMG_FLAGS=(
+  --app "$APP_DIR"
+  --output "$DMG_PATH"
+  --volname "BloodCrate"
+  --icon "$ROOT/packaging/macos/AppIcon.icns"
+  --background "$ROOT/packaging/macos/dmg-background.tiff"
+)
+if [ "$SIGN_MODE" != "developer-id" ] && ! "$DMG_PY" -c "import ds_store, mac_alias" >/dev/null 2>&1; then
+  DMG_FLAGS+=(--allow-no-ds-store)
+fi
+"$DMG_PY" "$ROOT/scripts/release/build-dmg.py" "${DMG_FLAGS[@]}"
 
 if [ "$SIGN_MODE" = "developer-id" ]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
   codesign --verify --strict --verbose=2 "$DMG_PATH"
-
   if [ "${#NOTARY_ARGS[@]}" -gt 0 ]; then
     echo "  [notarytool] submitting $DMG_NAME and waiting for Apple notarization..."
     xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
@@ -262,7 +303,7 @@ fi
 )
 
 if [ "$RUN_SMOKE" = "1" ]; then
-  echo "==> [Package 6/6] Running end-to-end bundle & mounted DMG smoke verification"
+  echo "==> [Package 6/6] Running bundle, mounted ULFO DMG & zero-toolchain initramfs smoke checks"
   "$APP_DIR/Contents/MacOS/bcrate" version >/dev/null
   "$APP_DIR/Contents/MacOS/bcr" --help >/dev/null
   "$APP_DIR/Contents/MacOS/bloodcrate-daemon" --help >/dev/null
@@ -274,34 +315,45 @@ if [ "$RUN_SMOKE" = "1" ]; then
   mkdir -p "$DMG_MOUNT"
   hdiutil attach "$DMG_PATH" -mountpoint "$DMG_MOUNT" -nobrowse -readonly -quiet
   test -L "$DMG_MOUNT/Applications"
+  test -f "$DMG_MOUNT/.VolumeIcon.icns"
+  test -f "$DMG_MOUNT/.background/dmg-background.tiff"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-gui"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-vmm"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-daemon"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate"
   test -L "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcr"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+  test -f "$DMG_MOUNT/BloodCrate.app/Contents/Resources/AppIcon.icns"
+  test -f "$DMG_MOUNT/BloodCrate.app/Contents/Resources/guest/guest_init"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-kernel.sh"
+  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/pack-initramfs.sh"
+  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/build-rootfs.sh"
+  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
   codesign --verify --deep --strict "$DMG_MOUNT/BloodCrate.app"
   "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate" version >/dev/null
-  FETCH_SMOKE_ERR=""
-  if FETCH_SMOKE_ERR="$(PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
-    echo "package-macos: expected bundled fetch-distro-rootfs.sh to fail cleanly when initramfs is missing" >&2
-    exit 1
+
+  # Verify bundled pack-initramfs.sh packs initramfs from read-only DMG under minimal Finder PATH when kernel modules are cached.
+  if [ -d "$CACHE_ROOT/kernel/modules" ] && [ -f "$CACHE_ROOT/kernel/Image" ]; then
+    PACK_CACHE="$WORK_TMP/pack-cache"
+    mkdir -p "$PACK_CACHE/kernel"
+    cp -R "$CACHE_ROOT/kernel/modules" "$PACK_CACHE/kernel/modules"
+    cp "$CACHE_ROOT/kernel/Image" "$PACK_CACHE/kernel/Image"
+    PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$PACK_CACHE" \
+      "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/pack-initramfs.sh" >/dev/null
+    test -s "$PACK_CACHE/guest/initramfs.cpio.gz"
   fi
-  if ! grep -q "missing guest initramfs" <<<"$FETCH_SMOKE_ERR"; then
-    echo "package-macos: unexpected bundled fetch-distro-rootfs.sh error: $FETCH_SMOKE_ERR" >&2
-    exit 1
-  fi
+
+  # Verify symlinked scripts fail closed before network I/O on invalid explicit overrides.
   ln -sf "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" "$WORK_TMP/fetch-distro-link"
-  FETCH_LINK_ERR=""
-  if FETCH_LINK_ERR="$(PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$WORK_TMP/empty-cache" "$WORK_TMP/fetch-distro-link" alpine "$WORK_TMP/smoke-alpine.raw" 2>&1)"; then
-    echo "package-macos: expected symlinked fetch-distro-rootfs.sh to fail cleanly when initramfs is missing" >&2
+  ln -sf "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/build-rootfs.sh" "$WORK_TMP/build-rootfs-link"
+  if PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_VMM_BIN="/tmp" "$WORK_TMP/fetch-distro-link" alpine "$WORK_TMP/x.raw" >/dev/null 2>&1; then
+    echo "package-macos: expected symlinked fetch-distro-rootfs.sh to reject directory BLOODCRATE_VMM_BIN" >&2
     exit 1
   fi
-  if ! grep -q "missing guest initramfs" <<<"$FETCH_LINK_ERR"; then
-    echo "package-macos: unexpected symlinked fetch-distro-rootfs.sh error: $FETCH_LINK_ERR" >&2
+  if PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_INITRD="$WORK_TMP/missing.cpio.gz" "$WORK_TMP/build-rootfs-link" "$WORK_TMP/r.raw" >/dev/null 2>&1; then
+    echo "package-macos: expected symlinked build-rootfs.sh to reject missing BLOODCRATE_INITRD" >&2
     exit 1
   fi
+
   hdiutil detach "$DMG_MOUNT" -quiet
   DMG_MOUNT=""
 else

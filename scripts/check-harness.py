@@ -381,15 +381,20 @@ def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) 
     if not m_ws:
         errors.append("workspace.blood: missing toolchain pin")
 
-    ci_path = root / ".github" / "workflows" / "ci.yml"
-    if not ci_path.is_file():
+    wf_dir = root / ".github" / "workflows"
+    if not (wf_dir / "ci.yml").is_file():
         errors.append(".github/workflows/ci.yml: missing CI workflow")
-    else:
-        ci_text = ci_path.read_text(encoding="utf-8")
-        data, err = parse_yaml_data(ci_text)
-        if err or not isinstance(data, dict):
-            errors.append(f".github/workflows/ci.yml: invalid YAML: {err}")
-        else:
+    for rel in repo_files:
+        if not rel.endswith((".yml", ".yaml")):
+            continue
+        data, err = parse_yaml_data((root / rel).read_text(encoding="utf-8"))
+        if err:
+            errors.append(f"{rel}: invalid YAML: {err}")
+            continue
+        if rel.startswith(".github/workflows/"):
+            if not isinstance(data, dict):
+                errors.append(f"{rel}: workflow root must be a mapping")
+                continue
             on_val = data.get("on", data.get(True, data.get("true")))
             ok_dispatch = (
                 on_val == "workflow_dispatch"
@@ -397,16 +402,12 @@ def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) 
                 or (isinstance(on_val, dict) and set(on_val.keys()) == {"workflow_dispatch"})
             )
             if not ok_dispatch:
-                errors.append(".github/workflows/ci.yml: `on:` must be `workflow_dispatch` ONLY while private")
+                errors.append(f"{rel}: `on:` must be `workflow_dispatch` ONLY while private")
             ci_ver = (data.get("env") or {}).get("BLOOD_VERSION") if isinstance(data.get("env"), dict) else None
-            if m_ws and ci_ver != m_ws.group(1):
-                errors.append(f".github/workflows/ci.yml: BLOOD_VERSION ({ci_ver}) != workspace.blood ({m_ws.group(1)})")
-
-    for rel in repo_files:
-        if rel.endswith((".yml", ".yaml")):
-            _, err = parse_yaml_data((root / rel).read_text(encoding="utf-8"))
-            if err:
-                errors.append(f"{rel}: invalid YAML: {err}")
+            if m_ws and ci_ver is not None and ci_ver != m_ws.group(1):
+                errors.append(f"{rel}: BLOOD_VERSION ({ci_ver}) != workspace.blood ({m_ws.group(1)})")
+            if rel == ".github/workflows/ci.yml" and m_ws and ci_ver != m_ws.group(1):
+                errors.append(f"{rel}: missing or mismatched BLOOD_VERSION ({ci_ver})")
 
 
 def check_stale_claims(repo_files: list[str], errors: list[str], root: Path) -> None:

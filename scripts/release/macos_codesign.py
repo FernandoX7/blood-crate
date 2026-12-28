@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Inside-out Developer ID codesigning, XML entitlement verification, and byte-equality checks."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import sys
+
+sys.dont_write_bytecode = True
+
+from macos_security import RunnerFn, SHA1_RE, SigningError, sha256_file  # noqa: E402
+
+MACHO_MAGICS = frozenset(
+    {
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    }
+)
+
+EXPECTED_MACHO_RELS = frozenset(
+    {
+        "Contents/MacOS/bloodcrate-vmm",
+        "Contents/MacOS/bloodcrate-daemon",
+        "Contents/MacOS/bcrate",
+        "Contents/MacOS/bloodcrate-gui",
+    }
+)
+
+VMM_REL = "Contents/MacOS/bloodcrate-vmm"
+UNPRIV_MACHO_RELS = (
+    "Contents/MacOS/bloodcrate-daemon",
+    "Contents/MacOS/bcrate",
+    "Contents/MacOS/bloodcrate-gui",
+)
+VMM_REQUIRED_ENTITLEMENTS: dict[str, object] = {
+    "com.apple.security.virtualization": True,
+}
+
+RUNTIME_FLAG_RE = re.compile(r"flags=.*runtime")
+
+
+def is_macho_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+        return magic in MACHO_MAGICS
+    except OSError:
+        return False
+
+
+def discover_macho_binaries(app_path: Path) -> set[str]:
+    found: set[str] = set()
+    for dirpath, _, filenames in os.walk(app_path, followlinks=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            p = dp / fname
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if is_macho_file(p):
+                found.add(p.relative_to(app_path).as_posix())
+    return found
+
+
+def verify_macho_inventory(app_path: Path) -> None:
+    found = discover_macho_binaries(app_path)
+    if found != EXPECTED_MACHO_RELS:
+        raise SigningError("ERR_UNEXPECTED_MACHO", "macho_inventory")
+
+
+def sign_app_inside_out(
+    app_path: Path,
+    identity_sha1: str,
+    keychain_path: Path,
+    vmm_entitlements: Path,
+    runner: RunnerFn,
+) -> None:
+    if not SHA1_RE.match(identity_sha1):
+        raise SigningError("ERR_INVALID_ARGS", "identity_sha1")
+    if not vmm_entitlements.is_file():
+        raise SigningError("ERR_INVALID_ARGS", "vmm_entitlements")
+    verify_macho_inventory(app_path)
+
+    base = [
+        "/usr/bin/codesign",
+        "--force",
+        "--sign",
+        identity_sha1.upper(),
+        "--keychain",
+        str(keychain_path),
+        "--options",
+        "runtime",
+        "--timestamp",
+    ]
+    targets: list[tuple[str, list[str]]] = [
+        ("sign_vmm", [*base, "--entitlements", str(vmm_entitlements), str(app_path / VMM_REL)]),
+        ("sign_daemon", [*base, str(app_path / "Contents/MacOS/bloodcrate-daemon")]),
+        ("sign_bcrate", [*base, str(app_path / "Contents/MacOS/bcrate")]),
+        ("sign_bundle", [*base, str(app_path)]),
+    ]
+    for stage, cmd in targets:
+        proc = runner(cmd)
+        if proc.returncode != 0:
+            raise SigningError("ERR_CODESIGN_FAILED", stage)
+
+
+def parse_entitlements_xml(raw: str) -> dict[str, object]:
+    text = raw.strip()
+    if not text:
+        return {}
+    xml_start = text.find("<?xml")
+    if xml_start < 0:
+        xml_start = text.find("<plist")
+    if xml_start < 0:
+        raise SigningError("ERR_ENTITLEMENT_VIOLATION", "entitlements_xml_missing")
+    payload = text[xml_start:].encode("utf-8")
+    try:
+        parsed = plistlib.loads(payload)
+    except Exception as exc:
+        raise SigningError("ERR_ENTITLEMENT_VIOLATION", "entitlements_xml_parse") from exc
+    if not isinstance(parsed, dict):
+        raise SigningError("ERR_ENTITLEMENT_VIOLATION", "entitlements_not_dict")
+    return parsed
+
+
+def _verify_codesign_metadata(
+    target: Path,
+    expected_team_id: str,
+    require_runtime: bool,
+    runner: RunnerFn,
+    stage: str,
+) -> None:
+    disp = runner(["/usr/bin/codesign", "--display", "--verbose=4", str(target)])
+    if disp.returncode != 0:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_display")
+    info = f"{disp.stdout}\n{disp.stderr}"
+    if "Signature=adhoc" in info:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_adhoc_forbidden")
+    if f"TeamIdentifier={expected_team_id}" not in info:
+        raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_team_id")
+    if "Authority=Developer ID Application:" not in info:
+        raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_authority")
+    if "Timestamp=" not in info:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_timestamp")
+    if require_runtime and not RUNTIME_FLAG_RE.search(info):
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_hardened_runtime")
+
+
+def verify_app_signatures_and_entitlements(
+    app_path: Path,
+    expected_team_id: str,
+    runner: RunnerFn,
+) -> None:
+    verify_macho_inventory(app_path)
+    deep = runner(["/usr/bin/codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_path)])
+    if deep.returncode != 0:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", "verify_deep_bundle")
+
+    for rel in sorted(EXPECTED_MACHO_RELS):
+        target = app_path / rel
+        label = Path(rel).name
+        strict = runner(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(target)])
+        if strict.returncode != 0:
+            raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"verify_{label}")
+        _verify_codesign_metadata(target, expected_team_id, require_runtime=True, runner=runner, stage=label)
+
+        ent_proc = runner(["/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", str(target)])
+        if ent_proc.returncode != 0:
+            raise SigningError("ERR_ENTITLEMENT_VIOLATION", f"entitlements_read_{label}")
+        ent_dict = parse_entitlements_xml(ent_proc.stdout)
+        if rel == VMM_REL:
+            if ent_dict != VMM_REQUIRED_ENTITLEMENTS:
+                raise SigningError("ERR_ENTITLEMENT_VIOLATION", "vmm_entitlements_mismatch")
+        else:
+            if ent_dict != {}:
+                raise SigningError("ERR_ENTITLEMENT_VIOLATION", f"unexpected_entitlements_{label}")
+
+
+def sign_and_verify_dmg(
+    dmg_path: Path,
+    identity_sha1: str,
+    expected_team_id: str,
+    keychain_path: Path,
+    runner: RunnerFn,
+) -> None:
+    if not SHA1_RE.match(identity_sha1):
+        raise SigningError("ERR_INVALID_ARGS", "dmg_identity")
+    sign_proc = runner(
+        [
+            "/usr/bin/codesign",
+            "--force",
+            "--sign",
+            identity_sha1.upper(),
+            "--keychain",
+            str(keychain_path),
+            "--timestamp",
+            str(dmg_path),
+        ]
+    )
+    if sign_proc.returncode != 0:
+        raise SigningError("ERR_CODESIGN_FAILED", "sign_dmg")
+    ver_proc = runner(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(dmg_path)])
+    if ver_proc.returncode != 0:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", "verify_dmg")
+    _verify_codesign_metadata(dmg_path, expected_team_id, require_runtime=False, runner=runner, stage="dmg")
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
+    entries: dict[str, tuple[str, str]] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        for dname in dirnames:
+            p = dp / dname
+            rel = p.relative_to(root).as_posix()
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                entries[rel] = ("symlink", os.readlink(p))
+            else:
+                entries[rel] = ("dir", "")
+        for fname in filenames:
+            p = dp / fname
+            rel = p.relative_to(root).as_posix()
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                entries[rel] = ("symlink", os.readlink(p))
+            elif stat.S_ISREG(st.st_mode):
+                is_exec = "x" if (st.st_mode & 0o111) else "-"
+                entries[rel] = (f"file:{is_exec}", sha256_file(p))
+            else:
+                entries[rel] = ("other", str(stat.S_IFMT(st.st_mode)))
+    return entries
+
+
+def compare_app_trees_byte_for_byte(app_a: Path, app_b: Path) -> None:
+    """Asserts two .app bundles are byte-for-byte identical in paths, symlinks, exec bits, and contents."""
+    snap_a = _snapshot_tree(app_a)
+    snap_b = _snapshot_tree(app_b)
+    if snap_a != snap_b:
+        raise SigningError("ERR_BYTE_EQUALITY_MISMATCH", "app_zip_vs_dmg")

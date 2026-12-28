@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Manual dispatch only while repository is private (avoid 10x macOS runner quota burn).
+name: BloodCrate macOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (must match pkg/core VERSION, e.g. 0.1.0)"
+        required: true
+        type: string
+      publish_release:
+        description: "Create a draft GitHub Release after verification passes"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  build:
+    name: Build Unsigned BloodCrate.app
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Blood toolchain and version match
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ! command -v blood >/dev/null 2>&1; then
+            echo "Install Blood ${BLOOD_VERSION} before running macOS release workflow." >&2
+            exit 1
+          fi
+          blood --version
+          CORE_VER="$(sed -nE 's/^pub const VERSION: str = "([^"]+)"/\1/p' pkg/core/src/core.blood | head -n 1)"
+          if [ "$CORE_VER" != "$INPUT_VERSION" ]; then
+            echo "Input version ($INPUT_VERSION) does not match pkg/core VERSION ($CORE_VER)." >&2
+            exit 1
+          fi
+
+      - name: Run quality gate
+        run: ./scripts/gate.sh
+
+      - name: Assemble unsigned BloodCrate.app bundle
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          ./scripts/package-macos.sh --version "$INPUT_VERSION" --unsigned-app-only --out-dir dist/unsigned
+          ditto -c -k --keepParent dist/unsigned/BloodCrate.app dist/unsigned/BloodCrate-unsigned.zip
+
+      - name: Upload unsigned app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodcrate-app-unsigned
+          path: dist/unsigned/BloodCrate-unsigned.zip
+          retention-days: 3
+
+  sign-and-notarize:
+    name: Developer ID Sign & Dual Notarize
+    runs-on: macos-15
+    needs: build
+    environment: bloodcrate-macos-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download unsigned app artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bloodcrate-app-unsigned
+          path: dist/unsigned
+
+      - name: Extract unsigned BloodCrate.app
+        run: |
+          ditto -x -k dist/unsigned/BloodCrate-unsigned.zip dist/unsigned
+          test -d dist/unsigned/BloodCrate.app
+
+      - name: Install hash-pinned DMG layout tools
+        run: |
+          python3 -m venv .dmg-venv
+          .dmg-venv/bin/pip install --require-hashes --no-deps -r scripts/release/requirements-dmg.txt
+
+      - name: Run fail-closed ephemeral keychain signing & dual notarization
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          BLOODCRATE_SIGNING_P12_BASE64: ${{ secrets.BLOODCRATE_SIGNING_P12_BASE64 }}
+          BLOODCRATE_SIGNING_P12_PASSWORD: ${{ secrets.BLOODCRATE_SIGNING_P12_PASSWORD }}
+          BLOODCRATE_NOTARY_KEY_BASE64: ${{ secrets.BLOODCRATE_NOTARY_KEY_BASE64 }}
+          BLOODCRATE_NOTARY_KEY_ID: ${{ secrets.BLOODCRATE_NOTARY_KEY_ID }}
+          BLOODCRATE_NOTARY_ISSUER_ID: ${{ secrets.BLOODCRATE_NOTARY_ISSUER_ID }}
+          BLOODCRATE_SIGNING_IDENTITY: ${{ secrets.BLOODCRATE_SIGNING_IDENTITY }}
+          BLOODCRATE_TEAM_ID: ${{ secrets.BLOODCRATE_TEAM_ID }}
+        run: |
+          .dmg-venv/bin/python scripts/release/sign-macos.py \
+            --app dist/unsigned/BloodCrate.app \
+            --output-dir dist/signed \
+            --version "$INPUT_VERSION" \
+            --identity "$BLOODCRATE_SIGNING_IDENTITY" \
+            --team-id "$BLOODCRATE_TEAM_ID"
+
+      - name: Upload sanitized signing diagnostic JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodcrate-signing-result
+          path: dist/signed/signing-result.json
+          retention-days: 14
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodcrate-signed-release
+          path: |
+            dist/signed/BloodCrate-*.dmg
+            dist/signed/BloodCrate-*.zip
+            dist/signed/SHA256SUMS.txt
+            dist/signed/signing-result.json
+          retention-days: 14
+
+  verify-and-release:
+    name: Verify Distribution & Assemble Release
+    runs-on: macos-15
+    needs: sign-and-notarize
+    environment: bloodcrate-release
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: bloodcrate-signed-release
+          path: dist/signed
+
+      - name: Verify checksums, signatures, staples, and distribution policy
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path("dist/signed/signing-result.json").read_text(encoding="utf-8"))
+          if data.get("status") != "ok" or data.get("diagnostic_code") != "OK":
+              sys.exit(f"signing result not ok: {data}")
+          if not data.get("mounted_dmg_app_byte_equal"):
+              sys.exit("mounted DMG byte-equality flag missing")
+          print("signing-result.json verified:", data["diagnostic_code"])
+          PY
+          (cd dist/signed && shasum -a 256 -c SHA256SUMS.txt)
+          DMG="dist/signed/BloodCrate-${INPUT_VERSION}-arm64.dmg"
+          ZIP="dist/signed/BloodCrate-${INPUT_VERSION}-arm64.zip"
+          codesign --verify --strict --verbose=2 "$DMG"
+          xcrun stapler validate "$DMG"
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG"
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_TMP"' EXIT
+          ditto -x -k "$ZIP" "$VERIFY_TMP"
+          codesign --verify --deep --strict --verbose=2 "$VERIFY_TMP/BloodCrate.app"
+          xcrun stapler validate "$VERIFY_TMP/BloodCrate.app"
+          spctl --assess --type execute --verbose=4 "$VERIFY_TMP/BloodCrate.app"
+          if [ -x /usr/bin/syspolicy_check ]; then
+            /usr/bin/syspolicy_check distribution "$VERIFY_TMP/BloodCrate.app"
+          fi
+
+      - name: Create draft GitHub Release (when publish_release is true)
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="v${INPUT_VERSION}"
+          gh release create "$TAG" \
+            --draft \
+            --title "BloodCrate ${TAG}" \
+            --notes "BloodCrate ${TAG} for Apple Silicon macOS (signed, dual-notarized, and stapled)." \
+            "dist/signed/BloodCrate-${INPUT_VERSION}-arm64.dmg" \
+            "dist/signed/BloodCrate-${INPUT_VERSION}-arm64.zip" \
+            "dist/signed/SHA256SUMS.txt"

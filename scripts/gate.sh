@@ -26,6 +26,10 @@ if [ -f scripts/audit-l10n.py ]; then
   echo "==> [l10n] Verifying blood-i18n zero-hardcoded-string audit"
   python3 scripts/audit-l10n.py --check
 fi
+if [ -d scripts/release ]; then
+  echo "==> [release-tests] Running offline macOS signing & DMG builder unit tests"
+  python3 -m unittest discover -s scripts/release -p 'test_*.py'
+fi
 
 echo "==> [2/7] blood check"
 blood check
