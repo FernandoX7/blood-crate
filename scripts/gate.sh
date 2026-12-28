@@ -45,7 +45,12 @@ blood test
 echo "==> [5/7] blood test --release --guard"
 blood test --release --guard
 
-echo "==> [6/7] macOS build + entitlements codesign (app/vmm, app/daemon, app/cli)"
+echo "==> [6/7] macOS build + entitlements codesign + C stub -Werror check"
+STUB_TMP="$(mktemp -d)"
+trap 'rm -rf "$STUB_TMP"' EXIT
+cc -std=c11 -Wall -Wextra -Werror -Ipkg/vz_mac/mac -c pkg/vz_mac/stub/vz_stub.c -o "$STUB_TMP/vz_stub.o"
+cc -std=c11 -Wall -Wextra -Werror -Ipkg/sys_darwin/csrc -c pkg/sys_darwin/stub/sys_darwin_stub.c -o "$STUB_TMP/sys_darwin_stub.o"
+cc -std=c11 -Wall -Wextra -Werror -Ipkg/sys_linux/csrc -c pkg/sys_linux/stub/sys_linux_stub.c -o "$STUB_TMP/sys_linux_stub.o"
 mkdir -p dist
 blood build --release --opt 3 bloodcrate_vmm.main -o dist/bloodcrate-vmm
 ./scripts/codesign-vmm.sh dist/bloodcrate-vmm

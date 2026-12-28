@@ -15,6 +15,7 @@ owns:
   - scripts/audit-l10n.py
   - scripts/run-spike-proofs.sh
   - scripts/verify-e2e.sh
+  - scripts/verify-e2e-net.sh
 reads:
   - workspace.blood
   - package.lock

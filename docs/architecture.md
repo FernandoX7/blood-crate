@@ -7,20 +7,20 @@ Blood runtime traps exit the process immediately (`exit 101`, skipping `defer`).
 1. **`app/vmm` (Minimal Hypervisor Process):**
    - Links only `pkg/core`, `pkg/wire`, `pkg/vz_mac`, and `pkg/sys_darwin`.
    - Parses zero untrusted HTTP, JSON, or DNS input.
-   - Attaches APFS sparse raw ext4 block storage (`VZVirtioBlockDeviceConfiguration`), outbound VirtioNet (`VZNATNetworkDeviceAttachment`), VirtioFS host shares (`hosthome`, `hosttmp`, `hosttmpdir`), and traditional memory ballooning.
+   - Attaches APFS sparse raw ext4 block storage (`VZVirtioBlockDeviceConfiguration`), outbound VirtioNet (`VZNATNetworkDeviceAttachment`), VirtioFS host shares (`hosthome`, `hosttmp`, `hosttmpdir`), optional Apple Silicon `VZLinuxRosettaDirectoryShare` (`rosetta`), and traditional memory ballooning.
    - Continuously drains guest serial `console_fd` on a non-blocking `std.sys.Poll` reactor and passes live `dup()`'d `AF_VSOCK` descriptors directly to `app/daemon` over a Unix control socket (`SCM_RIGHTS`).
    - Ad-hoc signed via `scripts/codesign-vmm.sh` with `entitlements/vmm.entitlements` (`com.apple.security.virtualization`).
 2. **`app/daemon` (Host API, VMM Supervision & Unix-Socket Hijack Process):**
    - Supervises `app/vmm` (`start`, `stop`, `restart`, `status`, PID tracking, automatic crash recovery without dropping daemon state).
-   - Serves Docker-compatible Unix-domain HTTP/1.1 routes on `~/.bloodcrate/run/docker.sock` via `http.BoundServer.bind_unix` and translates macOS host bind mounts into VirtioFS guest mountpoints.
-   - Streams image pulls, builds, and container logs via `http.Outcome.Pull` woken by a dedicated non-blocking `std.sys.Poll` waiter.
-   - Handles `101 Switching Protocols` upgrades (`/containers/{id}/attach`, `/exec/{id}/start`, `/session`, `/grpc`, `/_bloodcrate/shell`) via `http.Outcome.Upgrade` + `Exchange.on_upgrade` (`DetachedConn.into_fd`), handing off each detached descriptor to a multiplexed non-blocking `std.sys.Poll` relay without blocking `PoolTasks`.
+   - Serves Docker-compatible Unix-domain HTTP/1.1 routes on `~/.bloodcrate/run/docker.sock` via `http.BoundServer.bind_unix`, canonicalizing macOS symlinks into VirtioFS guest mountpoints.
+   - Streams image pulls, builds, and container logs via `http.Outcome.Pull` woken by a dedicated non-blocking `std.sys.Poll` waiter, offloads non-upgrade `POST /exec/{id}/start` (`Detach: true`) via a custom `http.PipeLane`, and moves upstream `101 Switching Protocols` handshakes off the single-threaded Exchange loop onto async handshaker workers handing `DetachedConn.into_fd` into a multiplexed `std.sys.Poll` relay.
+   - Runs zero-config + explicit Docker `-p` localhost TCP port forwarding (`127.0.0.1:<port>` -> `AF_VSOCK:5003`), an isolated `*.bloodcrate.local` UDP DNS responder (`127.0.0.1:10053`), and an adaptive memory balloon controller driven by guest `/proc/meminfo` and macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
 3. **`app/guest_init` (Static Musl ARM64 Linux PID 1):**
    - Cross-compiled on macOS via `BLOOD_MUSL_SYSROOT` (`scripts/vm/setup-musl-sysroot.sh`, pinned Alpine v3.22 SHA-256) with `--target aarch64-unknown-linux-musl`.
-   - Mounts `/proc`, `/sys`, `/dev`, `/tmp`, loads virtio/ext4/net/overlay/vsock/fuse/balloon kernel modules, mounts `/dev/vda` (`ext4`, `MS_NOATIME`), calls `switch_root`, configures VirtioNet, and supervises `containerd` + `runc` + `dockerd` (executing public registry HTTPS pulls inside the guest with audited Go TLS).
-   - Serves multi-client `AF_VSOCK` listeners on `std.sys.Poll` for control RPC (`5000`, `pkg/wire` + `FITRIM`), Docker Engine stream forwarding (`5001`), and interactive PTY shell sessions (`5002`).
+   - Mounts `/proc`, `/sys`, `/dev`, `/tmp`, loads 20 boot kernel modules (including `virtio-rng` and `binfmt_misc`), mounts `/dev/vda` (`ext4`, `MS_NOATIME`), calls `switch_root`, mounts VirtioFS shares (`MS_NOATIME | MS_NODIRATIME`) and optional Rosetta `binfmt_misc` (`OCF`), configures VirtioNet, and supervises `containerd` + `runc` + `dockerd` (executing public registry HTTPS pulls inside the guest with audited Go TLS).
+   - Serves multi-client `AF_VSOCK` listeners on `std.sys.Poll` for control RPC (`5000`, `pkg/wire` + `FITRIM` + `/proc/net/tcp*` port scan), Docker Engine stream forwarding (`5001`), `SIGWINCH`-aware interactive PTY shells (`5002`, `"BSH1"` framing + raw fallback), and guest TCP stream forwarding (`5003`, `"BFW1"`).
 4. **`app/cli` (`bcrate` / `bcr` Localized CLI):**
-   - Built with `@derive(cli.Command)` (`start`, `stop`, `status`, `ps`, `images`, `shell`, `doctor`, `version`).
+   - Built with `@derive(cli.Command)` (`start`, `stop`, `status`, `ps`, `images`, `shell`, `dns`, `doctor`, `version`).
    - All user-facing output routes through `pkg/l10n` (`blood-i18n` CLDR `en`/`es` catalogs with MessageFormat 2.0 plural rules), audited by `scripts/audit-l10n.py --check`.
 
 ## Leaf FFI Quarantine

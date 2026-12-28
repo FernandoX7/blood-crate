@@ -70,6 +70,9 @@ export DOCKER_CONFIG="$DOCKER_CFG_DIR"
 echo "==> [3/10] Verifying docker version and docker info"
 docker version
 docker info >/dev/null
+if [ "$(docker image inspect --format '{{.Architecture}}' alpine:latest 2>/dev/null || true)" != "arm64" ]; then
+  docker pull --platform linux/arm64 alpine:latest >/dev/null
+fi
 
 echo "==> [4/10] Verifying docker run --rm alpine echo hello"
 T0="$(now_ms)"
@@ -279,6 +282,8 @@ PY
 echo "    bcrate/bcr en_US + es_MX outputs and interactive VM shell verified"
 PIPE_OUT="$(printf 'echo PIPE_SHELL_OK\n' | "$ROOT/dist/bcrate" shell)"
 printf '%s\n' "$PIPE_OUT" | grep -q "PIPE_SHELL_OK"
+
+"$ROOT/scripts/verify-e2e-net.sh"
 
 echo "==> [10/10] Verifying SIGTERM teardown and clean bcrate stop"
 DAEMON_PID="$(tr -d ' \n' < "$HOME/.bloodcrate/run/daemon.pid")"
