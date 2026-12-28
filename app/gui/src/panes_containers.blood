@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn draw_containers_pane(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+) {
+    let loc = state.locale
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
+    let hdr_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro() })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
+    let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+
+    v.row("c_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("c_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.text("t", bloodcrate_l10n.t(loc, "gui.containers_title"), title_st)
+            let cnt_lbl = bloodcrate_l10n.format_count(loc, "gui.containers_count", state.snap.containers.len())
+            draw_status_badge(mut v, "cnt", cnt_lbl, StatusTone.Info, pal)
+        }
+        v.row("c_rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            draw_action_btn(
+                mut v,
+                "vm_sh",
+                bloodcrate_l10n.t(loc, "gui.action_vm_shell"),
+                BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: !state.snap.telemetry.vm_running },
+                pal,
+                GuiMsg.OpenVmTerm,
+            )
+            draw_action_btn(
+                mut v,
+                "ref",
+                bloodcrate_l10n.t(loc, "gui.action_refresh"),
+                BtnSpec { variant: ActionVariant.Ghost },
+                pal,
+                GuiMsg.RefreshNow,
+            )
+        }
+    }
+
+    if state.snap.containers.is_empty() {
+        draw_empty_card(
+            mut v,
+            "c_empty",
+            EmptyCardSpec {
+                symbol: "shippingbox",
+                title: bloodcrate_l10n.t(loc, "gui.containers_empty_title"),
+                detail: bloodcrate_l10n.t(loc, "gui.containers_empty_detail"),
+            },
+            pal,
+        )
+    } else {
+        v.row("cols", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS) }) { mut v =>
+            v.text_box("h0", bloodcrate_l10n.t(loc, "gui.col_name"), ui.Sizing.Fixed { pt: TOK_COL_W_NAME }, ui.Sizing.Hug, hdr_st)
+            v.text_box("h1", bloodcrate_l10n.t(loc, "gui.col_image"), ui.Sizing.Fixed { pt: TOK_COL_W_META }, ui.Sizing.Hug, hdr_st)
+            v.text_box("h2", bloodcrate_l10n.t(loc, "gui.col_status"), ui.Sizing.Fixed { pt: TOK_COL_W_STATUS }, ui.Sizing.Hug, hdr_st)
+            v.text_box("h3", bloodcrate_l10n.t(loc, "gui.col_ports_dns"), ui.Sizing.Fill, ui.Sizing.Hug, hdr_st)
+            v.text_box("h4", bloodcrate_l10n.t(loc, "gui.col_actions"), ui.Sizing.Hug, ui.Sizing.Hug, hdr_st)
+        }
+        v.scroll("c_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
+            for i in 0u64..state.snap.containers.len() {
+                let c = state.snap.containers[i]
+                let selected = c.id == state.selected_container_id
+                let is_run = c.state == "running"
+                let rst = list_row_style(mut v, pal, selected)
+                let row_box = ui.Box {
+                    style: rst,
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Hug,
+                    min_h: TOK_ROW_HEIGHT,
+                    gap: TOK_SPACE_SM,
+                    align: ui.Align.Center,
+                }
+                v.row_at("crow", i, row_box) { mut v =>
+                    v.on_click(GuiMsg.SelectContainer(c.id.clone()))
+                    v.col("nm", ui.Box { w: ui.Sizing.Fixed { pt: TOK_COL_W_NAME }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.text("n", c.name, name_st)
+                        v.text("id", c.short_id, meta_st)
+                    }
+                    v.text_box("img", c.image, ui.Sizing.Fixed { pt: TOK_COL_W_META }, ui.Sizing.Hug, meta_st)
+                    let st_lbl = if is_run {
+                        bloodcrate_l10n.t(loc, "gui.status_running")
+                    } else {
+                        bloodcrate_l10n.t(loc, "gui.status_stopped")
+                    }
+                    let st_tone = if is_run { StatusTone.Running } else { StatusTone.Stopped }
+                    v.col("stcol", ui.Box { w: ui.Sizing.Fixed { pt: TOK_COL_W_STATUS }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        draw_status_badge(mut v, "b", st_lbl, st_tone, pal)
+                        if !c.status.is_empty() {
+                            v.text("s", c.status, meta_st)
+                        }
+                    }
+                    v.col("net", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        if !c.dns_host.is_empty() {
+                            draw_chip(mut v, "dns", c.dns_host, pal)
+                        }
+                        if !c.ports_text.is_empty() {
+                            v.text("p", c.ports_text, meta_st)
+                        }
+                    }
+                    v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                        if is_run {
+                            draw_action_btn(mut v, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Stop })
+                            draw_action_btn(mut v, "rst", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Restart })
+                            draw_action_btn(mut v, "sh", bloodcrate_l10n.t(loc, "gui.action_shell"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.OpenContainerTerm { id: c.id.clone(), name: c.name.clone() })
+                        } else {
+                            draw_action_btn(mut v, "strt", bloodcrate_l10n.t(loc, "gui.action_start"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Start })
+                        }
+                        draw_action_btn(mut v, "logs", bloodcrate_l10n.t(loc, "gui.action_logs"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.OpenContainerLogs(c.id.clone()))
+                        draw_action_btn(mut v, "del", bloodcrate_l10n.t(loc, "gui.action_delete"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Delete })
+                    }
+                }
+            }
+        }
+    }
+
+    match state.detail_mode {
+        .Logs => draw_log_viewer_pane(mut v, state.logs, pal, loc),
+        .Terminal => draw_terminal_pane(mut v, state.term_state, pal, loc),
+        .None => (),
+    }
+}

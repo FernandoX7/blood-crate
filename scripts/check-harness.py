@@ -346,6 +346,7 @@ def check_package_isolation(repo_files: list[str], errors: list[str], root: Path
         vmm_text = vmm_manifest.read_text(encoding="utf-8")
         for banned_dep in (
             '"http"', '"tls"', '"tls.io"', '"http.tls"', '"dns"', '"ws"',
+            '"ui"', '"ui.app"', '"vt"', '"bloodcrate_gui"',
             '"bloodcrate_daemon"', '"bloodcrate_sys_linux"',
         ):
             if banned_dep in vmm_text:
@@ -438,25 +439,29 @@ def check_hygiene_and_sizes(repo_files: list[str], warnings: list[str], errors: 
             continue
         text = raw.decode("utf-8", errors="ignore")
         is_hook = rel.startswith(".githooks/")
-        is_code = p.suffix in CODE_EXTS or is_hook
-        if is_code:
+        if p.suffix in CODE_EXTS or is_hook:
             nlines = len(text.splitlines())
             if nlines > LINE_HARD_LIMIT:
                 errors.append(f"{rel}: {nlines} lines exceeds {LINE_HARD_LIMIT}-line hard limit")
             elif nlines > LINE_SOFT_LIMIT:
                 warnings.append(f"{rel}: {nlines} lines exceeds {LINE_SOFT_LIMIT}-line soft target")
         if (p.suffix in SPDX_EXTS or is_hook) and p.name not in ("workspace.blood", "package.blood"):
-            head = "\n".join(text.splitlines()[:3])
-            if SPDX_TAG not in head:
+            if SPDX_TAG not in "\n".join(text.splitlines()[:3]):
                 errors.append(f"{rel}: missing SPDX header `{SPDX_TAG}`")
         if EM_DASH in text:
             errors.append(f"{rel}: contains forbidden em dash (U+2014)")
-        for pfx in HOME_PREFIXES:
-            if pfx in text:
-                errors.append(f"{rel}: contains forbidden local home path prefix")
-                break
+        if any(pfx in text for pfx in HOME_PREFIXES):
+            errors.append(f"{rel}: contains forbidden local home path prefix")
         if PRIVATE_KEY_RE.search(text):
             errors.append(f"{rel}: private key material detected")
+
+
+def check_design_tokens(errors: list[str], root: Path) -> None:
+    if (root / "DESIGN.md").is_file() and (root / "scripts" / "sync-design-tokens.py").is_file():
+        res = subprocess.run([sys.executable, str(root / "scripts" / "sync-design-tokens.py"), "--check"], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            lines = (res.stderr or res.stdout).strip().splitlines()
+            errors.append(f"DESIGN.md token drift: {lines[0] if lines else 'token sync failed'}")
 
 
 def main() -> int:
@@ -471,6 +476,7 @@ def main() -> int:
     check_ci_and_licenses(repo_files, errors, ROOT)
     check_stale_claims(repo_files, errors, ROOT)
     check_hygiene_and_sizes(repo_files, warnings, errors, ROOT)
+    check_design_tokens(errors, ROOT)
 
     for w in warnings:
         print(f"[check-harness] warn: {w}")

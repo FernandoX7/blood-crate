@@ -36,8 +36,9 @@ blood lint --dead \
   --entry bloodcrate_guest_init.main \
   --entry bloodcrate_daemon.main \
   --entry bloodcrate_cli.main \
+  --entry bloodcrate_gui.main \
   pkg/wire pkg/core pkg/l10n pkg/vz_mac pkg/sys_darwin pkg/sys_linux \
-  app/vmm app/guest_init app/daemon app/cli
+  app/vmm app/guest_init app/daemon app/cli app/gui
 
 echo "==> [4/7] blood test (dev)"
 blood test
@@ -62,6 +63,9 @@ ln -sf bcrate dist/bcr
 ./dist/bcrate --help >/dev/null
 LANG=en_US.UTF-8 ./dist/bcrate version >/dev/null
 LANG=es_MX.UTF-8 ./dist/bcr version >/dev/null
+blood build --release --opt 3 bloodcrate_gui.main -o dist/bloodcrate-gui
+LANG=en_US.UTF-8 ./dist/bloodcrate-gui --help >/dev/null
+LANG=es_MX.UTF-8 ./dist/bloodcrate-gui --help >/dev/null
 
 echo "==> [7/7] aarch64-unknown-linux-musl cross-build (app/guest_init + initramfs)"
 ./scripts/vm/build-guest-initramfs.sh

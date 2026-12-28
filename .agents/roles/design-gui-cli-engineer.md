@@ -1,8 +1,11 @@
 ---
 name: design-gui-cli-engineer
 owns:
+  - DESIGN.md
   - pkg/l10n/
   - app/cli/
+  - app/gui/
+  - scripts/sync-design-tokens.py
 reads:
   - workspace.blood
   - pkg/core/

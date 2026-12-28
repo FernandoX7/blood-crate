@@ -303,3 +303,26 @@ test "import_sparse_archive_rejects_adversarial_bcma1_inputs" {
         }
     }
 }
+
+test "wake_pipe_signals_drains_and_menubar_fails_cleanly_without_appkit" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, DarwinNative } {
+        let wp_opt = open_wake_pipe()
+        assert wp_opt is .Some(_)
+        let .Some(wp) = wp_opt else { return }
+        defer close_wake_pipe(wp)
+
+        let scratch = std.bytes.Bytes.zeroed(8u64)
+        assert try_read_raw(wp.read_fd, mut scratch.slice_mut(0u64, 8u64)) is .WouldBlock
+        signal_wake_pipe(wp.write_fd)
+        signal_wake_pipe(wp.write_fd)
+        drain_wake_pipe(wp.read_fd)
+        assert try_read_raw(wp.read_fd, mut scratch.slice_mut(0u64, 8u64)) is .WouldBlock
+
+        // In headless test binaries (no AppKit linked), menubar_init returns -ENOTSUP (-45) cleanly.
+        assert menubar_init("BC", "BloodCrate") < 0i32
+        assert menubar_poll_action() is .None
+    }
+}

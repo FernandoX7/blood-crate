@@ -1,0 +1,11 @@
+# app/gui: Native Apple Silicon Metal Desktop App & Menu Bar Switcher
+
+Native macOS desktop UI (`bloodcrate_gui.main`) built with Blood `pkg/ui` (Metal backend), `pkg/ui.app`, `pkg/vt`, `pkg/l10n` (`en`/`es`), and a quarantined `NSStatusItem` menu bar companion in `pkg/sys_darwin`.
+
+## Hard Rules
+
+1. **Single-Source-of-Truth Tokens (`DESIGN.md`):** Never hand-edit `src/tokens.blood` and never hardcode raw color, spacing, radius, border, or typography size literals in `app/gui/src/`. Edit root `DESIGN.md` and run `python3 scripts/sync-design-tokens.py --write`.
+2. **Zero Render-Thread Blocking I/O:** All daemon Unix-socket HTTP/1.1 requests, container log streams (`follow=1`), interactive terminal sessions (`101 Upgrade`), and APFS compaction calls execute on background worker tasks (`backend_actor.blood`), waking the UI via a non-blocking pipe registered on `ui.app.Shell.fd`.
+3. **Zero Hardcoded User-Facing Strings:** Every label, button, badge, empty state, toast, and menu bar item must route through `bloodcrate_l10n` (`scripts/audit-l10n.py --check` enforces `en`/`es` parity).
+4. **Quarantined Native FFI:** Do not add C/ObjC sources or `extern service` declarations inside `app/gui`. macOS `NSStatusItem` and wake-pipe helpers live strictly in `pkg/sys_darwin`.
+5. **File Budgets & Clean Lint:** Keep every source file `<= 500` lines soft / `<= 650` hard, zero em dashes (`U+2014`), and zero `blood lint --dead` findings.

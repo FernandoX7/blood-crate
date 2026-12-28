@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn push_mb_record(mut out: std.bytes.Bytes, kind: str, action: str, label: str) {
+    out.push_str(kind)
+    out.push_byte(9u8)
+    out.push_str(action)
+    out.push_byte(9u8)
+    out.push_str(label)
+    out.push_byte(0u8)
+}
+
+priv fn push_mb_sep(mut out: std.bytes.Bytes) {
+    out.push_str("S")
+    out.push_byte(0u8)
+}
+
+/// Serializes the localized macOS `NSStatusItem` quick switcher menu using NUL-delimited records.
+pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Locale) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let tel = snap.telemetry
+    let status_line = if !tel.connected {
+        bloodcrate_l10n.t(locale, "gui.mb_status_offline")
+    } else if tel.vm_running {
+        let args: Vec<bloodcrate_l10n.L10nArg> = [
+            bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
+            bloodcrate_l10n.arg("balloon", "${tel.balloon_target_mib}"),
+            bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
+        ]
+        bloodcrate_l10n.t_args(locale, "gui.mb_status_running", args.view_of())
+    } else {
+        bloodcrate_l10n.t(locale, "gui.mb_status_stopped")
+    }
+
+    push_mb_record(mut out, "H", "", status_line)
+    push_mb_record(mut out, "I", "open_window", bloodcrate_l10n.t(locale, "gui.mb_open_window"))
+    if tel.connected && tel.vm_running {
+        push_mb_record(mut out, "I", "vm_stop", bloodcrate_l10n.t(locale, "gui.mb_stop_vm"))
+    } else {
+        push_mb_record(mut out, "I", "vm_start", bloodcrate_l10n.t(locale, "gui.mb_start_vm"))
+    }
+    push_mb_sep(mut out)
+
+    push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_section_containers"))
+    if snap.containers.is_empty() {
+        push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_no_containers"))
+    } else {
+        let limit = if snap.containers.len() > 8u64 { 8u64 } else { snap.containers.len() }
+        for i in 0u64..limit {
+            let c = snap.containers[i]
+            let is_run = c.state == "running"
+            let kind = if is_run { "C" } else { "I" }
+            let act = if is_run { "ctr_stop:${c.id}" } else { "ctr_start:${c.id}" }
+            let lbl = if is_run {
+                bloodcrate_l10n.t1(locale, "gui.mb_item_stop", "name", c.name)
+            } else {
+                bloodcrate_l10n.t1(locale, "gui.mb_item_start", "name", c.name)
+            }
+            push_mb_record(mut out, kind, act, lbl)
+        }
+    }
+    push_mb_sep(mut out)
+
+    push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_section_machines"))
+    if snap.machines.is_empty() {
+        push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_no_machines"))
+    } else {
+        let limit = if snap.machines.len() > 8u64 { 8u64 } else { snap.machines.len() }
+        for i in 0u64..limit {
+            let m = snap.machines[i]
+            let kind = if m.running { "C" } else { "I" }
+            let act = if m.running { "mach_stop:${m.name}" } else { "mach_start:${m.name}" }
+            let lbl = if m.running {
+                bloodcrate_l10n.t1(locale, "gui.mb_item_stop", "name", m.name)
+            } else {
+                bloodcrate_l10n.t1(locale, "gui.mb_item_start", "name", m.name)
+            }
+            push_mb_record(mut out, kind, act, lbl)
+        }
+    }
+    push_mb_sep(mut out)
+    push_mb_record(mut out, "I", "quit", bloodcrate_l10n.t(locale, "gui.mb_quit"))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub enum MenuBarAction {
+    OpenWindow,
+    StartVm,
+    StopVm,
+    ContainerStart { id: str },
+    ContainerStop { id: str },
+    MachineStart { name: str },
+    MachineStop { name: str },
+    Quit,
+    Unknown,
+}
+
+pub fn parse_menubar_action(raw: str) -> MenuBarAction {
+    if raw == "open_window" {
+        return MenuBarAction.OpenWindow
+    }
+    if raw == "vm_start" {
+        return MenuBarAction.StartVm
+    }
+    if raw == "vm_stop" {
+        return MenuBarAction.StopVm
+    }
+    if raw == "quit" {
+        return MenuBarAction.Quit
+    }
+    if raw.starts_with("ctr_start:") && raw.len() > 10u64 {
+        return MenuBarAction.ContainerStart { id: raw[10u64..raw.len()].clone() }
+    }
+    if raw.starts_with("ctr_stop:") && raw.len() > 9u64 {
+        return MenuBarAction.ContainerStop { id: raw[9u64..raw.len()].clone() }
+    }
+    if raw.starts_with("mach_start:") && raw.len() > 11u64 {
+        return MenuBarAction.MachineStart { name: raw[11u64..raw.len()].clone() }
+    }
+    if raw.starts_with("mach_stop:") && raw.len() > 10u64 {
+        return MenuBarAction.MachineStop { name: raw[10u64..raw.len()].clone() }
+    }
+    MenuBarAction.Unknown
+}

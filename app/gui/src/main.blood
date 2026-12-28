@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct GuiOpts {
+    pub data_dir: str = "",
+    pub locale_override: Option<bloodcrate_l10n.Locale> = Option<bloodcrate_l10n.Locale>.None,
+    pub theme: ThemeMode = ThemeMode.Dark,
+    pub smoke_ms: u64 = 0u64,
+    pub enable_menubar: bool = true,
+    pub show_help: bool = false,
+}
+
+pub fn parse_gui_args(args: Vec<str>) -> GuiOpts {
+    let opts = GuiOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            return opts
+        } else if a == "--no-menubar" {
+            opts.enable_menubar = false
+            i = i + 1u64
+        } else if (a == "--data-dir" || a == "--locale" || a == "--theme" || a == "--smoke-ms") && i + 1u64 < args.len() {
+            let v = args[i + 1u64]
+            if a == "--data-dir" {
+                opts.data_dir = v.clone()
+            } else if a == "--locale" {
+                opts.locale_override = Option<bloodcrate_l10n.Locale>.Some(bloodcrate_l10n.negotiate_locale(v))
+            } else if a == "--theme" {
+                opts.theme = if v == "light" { ThemeMode.Light } else { ThemeMode.Dark }
+            } else if a == "--smoke-ms" {
+                opts.smoke_ms = (try std.num.parse_u64(v)).ok() ?? 0u64
+            }
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    opts
+}
+
+priv fn detect_gui_locale(override_opt: Option<bloodcrate_l10n.Locale>) -> bloodcrate_l10n.Locale needs { std.sys.Env } {
+    if override_opt is .Some(loc) {
+        return loc
+    }
+    bloodcrate_l10n.detect_locale(
+        std.sys.Env.var("LC_ALL"),
+        std.sys.Env.var("LC_MESSAGES"),
+        std.sys.Env.var("LANG"),
+    )
+}
+
+priv fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.app.Size.new(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H),
+            min: Option<ui.app.Size>.Some(ui.app.Size.new(TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)),
+            toolbar: ui.app.Toolbar.None,
+            close: ui.app.ClosePolicy.Ask,
+            visible: state.window_visible,
+            tabbed: false,
+        },
+        theme: ui_theme_for(state.theme),
+        motion: ui.MotionPref.Full,
+        capacity: 512u64,
+    }
+}
+
+pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
+    let title = bloodcrate_l10n.t(state.locale, "gui.app_title")
+    sh.window_with(ui.app.MAIN, title, build_window_spec(state))
+    sh.on_close(GuiMsg.WindowCloseReq)
+    sh.on_quit(GuiMsg.QuitApp)
+
+    let poll_ms = if state.window_visible { TOK_POLL_ACTIVE_MS } else { TOK_POLL_IDLE_MS }
+    sh.every("daemon_poll", std.time.Duration { ns: (poll_ms * 1000000u64).to_i64() }, GuiMsg.PollTick)
+    if state.wake_read_fd >= 0i32 {
+        sh.fd(state.wake_read_fd, GuiMsg.BackendWake)
+    }
+    if state.menubar_wake_fd >= 0i32 {
+        sh.fd(state.menubar_wake_fd, GuiMsg.MenuBarWake)
+    }
+    if state.smoke_ms > 0u64 {
+        let dur_ns = (state.smoke_ms * 1000000u64).to_i64()
+        sh.every("smoke_exit", std.time.Duration { ns: dur_ns }, GuiMsg.SmokeQuit)
+    }
+}
+
+priv fn sync_menubar_if_needed(mut state: AppState) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if !state.menubar_enabled || !state.menubar_dirty {
+        return
+    }
+    let payload = build_menubar_payload(state.snap, state.locale)
+    let same = payload.len() == state.last_menubar_bytes.len()
+    if same {
+        for i in 0u64..payload.len() {
+            if payload[i] != state.last_menubar_bytes[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        let _ = bloodcrate_sys_darwin.menubar_set_menu(payload.view_of())
+        state.last_menubar_bytes = move payload
+    }
+    state.menubar_dirty = false
+}
+
+priv fn drain_menubar_actions(
+    mut state: AppState,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if !state.menubar_enabled {
+        return
+    }
+    while true {
+        let .Some(raw) = bloodcrate_sys_darwin.menubar_poll_action() else { break }
+        match parse_menubar_action(raw) {
+            .OpenWindow => {
+                state.window_visible = true
+                let _ = bloodcrate_sys_darwin.menubar_activate_app()
+            },
+            .StartVm => out_cmds.push(BackendCmd.StartRuntime),
+            .StopVm => out_cmds.push(BackendCmd.StopRuntime),
+            .ContainerStart { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Start }),
+            .ContainerStop { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Stop }),
+            .MachineStart { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Start }),
+            .MachineStop { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Stop }),
+            .Quit => cmds.quit(),
+            .Unknown => (),
+        }
+    }
+}
+
+priv fn drain_backend_events(
+    mut state: AppState,
+    ev_ch: std.sync.Channel<BackendEvent>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if state.wake_read_fd >= 0i32 {
+        bloodcrate_sys_darwin.drain_wake_pipe(state.wake_read_fd)
+    }
+    while true {
+        match ev_ch.try_recv() {
+            .Ok(ev) => apply_backend_event(mut state, ev),
+            .Err(.Empty) | .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn flush_backend_cmds(cmd_sink: std.sync.Sink<BackendCmd>, move out_cmds: Vec<BackendCmd>) {
+    for c in move out_cmds {
+        let _ = cmd_sink.try_send(move c)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative, ui.WindowHost } {
+        let opts = parse_gui_args(std.os.args())
+        let locale = detect_gui_locale(opts.locale_override)
+        if opts.show_help {
+            let line = "${bloodcrate_l10n.t(locale, "gui.app_title")} (${bloodcrate_core.VERSION})\n"
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let is_default_root = opts.data_dir.is_empty() && std.sys.Env.var("BLOODCRATE_DATA_DIR") is .None
+        let paths = if !opts.data_dir.is_empty() {
+            bloodcrate_core.runtime_paths_from_root(opts.data_dir)
+        } else if std.sys.Env.var("BLOODCRATE_DATA_DIR") is .Some(d) {
+            if !d.is_empty() { bloodcrate_core.runtime_paths_from_root(d) } else { bloodcrate_core.runtime_paths_from_home(home) }
+        } else {
+            bloodcrate_core.runtime_paths_from_home(home)
+        }
+
+        let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+
+        let cfg = BackendConfig {
+            root_dir: paths.root_dir.clone(),
+            docker_sock: paths.docker_sock.clone(),
+            daemon_log: paths.daemon_log.clone(),
+            home_dir: home.clone(),
+            ssh_auth_sock: std.sys.Env.var("SSH_AUTH_SOCK") ?? "",
+            is_default_root,
+            wake_write_fd: wp.write_fd,
+        }
+
+        let cmd_ch = std.sync.Channel.new<BackendCmd>(64u64)
+        defer std.sync.Channel.release(move cmd_ch)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(128u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let log_ch = std.sync.Channel.new<LogWorkerCmd>(16u64)
+        defer std.sync.Channel.release(move log_ch)
+        let term_ch = std.sync.Channel.new<TermWorkerCmd>(64u64)
+        defer std.sync.Channel.release(move term_ch)
+        let stop_flag = std.sync.Atomic.new<bool>(false)
+
+        let cmd_sink = cmd_ch.sink()
+        defer std.sync.Sink.release(move cmd_sink)
+
+        let state = AppState.new(locale, opts.theme)
+        state.wake_read_fd = wp.read_fd
+        state.smoke_ms = opts.smoke_ms
+
+        scope {
+            let daemon_task = fork {
+                let es = ev_ch.sink()
+                let ls = log_ch.sink()
+                let ts = term_ch.sink()
+                defer std.sync.Sink.release(move es)
+                defer std.sync.Sink.release(move ls)
+                defer std.sync.Sink.release(move ts)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, ls, ts, stop_flag)
+            }
+            let log_task = fork {
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_log_streamer(cfg.clone(), log_ch, es, stop_flag)
+            }
+            let term_task = fork {
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_term_streamer(cfg.clone(), term_ch, es, stop_flag)
+            }
+
+            let runner = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+            defer runner.close()
+            if opts.enable_menubar && opts.smoke_ms == 0u64 {
+                runner.set_quit_policy(ui.app.QuitPolicy.Explicit)
+            } else {
+                runner.set_quit_policy(ui.app.QuitPolicy.LastWindowClosed)
+            }
+
+            // Initialize native macOS NSStatusItem menu bar companion once AppKit is ready.
+            if opts.enable_menubar {
+                let tip = bloodcrate_l10n.t(locale, "gui.mb_tooltip")
+                if bloodcrate_sys_darwin.menubar_init("", tip) == 0i32 {
+                    state.menubar_enabled = true
+                    state.menubar_wake_fd = bloodcrate_sys_darwin.menubar_wake_fd()
+                    sync_menubar_if_needed(mut state)
+                }
+            }
+            defer {
+                if state.menubar_enabled {
+                    bloodcrate_sys_darwin.menubar_shutdown()
+                }
+            }
+
+            while runner.next(
+                mut state,
+                |s, mut sh| shell_app(s, mut sh),
+                |_id, s, mut v| draw_app(s, mut v),
+                |mut s, move msg, mut cmds| {
+                    let out_cmds: Vec<BackendCmd> = []
+                    update_app(mut s, move msg, mut cmds, mut out_cmds)
+                    drain_backend_events(mut s, ev_ch)
+                    drain_menubar_actions(mut s, mut cmds, mut out_cmds)
+                    flush_backend_cmds(cmd_sink, move out_cmds)
+                    sync_menubar_if_needed(mut s)
+                },
+            ) {
+                drain_backend_events(mut state, ev_ch)
+                sync_menubar_if_needed(mut state)
+            }
+
+            stop_flag.store(true, std.sync.Ordering.Release)
+            let _ = cmd_sink.try_send(BackendCmd.Shutdown)
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(log_ch)
+            std.sync.Channel.close(term_ch)
+            std.tasks.Task.join_ok(move daemon_task)
+            std.tasks.Task.join_ok(move log_task)
+            std.tasks.Task.join_ok(move term_task)
+        }
+        0u8
+    }
+}

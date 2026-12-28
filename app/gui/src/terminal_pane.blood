@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub const TERM_ROWS: u64 = 14u64
+pub const TERM_COLS: u64 = 96u64
+priv const MAX_LOG_LINES: u64 = 400u64
+
+pub struct TerminalSurfaceState {
+    pub term: vt.Terminal,
+    pub open: bool = false,
+    pub connected: bool = false,
+    pub label: str = "",
+    pub cmd_input: str = "",
+}
+
+pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
+    TerminalSurfaceState {
+        term: vt.Terminal.new(TERM_ROWS, TERM_COLS),
+    }
+}
+
+pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
+    s.term = vt.Terminal.new(TERM_ROWS, TERM_COLS)
+    s.open = true
+    s.connected = false
+    s.label = label.clone()
+}
+
+pub fn TerminalSurfaceState.feed_bytes(mut s: TerminalSurfaceState, bytes: [u8]) {
+    if !bytes.is_empty() {
+        s.term.feed(bytes)
+    }
+}
+
+pub fn TerminalSurfaceState.visible_lines(s: TerminalSurfaceState) -> Vec<str> {
+    let lines: Vec<str> = []
+    let nrows = s.term.rows()
+    for r in 0u64..nrows {
+        lines.push(s.term.row_text(r))
+    }
+    lines
+}
+
+pub struct LogViewerState {
+    pub container_id: str = "",
+    pub container_name: str = "",
+    pub lines: Vec<str> = [],
+    pub partial: str = "",
+}
+
+pub fn LogViewerState.reset(mut lv: LogViewerState, cid: str, name: str) {
+    lv.container_id = cid.clone()
+    lv.container_name = name.clone()
+    lv.lines.clear()
+    lv.partial = ""
+}
+
+pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
+    if text.is_empty() { return }
+    let combined = "${lv.partial}$text"
+    lv.partial = ""
+    let start: u64 = 0u64
+    let n = combined.len()
+    for i in 0u64..n {
+        if combined.byte(i) == 10u8 {
+            let end = if i > start && combined.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            lv.lines.push(combined[start..end].clone())
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        lv.partial = combined[start..n].clone()
+    }
+    if lv.lines.len() > MAX_LOG_LINES {
+        let drop_n = lv.lines.len() - MAX_LOG_LINES
+        let kept: Vec<str> = Vec.with_capacity<str>(MAX_LOG_LINES)
+        for i in drop_n..lv.lines.len() {
+            kept.push(lv.lines[i].clone())
+        }
+        lv.lines = move kept
+    }
+}
+
+priv fn ui_mods_to_vt(m: ui.Mods) -> vt.KeyMods {
+    let bits: u8 = 0u8
+    if m.shift { bits = bits | ui.tokens.MOD_SHIFT }
+    if m.opt { bits = bits | ui.tokens.MOD_ALT }
+    if m.ctrl { bits = bits | ui.tokens.MOD_CTRL }
+    if m.cmd { bits = bits | ui.tokens.MOD_SUPER }
+    vt.KeyMods.from_ui_bits(bits)
+}
+
+pub fn encode_ui_input_for_vt(term: vt.Terminal, ev: ui.InputEvent) -> Option<Vec<u8>> {
+    match ev.kind {
+        .Text { text } => {
+            if text.is_empty() {
+                Option<Vec<u8>>.None
+            } else {
+                Option<Vec<u8>>.Some(std.bytes.of_str(text))
+            }
+        },
+        .Key { key, .. } => {
+            let vt_key_opt = match key {
+                .Enter => Option<vt.Key>.Some(vt.Key.Enter),
+                .Tab => Option<vt.Key>.Some(vt.Key.Tab),
+                .Backspace => Option<vt.Key>.Some(vt.Key.Backspace),
+                .Escape => Option<vt.Key>.Some(vt.Key.Escape),
+                .Space => Option<vt.Key>.Some(vt.Key.Char(32u32)),
+                .Insert => Option<vt.Key>.Some(vt.Key.Insert),
+                .Delete => Option<vt.Key>.Some(vt.Key.Delete),
+                .Home => Option<vt.Key>.Some(vt.Key.Home),
+                .End => Option<vt.Key>.Some(vt.Key.End),
+                .PageUp => Option<vt.Key>.Some(vt.Key.PageUp),
+                .PageDown => Option<vt.Key>.Some(vt.Key.PageDown),
+                .Left => Option<vt.Key>.Some(vt.Key.Left),
+                .Right => Option<vt.Key>.Some(vt.Key.Right),
+                .Up => Option<vt.Key>.Some(vt.Key.Up),
+                .Down => Option<vt.Key>.Some(vt.Key.Down),
+                .F { n } => Option<vt.Key>.Some(vt.Key.F(n)),
+                .Char { ch } => {
+                    if ev.mods.ctrl || ev.mods.opt {
+                        Option<vt.Key>.Some(vt.Key.Char(ch))
+                    } else {
+                        Option<vt.Key>.None
+                    }
+                },
+                .Hotkey { .. } => Option<vt.Key>.None,
+            }
+            let .Some(vk) = vt_key_opt else { return Option<Vec<u8>>.None }
+            let ke = vt.KeyEvent {
+                key: vk,
+                mods: ui_mods_to_vt(ev.mods),
+                action: vt.KeyAction.Press,
+                text: "",
+            }
+            let encoded = term.encode_key(ke, vt.OptionAsAlt.Both)
+            if encoded.is_empty() {
+                Option<Vec<u8>>.None
+            } else {
+                Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move encoded))
+            }
+        },
+        _ => Option<Vec<u8>>.None,
+    }
+}
+
+pub fn draw_terminal_pane(
+    mut v: ui.View<GuiMsg>,
+    ts: TerminalSurfaceState,
+    pal: ThemePalette,
+    locale: bloodcrate_l10n.Locale,
+) {
+    let shell_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SPACE_MD),
+        radius: TOK_RADIUS_LG,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_terminal),
+        border: Option<ui.Color>.Some(pal.border_strong),
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
+    let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
+    let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
+
+    let disp_label = if ts.label == "vm" || ts.label.is_empty() {
+        bloodcrate_l10n.t(locale, "gui.vm_shell_name")
+    } else {
+        ts.label.clone()
+    }
+    let heading = bloodcrate_l10n.t1(locale, "gui.term_title", "name", disp_label)
+    let status_lbl = if ts.connected {
+        bloodcrate_l10n.t(locale, "gui.status_running")
+    } else {
+        bloodcrate_l10n.t(locale, "gui.term_disconnected")
+    }
+    let status_tone = if ts.connected { StatusTone.Running } else { StatusTone.Stopped }
+
+    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_DETAIL_PANEL_H }, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                v.text("ttl", heading, title_st)
+                draw_status_badge(mut v, "st", status_lbl, status_tone, pal)
+            }
+            draw_action_btn(mut v, "close", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.CloseDetail)
+        }
+        v.text("hint", bloodcrate_l10n.t(locale, "gui.term_hint"), muted_st)
+        let lines = ts.visible_lines()
+        let cur = ts.term.cursor()
+        v.scroll("screen", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.on_input(|move ev| {
+                match encode_ui_input_for_vt(ts.term, ev) {
+                    .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
+                    .None => ui.Reply<GuiMsg>.Pass,
+                }
+            })
+            for i in 0u64..lines.len() {
+                let raw_line = lines[i]
+                let shown = if i == cur.row && ts.connected {
+                    if raw_line.is_empty() { "_" } else { "${raw_line}_" }
+                } else if raw_line.is_empty() {
+                    " "
+                } else {
+                    raw_line
+                }
+                v.item_styled(i, shown, row_st)
+            }
+        }
+        let in_st = input_style(mut v, pal)
+        v.row("cmdbar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.field(
+                "term_cmd",
+                bloodcrate_l10n.t(locale, "gui.term_cmd_placeholder"),
+                ts.cmd_input,
+                ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+                |move s| GuiMsg.TermCmdInput(move s),
+            )
+            draw_action_btn(
+                mut v,
+                "send",
+                bloodcrate_l10n.t(locale, "gui.action_send"),
+                BtnSpec { variant: ActionVariant.Primary, compact: true, disabled: !ts.connected },
+                pal,
+                GuiMsg.TermCmdSubmit,
+            )
+        }
+    }
+}
+
+pub fn draw_log_viewer_pane(
+    mut v: ui.View<GuiMsg>,
+    lv: LogViewerState,
+    pal: ThemePalette,
+    locale: bloodcrate_l10n.Locale,
+) {
+    let shell_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SPACE_MD),
+        radius: TOK_RADIUS_LG,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_terminal),
+        border: Option<ui.Color>.Some(pal.border_strong),
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
+    let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
+    let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
+    let heading = bloodcrate_l10n.t1(locale, "gui.logs_title", "name", lv.container_name)
+
+    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_DETAIL_PANEL_H }, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("ttl", heading, title_st)
+            v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                draw_action_btn(mut v, "clr", bloodcrate_l10n.t(locale, "gui.action_clear"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.ClearLogs)
+                draw_action_btn(mut v, "cls", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.CloseDetail)
+            }
+        }
+        v.scroll("lines", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            if lv.lines.is_empty() && lv.partial.is_empty() {
+                v.text("empty", bloodcrate_l10n.t(locale, "gui.logs_empty"), muted_st)
+            } else {
+                for i in 0u64..lv.lines.len() {
+                    v.item_styled(i, lv.lines[i], row_st)
+                }
+                if !lv.partial.is_empty() {
+                    v.item_styled(lv.lines.len(), lv.partial, row_st)
+                }
+            }
+        }
+    }
+}

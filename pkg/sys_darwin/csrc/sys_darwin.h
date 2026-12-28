@@ -34,5 +34,15 @@ int32_t bc_darwin_stat_disk_usage(const char *path, uint64_t *logical_out, uint6
 int32_t bc_darwin_punch_zero_holes(const char *path, uint64_t *reclaimed_bytes_out);
 int32_t bc_darwin_export_sparse_archive(const char *disk_path, const uint8_t *meta, size_t meta_len, const char *out_path);
 int32_t bc_darwin_import_sparse_archive(const char *archive_path, const char *disk_out_path, uint8_t *meta_out, size_t meta_cap, uint64_t *meta_len_out);
+int32_t bc_darwin_wake_pipe_open(int32_t *read_fd_out, int32_t *write_fd_out);
+int32_t bc_darwin_wake_pipe_signal(int32_t write_fd);
+void bc_darwin_wake_pipe_drain(int32_t read_fd);
+void bc_darwin_wake_pipe_close(int32_t read_fd, int32_t write_fd);
+int32_t bc_darwin_menubar_init(const char *title_utf8, const char *tooltip_utf8);
+int32_t bc_darwin_menubar_wake_fd(void);
+int32_t bc_darwin_menubar_set_menu(const uint8_t *items_nul, size_t items_len);
+int32_t bc_darwin_menubar_poll_action(uint8_t *out_buf, size_t out_cap);
+int32_t bc_darwin_menubar_activate_app(void);
+void bc_darwin_menubar_shutdown(void);
 
 #endif

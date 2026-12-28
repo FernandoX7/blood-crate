@@ -1,0 +1,17 @@
+Package {
+    name: "bloodcrate_gui"
+    version: "0.1.0"
+    entry: "bloodcrate_gui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodcrate_core" }
+        Dep { name: "bloodcrate_l10n" }
+        Dep { name: "bloodcrate_wire" }
+        Dep { name: "bloodcrate_sys_darwin", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+    ]
+}

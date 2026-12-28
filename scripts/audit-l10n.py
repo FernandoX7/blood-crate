@@ -15,7 +15,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 EN_CATALOG_FILE = ROOT / "pkg" / "l10n" / "src" / "catalog_en.blood"
 ES_CATALOG_FILE = ROOT / "pkg" / "l10n" / "src" / "catalog_es.blood"
-AUDIT_DIRS = (ROOT / "app" / "cli" / "src", ROOT / "app" / "daemon" / "src")
+AUDIT_DIRS = (ROOT / "app" / "cli" / "src", ROOT / "app" / "daemon" / "src", ROOT / "app" / "gui" / "src")
 
 RAW_STR_RE = re.compile(r'r#"(.*?)"#', re.DOTALL)
 L10N_CALL_RE = re.compile(
@@ -27,11 +27,20 @@ OUTPUT_SINK_RE = re.compile(
 HTTP_TEXT_SINK_RE = re.compile(
     r'\bhttp\.Response\.(?:text|ok|error_json)\s*\([^)]*"([^"]+)"\s*\)'
 )
+GUI_2ARG_SINK_RE = re.compile(
+    r'\bv\.(?:text|text_box|button|button_styled|button_box|field)\s*\(\s*"[^"]*"\s*,\s*"([^"]+)"'
+)
+GUI_3ARG_SINK_RE = re.compile(
+    r'\b(?:draw_action_btn|draw_status_badge|ui\.kit\.switch)\s*\(\s*mut\s+v\s*,\s*"[^"]*"\s*,\s*"([^"]+)"'
+)
+GUI_LABEL_SINK_RE = re.compile(
+    r'\bv\.(?:label|label_styled)\s*\(\s*"([^"]+)"'
+)
 ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
 EM_DASH = "\u2014"
 
 # Exact Docker wire-protocol machine constants that are not localized prose.
-PROTOCOL_LITERALS = {"OK", "", "\n", "\r\n"}
+PROTOCOL_LITERALS = {"OK", "", "\n", "\r\n", " ", "_", "-"}
 
 
 def flatten_json(obj: object, prefix: str = "") -> dict[str, str]:
@@ -121,7 +130,7 @@ def audit_source_tree(valid_keys: set[str], errors: list[str]) -> tuple[int, int
                     lineno = cleaned_text.count("\n", 0, m.start()) + 1
                     errors.append(f"{rel}:{lineno}: unknown l10n catalog key '{key}'")
             for lineno, line in enumerate(cleaned_lines, 1):
-                for rx in (OUTPUT_SINK_RE, HTTP_TEXT_SINK_RE):
+                for rx in (OUTPUT_SINK_RE, HTTP_TEXT_SINK_RE, GUI_2ARG_SINK_RE, GUI_3ARG_SINK_RE, GUI_LABEL_SINK_RE):
                     for m in rx.finditer(line):
                         lit = m.group(1)
                         if lit in PROTOCOL_LITERALS:

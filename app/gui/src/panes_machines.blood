@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn distro_from_index(idx: u64) -> str {
+    if idx == 1u64 {
+        "debian"
+    } else if idx == 2u64 {
+        "ubuntu"
+    } else {
+        "alpine"
+    }
+}
+
+priv fn draw_selected_machine_inspector(
+    mut v: ui.View<GuiMsg>,
+    m: MachineItem,
+    state: AppState,
+    pal: ThemePalette,
+) {
+    let loc = state.locale
+    let cst = card_style(mut v, pal, true)
+    let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
+    let in_st = input_style(mut v, pal)
+
+    v.col("m_insp", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("ihdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("t", bloodcrate_l10n.t(loc, "gui.machine_ssh_heading"), h_st)
+            draw_chip(mut v, "dns", m.dns_host, pal)
+        }
+        v.text("ssh", bloodcrate_l10n.t1(loc, "gui.machine_ssh_cmd", "name", m.name), mono_st)
+        if m.distro == "debian" || m.distro == "ubuntu" {
+            draw_info_banner(
+                mut v,
+                "sshd_note",
+                "",
+                bloodcrate_l10n.t1(loc, "gui.machine_openssh_note", "name", m.name),
+                StatusTone.Warning,
+                pal,
+            )
+        }
+        v.row("ops", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+            v.row("cln", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                v.field(
+                    "clone_in",
+                    bloodcrate_l10n.t(loc, "gui.machine_clone_label"),
+                    state.clone_target_input,
+                    ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+                    |move s| GuiMsg.CloneTargetInput(move s),
+                )
+                draw_action_btn(
+                    mut v,
+                    "clone_btn",
+                    bloodcrate_l10n.t(loc, "gui.machine_clone_btn"),
+                    BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
+                    pal,
+                    GuiMsg.CloneMachineSubmit,
+                )
+            }
+            v.row("snp", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                v.field(
+                    "snap_in",
+                    bloodcrate_l10n.t(loc, "gui.machine_snap_label"),
+                    state.snap_name_input,
+                    ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+                    |move s| GuiMsg.SnapNameInput(move s),
+                )
+                draw_action_btn(
+                    mut v,
+                    "snap_btn",
+                    bloodcrate_l10n.t(loc, "gui.machine_snap_btn"),
+                    BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
+                    pal,
+                    GuiMsg.SnapCreateSubmit,
+                )
+            }
+        }
+    }
+}
+
+pub fn draw_machines_pane(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+) {
+    let loc = state.locale
+    let th = ui_theme_for(state.theme)
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
+    let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let in_st = input_style(mut v, pal)
+    let bar_st = card_style(mut v, pal, false)
+
+    v.row("m_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("m_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.text("t", bloodcrate_l10n.t(loc, "gui.machines_title"), title_st)
+            let cnt_lbl = bloodcrate_l10n.format_count(loc, "gui.machines_count", state.snap.machines.len())
+            draw_status_badge(mut v, "cnt", cnt_lbl, StatusTone.Info, pal)
+        }
+        draw_action_btn(mut v, "ref", bloodcrate_l10n.t(loc, "gui.action_refresh"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.RefreshNow)
+    }
+
+    let distros: Vec<str> = [
+        bloodcrate_l10n.t(loc, "gui.distro_alpine"),
+        bloodcrate_l10n.t(loc, "gui.distro_debian"),
+        bloodcrate_l10n.t(loc, "gui.distro_ubuntu"),
+    ]
+    v.row("create_bar", ui.Box { style: bar_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+        v.field(
+            "m_name",
+            bloodcrate_l10n.t(loc, "gui.machine_name_label"),
+            state.create_name_input,
+            ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_MD }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+            |move s| GuiMsg.CreateNameInput(move s),
+        )
+        ui.kit.segments(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, th, |ix| GuiMsg.CreateDistroSelect(ix))
+        draw_action_btn(
+            mut v,
+            "create_btn",
+            bloodcrate_l10n.t(loc, "gui.machine_create_btn"),
+            BtnSpec { variant: ActionVariant.Primary, compact: false, disabled: !state.snap.telemetry.connected },
+            pal,
+            GuiMsg.CreateMachineSubmit,
+        )
+    }
+
+    if state.snap.machines.is_empty() {
+        draw_empty_card(
+            mut v,
+            "m_empty",
+            EmptyCardSpec {
+                symbol: "desktopcomputer",
+                title: bloodcrate_l10n.t(loc, "gui.machines_empty_title"),
+                detail: bloodcrate_l10n.t(loc, "gui.machines_empty_detail"),
+            },
+            pal,
+        )
+    } else {
+        v.scroll("m_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
+            for i in 0u64..state.snap.machines.len() {
+                let m = state.snap.machines[i]
+                let selected = m.name == state.selected_machine_name
+                let rst = list_row_style(mut v, pal, selected)
+                let ip_disp = if m.guest_ip.is_empty() { "-" } else { m.guest_ip }
+                let disk_disp = bloodcrate_l10n.format_bytes(loc, m.disk_allocated_bytes)
+                let m_args: Vec<bloodcrate_l10n.L10nArg> = [
+                    bloodcrate_l10n.arg("distro", m.distro),
+                    bloodcrate_l10n.arg("cpus", "${m.cpus}"),
+                    bloodcrate_l10n.arg("mem", "${m.memory_mib}"),
+                    bloodcrate_l10n.arg("ip", ip_disp),
+                    bloodcrate_l10n.arg("disk", disk_disp),
+                ]
+                let meta_line = bloodcrate_l10n.t_args(loc, "gui.machine_meta_line", m_args.view_of())
+                let st_lbl = if m.running {
+                    bloodcrate_l10n.t(loc, "gui.status_running")
+                } else {
+                    bloodcrate_l10n.t(loc, "gui.status_stopped")
+                }
+                let st_tone = if m.running { StatusTone.Running } else { StatusTone.Stopped }
+
+                v.row_at("mrow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.on_click(GuiMsg.SelectMachine(m.name.clone()))
+                    v.col("info", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                            v.text("n", m.name, name_st)
+                            draw_status_badge(mut v, "st", st_lbl, st_tone, pal)
+                            draw_chip(mut v, "dns", m.dns_host, pal)
+                            if m.snapshot_count > 0u64 {
+                                let sn_lbl = bloodcrate_l10n.format_count(loc, "gui.machine_snaps_count", m.snapshot_count)
+                                draw_chip(mut v, "sn", sn_lbl, pal)
+                            }
+                        }
+                        v.text("meta", meta_line, meta_st)
+                    }
+                    v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                        if m.running {
+                            draw_action_btn(mut v, "sh", bloodcrate_l10n.t(loc, "gui.action_shell"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.OpenMachineTerm(m.name.clone()))
+                            draw_action_btn(mut v, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Stop })
+                        } else {
+                            draw_action_btn(mut v, "strt", bloodcrate_l10n.t(loc, "gui.action_start"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Start })
+                            draw_action_btn(mut v, "del", bloodcrate_l10n.t(loc, "gui.action_delete"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Delete })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..state.snap.machines.len() {
+        if state.snap.machines[i].name == state.selected_machine_name {
+            draw_selected_machine_inspector(mut v, state.snap.machines[i], state, pal)
+            break
+        }
+    }
+
+    if state.detail_mode == ContainerDetailMode.Terminal {
+        draw_terminal_pane(mut v, state.term_state, pal, loc)
+    }
+}

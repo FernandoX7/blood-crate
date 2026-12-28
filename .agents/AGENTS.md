@@ -11,7 +11,7 @@ BloodCrate uses the open **AAIF `AGENTS.md` + `agentskills.io` (`SKILL.md`)** st
 - [vmm-hypervisor-engineer.md](roles/vmm-hypervisor-engineer.md): `pkg/vz_mac/`, `pkg/sys_darwin/`, `app/vmm/`, `entitlements/`, `scripts/codesign-vmm.sh`
 - [guest-kernel-engineer.md](roles/guest-kernel-engineer.md): `pkg/sys_linux/`, `app/guest_init/`, `scripts/vm/`
 - [daemon-net-docker-engineer.md](roles/daemon-net-docker-engineer.md): `pkg/wire/`, `pkg/core/`, `app/daemon/`, `workspace.blood`, `package.lock`
-- [design-gui-cli-engineer.md](roles/design-gui-cli-engineer.md): `pkg/l10n/`, `app/cli/`
+- [design-gui-cli-engineer.md](roles/design-gui-cli-engineer.md): `DESIGN.md`, `pkg/l10n/`, `app/cli/`, `app/gui/`, `scripts/sync-design-tokens.py`
 - [qa-harness-release-auditor.md](roles/qa-harness-release-auditor.md): root/harness/CI/hooks/docs/QA scripts
 
 ## On-Demand Skills (`skills/`)

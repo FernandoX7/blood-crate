@@ -30,6 +30,16 @@ pub shareable extern service DarwinNative {
     fn punch_zero_holes(path: std.ffi.CStr, mut reclaimed: u64) -> i32 = "bc_darwin_punch_zero_holes"
     fn export_sparse_archive(disk_path: std.ffi.CStr, meta: [u8], out_path: std.ffi.CStr) -> i32 = "bc_darwin_export_sparse_archive"
     fn import_sparse_archive(archive_path: std.ffi.CStr, disk_out_path: std.ffi.CStr, mut meta_out: [u8], mut meta_len_out: u64) -> i32 = "bc_darwin_import_sparse_archive"
+    fn wake_pipe_open(mut read_fd_out: i32, mut write_fd_out: i32) -> i32 = "bc_darwin_wake_pipe_open"
+    fn wake_pipe_signal(write_fd: i32) -> i32 = "bc_darwin_wake_pipe_signal"
+    fn wake_pipe_drain(read_fd: i32) = "bc_darwin_wake_pipe_drain"
+    fn wake_pipe_close(read_fd: i32, write_fd: i32) = "bc_darwin_wake_pipe_close"
+    fn menubar_init(title_utf8: std.ffi.CStr, tooltip_utf8: std.ffi.CStr) -> i32 = "bc_darwin_menubar_init"
+    fn menubar_wake_fd() -> i32 = "bc_darwin_menubar_wake_fd"
+    fn menubar_set_menu(items_nul: [u8]) -> i32 = "bc_darwin_menubar_set_menu"
+    fn menubar_poll_action(mut out_buf: [u8]) -> i32 = "bc_darwin_menubar_poll_action"
+    fn menubar_activate_app() -> i32 = "bc_darwin_menubar_activate_app"
+    fn menubar_shutdown() = "bc_darwin_menubar_shutdown"
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -325,4 +335,72 @@ pub fn import_sparse_archive(archive_path: str, disk_out_path: str) -> Result<Ve
             Result<Vec<u8>, i32>.Ok(std.bytes.Bytes.into_vec(move buf))
         }
     }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct WakePipe {
+    pub read_fd: i32 = -1i32,
+    pub write_fd: i32 = -1i32,
+}
+
+pub fn open_wake_pipe() -> Option<WakePipe> needs { DarwinNative } {
+    let rfd: i32 = -1i32
+    let wfd: i32 = -1i32
+    if DarwinNative.wake_pipe_open(mut rfd, mut wfd) == 0i32 && rfd >= 0i32 && wfd >= 0i32 {
+        Option<WakePipe>.Some(WakePipe { read_fd: rfd, write_fd: wfd })
+    } else {
+        Option<WakePipe>.None
+    }
+}
+
+pub fn signal_wake_pipe(write_fd: i32) needs { DarwinNative } {
+    if write_fd >= 0i32 {
+        let _ = DarwinNative.wake_pipe_signal(write_fd)
+    }
+}
+
+pub fn drain_wake_pipe(read_fd: i32) needs { DarwinNative } {
+    if read_fd >= 0i32 {
+        DarwinNative.wake_pipe_drain(read_fd)
+    }
+}
+
+pub fn close_wake_pipe(pipe: WakePipe) needs { DarwinNative } {
+    DarwinNative.wake_pipe_close(pipe.read_fd, pipe.write_fd)
+}
+
+pub fn menubar_init(title: str, tooltip: str) -> i32 needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let t_cs = try { std.ffi.CStr.from_str(title)? } catch { std.Malformed { .. } => return -22i32 }
+        let tip_cs = try { std.ffi.CStr.from_str(tooltip)? } catch { std.Malformed { .. } => return -22i32 }
+        DarwinNative.menubar_init(t_cs, tip_cs)
+    }
+}
+
+pub fn menubar_wake_fd() -> i32 needs { DarwinNative } {
+    DarwinNative.menubar_wake_fd()
+}
+
+pub fn menubar_set_menu(items_nul: [u8]) -> i32 needs { DarwinNative } {
+    DarwinNative.menubar_set_menu(items_nul)
+}
+
+pub fn menubar_poll_action() -> Option<str> needs { DarwinNative } {
+    let buf = std.bytes.Bytes.zeroed(128u64)
+    let n = DarwinNative.menubar_poll_action(mut buf.slice_mut(0u64, 128u64))
+    if n <= 0i32 {
+        return Option<str>.None
+    }
+    let len = n.to_u64()
+    let capped = if len > 128u64 { 128u64 } else { len }
+    buf.resize(capped, 0u8)
+    Option<str>.Some((try buf.to_str()).ok() ?? "")
+}
+
+pub fn menubar_activate_app() -> i32 needs { DarwinNative } {
+    DarwinNative.menubar_activate_app()
+}
+
+pub fn menubar_shutdown() needs { DarwinNative } {
+    DarwinNative.menubar_shutdown()
 }

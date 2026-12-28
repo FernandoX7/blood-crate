@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct BackendConfig {
+    pub root_dir: str,
+    pub docker_sock: str,
+    pub daemon_log: str,
+    pub home_dir: str,
+    pub ssh_auth_sock: str,
+    pub is_default_root: bool,
+    pub wake_write_fd: i32,
+}
+
+pub enum LogWorkerCmd {
+    Start { container_id: str },
+    Stop,
+}
+
+pub enum TermWorkerCmd {
+    Open { target: TerminalTarget, rows: u16, cols: u16 },
+    Input { data: Vec<u8> },
+    Resize { rows: u16, cols: u16 },
+    Close,
+}
+
+pub fn emit_backend_event(
+    ev_sink: std.sync.Sink<BackendEvent>,
+    wake_write_fd: i32,
+    move ev: BackendEvent,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    let _ = ev_sink.try_send(move ev)
+    bloodcrate_sys_darwin.signal_wake_pipe(wake_write_fd)
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn check_ssh_config_installed(root_dir: str, home_dir: str) -> bool needs { std.sys.Fs } {
+    let managed = std.path.join(std.path.join(root_dir, "ssh"), "config")
+    let user_cfg = std.path.join(std.path.join(home_dir, ".ssh"), "config")
+    let existing = (try std.sys.Fs.read_text(user_cfg)).ok() ?? ""
+    existing.contains(managed)
+}
+
+priv fn install_ssh_config(cfg: BackendConfig, machines: [MachineItem]) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let ssh_dir = std.path.join(cfg.root_dir, "ssh")
+    let managed = std.path.join(ssh_dir, "config")
+    let _ = try { std.sys.Fs.make_dir_all(ssh_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    let names: Vec<str> = []
+    for m in machines {
+        names.push(m.name.clone())
+    }
+    let self_bin = resolve_sibling_tool("bcrate", "bcrate")
+    let data_arg = if cfg.is_default_root { "" } else { cfg.root_dir }
+    let content = bloodcrate_core.format_ssh_config_entries(names.view_of(), self_bin, data_arg)
+    try { std.sys.write_text(managed, content)? } catch {
+        std.sys.IoError { .. } => return Result<(), str>.Err("ssh_write")
+    }
+
+    let user_ssh_dir = std.path.join(cfg.home_dir, ".ssh")
+    let user_cfg = std.path.join(user_ssh_dir, "config")
+    let _ = try { std.sys.Fs.make_dir_all(user_ssh_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let existing = (try std.sys.Fs.read_text(user_cfg)).ok() ?? ""
+    let directive = "Include \"$managed\""
+    let legacy = "Include $managed"
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed == directive || trimmed == legacy {
+            return Result<(), str>.Ok(())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# BloodCrate zero-config Linux machine SSH integration\n")
+    out.push_str(directive)
+    out.push_str("\n\n")
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if !existing.ends_with("\n") { out.push_byte(10u8) }
+    }
+    let merged = (try out.to_str()).ok() ?? "$directive\n"
+    try { std.sys.write_text(user_cfg, merged)?; Result<(), str>.Ok(()) } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("ssh_include")
+    }
+}
+
+pub fn resolve_sibling_tool(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    if self_opt is .Some(self_p) {
+        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
+        if parent_opt is .Some(dir) {
+            let sibling = std.path.join(dir, name)
+            if file_exists_quiet(sibling) {
+                return sibling
+            }
+        }
+    }
+    fallback.clone()
+}
+
+pub fn fetch_dashboard_snapshot(cfg: BackendConfig) -> DashboardSnapshot needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+} {
+    let snap = DashboardSnapshot {}
+    let dns_installed = file_exists_quiet(bloodcrate_core.DEFAULT_RESOLVER_PATH)
+    let ssh_installed = check_ssh_config_installed(cfg.root_dir, cfg.home_dir)
+    snap.telemetry.docker_sock = cfg.docker_sock.clone()
+    snap.telemetry.dns_resolver_installed = dns_installed
+    snap.telemetry.ssh_config_installed = ssh_installed
+
+    let st_resp = match gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 2500u64) {
+        .Ok(r) => move r,
+        .Err(_) => return snap,
+    }
+    if st_resp.status != 200u16 {
+        return snap
+    }
+    let .Some(tel) = parse_telemetry_json(st_resp.body.view_of()) else {
+        return snap
+    }
+    tel.dns_resolver_installed = dns_installed
+    tel.ssh_config_installed = ssh_installed
+    if tel.docker_sock.is_empty() {
+        tel.docker_sock = cfg.docker_sock.clone()
+    }
+    let dom = tel.dns_domain.clone()
+    snap.telemetry = move tel
+
+    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines", b"", 4000u64) is .Ok(mr) {
+        if mr.status == 200u16 {
+            snap.machines = parse_machines_list(mr.body.view_of(), dom)
+        }
+    }
+    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/df", b"", 8000u64) is .Ok(dr) {
+        if dr.status == 200u16 {
+            snap.storage = parse_storage_summary(dr.body.view_of())
+        }
+    }
+    if snap.telemetry.docker_ready {
+        if gui_http_request(cfg.docker_sock, "GET", "/containers/json?all=1", b"", 4000u64) is .Ok(cr) {
+            if cr.status == 200u16 {
+                snap.containers = parse_containers_list(cr.body.view_of(), dom)
+            }
+        }
+        if gui_http_request(cfg.docker_sock, "GET", "/images/json", b"", 4000u64) is .Ok(ir) {
+            if ir.status == 200u16 {
+                snap.images = parse_images_list(ir.body.view_of())
+            }
+        }
+        if gui_http_request(cfg.docker_sock, "GET", "/volumes", b"", 4000u64) is .Ok(vr) {
+            if vr.status == 200u16 {
+                snap.volumes = parse_volumes_list(vr.body.view_of())
+            }
+        }
+    }
+    snap
+}
+
+priv fn handle_start_runtime(cfg: BackendConfig) -> Result<(), str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    if gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/start", b"", 15000u64) is .Ok(r) {
+        if r.status == 200u16 {
+            return Result<(), str>.Ok(())
+        }
+        return Result<(), str>.Err(extract_err_detail(r))
+    }
+    let daemon_bin = resolve_sibling_tool("bloodcrate-daemon", "dist/bloodcrate-daemon")
+    if !file_exists_quiet(daemon_bin) {
+        return Result<(), str>.Err(daemon_bin)
+    }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "run"))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "logs"))?; true } catch { std.sys.IoError { .. } => false }
+    let args: Vec<str> = ["--data-dir", cfg.root_dir.clone()]
+    match bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), cfg.daemon_log) {
+        .Ok(_) => Result<(), str>.Ok(()),
+        .Err(code) => Result<(), str>.Err("spawn_$code"),
+    }
+}
+
+priv fn exec_backend_mutation(
+    cfg: BackendConfig,
+    cmd: BackendCmd,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match cmd {
+        .StartRuntime => match handle_start_runtime(cfg) {
+            .Ok(()) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" }),
+            .Err(d) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: d }),
+        },
+        .StopRuntime => {
+            let _ = gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/stop", b"", 15000u64)
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+        },
+        .RestartVm => {
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/restart", b"", 25000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .ContainerAction { id, op } => {
+            let (m, path): (str, str) = match op {
+                .Start => ("POST", "/containers/$id/start"),
+                .Stop => ("POST", "/containers/$id/stop?t=3"),
+                .Restart => ("POST", "/containers/$id/restart?t=3"),
+                .Delete => ("DELETE", "/containers/$id?force=1"),
+            }
+            match gui_http_request(cfg.docker_sock, m, path, b"", 20000u64) {
+                .Ok(r) => if r.status >= 200u16 && r.status < 400u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineCreate { name, distro, cpus, memory_mib } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("name", name)
+            w.field_str("distro", distro)
+            w.field_u64("cpus", cpus.to_u64())
+            w.field_u64("memory_mib", memory_mib)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines", body.view_of(), 60000u64) {
+                .Ok(r) => if r.status == 201u16 || r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineAction { name, op } => {
+            let (m, path): (str, str) = match op {
+                .Start => ("POST", "/_bloodcrate/machines/$name/start"),
+                .Stop => ("POST", "/_bloodcrate/machines/$name/stop"),
+                .Delete => ("DELETE", "/_bloodcrate/machines/$name"),
+            }
+            match gui_http_request(cfg.docker_sock, m, path, b"", 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineClone { source, target } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("target", target)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines/$source/clone", body.view_of(), 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineSnapshotCreate { name, snapshot } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("snapshot", snapshot)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines/$name/snapshots", body.view_of(), 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .ImageDelete { id } => {
+            match gui_http_request(cfg.docker_sock, "DELETE", "/images/$id?force=1", b"", 20000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .VolumeDelete { name } => {
+            match gui_http_request(cfg.docker_sock, "DELETE", "/volumes/$name", b"", 15000u64) {
+                .Ok(r) => if r.status == 204u16 || r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .RunCompact { target } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("target", target)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/compact", body.view_of(), 120000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    let cur = std.json.Cursor.new(r.body.view_of())
+                    let rec = (try cur.u64_or("total_reclaimed_bytes", 0u64)).ok() ?? 0u64
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone { reclaimed_bytes: rec })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .SetClipboard { enabled } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", enabled)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/clipboard", body.view_of(), 5000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    let key = if enabled { "gui.toast_clipboard_on" } else { "gui.toast_clipboard_off" }
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key, detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .SetRosetta { enabled, restart } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", enabled)
+            w.field_bool("restart", restart)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/rosetta", body.view_of(), 25000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_rosetta_updated", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .SetupSshConfig => {
+            let snap = fetch_dashboard_snapshot(cfg)
+            match install_ssh_config(cfg, snap.machines.view_of()) {
+                .Ok(()) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ssh_ready", detail: "" }),
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Non-blocking daemon control actor running completely off the Metal render thread.
+pub fn run_daemon_worker(
+    cfg: BackendConfig,
+    cmd_ch: std.sync.Channel<BackendCmd>,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    log_sink: std.sync.Sink<LogWorkerCmd>,
+    term_sink: std.sync.Sink<TermWorkerCmd>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        match cmd_ch.recv_timeout(150000000u64) {
+            .Ok(cmd) => match cmd {
+                .Shutdown => break,
+                .RefreshAll => {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+                },
+                .LogsStart { container_id } => {
+                    let _ = log_sink.try_send(LogWorkerCmd.Start { container_id: container_id.clone() })
+                },
+                .LogsStop => {
+                    let _ = log_sink.try_send(LogWorkerCmd.Stop)
+                },
+                .TermOpen { target, rows, cols } => {
+                    let _ = term_sink.try_send(TermWorkerCmd.Open { target: target.clone(), rows, cols })
+                },
+                .TermInput { data } => {
+                    let _ = term_sink.try_send(TermWorkerCmd.Input { data: data.clone() })
+                },
+                .TermResize { rows, cols } => {
+                    let _ = term_sink.try_send(TermWorkerCmd.Resize { rows, cols })
+                },
+                .TermClose => {
+                    let _ = term_sink.try_send(TermWorkerCmd.Close)
+                },
+                other => {
+                    let _ = exec_backend_mutation(cfg, other, ev_sink)
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+                },
+            },
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+}

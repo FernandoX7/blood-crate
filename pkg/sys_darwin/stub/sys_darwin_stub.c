@@ -183,3 +183,56 @@ int32_t bc_darwin_import_sparse_archive(const char *archive_path, const char *di
     }
     return -ENOSYS;
 }
+
+int32_t bc_darwin_wake_pipe_open(int32_t *read_fd_out, int32_t *write_fd_out) {
+    if (read_fd_out != NULL) {
+        *read_fd_out = -1;
+    }
+    if (write_fd_out != NULL) {
+        *write_fd_out = -1;
+    }
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_wake_pipe_signal(int32_t write_fd) {
+    (void)write_fd;
+    return -ENOSYS;
+}
+
+void bc_darwin_wake_pipe_drain(int32_t read_fd) {
+    (void)read_fd;
+}
+
+void bc_darwin_wake_pipe_close(int32_t read_fd, int32_t write_fd) {
+    (void)read_fd;
+    (void)write_fd;
+}
+
+int32_t bc_darwin_menubar_init(const char *title_utf8, const char *tooltip_utf8) {
+    (void)title_utf8;
+    (void)tooltip_utf8;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_menubar_wake_fd(void) {
+    return -1;
+}
+
+int32_t bc_darwin_menubar_set_menu(const uint8_t *items_nul, size_t items_len) {
+    (void)items_nul;
+    (void)items_len;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_menubar_poll_action(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf;
+    (void)out_cap;
+    return 0;
+}
+
+int32_t bc_darwin_menubar_activate_app(void) {
+    return -ENOSYS;
+}
+
+void bc_darwin_menubar_shutdown(void) {
+}

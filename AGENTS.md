@@ -45,6 +45,7 @@ Load nested `AGENTS.md` only when working in that subtree:
 | Static musl ARM64 Linux PID 1 | [app/guest_init/AGENTS.md](app/guest_init/AGENTS.md) | Cross-compiled via `BLOOD_MUSL_SYSROOT`, `/init` in initramfs |
 | Host Unix-socket daemon & HTTP 101 hijack | [app/daemon/AGENTS.md](app/daemon/AGENTS.md) | `BoundServer.bind_unix`, `Outcome.Upgrade`, `DetachedConn` + `Poll` |
 | Localized user CLI (`bcrate` / `bcr`) | [app/cli/AGENTS.md](app/cli/AGENTS.md) | `@derive(cli.Command)`, `blood-i18n` `en`/`es`, zero hardcoded strings |
+| Native Metal GUI & menu bar app | [app/gui/AGENTS.md](app/gui/AGENTS.md) | `DESIGN.md` tokens, `pkg/ui` + `pkg/vt`, async daemon client |
 | Private CI quota guard | [.github/AGENTS.md](.github/AGENTS.md) | Manual `workflow_dispatch` only while private |
 | Swarm roles & progressive skills index | [.agents/AGENTS.md](.agents/AGENTS.md) | 5 zero-overlap roles and 7 on-demand AAIF skills |
 

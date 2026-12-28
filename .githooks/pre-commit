@@ -163,8 +163,9 @@ if [ -n "$staged_blood" ]; then
             --entry bloodcrate_guest_init.main \
             --entry bloodcrate_daemon.main \
             --entry bloodcrate_cli.main \
+            --entry bloodcrate_gui.main \
             pkg/wire pkg/core pkg/l10n pkg/vz_mac pkg/sys_darwin pkg/sys_linux \
-            app/vmm app/guest_init app/daemon app/cli
+            app/vmm app/guest_init app/daemon app/cli app/gui
     else
         echo "[pre-commit] warning: blood CLI not found in PATH" >&2
     fi
