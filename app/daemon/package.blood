@@ -1,0 +1,13 @@
+Package {
+    name: "bloodcrate_daemon"
+    version: "0.1.0"
+    entry: "bloodcrate_daemon.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodcrate_core", caps: [] }
+        Dep { name: "bloodcrate_wire", caps: [] }
+        Dep { name: "bloodcrate_l10n", caps: [] }
+        Dep { name: "bloodcrate_sys_darwin", caps: [], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

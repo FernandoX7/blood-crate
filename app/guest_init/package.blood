@@ -1,0 +1,11 @@
+Package {
+    name: "bloodcrate_guest_init"
+    version: "0.1.0"
+    entry: "bloodcrate_guest_init.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodcrate_core", caps: [] }
+        Dep { name: "bloodcrate_wire", caps: [] }
+        Dep { name: "bloodcrate_sys_linux", caps: [], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_linux
+
+test "stub_returns_enosys_on_macos" {
+    provide { LinuxNative } {
+        if std.os.macos() {
+            let rc = mount_fs("proc", "/proc", "proc", 0u64, "")
+            assert rc < 0i32
+            let vr = vsock_listen(5000u32, 8i32)
+            match move vr {
+                .Ok(fd) => {
+                    close_owned_fd(move fd)
+                    assert false
+                },
+                .Err(code) => assert code > 0i32,
+            }
+        } else {
+            let rc = mount_fs("", "", "", 0u64, "")
+            assert rc <= 0i32
+        }
+    }
+}

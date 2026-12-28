@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_linux
+
+pub extern service LinuxNative {
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, fstype: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 = "bc_linux_mount"
+    fn load_module(path: std.ffi.CStr) -> i32 = "bc_linux_load_module"
+    fn vsock_listen(port: u32, backlog: i32) -> i32 = "bc_linux_vsock_listen"
+    fn vsock_accept(listen_fd: i32) -> i32 = "bc_linux_vsock_accept"
+    fn fd_read_nonblock(fd: i32, mut buf: [u8]) -> i64 = "bc_linux_fd_read_nonblock"
+    fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_linux_fd_write_nonblock"
+    fn close_fd(fd: i32) -> i32 = "bc_linux_close_fd"
+    fn alloc_pages(megabytes: u32, fill_byte: u8) -> i64 = "bc_linux_alloc_pages"
+    fn free_pages() -> i64 = "bc_linux_free_pages"
+    fn read_file(path: std.ffi.CStr, mut buf: [u8]) -> i64 = "bc_linux_read_file"
+    fn write_console(buf: [u8]) -> i64 = "bc_linux_write_console"
+    fn poweroff() -> i32 = "bc_linux_poweroff"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LinuxIo {
+    Bytes(u64),
+    Eof,
+    WouldBlock,
+    Interrupted,
+    Error { code: i32 },
+}
+
+pub fn mount_fs(source: str, target: str, fstype: str, flags: u64, data: str) -> i32 needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let s = try { std.ffi.CStr.from_str(source)? } catch { std.Malformed { .. } => return -22i32 }
+        let t = try { std.ffi.CStr.from_str(target)? } catch { std.Malformed { .. } => return -22i32 }
+        let f = try { std.ffi.CStr.from_str(fstype)? } catch { std.Malformed { .. } => return -22i32 }
+        let d = try { std.ffi.CStr.from_str(data)? } catch { std.Malformed { .. } => return -22i32 }
+        LinuxNative.mount(s, t, f, flags, d)
+    }
+}
+
+pub fn load_kernel_module(path: str) -> i32 needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let p = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return -22i32 }
+        LinuxNative.load_module(p)
+    }
+}
+
+pub fn vsock_listen(port: u32, backlog: i32) -> Result<std.os.Fd, i32> needs { LinuxNative } {
+    let raw = LinuxNative.vsock_listen(port, backlog)
+    if raw < 0i32 {
+        Result<std.os.Fd, i32>.Err(-raw)
+    } else {
+        Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
+    }
+}
+
+pub fn vsock_accept(listener: std.os.Fd) -> Result<std.os.Fd, i32> needs { LinuxNative } {
+    let raw = LinuxNative.vsock_accept(listener.borrow().raw_fd())
+    if raw < 0i32 {
+        Result<std.os.Fd, i32>.Err(-raw)
+    } else {
+        Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
+    }
+}
+
+pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> LinuxIo needs { LinuxNative } {
+    let rc = LinuxNative.fd_read_nonblock(fd.borrow().raw_fd(), mut scratch)
+    if rc > 0i64 {
+        LinuxIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        LinuxIo.Eof
+    } else if rc == -1i64 {
+        LinuxIo.WouldBlock
+    } else if rc == -2i64 {
+        LinuxIo.Interrupted
+    } else {
+        LinuxIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
+pub fn try_write_fd(fd: std.os.Fd, data: [u8]) -> LinuxIo needs { LinuxNative } {
+    let rc = LinuxNative.fd_write_nonblock(fd.borrow().raw_fd(), data)
+    if rc > 0i64 {
+        LinuxIo.Bytes(rc.to_u64())
+    } else if rc == 0i64 {
+        LinuxIo.Eof
+    } else if rc == -1i64 {
+        LinuxIo.WouldBlock
+    } else if rc == -2i64 {
+        LinuxIo.Interrupted
+    } else {
+        LinuxIo.Error { code: (-1000i64 - rc).to_i32() }
+    }
+}
+
+pub fn close_owned_fd(move fd: std.os.Fd) needs { LinuxNative } {
+    let raw = std.os.into_raw(move fd)
+    let _ = LinuxNative.close_fd(raw)
+}
+
+pub fn alloc_pages(megabytes: u32, fill_byte: u8) -> i64 needs { LinuxNative } {
+    LinuxNative.alloc_pages(megabytes, fill_byte)
+}
+
+pub fn free_pages() -> i64 needs { LinuxNative } {
+    LinuxNative.free_pages()
+}
+
+pub fn read_file_bounded(path: str, max_bytes: u64) -> Result<std.bytes.Bytes, i32> needs { LinuxNative } {
+    provide { std.mem.Arena } {
+        let p = try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return Result<std.bytes.Bytes, i32>.Err(22i32) }
+        let buf = std.bytes.Bytes.zeroed(max_bytes)
+        let rc = LinuxNative.read_file(p, mut buf.slice_mut(0u64, max_bytes))
+        if rc < 0i64 {
+            Result<std.bytes.Bytes, i32>.Err((-rc).to_i32())
+        } else {
+            let n = rc.to_u64()
+            buf.resize(n, 0u8)
+            Result<std.bytes.Bytes, i32>.Ok(move buf)
+        }
+    }
+}
+
+pub fn write_console(msg: str) needs { LinuxNative } {
+    let _ = LinuxNative.write_console(msg)
+}
+
+pub fn poweroff() -> i32 needs { LinuxNative } {
+    LinuxNative.poweroff()
+}

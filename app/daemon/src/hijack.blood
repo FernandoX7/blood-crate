@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const TOKEN_LEFT: u64 = 1u64
+priv const TOKEN_RIGHT: u64 = 2u64
+priv const RELAY_CHUNK: u64 = 4096u64
+
+pub const ROUTE_PING: u32 = 1u32
+pub const ROUTE_ATTACH: u32 = 2u32
+
+@derive(Copy, std.Eq, std.Show)
+pub struct RelayStats {
+    pub left_to_right: u64,
+    pub right_to_left: u64,
+}
+
+pub struct UpgradedPayload {
+    pub raw_fd: i32,
+    pub buffered: Vec<u8>,
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn shutdown_write_quiet(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn modify_fd_quiet(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn drain_nonblock(
+    fd: std.os.Fd,
+    mut dst: std.bytes.Bytes,
+    mut total_bytes: u64,
+    mut scratch: [u8],
+) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
+    while true {
+        match bloodcrate_sys_darwin.try_read_fd(fd, mut scratch) {
+            .Bytes(n) => {
+                dst.push_bytes(scratch[0u64..n])
+                total_bytes = total_bytes + n
+            },
+            .WouldBlock => return false,
+            .Interrupted => continue,
+            .Eof => return true,
+            .Error { .. } => return true,
+        }
+    }
+    false
+}
+
+priv fn flush_nonblock(
+    fd: std.os.Fd,
+    mut src: std.bytes.Bytes,
+) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
+    while !src.is_empty() {
+        match bloodcrate_sys_darwin.try_write_fd(fd, src.view_of()) {
+            .Bytes(n) => src.consume(n),
+            .WouldBlock => return false,
+            .Interrupted => continue,
+            .Eof => return true,
+            .Error { .. } => return true,
+        }
+    }
+    false
+}
+
+/// Relays bidirectional traffic between `left_fd` (detached HTTP Unix socket) and `right_fd`
+/// (backend stream / vsock fd) on a single non-blocking `std.sys.Poll` reactor.
+/// Preserves any pipelined `initial_left_bytes` already read after the HTTP 101 headers.
+pub fn relay_bidirectional(
+    move left_fd: std.os.Fd,
+    initial_left_bytes: [u8],
+    move right_fd: std.os.Fd,
+    timeout_ms: u64,
+) -> RelayStats needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move left_fd)
+    defer std.sys.Net.close_quiet(move right_fd)
+
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(left_fd)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(right_fd)
+
+    let poller = std.sys.Poll.open()?
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+
+    let l2r = std.bytes.Bytes.with_capacity(8192u64)
+    let r2l = std.bytes.Bytes.with_capacity(8192u64)
+    let l2r_total: u64 = initial_left_bytes.len()
+    let r2l_total: u64 = 0u64
+    if !initial_left_bytes.is_empty() {
+        l2r.push_bytes(initial_left_bytes)
+    }
+
+    let left_eof = false
+    let right_eof = false
+    let left_shut_wr = false
+    let right_shut_wr = false
+
+    let left_interest = std.sys.Interest.of(.Readable)
+    let right_interest = if !l2r.is_empty() {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+
+    std.sys.Poll.register_fd(mut poller, left_fd.borrow(), std.sys.Token { raw: TOKEN_LEFT }, left_interest)?
+    std.sys.Poll.register_fd(mut poller, right_fd.borrow(), std.sys.Token { raw: TOKEN_RIGHT }, right_interest)?
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let scratch = std.bytes.Bytes.zeroed(RELAY_CHUNK)
+    let deadline_ns = std.perf.now_ns() + timeout_ms * 1000000u64
+
+    if !l2r.is_empty() {
+        if flush_nonblock(right_fd, mut l2r) {
+            right_eof = true
+        }
+    }
+
+    while true {
+        if left_eof && l2r.is_empty() && !right_shut_wr {
+            let _ = shutdown_write_quiet(right_fd)
+            right_shut_wr = true
+        }
+        if right_eof && r2l.is_empty() && !left_shut_wr {
+            let _ = shutdown_write_quiet(left_fd)
+            left_shut_wr = true
+        }
+        if left_eof && right_eof && l2r.is_empty() && r2l.is_empty() {
+            break
+        }
+
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            break
+        }
+        let rem = deadline_ns - now
+        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+
+        let want_l_wr = !r2l.is_empty() && !left_shut_wr
+        let want_r_wr = !l2r.is_empty() && !right_shut_wr
+        let next_left = if !left_eof && want_l_wr {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if !left_eof {
+            std.sys.Interest.of(.Readable)
+        } else if want_l_wr {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let next_right = if !right_eof && want_r_wr {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if !right_eof {
+            std.sys.Interest.of(.Readable)
+        } else if want_r_wr {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+
+        if next_left != left_interest {
+            let _ = modify_fd_quiet(mut poller, left_fd, std.sys.Token { raw: TOKEN_LEFT }, next_left)
+            left_interest = next_left
+        }
+        if next_right != right_interest {
+            let _ = modify_fd_quiet(mut poller, right_fd, std.sys.Token { raw: TOKEN_RIGHT }, next_right)
+            right_interest = next_right
+        }
+
+        let n_ev = std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+        if n_ev == 0u64 {
+            continue
+        }
+
+        for ev in events {
+            if ev.token.raw == TOKEN_LEFT {
+                if (ev.readable || ev.hangup) && !left_eof {
+                    if drain_nonblock(left_fd, mut l2r, mut l2r_total, mut scratch.slice_mut(0u64, RELAY_CHUNK)) {
+                        left_eof = true
+                    }
+                    if !l2r.is_empty() && flush_nonblock(right_fd, mut l2r) {
+                        right_eof = true
+                    }
+                }
+                if ev.writable && !r2l.is_empty() {
+                    if flush_nonblock(left_fd, mut r2l) {
+                        left_eof = true
+                    }
+                }
+                if ev.error {
+                    left_eof = true
+                }
+            } else if ev.token.raw == TOKEN_RIGHT {
+                if (ev.readable || ev.hangup) && !right_eof {
+                    if drain_nonblock(right_fd, mut r2l, mut r2l_total, mut scratch.slice_mut(0u64, RELAY_CHUNK)) {
+                        right_eof = true
+                    }
+                    if !r2l.is_empty() && flush_nonblock(left_fd, mut r2l) {
+                        left_eof = true
+                    }
+                }
+                if ev.writable && !l2r.is_empty() {
+                    if flush_nonblock(right_fd, mut l2r) {
+                        right_eof = true
+                    }
+                }
+                if ev.error {
+                    right_eof = true
+                }
+            }
+        }
+    }
+
+    RelayStats { left_to_right: l2r_total, right_to_left: r2l_total }
+}
+
+priv fn build_upgrade_head() -> Option<http.ResponseHead> {
+    let h = http.ResponseHead.new(101u16)
+    let ok = try {
+        h.headers.set("Connection", "Upgrade")?
+        h.headers.set("Upgrade", "tcp")?
+        true
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => false
+    }
+    if ok { Option<http.ResponseHead>.Some(move h) } else { Option<http.ResponseHead>.None }
+}
+
+pub layer HijackExchange(sink: std.sync.Sink<UpgradedPayload>): http.Exchange needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/_ping", ROUTE_PING)?
+        b.add(
+            http.Method.Post,
+            "/v1.45/containers/{id}/attach",
+            ROUTE_ATTACH,
+            http.RoutePolicy { route_kind: http.RouteKind.Upgrade },
+        )?
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_PING {
+            let msg = bloodcrate_l10n.format_message(bloodcrate_l10n.Locale.En, bloodcrate_l10n.MessageKey.DaemonReady)
+            return http.Outcome.Reply(http.Response.text(200u16, move msg))
+        }
+        if meta.route_id == ROUTE_ATTACH {
+            if build_upgrade_head() is .Some(head) {
+                return http.Outcome.Upgrade { head: move head }
+            }
+            return http.Outcome.Reply(http.Response.text(500u16, "header error"))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, "not found"))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+        let raw_fd = std.os.into_raw(move fd)
+        let payload = UpgradedPayload { raw_fd, buffered: std.bytes.Bytes.into_vec(move buffered) }
+        match sink.try_send(move payload) {
+            .Ok(()) => Option<http.DetachedConn>.None,
+            .Err(.Full { item }) => {
+                let UpgradedPayload { raw_fd: back_fd, buffered: _ } = move item
+                std.sys.Net.close_quiet(std.os.from_raw(back_fd))
+                Option<http.DetachedConn>.None
+            },
+            .Err(.Closed { item }) => {
+                let UpgradedPayload { raw_fd: back_fd, buffered: _ } = move item
+                std.sys.Net.close_quiet(std.os.from_raw(back_fd))
+                Option<http.DetachedConn>.None
+            },
+        }
+    }
+}

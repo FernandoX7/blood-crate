@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(msg)
+    b.push_byte(10u8)
+    let _ = try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn serve_unix_socket(sock_path: str) -> u8 needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let ch = std.sync.Channel.new<UpgradedPayload>(16u64)
+    defer std.sync.Channel.release(move ch)
+    let sink = ch.sink()
+    defer std.sync.Sink.release(move sink)
+
+    let bound = try { http.BoundServer.bind_unix(sock_path, http.ServerConfig {})? } catch {
+        std.sys.IoError { .. } => {
+            write_line("daemon: failed to bind $sock_path")
+            return 1u8
+        }
+    }
+    let (server, handle) = move bound
+    defer handle.release()
+
+    scope {
+        let relay_loop = fork {
+            while true {
+                let got = try { Option<UpgradedPayload>.Some(ch.recv()?) } catch {
+                    std.sync.ChannelClosed => Option<UpgradedPayload>.None
+                }
+                let .Some(payload) = move got else { break }
+                let UpgradedPayload { raw_fd, buffered } = move payload
+                let client_fd = std.os.from_raw(raw_fd)
+                let pair_res = try {
+                    Option<(std.os.Fd, std.os.Fd)>.Some(std.sys.Unix.pair_nonblocking()?)
+                } catch {
+                    std.sys.IoError { .. } => Option<(std.os.Fd, std.os.Fd)>.None
+                }
+                match move pair_res {
+                    .Some((left_peer, right_peer)) => {
+                        std.sys.Net.close_quiet(move right_peer)
+                        let _ = try {
+                            let _ = relay_bidirectional(move client_fd, buffered.view_of(), move left_peer, 1000u64)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                    },
+                    .None => std.sys.Net.close_quiet(move client_fd),
+                }
+            }
+        }
+
+        provide {
+            HijackExchange(sink),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let _ = try {
+                server.run_unix()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+            }
+        }
+        std.sync.Channel.close(ch)
+        std.tasks.Task.join_ok(move relay_loop)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let args = std.os.args()
+        if args.len() > 0u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
+            write_line("bloodcrate-daemon [--listen /path/to/bloodcrate.sock]")
+            return 0u8
+        }
+        if args.len() >= 2u64 && args[0u64] == "--listen" {
+            return serve_unix_socket(args[1u64])
+        }
+        let locale = bloodcrate_l10n.negotiate_locale(std.sys.Env.var("LANG") ?? "en")
+        let banner = bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady)
+        write_line(banner)
+        0u8
+    }
+}
