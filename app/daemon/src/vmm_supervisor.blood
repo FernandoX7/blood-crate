@@ -17,23 +17,8 @@ pub struct VmmSupervisorConfig {
     pub cpus: u32 = 2u32,
     pub memory_mib: u64 = 2048u64,
     pub balloon_min_mib: u64 = 256u64,
-}
-
-@derive(std.Eq, std.Show)
-pub struct DaemonStatusInfo {
-    pub daemon_pid: u32 = 0u32,
-    pub vm_running: bool = false,
-    pub vm_pid: u32 = 0u32,
-    pub vm_uptime_ms: u64 = 0u64,
-    pub cpus: u32 = 0u32,
-    pub memory_mib: u64 = 0u64,
-    pub balloon_target_mib: u64 = 0u64,
-    pub disk_mounted: bool = false,
-    pub net_up: bool = false,
-    pub docker_ready: bool = false,
-    pub guest_ip: str = "",
-    pub docker_sock: str = "",
-    pub disk_path: str = "",
+    pub enable_rosetta: bool = true,
+    pub dns_port: u16 = bloodcrate_core.DEFAULT_DNS_PORT,
 }
 
 priv struct VmmSupervisorState {
@@ -41,6 +26,7 @@ priv struct VmmSupervisorState {
     desired_running: bool = false,
     vmm_pid: i32 = -1i32,
     last_recover_ns: u64 = 0u64,
+    mem: LiveMemTelemetry = LiveMemTelemetry {},
 }
 
 pub struct VmmSupervisor {
@@ -66,6 +52,12 @@ pub fn VmmSupervisor.release(move sup: VmmSupervisor) {
 
 pub fn VmmSupervisor.config(sup: VmmSupervisor) -> VmmSupervisorConfig {
     std.sync.Shared.with_mutex(sup.state, |mut st| st.cfg.clone())
+}
+
+pub fn VmmSupervisor.record_mem_telemetry(sup: VmmSupervisor, mem: LiveMemTelemetry) {
+    std.sync.Shared.with_mutex(sup.state, |mut st| {
+        st.mem = mem
+    })
 }
 
 priv fn terminate_pid_cleanly(pid: i32) needs { std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
@@ -98,6 +90,9 @@ priv fn spawn_vmm_process(cfg: VmmSupervisorConfig) -> Result<i32, str> needs { 
         "--memory-mib", "${cfg.memory_mib}",
         "--balloon-min-mib", "${cfg.balloon_min_mib}",
     ]
+    if cfg.enable_rosetta {
+        args.push("--rosetta")
+    }
     if !cfg.disk_path.is_empty() {
         args.push("--disk")
         args.push(cfg.disk_path.clone())
@@ -360,6 +355,21 @@ pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs {
     }
 }
 
+pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<(Vec<u16>, Vec<u16>), str> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let fd = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)?
+    match guest_rpc_call(move fd, bloodcrate_wire.GuestRequest.ListPorts, 2500u64)? {
+        .PortList { tcp_ports, tcp6_loopback_ports } => Result<(Vec<u16>, Vec<u16>), str>.Ok((move tcp_ports, move tcp6_loopback_ports)),
+        _ => Result<(Vec<u16>, Vec<u16>), str>.Err("ports_unexpected_reply"),
+    }
+}
+
 pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
     std.sys.Fs,
     std.sys.Net,
@@ -369,14 +379,22 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
     bloodcrate_sys_darwin.DarwinNative,
 } {
     let cfg = sup.config()
+    let cached_mem = std.sync.Shared.with_mutex(sup.state, |mut st| st.mem)
+    let pressure_code = bloodcrate_sys_darwin.mempressure_level()
     let dpid = bloodcrate_sys_darwin.current_pid()
     let info = DaemonStatusInfo {
         daemon_pid: if dpid > 0i32 { dpid.to_u32() } else { 0u32 },
         cpus: cfg.cpus,
         memory_mib: cfg.memory_mib,
-        balloon_target_mib: cfg.balloon_min_mib,
+        balloon_min_mib: cfg.balloon_min_mib,
+        balloon_target_mib: if cached_mem.balloon_target_mib > 0u64 { cached_mem.balloon_target_mib } else { cfg.memory_mib },
+        guest_mem_total_mib: cached_mem.total_mib,
+        guest_mem_available_mib: cached_mem.available_mib,
+        guest_mem_cached_mib: cached_mem.cached_mib,
+        host_mem_pressure: bloodcrate_core.host_mem_pressure_str(bloodcrate_core.host_mem_pressure_from_code(pressure_code)),
         docker_sock: cfg.docker_sock.clone(),
         disk_path: cfg.disk_path.clone(),
+        dns_port: cfg.dns_port,
     }
     if !cfg.enabled || cfg.vmm_sock.is_empty() {
         return info
@@ -385,13 +403,14 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
     match move st_res {
         .Ok((rep, opt_f)) => {
             close_opt_fd(move opt_f)
-            if rep is .Status { running, pid, uptime_ms, cpus, memory_mib, balloon_target_mib } {
+            if rep is .Status { running, pid, uptime_ms, cpus, memory_mib, balloon_target_mib, rosetta_enabled } {
                 info.vm_running = running
                 info.vm_pid = pid
                 info.vm_uptime_ms = uptime_ms
                 info.cpus = cpus
                 info.memory_mib = memory_mib
                 info.balloon_target_mib = balloon_target_mib
+                info.rosetta_enabled = rosetta_enabled
             }
         },
         .Err(_) => (),
@@ -404,13 +423,23 @@ pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
                     disk_mounted,
                     net_up,
                     docker_ready,
+                    rosetta_ready,
                     ip_addr,
+                    mem_total_kb,
+                    mem_available_kb,
+                    mem_cached_kb,
                     ..
                 }) {
                     info.disk_mounted = disk_mounted
                     info.net_up = net_up
                     info.docker_ready = docker_ready
+                    info.rosetta_enabled = info.rosetta_enabled && rosetta_ready
                     info.guest_ip = ip_addr
+                    if mem_total_kb > 0u64 {
+                        info.guest_mem_total_mib = mem_total_kb / 1024u64
+                        info.guest_mem_available_mib = mem_available_kb / 1024u64
+                        info.guest_mem_cached_mib = mem_cached_kb / 1024u64
+                    }
                 }
             },
             .Err(_) => (),

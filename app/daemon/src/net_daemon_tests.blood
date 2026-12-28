@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn make_udp_dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(((id >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((id & 0xFFu16).to_u8())
+    out.push_byte(0x01u8)
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_byte(0x01u8)
+    for _i in 0u64..6u64 {
+        out.push_byte(0x00u8)
+    }
+    let i: u64 = 0u64
+    let n = name.len()
+    while i < n {
+        let start = i
+        while i < n && name.byte(i) != 46u8 {
+            i = i + 1u64
+        }
+        out.push_byte((i - start).to_u8())
+        for k in start..i {
+            out.push_byte(name.byte(k))
+        }
+        if i < n { i = i + 1u64 }
+    }
+    out.push_byte(0x00u8)
+    out.push_byte(((qtype >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((qtype & 0xFFu16).to_u8())
+    out.push_byte(0x00u8)
+    out.push_byte(0x01u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "dns_udp_responder_resolves_bloodcrate_local_live" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let store = DnsZoneStore.new()
+        defer store.release()
+        store.update_zone(0xC0A84009u32, [
+            bloodcrate_core.DnsContainerRecord { label: "web-demo", ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE },
+        ])
+        let stop = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let dns_task = fork {
+                let s = store.share()
+                defer s.release()
+                run_dns_server(s, 0u16, stop, bloodcrate_l10n.Locale.En, false)
+            }
+            let ok = try {
+                let bound_port: u16 = 0u16
+                for _i in 0u64..50u64 {
+                    let p = store.port()
+                    if p > 0u16 {
+                        bound_port = p
+                        break
+                    }
+                    poll_sleep_ms(20u64)
+                }
+                if bound_port == 0u16 {
+                    false
+                } else {
+                    let cli = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+                    defer std.sys.Net.close_quiet(move cli)
+                    let dst = std.sys.SocketAddr.localhost(bound_port)
+
+                    let q1 = make_udp_dns_query(0xA1B2u16, "web-demo.bloodcrate.local", bloodcrate_core.DNS_QTYPE_A)
+                    let _ = std.sys.Net.send_to(cli, dst, q1.view_of())?
+                    let rx1 = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = std.sys.Net.recv_from(cli, mut rx1, 512u64)?
+                    let v1 = rx1.view_of()
+                    let ok1 = v1.len() >= 16u64
+                        && v1[0u64] == 0xA1u8 && v1[1u64] == 0xB2u8
+                        && (v1[3u64] & 0x0Fu8) == bloodcrate_core.DNS_RCODE_NOERROR
+                        && v1[v1.len() - 4u64] == 127u8 && v1[v1.len() - 1u64] == 1u8
+
+                    let q2 = make_udp_dns_query(0xC3D4u16, "vm.bloodcrate.local", bloodcrate_core.DNS_QTYPE_A)
+                    let _ = std.sys.Net.send_to(cli, dst, q2.view_of())?
+                    let rx2 = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = std.sys.Net.recv_from(cli, mut rx2, 512u64)?
+                    let v2 = rx2.view_of()
+                    let ok2 = v2.len() >= 16u64 && v2[v2.len() - 4u64] == 192u8 && v2[v2.len() - 1u64] == 9u8
+
+                    let q3 = make_udp_dns_query(0xE5F6u16, "nope.bloodcrate.local", bloodcrate_core.DNS_QTYPE_A)
+                    let _ = std.sys.Net.send_to(cli, dst, q3.view_of())?
+                    let rx3 = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = std.sys.Net.recv_from(cli, mut rx3, 512u64)?
+                    let ok3 = (rx3.view_of()[3u64] & 0x0Fu8) == bloodcrate_core.DNS_RCODE_NXDOMAIN
+
+                    ok1 && ok2 && ok3
+                }
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move dns_task)
+            assert ok
+        }
+    }
+}
+
+priv fn run_fake_fwd_actor(
+    vmm_ch: std.sync.Channel<VmmActorReq>,
+    raw_vsock_host: i32,
+) needs { std.sys.Net } {
+    let used = false
+    while true {
+        let req = try { vmm_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        let VmmActorReq { op, reply } = move req
+        let rep = match op {
+            .ConnectVsock { port } => {
+                if !used && port == bloodcrate_core.DEFAULT_VSOCK_FWD_PORT {
+                    used = true
+                    VmmActorReply.Connected { raw_fd: raw_vsock_host }
+                } else {
+                    VmmActorReply.Err { message: "exhausted" }
+                }
+            },
+            _ => VmmActorReply.Err { message: "unsupported" },
+        }
+        let _ = reply.try_send(rep)
+        std.sync.Sink.release(move reply)
+    }
+    if !used {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_vsock_host))
+    }
+}
+
+test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let occupied_sock = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: false, backlog: 8i32 })?
+        defer std.sys.Net.close_quiet(move occupied_sock)
+        let conflict_port = std.sys.Net.local_port(occupied_sock)?
+
+        let probe_free = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8i32 })?
+        let fwd_port_res = try {
+            Result<u16, u8>.Ok(std.sys.Net.local_port(probe_free)?)
+        } catch {
+            std.sys.IoError { .. } => Result<u16, u8>.Err(1u8)
+        }
+        std.sys.Net.close_quiet(move probe_free)
+        let .Ok(fwd_port) = fwd_port_res else { assert false; return }
+
+        let store = PortForwardStore.new()
+        defer store.release()
+        let fwd_ch = std.sync.Channel.new<FwdAcceptJob>(8u64)
+        defer std.sync.Channel.close_drain(move fwd_ch) { move j => close_fwd_accept_job(move j) }
+        let mux_ch = std.sync.Channel.new<MuxSession>(8u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(8u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, vmm_ch.sink())
+        defer vmm_cli.release()
+
+        let (vsock_host, vsock_guest) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move vsock_guest)
+        let raw_vh = std.os.into_raw(move vsock_host)
+        let stop = std.sync.Atomic.new<bool>(false)
+
+        store.set_desired([
+            bloodcrate_core.PortTarget { host_port: fwd_port, guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE, guest_port: 8080u16, ipv6_loopback: false },
+            bloodcrate_core.PortTarget { host_port: conflict_port, guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE, guest_port: conflict_port, ipv6_loopback: false },
+        ])
+
+        scope {
+            let actor_t = fork { run_fake_fwd_actor(vmm_ch, raw_vh) }
+            let fwd_t = fork {
+                let s = store.share()
+                let sink = fwd_ch.sink()
+                defer s.release()
+                defer std.sync.Sink.release(move sink)
+                run_port_forwarder(s, sink, stop, bloodcrate_l10n.Locale.En, false)
+            }
+            let conn_t = fork {
+                let c = vmm_cli.share()
+                let ms = mux_ch.sink()
+                defer c.release()
+                defer std.sync.Sink.release(move ms)
+                run_fwd_connector(fwd_ch, c, ms)
+            }
+            let mux_t = fork { run_relay_mux(mux_ch) }
+
+            let all_ok = try {
+                let bound_ok = false
+                for _i in 0u64..40u64 {
+                    let (act, conf) = store.status_ports()
+                    if act.len() == 1u64 && act[0u64] == fwd_port && conf.len() == 1u64 && conf[0u64] == conflict_port {
+                        bound_ok = true
+                        break
+                    }
+                    poll_sleep_ms(25u64)
+                }
+
+                let tcp_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(fwd_port), Option<std.os.Timespec>.None)?
+                defer std.sys.Net.close_quiet(move tcp_cli)
+                send_all_blocking(tcp_cli, "PING-FWD")?
+                std.sys.Net.shutdown_write(tcp_cli)?
+
+                let got_opt = poll_read_exact(vsock_guest, bloodcrate_wire.FWD_HEADER_BYTES + 8u64, 3000u64)
+                let fwd_ok = match move got_opt {
+                    .Some(got) => {
+                        let dec_ok = try {
+                            let tgt = bloodcrate_wire.decode_fwd_target(got.view_range(0u64, bloodcrate_wire.FWD_HEADER_BYTES))?
+                            tgt.port == 8080u16
+                                && std.text.from_utf8_lossy(got.view_range(bloodcrate_wire.FWD_HEADER_BYTES, got.len())) == "PING-FWD"
+                        } catch {
+                            bloodcrate_wire.WireError.Truncated
+                            | bloodcrate_wire.WireError.BadMagic
+                            | bloodcrate_wire.WireError.FrameTooLarge
+                            | bloodcrate_wire.WireError.Malformed => false
+                        }
+                        dec_ok
+                    },
+                    .None => false,
+                }
+
+                send_all_blocking(vsock_guest, "PONG-FWD")?
+                std.sys.Net.shutdown_write(vsock_guest)?
+                let back = recv_until_eof_or_len(tcp_cli, 8u64)?
+                let back_ok = std.text.from_utf8_lossy(back.view_of()) == "PONG-FWD"
+
+                store.set_desired([])
+                let unbound_ok = false
+                for _i in 0u64..40u64 {
+                    let (act, conf) = store.status_ports()
+                    if act.is_empty() && conf.is_empty() {
+                        unbound_ok = true
+                        break
+                    }
+                    poll_sleep_ms(25u64)
+                }
+                bound_ok && fwd_ok && back_ok && unbound_ok
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(fwd_ch)
+            vmm_cli.close_sink()
+            std.sync.Channel.close(vmm_ch)
+            std.sync.Channel.close(mux_ch)
+            std.tasks.Task.join_ok(move fwd_t)
+            std.tasks.Task.join_ok(move conn_t)
+            std.tasks.Task.join_ok(move mux_t)
+            std.tasks.Task.join_ok(move actor_t)
+            assert all_ok
+        }
+    }
+}
+
+priv fn run_slow_mock_vmm_actor(
+    vmm_ch: std.sync.Channel<VmmActorReq>,
+    raw_up1: i32,
+    raw_up2: i32,
+) needs { std.sys.Net } {
+    let idx: u64 = 0u64
+    while true {
+        let req = try { vmm_ch.recv()? } catch { std.sync.ChannelClosed => break }
+        let VmmActorReq { op, reply } = move req
+        let rep = match op {
+            .ConnectVsock { .. } => {
+                idx = idx + 1u64
+                if idx == 1u64 {
+                    VmmActorReply.Connected { raw_fd: raw_up1 }
+                } else if idx == 2u64 {
+                    VmmActorReply.Connected { raw_fd: raw_up2 }
+                } else {
+                    VmmActorReply.Err { message: "exhausted" }
+                }
+            },
+            _ => VmmActorReply.Err { message: "unsupported" },
+        }
+        let _ = reply.try_send(rep)
+        std.sync.Sink.release(move reply)
+    }
+    if idx < 1u64 { std.sys.Net.close_quiet(std.os.from_raw(raw_up1)) }
+    if idx < 2u64 { std.sys.Net.close_quiet(std.os.from_raw(raw_up2)) }
+}
+
+test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 777u64) % 1000000u64
+        let sock_path = "/tmp/bc-nb-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(sock_path)
+        defer { let _ = remove_sock_quiet(sock_path) }
+
+        let mux_ch = std.sync.Channel.new<MuxSession>(8u64)
+        defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(8u64)
+        defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let pipe_ch = std.sync.Channel.new<PipeJob>(8u64)
+        defer std.sync.Channel.close_drain(move pipe_ch) { move _j => () }
+        let pipe_tbl = DockerPipeTable.new()
+        defer pipe_tbl.release()
+        let tty_cache = ContainerTtyCache.new()
+        defer tty_cache.release()
+        let ready_ch = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer std.sync.Channel.close_drain(move ready_ch) { move h => h.release() }
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(8u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: false }, vmm_ch.sink())
+        defer vmm_cli.release()
+
+        let (up1_host, up1_peer) = std.sys.Unix.pair_nonblocking()?
+        let raw_up1 = std.os.into_raw(move up1_host)
+        let raw_peer1 = std.os.into_raw(move up1_peer)
+        let pair2_res = try {
+            Result<(std.os.Fd, std.os.Fd), u8>.Ok(std.sys.Unix.pair_nonblocking()?)
+        } catch {
+            std.sys.IoError { .. } => Result<(std.os.Fd, std.os.Fd), u8>.Err(1u8)
+        }
+        let .Ok((up2_host, up2_peer)) = move pair2_res else {
+            std.sys.Net.close_quiet(std.os.from_raw(raw_up1))
+            std.sys.Net.close_quiet(std.os.from_raw(raw_peer1))
+            assert false
+            return
+        }
+        let raw_up2 = std.os.into_raw(move up2_host)
+        let raw_peer2 = std.os.into_raw(move up2_peer)
+
+        scope {
+            let actor_t = fork { run_slow_mock_vmm_actor(vmm_ch, raw_up1, raw_up2) }
+            let srv_t = fork {
+                let c = vmm_cli.share()
+                let pt = pipe_tbl.share()
+                let tc = tty_cache.share()
+                defer c.release()
+                defer pt.release()
+                defer tc.release()
+                run_unix_docker_server(sock_path, c, hs_ch, pipe_ch, pt, tc, ready_ch)
+            }
+            let hs_t = fork {
+                let c = vmm_cli.share()
+                let ms = mux_ch.sink()
+                let tc = tty_cache.share()
+                defer c.release()
+                defer std.sync.Sink.release(move ms)
+                defer tc.release()
+                run_upgrade_handshaker(hs_ch, c, ms, tc)
+            }
+            let peer2_t = fork {
+                let p2 = std.os.from_raw(raw_peer2)
+                defer std.sys.Net.close_quiet(move p2)
+                let _ = poll_read_exact(p2, 20u64, 2000u64)
+                poll_sleep_ms(250u64)
+                let _ = try { send_all_blocking(p2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let mux_t = fork { run_relay_mux(mux_ch) }
+
+            let handle_opt = try { Option<http.ServerHandle>.Some(ready_ch.recv()?) } catch { std.sync.ChannelClosed => Option<http.ServerHandle>.None }
+            let all_ok = match move handle_opt {
+                .None => false,
+                .Some(handle) => {
+                    let pipe_t = fork {
+                        let c = vmm_cli.share()
+                        let pt = pipe_tbl.share()
+                        let h = handle.share()
+                        defer c.release()
+                        defer pt.release()
+                        defer h.release()
+                        run_pipe_worker(pipe_ch, c, pt, h)
+                    }
+                    let io_ok = try {
+                        let stalled_cli = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move stalled_cli)
+                        send_all_blocking(stalled_cli, "POST /exec/e1/start HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 26\r\n\r\n{\"Detach\":false,\"Tty\":true}")?
+                        let hdr_up = recv_until_eof_or_len(stalled_cli, 60u64)?
+                        let ok_up = std.text.from_utf8_lossy(hdr_up.view_of()).contains("101 Switching Protocols")
+
+                        let detach_cli = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move detach_cli)
+                        send_all_blocking(detach_cli, "POST /exec/e2/start HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"Detach\":true}")?
+
+                        let t0 = std.perf.now_ns()
+                        let ping_cli = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move ping_cli)
+                        send_all_blocking(ping_cli, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let ping_resp = recv_until_eof_or_len(ping_cli, 30u64)?
+                        let ping_ms = (std.perf.now_ns() - t0) / 1000000u64
+                        let ok_ping = std.text.from_utf8_lossy(ping_resp.view_of()).contains("200 OK") && ping_ms < 150u64
+
+                        let det_resp = recv_until_eof_or_len(detach_cli, 15u64)?
+                        let ok_det = std.text.from_utf8_lossy(det_resp.view_of()).contains("200 OK")
+                        ok_up && ok_ping && ok_det
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    handle.shutdown()
+                    std.sync.Channel.close(pipe_ch)
+                    std.tasks.Task.join_ok(move pipe_t)
+                    handle.release()
+                    io_ok
+                },
+            }
+
+            std.sys.Net.close_quiet(std.os.from_raw(raw_peer1))
+            std.sync.Channel.close(hs_ch)
+            std.sync.Channel.close(pipe_ch)
+            vmm_cli.close_sink()
+            std.sync.Channel.close(vmm_ch)
+            std.sync.Channel.close(mux_ch)
+            std.tasks.Task.join_ok(move peer2_t)
+            std.tasks.Task.join_ok(move hs_t)
+            std.tasks.Task.join_ok(move mux_t)
+            std.tasks.Task.join_ok(move srv_t)
+            std.tasks.Task.join_ok(move actor_t)
+            assert all_ok
+        }
+    }
+}
+
+test "bind_rewrite_resolves_real_symlinks_and_daemon_symlink_flag" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-dm-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let real_home = std.path.join(base, "home real")
+        let sub_dir = std.path.join(real_home, "my work")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let link_dir = std.path.join(base, "sym_link")
+        assert bloodcrate_sys_darwin.create_symlink(sub_dir, link_dir) == 0i32
+
+        let roots = bloodcrate_core.HostMountRoots {
+            home_dir: real_home.clone(),
+            tmp_dir: "/private/tmp",
+            tmpdir_dir: "",
+        }
+        let body = "{\"Image\":\"alpine\",\"HostConfig\":{\"Binds\":[\"$link_dir:/app:ro\"],\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"$link_dir\",\"Target\":\"/m\"}]}}"
+        let out = rewrite_container_create_body(body, roots)
+        let txt = std.text.from_utf8_lossy(out.view_of())
+        assert txt.contains("/mnt/hosthome/my work:/app:ro")
+        assert txt.contains("\"Source\":\"/mnt/hosthome/my work\"")
+
+        let sock_a = std.path.join(base, "a.sock")
+        let sock_b = std.path.join(base, "b.sock")
+        let link_p = std.path.join(base, "docker.sock")
+        std.sys.write_text(sock_a, "a")?
+        std.sys.write_text(sock_b, "b")?
+
+        let parsed = parse_daemon_args(["--symlink-docker-sock", "--docker-sock-link", link_p.clone(), "--dns-port", "10553", "--no-rosetta"], bloodcrate_l10n.Locale.En)
+        let .Ok(opts) = parsed else { assert false; return }
+        assert opts.symlink_docker_sock
+        assert opts.docker_sock_link == link_p
+        assert opts.dns_port == 10553u16
+        assert !opts.enable_rosetta
+
+        assert apply_docker_sock_symlink(sock_a, opts.docker_sock_link) == 0i32
+        assert std.sys.Fs.read_link(link_p)? == sock_a
+        assert apply_docker_sock_symlink(sock_b, opts.docker_sock_link) == 0i32
+        assert std.sys.Fs.read_link(link_p)? == sock_b
+    }
+}

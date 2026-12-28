@@ -244,6 +244,7 @@ pub fn PullStreamTable.close_all(t: PullStreamTable) needs { std.sys.Net } {
 pub fn run_pull_wake_poller(
     table: PullStreamTable,
     upgrades: PendingUpgradeTable,
+    tty_cache: ContainerTtyCache,
     handle: http.ServerHandle,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll } {
@@ -259,7 +260,10 @@ pub fn run_pull_wake_poller(
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let now = std.perf.now_ns()
         if now >= last_reap_ns && (now - last_reap_ns) >= 250000000u64 {
-            let _ = upgrades.reap_stale(PENDING_UPGRADE_TTL_NS)
+            let reaped = upgrades.reap_stale(PENDING_UPGRADE_TTL_NS)
+            for cid in reaped {
+                tty_cache.end_attach(cid)
+            }
             last_reap_ns = now
         }
 

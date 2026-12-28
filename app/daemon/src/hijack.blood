@@ -3,7 +3,7 @@ namespace bloodcrate_daemon
 
 priv const RELAY_CHUNK: u64 = 4096u64
 priv const MAX_RELAY_BUF: u64 = 65536u64
-priv const MAX_MUX_SESSIONS: u64 = 64u64
+priv const MAX_MUX_SESSIONS: u64 = 128u64
 priv const MUX_TOKEN_BASE: u64 = 100u64
 
 pub linear struct MuxSession {

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const DNS_TOKEN: u64 = 1u64
+priv const MAX_DNS_PACKET: u64 = 512u64
+
+priv struct DnsStoreInner {
+    active_port: u16 = 0u16,
+    guest_ipv4_be: u32 = bloodcrate_core.IPV4_LOOPBACK_BE,
+    containers: Vec<bloodcrate_core.DnsContainerRecord> = [],
+}
+
+pub struct DnsZoneStore {
+    priv state: std.sync.Shared<std.sync.Mutex<DnsStoreInner>>,
+}
+
+pub fn DnsZoneStore.new() -> DnsZoneStore {
+    DnsZoneStore {
+        state: std.sync.Shared.new_mutex<DnsStoreInner>(DnsStoreInner {}),
+    }
+}
+
+pub fn DnsZoneStore.share(s: DnsZoneStore) -> DnsZoneStore {
+    DnsZoneStore { state: s.state.share() }
+}
+
+pub fn DnsZoneStore.release(move s: DnsZoneStore) {
+    let DnsZoneStore { state } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn DnsZoneStore.set_port(s: DnsZoneStore, port: u16) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.active_port = port
+    })
+}
+
+pub fn DnsZoneStore.port(s: DnsZoneStore) -> u16 {
+    std.sync.Shared.with_mutex(s.state, |mut st| st.active_port)
+}
+
+pub fn DnsZoneStore.update_zone(
+    s: DnsZoneStore,
+    guest_ipv4_be: u32,
+    move containers: Vec<bloodcrate_core.DnsContainerRecord>,
+) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        if guest_ipv4_be != 0u32 {
+            st.guest_ipv4_be = guest_ipv4_be
+        }
+        st.containers = move containers
+    })
+}
+
+pub fn DnsZoneStore.snapshot(s: DnsZoneStore) -> bloodcrate_core.DnsZoneSnapshot {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        let out: Vec<bloodcrate_core.DnsContainerRecord> = Vec.with_capacity<bloodcrate_core.DnsContainerRecord>(st.containers.len())
+        for rec in st.containers {
+            out.push(bloodcrate_core.DnsContainerRecord {
+                label: rec.label.clone(),
+                ipv4_be: rec.ipv4_be,
+            })
+        }
+        bloodcrate_core.DnsZoneSnapshot {
+            guest_ipv4_be: st.guest_ipv4_be,
+            containers: move out,
+        }
+    })
+}
+
+pub fn DnsZoneStore.hostnames(s: DnsZoneStore) -> Vec<str> {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        let out: Vec<str> = [
+            "bloodcrate.local",
+            "vm.bloodcrate.local",
+            "guest.bloodcrate.local",
+        ]
+        for rec in st.containers {
+            if !rec.label.is_empty() {
+                out.push("${rec.label}.bloodcrate.local")
+            }
+        }
+        out
+    })
+}
+
+priv fn bind_dns_udp(desired_port: u16) -> Result<(std.os.Fd, u16), str> needs { std.sys.Net } {
+    let fd = try { std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)? } catch {
+        std.sys.IoError { .. } => return Result<(std.os.Fd, u16), str>.Err("dns_socket")
+    }
+    let bound = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(desired_port))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !bound {
+        if desired_port != 0u16 {
+            let fallback = try {
+                std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0u16))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !fallback {
+                std.sys.Net.close_quiet(move fd)
+                return Result<(std.os.Fd, u16), str>.Err("dns_bind")
+            }
+        } else {
+            std.sys.Net.close_quiet(move fd)
+            return Result<(std.os.Fd, u16), str>.Err("dns_bind")
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let actual_port = try { std.sys.Net.local_port(fd)? } catch {
+        std.sys.IoError { .. } => desired_port
+    }
+    Result<(std.os.Fd, u16), str>.Ok((move fd, actual_port))
+}
+
+/// Runs the isolated `*.bloodcrate.local` UDP DNS responder on a non-blocking `std.sys.Poll` loop.
+pub fn run_dns_server(
+    store: DnsZoneStore,
+    desired_port: u16,
+    stop_flag: std.sync.Atomic<bool>,
+    locale: bloodcrate_l10n.Locale,
+    log_ready: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let bind_res = bind_dns_udp(desired_port)
+    let .Ok((udp_fd, actual_port)) = move bind_res else {
+        return
+    }
+    defer std.sys.Net.close_quiet(move udp_fd)
+    store.set_port(actual_port)
+    if log_ready {
+        write_line(bloodcrate_l10n.t1(locale, "daemon.dns_listening", "port", "$actual_port"))
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, udp_fd.borrow(), std.sys.Token { raw: DNS_TOKEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !reg {
+        return
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(MAX_DNS_PACKET)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            rx.clear()
+            let got = try {
+                Option<std.sys.DatagramInfo>.Some(std.sys.Net.recv_from(udp_fd, mut rx, MAX_DNS_PACKET)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Option<std.sys.DatagramInfo>.None,
+                std.sys.IoError { kind: .Other { code }, .. } => {
+                    if code == std.os.EINTR { continue } else { Option<std.sys.DatagramInfo>.None }
+                },
+                std.sys.IoError { .. } => Option<std.sys.DatagramInfo>.None,
+            }
+            let .Some(info) = got else { break }
+            if bloodcrate_core.parse_dns_query(rx.view_of()) is .Some(query) {
+                let snap = store.snapshot()
+                let lookup = bloodcrate_core.resolve_bloodcrate_dns(query, snap)
+                let reply = bloodcrate_core.build_dns_response(query, lookup)
+                let _ = try {
+                    let _ = std.sys.Net.send_to(udp_fd, info.addr, reply.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+        }
+    }
+    store.set_port(0u16)
+}

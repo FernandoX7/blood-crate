@@ -9,12 +9,14 @@ pub enum VmmActorOp {
     Stop,
     Restart,
     Trim,
+    ListPorts,
     Status,
 }
 
 pub enum VmmActorReply {
     Connected { raw_fd: i32 },
     Status { info: DaemonStatusInfo },
+    Ports { tcp_ports: Vec<u16>, tcp6_loopback_ports: Vec<u16> },
     Ok,
     TrimOk { bytes: u64 },
     Err { message: str },
@@ -37,7 +39,7 @@ priv fn drop_actor_reply(move rep: VmmActorReply) needs { std.sys.Net } {
                 std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
             }
         },
-        .Status { .. } | .Ok | .TrimOk { .. } | .Err { .. } => (),
+        .Status { .. } | .Ports { .. } | .Ok | .TrimOk { .. } | .Err { .. } => (),
     }
 }
 
@@ -158,6 +160,14 @@ pub fn VmmClient.run_trim(c: VmmClient) -> Result<u64, str> needs { std.sys.Net 
     }
 }
 
+pub fn VmmClient.list_guest_ports(c: VmmClient) -> Result<(Vec<u16>, Vec<u16>), str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.ListPorts) {
+        .Ports { tcp_ports, tcp6_loopback_ports } => Result<(Vec<u16>, Vec<u16>), str>.Ok((move tcp_ports, move tcp6_loopback_ports)),
+        .Err { message } => Result<(Vec<u16>, Vec<u16>), str>.Err(message),
+        _ => Result<(Vec<u16>, Vec<u16>), str>.Err("unexpected_reply"),
+    }
+}
+
 pub fn VmmClient.status(c: VmmClient) -> DaemonStatusInfo needs { std.sys.Net } {
     match c.call(VmmActorOp.Status) {
         .Status { info } => info,
@@ -180,6 +190,13 @@ pub fn run_vmm_actor(
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let cfg = sup.config()
+    let bal_state = bloodcrate_core.BalloonPolicyState {
+        current_target_mib: cfg.memory_mib,
+        idle_shrink_ticks: 0u32,
+    }
+    let last_balloon_ns = std.perf.now_ns()
+
     while true {
         match ch.recv_timeout(500000000u64) {
             .Ok(req) => {
@@ -190,7 +207,11 @@ pub fn run_vmm_actor(
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Start => match sup.start() {
-                        .Ok(()) => VmmActorReply.Ok,
+                        .Ok(()) => {
+                            bal_state.current_target_mib = cfg.memory_mib
+                            bal_state.idle_shrink_ticks = 0u32
+                            VmmActorReply.Ok
+                        },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Stop => match sup.stop() {
@@ -198,11 +219,19 @@ pub fn run_vmm_actor(
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Restart => match sup.restart() {
-                        .Ok(()) => VmmActorReply.Ok,
+                        .Ok(()) => {
+                            bal_state.current_target_mib = cfg.memory_mib
+                            bal_state.idle_shrink_ticks = 0u32
+                            VmmActorReply.Ok
+                        },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Trim => match sup.run_trim() {
                         .Ok(bytes) => VmmActorReply.TrimOk { bytes },
+                        .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .ListPorts => match sup.list_guest_ports() {
+                        .Ok((tcp_ports, tcp6_loopback_ports)) => VmmActorReply.Ports { tcp_ports: move tcp_ports, tcp6_loopback_ports: move tcp6_loopback_ports },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Status => VmmActorReply.Status { info: sup.status() },
@@ -215,10 +244,17 @@ pub fn run_vmm_actor(
             },
             .Err(.Timeout) => {
                 if sup.recover_if_crashed() {
+                    bal_state.current_target_mib = cfg.memory_mib
+                    bal_state.idle_shrink_ticks = 0u32
                     write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
                 }
             },
             .Err(.Closed) => break,
+        }
+        let now = std.perf.now_ns()
+        if cfg.enabled && now >= last_balloon_ns && (now - last_balloon_ns) >= 1500000000u64 {
+            last_balloon_ns = now
+            run_adaptive_balloon_tick(sup, mut bal_state)
         }
     }
 }

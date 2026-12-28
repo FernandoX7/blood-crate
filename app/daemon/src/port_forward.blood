@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const MAX_FWD_LISTENERS: u64 = 64u64
+priv const FWD_TOKEN_BASE: u64 = 300u64
+
+pub linear struct FwdAcceptJob {
+    pub client_fd: std.os.Fd,
+    pub target: bloodcrate_core.PortTarget,
+}
+
+pub fn close_fwd_accept_job(move job: FwdAcceptJob) needs { std.sys.Net } {
+    let FwdAcceptJob { client_fd, target: _ } = move job
+    std.sys.Net.close_quiet(move client_fd)
+}
+
+priv struct PortForwardInner {
+    desired: Vec<bloodcrate_core.PortTarget> = [],
+    active_ports: Vec<u16> = [],
+    conflict_ports: Vec<u16> = [],
+}
+
+pub struct PortForwardStore {
+    priv state: std.sync.Shared<std.sync.Mutex<PortForwardInner>>,
+    priv sync_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn PortForwardStore.new() -> PortForwardStore {
+    PortForwardStore {
+        state: std.sync.Shared.new_mutex<PortForwardInner>(PortForwardInner {}),
+        sync_gen: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+    }
+}
+
+pub fn PortForwardStore.share(s: PortForwardStore) -> PortForwardStore {
+    PortForwardStore {
+        state: s.state.share(),
+        sync_gen: s.sync_gen.share(),
+    }
+}
+
+pub fn PortForwardStore.release(move s: PortForwardStore) {
+    let PortForwardStore { state, sync_gen } = move s
+    std.sync.Shared.release_mutex(move state)
+    sync_gen.release()
+}
+
+pub fn PortForwardStore.trigger_sync(s: PortForwardStore) {
+    std.sync.Shared.with(s.sync_gen, |a| {
+        let cur = a.load(std.sync.Ordering.Acquire)
+        a.store(cur + 1u64, std.sync.Ordering.Release)
+    })
+}
+
+pub fn PortForwardStore.sync_generation(s: PortForwardStore) -> u64 {
+    std.sync.Shared.with(s.sync_gen, |a| a.load(std.sync.Ordering.Acquire))
+}
+
+pub fn PortForwardStore.set_desired(s: PortForwardStore, move targets: Vec<bloodcrate_core.PortTarget>) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.desired = move targets
+    })
+}
+
+pub fn PortForwardStore.desired_snapshot(s: PortForwardStore) -> Vec<bloodcrate_core.PortTarget> {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        let out: Vec<bloodcrate_core.PortTarget> = Vec.with_capacity<bloodcrate_core.PortTarget>(st.desired.len())
+        for t in st.desired {
+            out.push(t)
+        }
+        out
+    })
+}
+
+pub fn PortForwardStore.set_bound_state(s: PortForwardStore, move active: Vec<u16>, move conflicts: Vec<u16>) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.active_ports = move active
+        st.conflict_ports = move conflicts
+    })
+}
+
+pub fn PortForwardStore.status_ports(s: PortForwardStore) -> (Vec<u16>, Vec<u16>) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        let a: Vec<u16> = Vec.with_capacity<u16>(st.active_ports.len())
+        for p in st.active_ports { a.push(p) }
+        let c: Vec<u16> = Vec.with_capacity<u16>(st.conflict_ports.len())
+        for p in st.conflict_ports { c.push(p) }
+        (move a, move c)
+    })
+}
+
+@derive(Copy)
+priv struct BoundListenerSlot {
+    active: bool = false,
+    fd: i32 = -1i32,
+    target: bloodcrate_core.PortTarget = bloodcrate_core.PortTarget {
+        host_port: 0u16,
+        guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE,
+        guest_port: 0u16,
+        ipv6_loopback: false,
+    },
+}
+
+priv fn find_target_by_host_port(targets: [bloodcrate_core.PortTarget], port: u16) -> Option<bloodcrate_core.PortTarget> {
+    for t in targets {
+        if t.host_port == port {
+            return Option<bloodcrate_core.PortTarget>.Some(t)
+        }
+    }
+    Option<bloodcrate_core.PortTarget>.None
+}
+
+priv fn contains_port_u16(ports: [u16], port: u16) -> bool {
+    for p in ports {
+        if p == port {
+            return true
+        }
+    }
+    false
+}
+
+priv fn close_listener_slot(mut poller: std.sys.Poller, mut slot: BoundListenerSlot) needs { std.sys.Net, std.sys.Poll } {
+    if !slot.active {
+        return
+    }
+    if slot.fd >= 0i32 {
+        let tmp = std.os.from_raw(slot.fd)
+        let _ = try { std.sys.Poll.deregister_fd(mut poller, tmp.borrow())?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move tmp)
+    }
+    slot.active = false
+    slot.fd = -1i32
+    slot.target.host_port = 0u16
+}
+
+/// Bridges accepted macOS `127.0.0.1:<port>` TCP clients onto guest `AF_VSOCK:5003` (`BFW1`)
+/// and hands each live pair to `run_relay_mux`.
+pub fn run_fwd_connector(
+    ch: std.sync.Channel<FwdAcceptJob>,
+    vmm_cli: VmmClient,
+    mux_sink: std.sync.Sink<MuxSession>,
+) needs { std.sys.Net } {
+    while true {
+        let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
+        let FwdAcceptJob { client_fd, target } = move job
+        let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_FWD_PORT)
+        match move vsock_res {
+            .Ok(vsock_fd) => {
+                let fam = if target.ipv6_loopback {
+                    bloodcrate_wire.FWD_FAMILY_IPV6_LOOPBACK
+                } else {
+                    bloodcrate_wire.FWD_FAMILY_IPV4
+                }
+                let hdr = bloodcrate_wire.encode_fwd_target(bloodcrate_wire.FwdTarget {
+                    family: fam,
+                    ipv4_be: target.guest_ipv4_be,
+                    port: target.guest_port,
+                })
+                let sess = MuxSession {
+                    left_fd: move client_fd,
+                    left_init: move hdr,
+                    right_fd: move vsock_fd,
+                    right_init: [],
+                }
+                match mux_sink.try_send(move sess) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
+                }
+            },
+            .Err(_) => std.sys.Net.close_quiet(move client_fd),
+        }
+    }
+}
+
+/// Manages macOS `127.0.0.1:<port>` TCP forward listeners on one `std.sys.Poll` reactor:
+/// dynamically binds new targets, cleanly unbinds stopped targets, and tracks macOS port conflicts.
+pub fn run_port_forwarder(
+    store: PortForwardStore,
+    accept_sink: std.sync.Sink<FwdAcceptJob>,
+    stop_flag: std.sync.Atomic<bool>,
+    locale: bloodcrate_l10n.Locale,
+    log_conflicts: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+
+    let slots: Vec<BoundListenerSlot> = Vec.with_capacity<BoundListenerSlot>(MAX_FWD_LISTENERS)
+    for _i in 0u64..MAX_FWD_LISTENERS {
+        slots.push(BoundListenerSlot {})
+    }
+    let conflicts: Vec<u16> = []
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let desired = store.desired_snapshot()
+
+        // 1. Unbind listeners whose host_port disappeared, or refresh updated guest target metadata.
+        for i in 0u64..slots.len() {
+            if !slots[i].active {
+                continue
+            }
+            match find_target_by_host_port(desired.view_of(), slots[i].target.host_port) {
+                .Some(next_t) => slots[i].target = next_t,
+                .None => close_listener_slot(mut poller, mut slots[i]),
+            }
+        }
+
+        // 2. Drop conflicts for ports no longer requested so future containers can retry cleanly.
+        let next_conflicts: Vec<u16> = []
+        for cp in conflicts {
+            if find_target_by_host_port(desired.view_of(), cp) is .Some(_) {
+                next_conflicts.push(cp)
+            }
+        }
+        conflicts = move next_conflicts
+
+        // 3. Bind newly requested ports (skipping already-bound and known-conflicted ports).
+        for t in desired {
+            let already = for i in 0u64..slots.len() {
+                if slots[i].active && slots[i].target.host_port == t.host_port {
+                    break true
+                }
+            } else {
+                false
+            }
+            if already || contains_port_u16(conflicts.view_of(), t.host_port) {
+                continue
+            }
+            let free_idx: u64 = slots.len()
+            for i in 0u64..slots.len() {
+                if !slots[i].active {
+                    free_idx = i
+                    break
+                }
+            }
+            if free_idx == slots.len() {
+                break
+            }
+            let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
+            let bind_res = try {
+                Result<std.os.Fd, u8>.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(t.host_port), opts)?)
+            } catch {
+                std.sys.IoError { .. } => Result<std.os.Fd, u8>.Err(1u8)
+            }
+            match move bind_res {
+                .Ok(lfd) => {
+                    let _ = try { std.sys.Net.set_nonblocking(lfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                    let tok = FWD_TOKEN_BASE + free_idx
+                    let reg = try {
+                        std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if reg {
+                        slots[free_idx].active = true
+                        slots[free_idx].fd = std.os.into_raw(move lfd)
+                        slots[free_idx].target = t
+                    } else {
+                        std.sys.Net.close_quiet(move lfd)
+                    }
+                },
+                .Err(_) => {
+                    conflicts.push(t.host_port)
+                    if log_conflicts {
+                        let p = t.host_port
+                        write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                    }
+                },
+            }
+        }
+
+        // Publish active + conflict snapshot for status queries.
+        let active_out: Vec<u16> = []
+        for i in 0u64..slots.len() {
+            if slots[i].active {
+                active_out.push(slots[i].target.host_port)
+            }
+        }
+        let conflict_out: Vec<u16> = []
+        for cp in conflicts {
+            conflict_out.push(cp)
+        }
+        store.set_bound_state(move active_out, move conflict_out)
+
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+        for ev in events {
+            let tok = ev.token.raw
+            if tok >= FWD_TOKEN_BASE && tok < FWD_TOKEN_BASE + MAX_FWD_LISTENERS {
+                let idx = tok - FWD_TOKEN_BASE
+                if !slots[idx].active || slots[idx].fd < 0i32 {
+                    continue
+                }
+                let ltmp = std.os.from_raw(slots[idx].fd)
+                while true {
+                    let acc = try {
+                        Option<std.os.Fd>.Some(std.sys.Net.accept_nonblocking(ltmp)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option<std.os.Fd>.None
+                    }
+                    let .Some(cli_fd) = move acc else { break }
+                    let job = FwdAcceptJob {
+                        client_fd: move cli_fd,
+                        target: slots[idx].target,
+                    }
+                    match accept_sink.try_send(move job) {
+                        .Ok(()) => (),
+                        .Err(.Full { item }) | .Err(.Closed { item }) => close_fwd_accept_job(move item),
+                    }
+                }
+                let _ = std.os.into_raw(move ltmp)
+            }
+        }
+    }
+
+    for i in 0u64..slots.len() {
+        close_listener_slot(mut poller, mut slots[i])
+    }
+    store.set_bound_state([], [])
+}

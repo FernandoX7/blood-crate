@@ -14,9 +14,20 @@ pub struct DaemonOpts {
     pub cpus: u32 = 2u32,
     pub memory_mib: u64 = 2048u64,
     pub balloon_min_mib: u64 = 256u64,
+    pub enable_rosetta: bool = true,
+    pub dns_port: u16 = bloodcrate_core.DEFAULT_DNS_PORT,
     pub no_vmm: bool = false,
     pub symlink_docker_sock: bool = false,
+    pub docker_sock_link: str = bloodcrate_core.DEFAULT_DOCKER_SOCK_LINK,
     pub show_help: bool = false,
+}
+
+pub fn apply_docker_sock_symlink(
+    sock_path: str,
+    link_path: str,
+) -> i32 needs { bloodcrate_sys_darwin.DarwinNative } {
+    let target = if link_path.is_empty() { bloodcrate_core.DEFAULT_DOCKER_SOCK_LINK } else { link_path }
+    bloodcrate_sys_darwin.create_symlink(sock_path, target)
 }
 
 pub fn prepare_unix_socket_path(
@@ -97,6 +108,9 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
         } else if a == "--no-vmm" {
             opts.no_vmm = true
             i = i + 1u64
+        } else if a == "--no-rosetta" {
+            opts.enable_rosetta = false
+            i = i + 1u64
         } else if a == "--symlink-docker-sock" {
             opts.symlink_docker_sock = true
             i = i + 1u64
@@ -109,6 +123,8 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
             || a == "--cpus"
             || a == "--memory-mib"
             || a == "--balloon-min-mib"
+            || a == "--dns-port"
+            || a == "--docker-sock-link"
         {
             if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
                 return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
@@ -141,6 +157,13 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
                 if n >= 128u64 && n <= 65536u64 {
                     opts.balloon_min_mib = n
                 }
+            } else if a == "--dns-port" {
+                let n = (try std.num.parse_u64(v)).ok() ?? bloodcrate_core.DEFAULT_DNS_PORT.to_u64()
+                if n <= 65535u64 {
+                    opts.dns_port = n.to_u16()
+                }
+            } else if a == "--docker-sock-link" {
+                opts.docker_sock_link = v
             }
             i = i + 2u64
         } else {

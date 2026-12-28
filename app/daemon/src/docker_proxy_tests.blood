@@ -10,24 +10,26 @@ test "docker_route_table_compiles_without_conflicts" {
 }
 
 test "rewrite_container_create_translates_virtiofs_binds_and_mounts" {
-    let roots = bloodcrate_core.HostMountRoots {
-        home_dir: "/var/fakehome/dev",
-        tmp_dir: "/private/tmp",
-        tmpdir_dir: "/var/folders/xx/yy/T",
-    }
-    let input = r#"{"Image":"alpine","Cmd":["ls","/work"],"HostConfig":{"AutoRemove":true,"Binds":["/var/fakehome/dev/proj:/work:rw","/tmp/scratch:/scratch:ro","namedvol:/data"],"Mounts":[{"Type":"bind","Source":"/var/folders/xx/yy/T/ctx","Target":"/ctx","ReadOnly":true},{"Type":"volume","Source":"myvol","Target":"/vol"}]}}"#
-    let rewritten = rewrite_container_create_body(input, roots)
-    let text = std.text.from_utf8_lossy(rewritten.view_of())
-    assert text.contains("/mnt/hosthome/proj:/work:rw")
-    assert text.contains("/mnt/hosttmp/scratch:/scratch:ro")
-    assert text.contains("namedvol:/data")
-    assert text.contains("/mnt/hosttmpdir/ctx")
-    assert text.contains("\"Source\":\"myvol\"")
-    assert text.contains("\"AutoRemove\":true")
+    provide { std.sys.Fs.Empty } {
+        let roots = bloodcrate_core.HostMountRoots {
+            home_dir: "/var/fakehome/dev",
+            tmp_dir: "/private/tmp",
+            tmpdir_dir: "/var/folders/xx/yy/T",
+        }
+        let input = r#"{"Image":"alpine","Cmd":["ls","/work"],"HostConfig":{"AutoRemove":true,"Binds":["/var/fakehome/dev/proj:/work:rw","/tmp/scratch:/scratch:ro","namedvol:/data"],"Mounts":[{"Type":"bind","Source":"/var/folders/xx/yy/T/ctx","Target":"/ctx","ReadOnly":true},{"Type":"volume","Source":"myvol","Target":"/vol"}]}}"#
+        let rewritten = rewrite_container_create_body(input, roots)
+        let text = std.text.from_utf8_lossy(rewritten.view_of())
+        assert text.contains("/mnt/hosthome/proj:/work:rw")
+        assert text.contains("/mnt/hosttmp/scratch:/scratch:ro")
+        assert text.contains("namedvol:/data")
+        assert text.contains("/mnt/hosttmpdir/ctx")
+        assert text.contains("\"Source\":\"myvol\"")
+        assert text.contains("\"AutoRemove\":true")
 
-    // Invalid JSON falls back safely without trapping.
-    let bad = rewrite_container_create_body("not-json{", roots)
-    assert std.text.from_utf8_lossy(bad.view_of()) == "not-json{"
+        // Invalid JSON falls back safely without trapping.
+        let bad = rewrite_container_create_body("not-json{", roots)
+        assert std.text.from_utf8_lossy(bad.view_of()) == "not-json{"
+    }
 }
 
 test "chunk_decoder_handles_incremental_bytes_and_extensions" {
@@ -184,24 +186,20 @@ test "upstream_read_full_body_rejects_truncated_and_malformed_streams" {
 }
 
 test "pending_upgrade_table_reaps_abandoned_slots_without_exhaustion" {
-    provide { std.sys.Host } {
-        let tbl = PendingUpgradeTable.new()
-        defer tbl.release()
-        for _i in 0u64..64u64 {
-            let (a, b) = std.sys.Unix.pair_nonblocking()?
-            std.sys.Net.close_quiet(move b)
-            let inserted = tbl.insert(move a, [])
-            assert inserted is .Some(_)
-        }
-        // Reap all entries with 0 ns max age -> simulates TTL expiry after aborted handshakes.
-        let reaped = tbl.reap_stale(0u64)
-        assert reaped == 64u64
-        let (a_next, b_next) = std.sys.Unix.pair_nonblocking()?
-        std.sys.Net.close_quiet(move b_next)
-        let next_flight = tbl.insert(move a_next, [])
-        assert next_flight is .Some(_)
-        tbl.close_all()
+    let tbl = PendingUpgradeTable.new()
+    defer tbl.release()
+    let tty_cache = ContainerTtyCache.new()
+    defer tty_cache.release()
+    for _i in 0u64..64u64 {
+        let inserted = tbl.insert(true, "", [], tty_cache)
+        assert inserted is .Some(_)
     }
+    // Reap all entries with 0 ns max age -> simulates TTL expiry after aborted handshakes.
+    let reaped = tbl.reap_stale(0u64)
+    assert reaped.len() == 64u64
+    let next_flight = tbl.insert(true, "", [], tty_cache)
+    assert next_flight is .Some(_)
+    tbl.close_all()
 }
 
 test "pull_stream_cancel_on_close_reclaims_slot_and_closes_fd" {

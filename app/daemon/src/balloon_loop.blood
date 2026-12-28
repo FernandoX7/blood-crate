@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+@derive(std.Eq, std.Show)
+pub struct DaemonStatusInfo {
+    pub daemon_pid: u32 = 0u32,
+    pub vm_running: bool = false,
+    pub vm_pid: u32 = 0u32,
+    pub vm_uptime_ms: u64 = 0u64,
+    pub cpus: u32 = 0u32,
+    pub memory_mib: u64 = 0u64,
+    pub balloon_min_mib: u64 = 256u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub guest_mem_total_mib: u64 = 0u64,
+    pub guest_mem_available_mib: u64 = 0u64,
+    pub guest_mem_cached_mib: u64 = 0u64,
+    pub host_mem_pressure: str = "normal",
+    pub disk_mounted: bool = false,
+    pub net_up: bool = false,
+    pub docker_ready: bool = false,
+    pub rosetta_enabled: bool = false,
+    pub guest_ip: str = "",
+    pub docker_sock: str = "",
+    pub disk_path: str = "",
+    pub dns_port: u16 = 0u16,
+    pub dns_domain: str = bloodcrate_core.DEFAULT_DNS_DOMAIN,
+    pub forwarded_ports: Vec<u16> = [],
+    pub port_conflicts: Vec<u16> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LiveMemTelemetry {
+    pub total_mib: u64 = 0u64,
+    pub available_mib: u64 = 0u64,
+    pub cached_mib: u64 = 0u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub host_pressure_code: i32 = 0i32,
+}
+
+/// Runs one host-driven adaptive balloon control tick: samples guest `/proc/meminfo` over
+/// `AF_VSOCK:5000` and macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, evaluates the pure policy
+/// in `bloodcrate_core`, and sends `VmmCommand.SetBalloon` to `app/vmm` when target changes.
+pub fn run_adaptive_balloon_tick(
+    sup: VmmSupervisor,
+    mut bal_state: bloodcrate_core.BalloonPolicyState,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = sup.config()
+    if !cfg.enabled || cfg.vmm_sock.is_empty() {
+        return
+    }
+    let st_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.Status, 1000u64)
+    let cur_target_mib: u64 = match move st_res {
+        .Ok((rep, opt_f)) => {
+            close_opt_fd(move opt_f)
+            match rep {
+                .Status { running: true, balloon_target_mib, .. } => balloon_target_mib,
+                _ => return,
+            }
+        },
+        .Err(_) => return,
+    }
+    if cur_target_mib > 0u64 {
+        bal_state.current_target_mib = cur_target_mib
+    }
+
+    let vfd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    let (avail_kb, total_kb, cached_kb): (u64, u64, u64) = match guest_rpc_call(move vfd, bloodcrate_wire.GuestRequest.MemInfo, 1500u64) {
+        .Ok(.MemResult { mem_available_kb, mem_total_kb, mem_cached_kb, .. }) => (mem_available_kb, mem_total_kb, mem_cached_kb),
+        _ => return,
+    }
+    let pressure_code = bloodcrate_sys_darwin.mempressure_level()
+    let pressure = bloodcrate_core.host_mem_pressure_from_code(pressure_code)
+
+    let policy_cfg = bloodcrate_core.BalloonPolicyConfig {
+        memory_mib: cfg.memory_mib,
+        balloon_min_mib: cfg.balloon_min_mib,
+    }
+    let sample = bloodcrate_core.BalloonSample {
+        mem_total_kb: total_kb,
+        mem_available_kb: avail_kb,
+        mem_cached_kb: cached_kb,
+        host_pressure: pressure,
+    }
+    let applied_target = bal_state.current_target_mib
+    if bloodcrate_core.step_balloon_policy(policy_cfg, mut bal_state, sample) is .Some(next_mib) {
+        let set_res = vmm_control_roundtrip(cfg.vmm_sock, bloodcrate_wire.VmmCommand.SetBalloon { target_mib: next_mib }, 1500u64)
+        match move set_res {
+            .Ok((rep, opt_f)) => {
+                close_opt_fd(move opt_f)
+                if rep is .Ack {
+                    applied_target = next_mib
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+
+    sup.record_mem_telemetry(LiveMemTelemetry {
+        total_mib: total_kb / 1024u64,
+        available_mib: avail_kb / 1024u64,
+        cached_mib: cached_kb / 1024u64,
+        balloon_target_mib: applied_target,
+        host_pressure_code: pressure_code,
+    })
+}

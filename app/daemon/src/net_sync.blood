@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct ParsedContainersNet {
+    pub explicit_ports: Vec<bloodcrate_core.PortTarget>,
+    pub auto_ports: Vec<bloodcrate_core.PortTarget>,
+    pub dns_records: Vec<bloodcrate_core.DnsContainerRecord>,
+}
+
+priv fn push_dns_unique(mut list: Vec<bloodcrate_core.DnsContainerRecord>, label: str, ipv4_be: u32) {
+    if label.is_empty() {
+        return
+    }
+    for rec in list {
+        if rec.label == label {
+            return
+        }
+    }
+    list.push(bloodcrate_core.DnsContainerRecord { label: label.clone(), ipv4_be })
+}
+
+priv fn extract_first_container_ip(el: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let .Some(ns) = el.opt_field("NetworkSettings")? else {
+        return 0u32
+    }
+    let .Some(nets) = ns.opt_field("Networks")? else {
+        return 0u32
+    }
+    if nets.kind()? != std.json.Kind.Object {
+        return 0u32
+    }
+    let iter = nets
+    while true {
+        let .Some(f) = iter.next_field()? else { break }
+        if f.value.kind()? == std.json.Kind.Object {
+            let ip_str = f.value.str_or("IPAddress", "")?
+            if bloodcrate_core.parse_ipv4_be(ip_str) is .Some(ip_be) {
+                if ip_be != 0u32 {
+                    return ip_be
+                }
+            }
+        }
+    }
+    0u32
+}
+
+/// Parses Docker `GET /containers/json` output into DNS host records + explicit/auto TCP port targets.
+pub fn parse_containers_net_json(body: [u8]) -> ParsedContainersNet {
+    let explicit: Vec<bloodcrate_core.PortTarget> = []
+    let auto_c: Vec<bloodcrate_core.PortTarget> = []
+    let dns: Vec<bloodcrate_core.DnsContainerRecord> = []
+    if body.is_empty() {
+        return ParsedContainersNet {
+            explicit_ports: move explicit,
+            auto_ports: move auto_c,
+            dns_records: move dns,
+        }
+    }
+    let cur = std.json.Cursor.new(body)
+    let _ = try {
+        if cur.kind()? != std.json.Kind.Array {
+            return ParsedContainersNet {
+                explicit_ports: move explicit,
+                auto_ports: move auto_c,
+                dns_records: move dns,
+            }
+        }
+        while true {
+            let .Some(el) = cur.next_elem()? else { break }
+            if el.kind()? != std.json.Kind.Object {
+                continue
+            }
+            let cid = el.str_or("Id", "")?
+            if cid.len() >= 12u64 {
+                let short_lbl = bloodcrate_core.sanitize_dns_label(cid[0u64..12u64].clone())
+                push_dns_unique(mut dns, short_lbl, bloodcrate_core.IPV4_LOOPBACK_BE)
+            }
+            if el.opt_field("Names")? is .Some(names_c) {
+                if names_c.kind()? == std.json.Kind.Array {
+                    let nc = names_c
+                    while true {
+                        let .Some(ne) = nc.next_elem()? else { break }
+                        if ne.kind()? == std.json.Kind.Str {
+                            let lbl = bloodcrate_core.sanitize_dns_label(ne.as_str()?)
+                            push_dns_unique(mut dns, lbl, bloodcrate_core.IPV4_LOOPBACK_BE)
+                        }
+                    }
+                }
+            }
+            let c_ip = extract_first_container_ip(el)?
+            if el.opt_field("Ports")? is .Some(ports_c) {
+                if ports_c.kind()? == std.json.Kind.Array {
+                    let pc = ports_c
+                    while true {
+                        let .Some(pe) = pc.next_elem()? else { break }
+                        if pe.kind()? != std.json.Kind.Object {
+                            continue
+                        }
+                        let ptype = pe.str_or("Type", "tcp")?
+                        if !ptype.eq_ignore_ascii_case("tcp") {
+                            continue
+                        }
+                        let pub_p = pe.u64_or("PublicPort", 0u64)?
+                        let priv_p = pe.u64_or("PrivatePort", 0u64)?
+                        if pub_p > 0u64 && pub_p <= 65535u64 {
+                            explicit.push(bloodcrate_core.PortTarget {
+                                host_port: pub_p.to_u16(),
+                                guest_ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE,
+                                guest_port: pub_p.to_u16(),
+                                ipv6_loopback: false,
+                            })
+                        } else if priv_p > 0u64 && priv_p <= 65535u64 && c_ip != 0u32 {
+                            auto_c.push(bloodcrate_core.PortTarget {
+                                host_port: priv_p.to_u16(),
+                                guest_ipv4_be: c_ip,
+                                guest_port: priv_p.to_u16(),
+                                ipv6_loopback: false,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    ParsedContainersNet {
+        explicit_ports: move explicit,
+        auto_ports: move auto_c,
+        dns_records: move dns,
+    }
+}
+
+priv fn fetch_running_containers_json(vmm_cli: VmmClient) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } {
+    let vsock_fd = match vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
+        .Ok(fd) => move fd,
+        .Err(_) => return Option<Vec<u8>>.None,
+    }
+    let req_bytes = "GET /containers/json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    let head_res = upstream_send_and_read_head(vsock_fd, req_bytes, 3000u64)
+    match move head_res {
+        .Err(_) => {
+            std.sys.Net.close_quiet(move vsock_fd)
+            Option<Vec<u8>>.None
+        },
+        .Ok((head, trailing)) => {
+            let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 3000u64, false)
+            std.sys.Net.close_quiet(move vsock_fd)
+            match move body_res {
+                .Ok(body) => if head.status == 200u16 { Option<Vec<u8>>.Some(move body) } else { Option<Vec<u8>>.None },
+                .Err(_) => Option<Vec<u8>>.None,
+            }
+        },
+    }
+}
+
+/// Refreshes both `PortForwardStore` and `DnsZoneStore` from live guest `/proc/net/tcp*`
+/// and guest `dockerd` `GET /containers/json`.
+pub fn sync_network_once(
+    vmm_cli: VmmClient,
+    ports_store: PortForwardStore,
+    dns_store: DnsZoneStore,
+    refresh_guest_ip: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    let cfg = vmm_cli.config()
+    if !cfg.enabled {
+        return
+    }
+    let (guest_v4, guest_v6_lo): (Vec<u16>, Vec<u16>) = match vmm_cli.list_guest_ports() {
+        .Ok((a, b)) => (move a, move b),
+        .Err(_) => ([], []),
+    }
+    let parsed = match fetch_running_containers_json(vmm_cli) {
+        .Some(raw) => parse_containers_net_json(raw.view_of()),
+        .None => ParsedContainersNet { explicit_ports: [], auto_ports: [], dns_records: [] },
+    }
+    let reserved_dns = dns_store.port()
+    let desired = bloodcrate_core.reconcile_port_targets(
+        parsed.explicit_ports.view_of(),
+        guest_v4.view_of(),
+        guest_v6_lo.view_of(),
+        parsed.auto_ports.view_of(),
+        reserved_dns,
+    )
+    ports_store.set_desired(move desired)
+
+    let guest_ip_be: u32 = 0u32
+    if refresh_guest_ip {
+        let st = vmm_cli.status()
+        if bloodcrate_core.parse_ipv4_be(st.guest_ip) is .Some(ip_be) {
+            guest_ip_be = ip_be
+        }
+    }
+    dns_store.update_zone(guest_ip_be, move parsed.dns_records)
+}
+
+/// Periodically reconciles guest listening ports + container DNS names every 500 ms
+/// (or immediately when `PortForwardStore.trigger_sync()` fires on container lifecycle calls).
+pub fn run_net_sync_loop(
+    vmm_cli: VmmClient,
+    ports_store: PortForwardStore,
+    dns_store: DnsZoneStore,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let last_gen: u64 = 0u64
+    let last_sync_ns: u64 = 0u64
+    let last_ip_ns: u64 = 0u64
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let now = std.perf.now_ns()
+        let cur_gen = ports_store.sync_generation()
+        let due = last_sync_ns == 0u64 || cur_gen != last_gen || (now >= last_sync_ns && (now - last_sync_ns) >= 500000000u64)
+        if due {
+            let need_ip = last_ip_ns == 0u64 || (now >= last_ip_ns && (now - last_ip_ns) >= 10000000000u64)
+            last_gen = cur_gen
+            last_sync_ns = now
+            if need_ip {
+                last_ip_ns = now
+            }
+            sync_network_once(vmm_cli, ports_store, dns_store, need_ip)
+        }
+        poll_sleep_ms(50u64)
+    }
+}

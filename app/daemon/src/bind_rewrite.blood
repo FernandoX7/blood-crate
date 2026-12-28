@@ -1,14 +1,45 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv fn rewrite_bind_entry(entry: str, roots: bloodcrate_core.HostMountRoots) -> str {
+priv fn resolve_host_path_with_fs(raw_path: str) -> str needs { std.sys.Fs } {
+    if raw_path.is_empty() || raw_path.byte(0u64) != 47u8 {
+        return raw_path.clone()
+    }
+    try {
+        std.sys.Fs.resolve(raw_path)?
+    } catch {
+        std.sys.IoError { .. } => bloodcrate_core.normalize_posix_path(raw_path),
+    }
+}
+
+pub fn resolve_mount_roots(roots: bloodcrate_core.HostMountRoots) -> bloodcrate_core.HostMountRoots needs { std.sys.Fs } {
+    bloodcrate_core.HostMountRoots {
+        home_dir: if roots.home_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.home_dir) },
+        tmp_dir: if roots.tmp_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.tmp_dir) },
+        tmpdir_dir: if roots.tmpdir_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.tmpdir_dir) },
+    }
+}
+
+priv fn translate_bind_src(src: str, roots: bloodcrate_core.HostMountRoots, resolve_symlinks: bool) -> str needs { std.sys.Fs } {
+    if src.is_empty() || src.byte(0u64) != 47u8 {
+        return src.clone()
+    }
+    let resolved = if resolve_symlinks { resolve_host_path_with_fs(src) } else { src.clone() }
+    let mapped = bloodcrate_core.translate_host_path_to_guest(resolved, roots)
+    if mapped != resolved {
+        return mapped
+    }
+    bloodcrate_core.translate_host_path_to_guest(src, roots)
+}
+
+priv fn rewrite_bind_entry(entry: str, roots: bloodcrate_core.HostMountRoots, resolve_symlinks: bool) -> str needs { std.sys.Fs } {
     let colon = try { entry.find(":")? } catch { std.NotFound => return entry.clone() }
     if colon == 0u64 {
         return entry.clone()
     }
     let src = entry[0u64..colon].clone()
     let rest = entry[colon..entry.len()]
-    let translated = bloodcrate_core.translate_host_path_to_guest(src, roots)
+    let translated = translate_bind_src(src, roots, resolve_symlinks)
     "$translated$rest"
 }
 
@@ -17,7 +48,8 @@ priv fn copy_json_value(
     mut w: std.json.Writer,
     in_host_config: bool,
     roots: bloodcrate_core.HostMountRoots,
-) fails { std.json.Bad } {
+    resolve_symlinks: bool,
+) needs { std.sys.Fs } fails { std.json.Bad } {
     let k = c.kind()?
     match k {
         .Null => w.null(),
@@ -29,7 +61,7 @@ priv fn copy_json_value(
             let iter = c
             while true {
                 let .Some(el) = iter.next_elem()? else { break }
-                copy_json_value(el, mut w, false, roots)?
+                copy_json_value(el, mut w, false, roots, resolve_symlinks)?
             }
             w.end_array()
         },
@@ -41,16 +73,16 @@ priv fn copy_json_value(
                 let fname = f.key_str()?
                 w.key(fname)
                 if !in_host_config && fname == "HostConfig" && f.value.kind()? == std.json.Kind.Object {
-                    copy_json_value(f.value, mut w, true, roots)?
+                    copy_json_value(f.value, mut w, true, roots, resolve_symlinks)?
                 } else if in_host_config && fname == "Binds" && f.value.kind()? == std.json.Kind.Array {
                     w.begin_array()
                     let b_it = f.value
                     while true {
                         let .Some(el) = b_it.next_elem()? else { break }
                         if el.kind()? == std.json.Kind.Str {
-                            w.str(rewrite_bind_entry(el.as_str()?, roots))
+                            w.str(rewrite_bind_entry(el.as_str()?, roots, resolve_symlinks))
                         } else {
-                            copy_json_value(el, mut w, false, roots)?
+                            copy_json_value(el, mut w, false, roots, resolve_symlinks)?
                         }
                     }
                     w.end_array()
@@ -73,22 +105,22 @@ priv fn copy_json_value(
                                     w.key(mk)
                                     if mk == "Source" && mf.value.kind()? == std.json.Kind.Str {
                                         let src = mf.value.as_str()?
-                                        w.str(bloodcrate_core.translate_host_path_to_guest(src, roots))
+                                        w.str(translate_bind_src(src, roots, resolve_symlinks))
                                     } else {
-                                        copy_json_value(mf.value, mut w, false, roots)?
+                                        copy_json_value(mf.value, mut w, false, roots, resolve_symlinks)?
                                     }
                                 }
                                 w.end_object()
                             } else {
-                                copy_json_value(el, mut w, false, roots)?
+                                copy_json_value(el, mut w, false, roots, resolve_symlinks)?
                             }
                         } else {
-                            copy_json_value(el, mut w, false, roots)?
+                            copy_json_value(el, mut w, false, roots, resolve_symlinks)?
                         }
                     }
                     w.end_array()
                 } else {
-                    copy_json_value(f.value, mut w, false, roots)?
+                    copy_json_value(f.value, mut w, false, roots, resolve_symlinks)?
                 }
             }
             w.end_object()
@@ -97,18 +129,19 @@ priv fn copy_json_value(
 }
 
 /// Rewrites macOS host paths inside `POST /containers/create` (`HostConfig.Binds` and `HostConfig.Mounts`)
-/// into their VirtioFS guest mountpoints (`/mnt/hosthome`, `/mnt/hosttmp`, `/mnt/hosttmpdir`).
+/// into their VirtioFS guest mountpoints, canonicalizing macOS symlinks via `std.sys.Fs.resolve`.
 pub fn rewrite_container_create_body(
     body: [u8],
     roots: bloodcrate_core.HostMountRoots,
-) -> Vec<u8> {
+) -> Vec<u8> needs { std.sys.Fs } {
     if body.is_empty() {
         return []
     }
+    let eff_roots = resolve_mount_roots(roots)
     let cur = std.json.Cursor.new(body)
     let w = std.json.Writer.with_capacity(body.len() + 128u64)
     let ok = try {
-        copy_json_value(cur, mut w, false, roots)?
+        copy_json_value(cur, mut w, false, eff_roots, true)?
         true
     } catch {
         std.json.Bad { .. } => false
@@ -119,5 +152,43 @@ pub fn rewrite_container_create_body(
         let fallback = std.bytes.Bytes.with_capacity(body.len())
         fallback.push_bytes(body)
         std.bytes.Bytes.into_vec(move fallback)
+    }
+}
+
+pub fn extract_json_bool(body: [u8], field: str) -> bool {
+    if body.is_empty() {
+        return false
+    }
+    let cur = std.json.Cursor.new(body)
+    try { cur.bool_or(field, false)? } catch { std.json.Bad { .. } => false }
+}
+
+pub fn extract_json_str(body: [u8], field: str) -> Option<str> {
+    if body.is_empty() {
+        return Option<str>.None
+    }
+    let cur = std.json.Cursor.new(body)
+    try { cur.opt_str(field)? } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+pub fn extract_inspect_tty(body: [u8]) -> Option<(str, str, bool)> {
+    if body.is_empty() {
+        return Option<(str, str, bool)>.None
+    }
+    let cur = std.json.Cursor.new(body)
+    try {
+        let id = cur.str_or("Id", "")?
+        let name = cur.str_or("Name", "")?
+        let tty = match cur.opt_field("Config")? {
+            .Some(cfg_c) => cfg_c.bool_or("Tty", false)?,
+            .None => false,
+        }
+        if id.is_empty() && name.is_empty() {
+            Option<(str, str, bool)>.None
+        } else {
+            Option<(str, str, bool)>.Some((id, name, tty))
+        }
+    } catch {
+        std.json.Bad { .. } => Option<(str, str, bool)>.None,
     }
 }

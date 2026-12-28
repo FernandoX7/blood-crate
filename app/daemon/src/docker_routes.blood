@@ -27,6 +27,8 @@ priv const RT_CONTAINERS_LOGS: u32 = 40u32
 priv const RT_V_CONTAINERS_LOGS: u32 = 41u32
 priv const RT_BUILD: u32 = 42u32
 priv const RT_V_BUILD: u32 = 43u32
+priv const RT_CONTAINERS_INSPECT: u32 = 44u32
+priv const RT_V_CONTAINERS_INSPECT: u32 = 45u32
 priv const RT_CONTAINERS_ATTACH: u32 = 50u32
 priv const RT_V_CONTAINERS_ATTACH: u32 = 51u32
 priv const RT_EXEC_START: u32 = 52u32
@@ -35,78 +37,20 @@ priv const RT_SESSION: u32 = 54u32
 priv const RT_V_SESSION: u32 = 55u32
 priv const RT_GRPC: u32 = 56u32
 priv const RT_V_GRPC: u32 = 57u32
-priv const RT_BC_STATUS: u32 = 70u32
-priv const RT_BC_VM_START: u32 = 71u32
-priv const RT_BC_VM_STOP: u32 = 72u32
-priv const RT_BC_VM_RESTART: u32 = 73u32
-priv const RT_BC_VM_TRIM: u32 = 74u32
-priv const RT_BC_DAEMON_STOP: u32 = 75u32
-priv const RT_BC_SHELL: u32 = 76u32
+pub const RT_BC_STATUS: u32 = 70u32
+pub const RT_BC_VM_START: u32 = 71u32
+pub const RT_BC_VM_STOP: u32 = 72u32
+pub const RT_BC_VM_RESTART: u32 = 73u32
+pub const RT_BC_VM_TRIM: u32 = 74u32
+pub const RT_BC_DAEMON_STOP: u32 = 75u32
+pub const RT_BC_DNS: u32 = 76u32
+priv const RT_BC_SHELL: u32 = 77u32
 priv const RT_CATCH_GET: u32 = 90u32
 priv const RT_CATCH_POST: u32 = 91u32
 priv const RT_CATCH_PUT: u32 = 92u32
 priv const RT_CATCH_DELETE: u32 = 93u32
 
 priv const MAX_DOCKER_REQ_BODY: u64 = 67108864u64
-
-priv fn docker_json_error(status: u16, locale: bloodcrate_l10n.Locale, key: str) -> http.Response {
-    let msg = bloodcrate_l10n.t(locale, key)
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("message", msg)
-    w.end_object()
-    http.Response.bytes(status, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json")
-}
-
-priv fn raw_req_headers_slice(req: http.Request) -> [u8] from { req } {
-    let off = req.head.headers.off.to_u64()
-    let end = off + req.head.headers.len.to_u64()
-    if end <= req.rx.len() {
-        req.rx.view_range(off, end)
-    } else {
-        b""
-    }
-}
-
-priv fn build_reply_from_upstream(head: UpstreamHead, move body: Vec<u8>) -> http.Response {
-    let resp = if head.status == 204u16 || head.status == 304u16 {
-        http.Response.empty(head.status)
-    } else {
-        http.Response.bytes(head.status, move body)
-    }
-    if !head.content_type.is_empty() {
-        resp = resp.with_content_type(head.content_type)
-    }
-    let hbuf = http.HeaderBuf.new()
-    for pair in head.headers {
-        let _ = hbuf.push(pair.0, pair.1)
-    }
-    if !hbuf.is_empty() {
-        resp = resp.with_headers(move hbuf)
-    }
-    resp
-}
-
-priv fn build_pull_head_from_upstream(head: UpstreamHead) -> http.ResponseHead {
-    let out = http.ResponseHead.new(head.status)
-    if !head.content_type.is_empty() {
-        let _ = try { out.headers.set("Content-Type", head.content_type)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    for pair in head.headers {
-        let _ = try { out.headers.append(pair.0, pair.1)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    out
-}
 
 priv fn is_streaming_route(route_id: u32, head: UpstreamHead, is_head: bool) -> bool {
     if is_head || head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 {
@@ -125,13 +69,26 @@ priv fn is_create_container_route(route_id: u32) -> bool {
     route_id == RT_CONTAINERS_CREATE || route_id == RT_V_CONTAINERS_CREATE
 }
 
+priv fn is_container_lifecycle_route(route_id: u32) -> bool {
+    route_id == RT_CONTAINERS_START
+        || route_id == RT_V_CONTAINERS_START
+        || route_id == RT_CONTAINERS_STOP
+        || route_id == RT_V_CONTAINERS_STOP
+        || route_id == RT_CONTAINERS_DELETE
+        || route_id == RT_V_CONTAINERS_DELETE
+}
+
 priv fn forward_docker_request(
     meta: http.RequestMeta,
     req: http.Request,
     sup: VmmClient,
     pulls: PullStreamTable,
+    tty_cache: ContainerTtyCache,
+    ports_store: PortForwardStore,
+    dns_store: DnsZoneStore,
     locale: bloodcrate_l10n.Locale,
 ) -> http.Outcome needs {
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
 } {
@@ -142,12 +99,37 @@ priv fn forward_docker_request(
         )
     }
 
+    // Ensure any in-flight off-loop `POST /containers/{id}/attach` handshake for this container
+    // completes on guest dockerd before `POST /containers/{id}/start` launches the container.
+    if meta.route_id == RT_CONTAINERS_START || meta.route_id == RT_V_CONTAINERS_START {
+        let start_cid = extract_container_id_from_path(req.path())
+        if !start_cid.is_empty() {
+            for _wait in 0u64..400u64 {
+                if !tty_cache.has_pending_attach(start_cid) {
+                    break
+                }
+                poll_sleep_ms(5u64)
+            }
+        }
+    }
+
     let vsock_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
         .Ok(fd) => move fd,
         .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
     }
 
     let body_bytes = req.body_bytes()
+    let create_tty = if is_create_container_route(meta.route_id) {
+        extract_json_bool(body_bytes, "Tty")
+    } else {
+        false
+    }
+    let create_name = if is_create_container_route(meta.route_id) {
+        extract_query_name_param(req.query())
+    } else {
+        ""
+    }
+
     let roots = bloodcrate_core.HostMountRoots {
         home_dir: cfg.home_dir,
         tmp_dir: cfg.tmp_dir,
@@ -191,7 +173,21 @@ priv fn forward_docker_request(
                 let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 120000u64, is_head)
                 std.sys.Net.close_quiet(move vsock_fd)
                 match move body_res {
-                    .Ok(body) => http.Outcome.Reply(build_reply_from_upstream(head, move body)),
+                    .Ok(body) => {
+                        if is_create_container_route(meta.route_id) && head.status == 201u16 {
+                            let created_id = extract_json_str(body.view_of(), "Id") ?? ""
+                            tty_cache.record(created_id, create_name, create_tty)
+                        } else if (meta.route_id == RT_CONTAINERS_INSPECT || meta.route_id == RT_V_CONTAINERS_INSPECT) && head.status == 200u16 {
+                            if extract_inspect_tty(body.view_of()) is .Some((cid, cname, ctty)) {
+                                tty_cache.record(cid, cname, ctty)
+                            }
+                        } else if is_container_lifecycle_route(meta.route_id) && head.status >= 200u16 && head.status < 300u16 {
+                            sync_network_once(sup, ports_store, dns_store, false)
+                            ports_store.trigger_sync()
+                            poll_sleep_ms(60u64)
+                        }
+                        http.Outcome.Reply(build_reply_from_upstream(head, move body))
+                    },
                     .Err(_) => http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable")),
                 }
             }
@@ -199,122 +195,22 @@ priv fn forward_docker_request(
     }
 }
 
-priv fn encode_status_json(info: DaemonStatusInfo) -> Vec<u8> {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("version", bloodcrate_core.VERSION)
-    w.field_u64("daemon_pid", info.daemon_pid.to_u64())
-    w.field_bool("vm_running", info.vm_running)
-    w.field_u64("vm_pid", info.vm_pid.to_u64())
-    w.field_u64("vm_uptime_ms", info.vm_uptime_ms)
-    w.field_u64("cpus", info.cpus.to_u64())
-    w.field_u64("memory_mib", info.memory_mib)
-    w.field_u64("balloon_target_mib", info.balloon_target_mib)
-    w.field_bool("disk_mounted", info.disk_mounted)
-    w.field_bool("net_up", info.net_up)
-    w.field_bool("docker_ready", info.docker_ready)
-    w.field_str("guest_ip", info.guest_ip)
-    w.field_str("docker_sock", info.docker_sock)
-    w.field_str("disk_path", info.disk_path)
-    w.end_object()
-    std.bytes.Bytes.into_vec(w.finish_bytes())
-}
-
-priv fn ok_json_response() -> http.Outcome {
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_bool("ok", true)
-    w.end_object()
-    http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
-}
-
-priv fn handle_bloodcrate_control(
-    route_id: u32,
-    sup: VmmClient,
-    server_handle: http.ServerHandle,
-    locale: bloodcrate_l10n.Locale,
-) -> http.Outcome needs {
-    std.sys.Net,
-} {
-    if route_id == RT_BC_STATUS {
-        let info = sup.status()
-        return http.Outcome.Reply(http.Response.bytes(200u16, encode_status_json(info)).with_content_type("application/json"))
-    }
-    if route_id == RT_BC_VM_START {
-        return match sup.start() {
-            .Ok(()) => ok_json_response(),
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
-        }
-    }
-    if route_id == RT_BC_VM_STOP {
-        let _ = sup.stop()
-        return ok_json_response()
-    }
-    if route_id == RT_BC_VM_RESTART {
-        return match sup.restart() {
-            .Ok(()) => ok_json_response(),
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
-        }
-    }
-    if route_id == RT_BC_VM_TRIM {
-        return match sup.run_trim() {
-            .Ok(trimmed) => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.field_u64("trimmed_bytes", trimmed)
-                w.end_object()
-                http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
-            },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
-        }
-    }
-    if route_id == RT_BC_DAEMON_STOP {
-        let _ = sup.stop()
-        server_handle.shutdown()
-        return ok_json_response()
-    }
-    http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
-}
-
-priv fn build_101_response_head(proto: str, content_type: str) -> Option<http.ResponseHead> {
-    let h = http.ResponseHead.new(101u16)
-    let ok = try {
-        h.headers.set("Connection", "Upgrade")?
-        h.headers.set("Upgrade", if proto.is_empty() { "tcp" } else { proto })?
-        if !content_type.is_empty() {
-            h.headers.set("Content-Type", content_type)?
-        }
-        true
-    } catch {
-        http.InvalidHeader.EmptyName
-        | http.InvalidHeader.BadNameByte { .. }
-        | http.InvalidHeader.BadValueByte { .. }
-        | http.InvalidHeader.EmptyBearerToken => false
-    }
-    if ok { Option<http.ResponseHead>.Some(move h) } else { Option<http.ResponseHead>.None }
-}
-
+/// Strictly non-blocking Exchange handler for Upgrade routes: never blocks on vsock or upstream I/O.
+/// - Non-upgrade requests (such as `POST /exec/{id}/start` with `Detach: true`) offload via `Outcome.Pipe`.
+/// - Upgrade requests emit `101` and defer upstream vsock + HTTP 101 handshake to off-loop `run_upgrade_handshaker`.
 priv fn handle_upgrade_request(
     meta: http.RequestMeta,
     req: http.Request,
-    sup: VmmClient,
-    pulls: PullStreamTable,
     upgrades: PendingUpgradeTable,
+    pipe_tbl: DockerPipeTable,
+    tty_cache: ContainerTtyCache,
     locale: bloodcrate_l10n.Locale,
-) -> http.Outcome needs {
-    std.sys.Net,
-    std.sys.Poll,
-} {
+) -> http.Outcome {
     if meta.route_id == RT_BC_SHELL {
         let .Some(head) = build_101_response_head("tcp", "") else {
             return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
         }
-        let shell_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT) {
-            .Ok(fd) => move fd,
-            .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_vmm_unavailable")),
-        }
-        let .Some(flight) = upgrades.insert(move shell_fd, []) else {
+        let .Some(flight) = upgrades.insert(true, "", [], tty_cache) else {
             return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
         }
         return http.Outcome.Upgrade { head: move head, flight }
@@ -322,12 +218,48 @@ priv fn handle_upgrade_request(
 
     let req_proto_opt = req.header("Upgrade")
     let .Some(req_proto) = req_proto_opt else {
-        return forward_docker_request(meta, req, sup, pulls, locale)
+        // Non-upgrade call on an Upgrade route (e.g. `POST /exec/{id}/start` `Detach: true`):
+        // offload completely off the Exchange loop through `DockerPipeLane`.
+        let req_wire = build_upstream_http_request(
+            req.method(),
+            req.path(),
+            req.query(),
+            raw_req_headers_slice(req),
+            req.body_bytes(),
+            false,
+        )
+        let .Some(flight) = pipe_tbl.register_req(std.bytes.Bytes.into_vec(move req_wire)) else {
+            return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
+        }
+        return http.Outcome.Pipe {
+            upstream: http.ClientRequest.get("http://localhost/"),
+            flight,
+        }
     }
 
-    let vsock_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
-        .Ok(fd) => move fd,
-        .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
+    let attach_cid = ""
+    let content_type = ""
+    if meta.route_id == RT_EXEC_START || meta.route_id == RT_V_EXEC_START {
+        let is_tty = extract_json_bool(req.body_bytes(), "Tty")
+        content_type = if is_tty {
+            "application/vnd.docker.raw-stream"
+        } else {
+            "application/vnd.docker.multiplexed-stream"
+        }
+    } else if meta.route_id == RT_CONTAINERS_ATTACH || meta.route_id == RT_V_CONTAINERS_ATTACH {
+        attach_cid = extract_container_id_from_path(req.path())
+        let is_tty = tty_cache.lookup(attach_cid) ?? false
+        content_type = if is_tty {
+            "application/vnd.docker.raw-stream"
+        } else {
+            "application/vnd.docker.multiplexed-stream"
+        }
+        tty_cache.begin_attach(attach_cid)
+    }
+
+    let .Some(resp_head) = build_101_response_head(req_proto, content_type) else {
+        tty_cache.end_attach(attach_cid)
+        return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
     }
     let req_wire = build_upstream_http_request(
         req.method(),
@@ -337,32 +269,11 @@ priv fn handle_upgrade_request(
         req.body_bytes(),
         true,
     )
-    match upstream_send_and_read_head(vsock_fd, req_wire.view_of(), 15000u64) {
-        .Err(_) => {
-            std.sys.Net.close_quiet(move vsock_fd)
-            http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_upgrade_failed"))
-        },
-        .Ok((up_head, trailing)) => {
-            if up_head.status == 101u16 {
-                let proto = if !up_head.upgrade_proto.is_empty() { up_head.upgrade_proto } else { req_proto }
-                let .Some(resp_head) = build_101_response_head(proto, up_head.content_type) else {
-                    std.sys.Net.close_quiet(move vsock_fd)
-                    return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
-                }
-                let .Some(flight) = upgrades.insert(move vsock_fd, std.bytes.Bytes.into_vec(move trailing)) else {
-                    return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
-                }
-                http.Outcome.Upgrade { head: move resp_head, flight }
-            } else {
-                let body_res = upstream_read_full_body(vsock_fd, up_head.clone(), mut trailing, 60000u64, false)
-                std.sys.Net.close_quiet(move vsock_fd)
-                match move body_res {
-                    .Ok(body) => http.Outcome.Reply(build_reply_from_upstream(up_head, move body)),
-                    .Err(_) => http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable")),
-                }
-            }
-        },
+    let .Some(flight) = upgrades.insert(false, attach_cid, std.bytes.Bytes.into_vec(move req_wire), tty_cache) else {
+        tty_cache.end_attach(attach_cid)
+        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
     }
+    http.Outcome.Upgrade { head: move resp_head, flight }
 }
 
 priv fn add_pair(mut b: http.RouterBuilder, m: http.Method, path: str, r0: u32, r1: u32, pol: http.RoutePolicy) fails { http.RouteConflict } {
@@ -391,6 +302,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     add_pair(mut b, http.Method.Post, "/containers/{id}/stop", RT_CONTAINERS_STOP, RT_V_CONTAINERS_STOP, wp)?
     add_pair(mut b, http.Method.Delete, "/containers/{id}", RT_CONTAINERS_DELETE, RT_V_CONTAINERS_DELETE, wp)?
     add_pair(mut b, http.Method.Get, "/containers/json", RT_CONTAINERS_JSON, RT_V_CONTAINERS_JSON, wp)?
+    add_pair(mut b, http.Method.Get, "/containers/{id}/json", RT_CONTAINERS_INSPECT, RT_V_CONTAINERS_INSPECT, wp)?
     add_pair(mut b, http.Method.Get, "/containers/{id}/logs", RT_CONTAINERS_LOGS, RT_V_CONTAINERS_LOGS, wp)?
     add_pair(mut b, http.Method.Post, "/build", RT_BUILD, RT_V_BUILD, wp)?
 
@@ -400,6 +312,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     add_pair(mut b, http.Method.Post, "/grpc", RT_GRPC, RT_V_GRPC, up)?
 
     b.add(http.Method.Get, "/_bloodcrate/status", RT_BC_STATUS, wp)?
+    b.add(http.Method.Get, "/_bloodcrate/dns", RT_BC_DNS, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/start", RT_BC_VM_START, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/stop", RT_BC_VM_STOP, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/restart", RT_BC_VM_RESTART, wp)?
@@ -416,17 +329,21 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 pub layer DockerWorkerHandler(
     sup: VmmClient,
     pulls: PullStreamTable,
+    tty_cache: ContainerTtyCache,
+    ports_store: PortForwardStore,
+    dns_store: DnsZoneStore,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
 ): http.WorkerHandler needs {
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
 } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DAEMON_STOP {
-            return handle_bloodcrate_control(meta.route_id, sup, server_handle, locale)
+        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
+            return handle_bloodcrate_control(meta.route_id, sup, ports_store, dns_store, server_handle, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, locale)
+        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, locale)
     }
 }
 
@@ -434,10 +351,15 @@ pub layer DockerExchange(
     sup: VmmClient,
     pulls: PullStreamTable,
     upgrades: PendingUpgradeTable,
-    mux_sink: std.sync.Sink<MuxSession>,
+    pipe_tbl: DockerPipeTable,
+    tty_cache: ContainerTtyCache,
+    ports_store: PortForwardStore,
+    dns_store: DnsZoneStore,
+    hs_sink: std.sync.Sink<UpgradeHandshakeJob>,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
 ): http.Exchange needs {
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
 } {
@@ -456,12 +378,12 @@ pub layer DockerExchange(
             || meta.route_id == RT_V_GRPC
             || meta.route_id == RT_BC_SHELL
         {
-            return handle_upgrade_request(meta, req, sup, pulls, upgrades, locale)
+            return handle_upgrade_request(meta, req, upgrades, pipe_tbl, tty_cache, locale)
         }
-        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DAEMON_STOP {
-            return handle_bloodcrate_control(meta.route_id, sup, server_handle, locale)
+        if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
+            return handle_bloodcrate_control(meta.route_id, sup, ports_store, dns_store, server_handle, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, locale)
+        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, locale)
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -474,20 +396,22 @@ pub layer DockerExchange(
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let (client_fd, buffered) = http.DetachedConn.into_fd(move detached)
-        let .Some((right_fd, right_init)) = upgrades.take(flight) else {
+        let .Some(up_meta) = upgrades.take(flight) else {
             std.sys.Net.close_quiet(move client_fd)
             return Option<http.DetachedConn>.None
         }
-        let sess = MuxSession {
-            left_fd: move client_fd,
-            left_init: std.bytes.Bytes.into_vec(move buffered),
-            right_fd: move right_fd,
-            right_init: move right_init,
+        let job = UpgradeHandshakeJob {
+            client_fd: move client_fd,
+            client_init: std.bytes.Bytes.into_vec(move buffered),
+            is_shell: up_meta.is_shell,
+            attach_cid: up_meta.attach_cid,
+            req_wire: move up_meta.req_wire,
         }
-        match mux_sink.try_send(move sess) {
+        match hs_sink.try_send(move job) {
             .Ok(()) => Option<http.DetachedConn>.None,
             .Err(.Full { item }) | .Err(.Closed { item }) => {
-                close_mux_session(move item)
+                tty_cache.end_attach(item.attach_cid)
+                close_upgrade_handshake_job(move item)
                 Option<http.DetachedConn>.None
             },
         }

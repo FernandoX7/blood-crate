@@ -4,13 +4,21 @@ namespace bloodcrate_daemon
 priv const MAX_PENDING_UPGRADES: u64 = 64u64
 pub const PENDING_UPGRADE_TTL_NS: u64 = 1000000000u64
 priv const PENDING_UPGRADE_PRESSURE_TTL_NS: u64 = 100000000u64
+priv const MAX_TTY_CACHE_ENTRIES: u64 = 128u64
+
+pub struct PendingUpgradeMeta {
+    pub is_shell: bool = false,
+    pub attach_cid: str = "",
+    pub req_wire: Vec<u8> = [],
+}
 
 priv struct PendingUpgrade {
     active: bool = false,
     flight_id: u64 = 0u64,
     created_ns: u64 = 0u64,
-    right_fd: i32 = -1i32,
-    right_init: Vec<u8> = [],
+    is_shell: bool = false,
+    attach_cid: str = "",
+    req_wire: Vec<u8> = [],
 }
 
 priv struct PendingUpgradeState {
@@ -45,58 +53,59 @@ pub fn PendingUpgradeTable.release(move t: PendingUpgradeTable) {
 }
 
 /// Reaps abandoned `Outcome.Upgrade` slots whose client disconnected before `on_upgrade` fired.
-pub fn PendingUpgradeTable.reap_stale(t: PendingUpgradeTable, max_age_ns: u64) -> u64 needs { std.sys.Net } {
+pub fn PendingUpgradeTable.reap_stale(t: PendingUpgradeTable, max_age_ns: u64) -> Vec<str> {
     let now = std.perf.now_ns()
-    let stale_fds: Vec<i32> = []
     std.sync.Shared.with_mutex(t.state, |mut st| {
+        let reaped: Vec<str> = []
         for i in 0u64..st.items.len() {
             if st.items[i].active && now >= st.items[i].created_ns && (now - st.items[i].created_ns) >= max_age_ns {
-                let raw = st.items[i].right_fd
+                let cid = std.mem.replace<str>(mut st.items[i].attach_cid, "")
                 st.items[i].active = false
                 st.items[i].flight_id = 0u64
                 st.items[i].created_ns = 0u64
-                st.items[i].right_fd = -1i32
-                st.items[i].right_init = []
-                if raw >= 0i32 {
-                    stale_fds.push(raw)
-                }
+                st.items[i].is_shell = false
+                st.items[i].req_wire = []
+                reaped.push(cid)
             }
         }
+        reaped
     })
-    let count = stale_fds.len()
-    for raw in stale_fds {
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
-    }
-    count
 }
 
 pub fn PendingUpgradeTable.insert(
     t: PendingUpgradeTable,
-    move right_fd: std.os.Fd,
-    move right_init: Vec<u8>,
-) -> Option<http.FlightId> needs { std.sys.Net } {
-    let _ = t.reap_stale(PENDING_UPGRADE_TTL_NS)
-    let raw = std.os.into_raw(move right_fd)
+    is_shell: bool,
+    attach_cid: str,
+    move req_wire: Vec<u8>,
+    tty_cache: ContainerTtyCache,
+) -> Option<http.FlightId> {
+    let reaped1 = t.reap_stale(PENDING_UPGRADE_TTL_NS)
+    for cid in reaped1 {
+        tty_cache.end_attach(cid)
+    }
     let now = std.perf.now_ns()
-    let id_opt = try_insert_pending(t, raw, mut right_init, now)
+    let id_opt = try_insert_pending(t, is_shell, attach_cid, mut req_wire, now)
     if id_opt is .None {
-        if t.reap_stale(PENDING_UPGRADE_PRESSURE_TTL_NS) > 0u64 {
-            id_opt = try_insert_pending(t, raw, mut right_init, std.perf.now_ns())
+        let reaped2 = t.reap_stale(PENDING_UPGRADE_PRESSURE_TTL_NS)
+        let had = !reaped2.is_empty()
+        for cid in reaped2 {
+            tty_cache.end_attach(cid)
+        }
+        if had {
+            id_opt = try_insert_pending(t, is_shell, attach_cid, mut req_wire, std.perf.now_ns())
         }
     }
     match id_opt {
         .Some(fid) => Option<http.FlightId>.Some(http.FlightId.new(fid)),
-        .None => {
-            std.sys.Net.close_quiet(std.os.from_raw(raw))
-            Option<http.FlightId>.None
-        },
+        .None => Option<http.FlightId>.None,
     }
 }
 
 priv fn try_insert_pending(
     t: PendingUpgradeTable,
-    raw: i32,
-    mut right_init: Vec<u8>,
+    is_shell: bool,
+    attach_cid: str,
+    mut req_wire: Vec<u8>,
     now: u64,
 ) -> Option<u64> {
     std.sync.Shared.with_mutex(t.state, |mut st| {
@@ -107,8 +116,9 @@ priv fn try_insert_pending(
                 st.items[i].active = true
                 st.items[i].flight_id = fid
                 st.items[i].created_ns = now
-                st.items[i].right_fd = raw
-                st.items[i].right_init = std.mem.replace<Vec<u8>>(mut right_init, [])
+                st.items[i].is_shell = is_shell
+                st.items[i].attach_cid = attach_cid.clone()
+                st.items[i].req_wire = std.mem.replace<Vec<u8>>(mut req_wire, [])
                 return Option<u64>.Some(fid)
             }
         }
@@ -116,46 +126,153 @@ priv fn try_insert_pending(
     })
 }
 
-pub fn PendingUpgradeTable.take(t: PendingUpgradeTable, flight: http.FlightId) -> Option<(std.os.Fd, Vec<u8>)> {
+pub fn PendingUpgradeTable.take(t: PendingUpgradeTable, flight: http.FlightId) -> Option<PendingUpgradeMeta> {
     let fid = flight.raw()
-    let got: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex(t.state, |mut st| {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
         for i in 0u64..st.items.len() {
             if st.items[i].active && st.items[i].flight_id == fid {
-                let raw = st.items[i].right_fd
-                let init = std.mem.replace<Vec<u8>>(mut st.items[i].right_init, [])
+                let is_shell = st.items[i].is_shell
+                let attach_cid = std.mem.replace<str>(mut st.items[i].attach_cid, "")
+                let wire = std.mem.replace<Vec<u8>>(mut st.items[i].req_wire, [])
                 st.items[i].active = false
                 st.items[i].flight_id = 0u64
                 st.items[i].created_ns = 0u64
-                st.items[i].right_fd = -1i32
-                return Option<(i32, Vec<u8>)>.Some((raw, move init))
+                st.items[i].is_shell = false
+                return Option<PendingUpgradeMeta>.Some(PendingUpgradeMeta { is_shell, attach_cid, req_wire: move wire })
             }
         }
-        Option<(i32, Vec<u8>)>.None
+        Option<PendingUpgradeMeta>.None
     })
-    match move got {
-        .Some((raw, init)) => Option<(std.os.Fd, Vec<u8>)>.Some((std.os.from_raw(raw), move init)),
-        .None => Option<(std.os.Fd, Vec<u8>)>.None,
+}
+
+pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            st.items[i].active = false
+            st.items[i].flight_id = 0u64
+            st.items[i].created_ns = 0u64
+            st.items[i].is_shell = false
+            st.items[i].attach_cid = ""
+            st.items[i].req_wire = []
+        }
+    })
+}
+
+priv struct TtyCacheState {
+    entries: Vec<(str, bool)> = [],
+    pending_attaches: Vec<str> = [],
+}
+
+/// Thread-safe O(1)-lookup cache mapping container IDs/names to their `Config.Tty` setting
+/// so `POST /containers/{id}/attach` can select `raw-stream` vs `multiplexed-stream` without blocking Exchange.
+pub struct ContainerTtyCache {
+    priv state: std.sync.Shared<std.sync.Mutex<TtyCacheState>>,
+}
+
+pub fn ContainerTtyCache.new() -> ContainerTtyCache {
+    ContainerTtyCache {
+        state: std.sync.Shared.new_mutex<TtyCacheState>(TtyCacheState {}),
     }
 }
 
-pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) needs { std.sys.Net } {
-    let fds: Vec<i32> = []
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        for i in 0u64..st.items.len() {
-            if st.items[i].active {
-                let raw = st.items[i].right_fd
-                st.items[i].active = false
-                st.items[i].flight_id = 0u64
-                st.items[i].created_ns = 0u64
-                st.items[i].right_fd = -1i32
-                st.items[i].right_init = []
-                if raw >= 0i32 {
-                    fds.push(raw)
-                }
+pub fn ContainerTtyCache.share(c: ContainerTtyCache) -> ContainerTtyCache {
+    ContainerTtyCache { state: c.state.share() }
+}
+
+pub fn ContainerTtyCache.release(move c: ContainerTtyCache) {
+    let ContainerTtyCache { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn put_tty_key(mut entries: Vec<(str, bool)>, raw_key: str, tty: bool) {
+    let key = if raw_key.starts_with("/") { raw_key[1u64..raw_key.len()].clone() } else { raw_key.clone() }
+    if key.is_empty() {
+        return
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            entries[i].1 = tty
+            return
+        }
+    }
+    if entries.len() >= MAX_TTY_CACHE_ENTRIES {
+        // Drop oldest half when bounded ring fills.
+        let next: Vec<(str, bool)> = []
+        let start = entries.len() / 2u64
+        for i in start..entries.len() {
+            next.push((entries[i].0.clone(), entries[i].1))
+        }
+        entries = move next
+    }
+    entries.push((key, tty))
+}
+
+pub fn ContainerTtyCache.record(c: ContainerTtyCache, id: str, name: str, tty: bool) {
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        if !id.is_empty() {
+            put_tty_key(mut st.entries, id, tty)
+            if id.len() > 12u64 {
+                put_tty_key(mut st.entries, id[0u64..12u64].clone(), tty)
             }
         }
+        if !name.is_empty() {
+            put_tty_key(mut st.entries, name, tty)
+        }
     })
-    for raw in fds {
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+pub fn ContainerTtyCache.lookup(c: ContainerTtyCache, id_or_name: str) -> Option<bool> {
+    if id_or_name.is_empty() {
+        return Option<bool>.None
     }
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        for i in 0u64..st.entries.len() {
+            let k = st.entries[i].0
+            if k == id_or_name || (id_or_name.len() >= 12u64 && k.starts_with(id_or_name)) || (k.len() >= 12u64 && id_or_name.starts_with(k)) {
+                return Option<bool>.Some(st.entries[i].1)
+            }
+        }
+        Option<bool>.None
+    })
+}
+
+pub fn ContainerTtyCache.begin_attach(c: ContainerTtyCache, cid: str) {
+    if cid.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        st.pending_attaches.push(cid.clone())
+    })
+}
+
+pub fn ContainerTtyCache.end_attach(c: ContainerTtyCache, cid: str) {
+    if cid.is_empty() {
+        return
+    }
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        let removed = false
+        let next: Vec<str> = []
+        for item in st.pending_attaches {
+            if !removed && item == cid {
+                removed = true
+            } else {
+                next.push(item.clone())
+            }
+        }
+        st.pending_attaches = move next
+    })
+}
+
+pub fn ContainerTtyCache.has_pending_attach(c: ContainerTtyCache, cid: str) -> bool {
+    if cid.is_empty() {
+        return false
+    }
+    std.sync.Shared.with_mutex(c.state, |mut st| {
+        for item in st.pending_attaches {
+            if item == cid || (cid.len() >= 12u64 && item.starts_with(cid)) || (item.len() >= 12u64 && cid.starts_with(item)) {
+                return true
+            }
+        }
+        false
+    })
 }
