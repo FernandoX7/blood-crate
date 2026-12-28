@@ -146,6 +146,12 @@ priv fn run_unix_docker_server(
     defer ports_store.release()
     let dns_store = DnsZoneStore.new()
     defer dns_store.release()
+    let machine_ch = std.sync.Channel.new<MachineActorReq>(4u64)
+    defer std.sync.Channel.close_drain(move machine_ch) { move r => close_machine_actor_req(move r) }
+    let machines_cli = MachineClient.new(machine_ch.sink())
+    defer machines_cli.release()
+    let hostsvc_cfg = HostSvcConfig.new("", false)
+    defer hostsvc_cfg.release()
     let bound = try { http.BoundServer.bind_unix(sock_path, http.ServerConfig {})? } catch {
         e => {
             std.sys.Stdio.eprintln("bind_unix failed: $e")
@@ -163,7 +169,7 @@ priv fn run_unix_docker_server(
     }
     defer handle.release()
     provide {
-        DockerExchange(vmm_cli, pulls, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hs_sink, h_ex, bloodcrate_l10n.Locale.En),
+        DockerExchange(vmm_cli, machines_cli, pulls, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, h_ex, bloodcrate_l10n.Locale.En),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,
@@ -240,12 +246,16 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
             }
             let hs_task = fork {
                 let cli_h = vmm_cli.share()
+                let mch = std.sync.Channel.new<MachineActorReq>(1u64)
+                let mc_h = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
                 let tc_h = tty_cache.share()
                 defer cli_h.release()
+                defer mc_h.release()
+                defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
                 defer tc_h.release()
-                run_upgrade_handshaker(hs_ch, cli_h, ms, tc_h)
+                run_upgrade_handshaker(hs_ch, cli_h, mc_h, ms, tc_h)
             }
             let guest_task = fork {
                 run_guest_echo(raw_guest)

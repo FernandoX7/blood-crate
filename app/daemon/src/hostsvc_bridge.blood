@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const MAX_HS_TUNNELS: u64 = 16u64
+priv const MAX_HS_CLIENTS: u64 = 32u64
+priv const HS_TUN_TOKEN_BASE: u64 = 1100u64
+priv const HS_CLI_TOKEN_BASE: u64 = 1200u64
+priv const MAX_HS_BUF: u64 = 131072u64
+
+priv struct HostTunnelSlot {
+    active: bool = false,
+    vm_key: str = "",
+    fd: i32 = -1i32,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+}
+
+priv struct HostClientSlot {
+    active: bool = false,
+    tun_idx: u64 = 0u64,
+    conn_id: u32 = 0u32,
+    is_clip_set: bool = false,
+    fd: i32 = -1i32,
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    clip_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    r_eof: bool = false,
+    w_closed: bool = false,
+}
+
+priv fn close_host_client(
+    mut poller: std.sys.Poller,
+    mut c: HostClientSlot,
+    mut tunnels: Vec<HostTunnelSlot>,
+    send_close: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !c.active {
+        return
+    }
+    if !c.is_clip_set && c.fd >= 0i32 {
+        let _ = sync_raw_fd_interest(mut poller, c.fd, 0u64, mut c.reg, false, false)
+        std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    }
+    if send_close && c.tun_idx < tunnels.len() && tunnels[c.tun_idx].active {
+        bloodcrate_wire.encode_hostsvc_close(c.conn_id, mut tunnels[c.tun_idx].tx)
+    }
+    c.active = false
+    c.tun_idx = 0u64
+    c.conn_id = 0u32
+    c.is_clip_set = false
+    c.fd = -1i32
+    c.tx.clear()
+    c.clip_buf.clear()
+    c.r_eof = false
+    c.w_closed = false
+}
+
+priv fn close_host_tunnel(
+    mut poller: std.sys.Poller,
+    tun_idx: u64,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Poll } {
+    if tun_idx >= tunnels.len() || !tunnels[tun_idx].active {
+        return
+    }
+    let _ = sync_raw_fd_interest(mut poller, tunnels[tun_idx].fd, 0u64, mut tunnels[tun_idx].reg, false, false)
+    if tunnels[tun_idx].fd >= 0i32 {
+        std.sys.Net.close_quiet(std.os.from_raw(tunnels[tun_idx].fd))
+    }
+    tunnels[tun_idx].active = false
+    tunnels[tun_idx].vm_key = ""
+    tunnels[tun_idx].fd = -1i32
+    tunnels[tun_idx].rx.clear()
+    tunnels[tun_idx].tx.clear()
+    for i in 0u64..clients.len() {
+        if clients[i].active && clients[i].tun_idx == tun_idx {
+            close_host_client(mut poller, mut clients[i], mut tunnels, false)
+        }
+    }
+}
+
+priv fn handle_tunnel_open(
+    tun_idx: u64,
+    conn_id: u32,
+    kind: u8,
+    cfg: HostSvcConfig,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Process } {
+    if kind == bloodcrate_wire.HOSTSVC_KIND_CLIP_GET {
+        if cfg.clipboard_enabled() {
+            if run_host_pbpaste() is .Some(bytes) {
+                if !bytes.is_empty() {
+                    bloodcrate_wire.encode_hostsvc_data(conn_id, bytes.view_of(), mut tunnels[tun_idx].tx)
+                }
+            }
+        }
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
+    if kind == bloodcrate_wire.HOSTSVC_KIND_CLIP_SET {
+        if !cfg.clipboard_enabled() {
+            bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+            return
+        }
+        for i in 0u64..clients.len() {
+            if !clients[i].active {
+                clients[i].active = true
+                clients[i].tun_idx = tun_idx
+                clients[i].conn_id = conn_id
+                clients[i].is_clip_set = true
+                clients[i].fd = -1i32
+                clients[i].clip_buf.clear()
+                clients[i].tx.clear()
+                clients[i].reg = Option<std.sys.Interest>.None
+                clients[i].r_eof = false
+                clients[i].w_closed = false
+                return
+            }
+        }
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
+
+    // SSH agent connection forwarding over AF_VSOCK -> host $SSH_AUTH_SOCK (zero key material on disk).
+    let sock_path = cfg.ssh_auth_sock()
+    if sock_path.is_empty() {
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
+    let free_idx: u64 = clients.len()
+    for i in 0u64..clients.len() {
+        if !clients[i].active {
+            free_idx = i
+            break
+        }
+    }
+    if free_idx == clients.len() {
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
+    let conn_opt = try {
+        Option<std.os.Fd>.Some(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.os.Fd>.None,
+    }
+    let .Some(fd) = move conn_opt else {
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    clients[free_idx].active = true
+    clients[free_idx].tun_idx = tun_idx
+    clients[free_idx].conn_id = conn_id
+    clients[free_idx].is_clip_set = false
+    clients[free_idx].fd = std.os.into_raw(move fd)
+    clients[free_idx].tx.clear()
+    clients[free_idx].clip_buf.clear()
+    clients[free_idx].reg = Option<std.sys.Interest>.None
+    clients[free_idx].r_eof = false
+    clients[free_idx].w_closed = false
+}
+
+priv fn step_host_tunnel(
+    ev: std.sys.PollEvent,
+    tun_idx: u64,
+    mut poller: std.sys.Poller,
+    cfg: HostSvcConfig,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process } {
+    if !tunnels[tun_idx].active {
+        return
+    }
+    if ev.writable && !tunnels[tun_idx].tx.is_empty() {
+        if !flush_hs_tx(tunnels[tun_idx].fd, mut tunnels[tun_idx].tx) {
+            close_host_tunnel(mut poller, tun_idx, mut tunnels, mut clients)
+            return
+        }
+    }
+    if ev.readable || ev.hangup {
+        let fd = std.os.from_raw(tunnels[tun_idx].fd)
+        let dead = false
+        while tunnels[tun_idx].rx.len() < MAX_HS_BUF {
+            let room = MAX_HS_BUF - tunnels[tun_idx].rx.len()
+            let want = if room < 8192u64 { room } else { 8192u64 }
+            let r = try {
+                Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut tunnels[tun_idx].rx, want)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+                std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+            }
+            match r {
+                .Ok(0u64) => { dead = true; break },
+                .Ok(_) => (),
+                .Err(1u8) => break,
+                .Err(2u8) => continue,
+                .Err(_) => { dead = true; break },
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+
+        while !dead {
+            let fr_opt = try {
+                bloodcrate_wire.try_decode_hostsvc_frame(mut tunnels[tun_idx].rx)?
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => {
+                    dead = true
+                    Option<bloodcrate_wire.HostSvcFrame>.None
+                }
+            }
+            let .Some(fr) = move fr_opt else { break }
+            match move fr {
+                .Open { conn_id, kind } => handle_tunnel_open(tun_idx, conn_id, kind, cfg, mut tunnels, mut clients),
+                .Data { conn_id, payload } => {
+                    for i in 0u64..clients.len() {
+                        if clients[i].active && clients[i].tun_idx == tun_idx && clients[i].conn_id == conn_id {
+                            if clients[i].is_clip_set {
+                                if clients[i].clip_buf.len() + payload.len() <= bloodcrate_wire.MAX_CLIPBOARD_BYTES {
+                                    clients[i].clip_buf.push_bytes(payload.view_of())
+                                }
+                            } else if !clients[i].w_closed {
+                                clients[i].tx.push_bytes(payload.view_of())
+                                if !flush_hs_tx(clients[i].fd, mut clients[i].tx) {
+                                    clients[i].w_closed = true
+                                    clients[i].tx.clear()
+                                }
+                            }
+                            break
+                        }
+                    }
+                },
+                .Close { conn_id } => {
+                    for i in 0u64..clients.len() {
+                        if clients[i].active && clients[i].tun_idx == tun_idx && clients[i].conn_id == conn_id {
+                            if clients[i].is_clip_set {
+                                run_host_pbcopy(clients[i].clip_buf.view_of())
+                                close_host_client(mut poller, mut clients[i], mut tunnels, false)
+                            } else {
+                                clients[i].r_eof = true
+                                if clients[i].tx.is_empty() {
+                                    close_host_client(mut poller, mut clients[i], mut tunnels, false)
+                                }
+                            }
+                            break
+                        }
+                    }
+                },
+            }
+        }
+        if !tunnels[tun_idx].tx.is_empty() && !dead {
+            if !flush_hs_tx(tunnels[tun_idx].fd, mut tunnels[tun_idx].tx) {
+                dead = true
+            }
+        }
+        if dead {
+            close_host_tunnel(mut poller, tun_idx, mut tunnels, mut clients)
+            return
+        }
+    }
+    if ev.error && tunnels[tun_idx].active {
+        close_host_tunnel(mut poller, tun_idx, mut tunnels, mut clients)
+    }
+}
+
+priv fn step_host_client(
+    ev: std.sys.PollEvent,
+    idx: u64,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net } {
+    if !clients[idx].active || clients[idx].is_clip_set {
+        return
+    }
+    let tidx = clients[idx].tun_idx
+    if tidx >= tunnels.len() || !tunnels[tidx].active {
+        clients[idx].r_eof = true
+        clients[idx].w_closed = true
+        return
+    }
+    if ev.writable && !clients[idx].tx.is_empty() && !clients[idx].w_closed {
+        if !flush_hs_tx(clients[idx].fd, mut clients[idx].tx) {
+            clients[idx].w_closed = true
+            clients[idx].tx.clear()
+        }
+    }
+    if (ev.readable || ev.hangup) && !clients[idx].r_eof && tunnels[tidx].tx.len() < MAX_HS_BUF {
+        let fd = std.os.from_raw(clients[idx].fd)
+        let tmp = std.bytes.Bytes.with_capacity(8192u64)
+        while tunnels[tidx].tx.len() < MAX_HS_BUF {
+            tmp.clear()
+            let r = try {
+                Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut tmp, 8192u64)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+                std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+            }
+            match r {
+                .Ok(0u64) => { clients[idx].r_eof = true; break },
+                .Ok(_) => bloodcrate_wire.encode_hostsvc_data(clients[idx].conn_id, tmp.view_of(), mut tunnels[tidx].tx),
+                .Err(1u8) => break,
+                .Err(2u8) => continue,
+                .Err(_) => { clients[idx].r_eof = true; break },
+            }
+        }
+        let _ = std.os.into_raw(move fd)
+        if !tunnels[tidx].tx.is_empty() {
+            let _ = flush_hs_tx(tunnels[tidx].fd, mut tunnels[tidx].tx)
+        }
+    }
+    if ev.error {
+        clients[idx].r_eof = true
+        clients[idx].w_closed = true
+    }
+}
+
+/// Non-blocking `std.sys.Poll` bridge multiplexing `SSH_AUTH_SOCK` agent forwarding and bounded clipboard
+/// services across the Docker VM and all running Linux machines over `AF_VSOCK:5005`.
+pub fn run_hostsvc_bridge(
+    ch: std.sync.Channel<HostSvcTunnelJob>,
+    cfg: HostSvcConfig,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let tunnels: Vec<HostTunnelSlot> = Vec.with_capacity<HostTunnelSlot>(MAX_HS_TUNNELS)
+    for _i in 0u64..MAX_HS_TUNNELS {
+        tunnels.push(HostTunnelSlot {})
+    }
+    let clients: Vec<HostClientSlot> = Vec.with_capacity<HostClientSlot>(MAX_HS_CLIENTS)
+    for _i in 0u64..MAX_HS_CLIENTS {
+        clients.push(HostClientSlot {})
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    let ch_closed = false
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        while !ch_closed {
+            match ch.try_recv() {
+                .Ok(job) => {
+                    let HostSvcTunnelJob { vm_key, vsock_fd } = move job
+                    for i in 0u64..tunnels.len() {
+                        if tunnels[i].active && tunnels[i].vm_key == vm_key {
+                            close_host_tunnel(mut poller, i, mut tunnels, mut clients)
+                        }
+                    }
+                    let free_idx: u64 = tunnels.len()
+                    for i in 0u64..tunnels.len() {
+                        if !tunnels[i].active {
+                            free_idx = i
+                            break
+                        }
+                    }
+                    if free_idx < tunnels.len() {
+                        let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+                        tunnels[free_idx].active = true
+                        tunnels[free_idx].vm_key = vm_key
+                        tunnels[free_idx].fd = std.os.into_raw(move vsock_fd)
+                        tunnels[free_idx].rx.clear()
+                        tunnels[free_idx].tx.clear()
+                        tunnels[free_idx].reg = Option<std.sys.Interest>.None
+                    } else {
+                        std.sys.Net.close_quiet(move vsock_fd)
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { ch_closed = true; break },
+            }
+        }
+
+        for i in 0u64..clients.len() {
+            if !clients[i].active || clients[i].is_clip_set {
+                continue
+            }
+            if clients[i].w_closed || (clients[i].r_eof && clients[i].tx.is_empty()) {
+                close_host_client(mut poller, mut clients[i], mut tunnels, true)
+                continue
+            }
+            let tidx = clients[i].tun_idx
+            let wr = !clients[i].r_eof && tidx < tunnels.len() && tunnels[tidx].active && tunnels[tidx].tx.len() < MAX_HS_BUF
+            let ww = !clients[i].tx.is_empty() && !clients[i].w_closed
+            if !sync_raw_fd_interest(mut poller, clients[i].fd, HS_CLI_TOKEN_BASE + i, mut clients[i].reg, wr, ww) {
+                close_host_client(mut poller, mut clients[i], mut tunnels, true)
+            }
+        }
+        let active_t: u64 = 0u64
+        for i in 0u64..tunnels.len() {
+            if !tunnels[i].active {
+                continue
+            }
+            let tw = !tunnels[i].tx.is_empty()
+            if !sync_raw_fd_interest(mut poller, tunnels[i].fd, HS_TUN_TOKEN_BASE + i, mut tunnels[i].reg, true, tw) {
+                close_host_tunnel(mut poller, i, mut tunnels, mut clients)
+                continue
+            }
+            active_t = active_t + 1u64
+        }
+        if ch_closed && active_t == 0u64 {
+            break
+        }
+        let wait_ns: u64 = if active_t == 0u64 { 50000000u64 } else { 20000000u64 }
+        let n_ev = try {
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if n_ev == 0u64 {
+            continue
+        }
+        for ev in events {
+            let tok = ev.token.raw
+            if tok >= HS_TUN_TOKEN_BASE && tok < HS_TUN_TOKEN_BASE + MAX_HS_TUNNELS {
+                step_host_tunnel(ev, tok - HS_TUN_TOKEN_BASE, mut poller, cfg, mut tunnels, mut clients)
+            } else if tok >= HS_CLI_TOKEN_BASE && tok < HS_CLI_TOKEN_BASE + MAX_HS_CLIENTS {
+                step_host_client(ev, tok - HS_CLI_TOKEN_BASE, mut tunnels, mut clients)
+            }
+        }
+    }
+
+    for i in 0u64..tunnels.len() {
+        close_host_tunnel(mut poller, i, mut tunnels, mut clients)
+    }
+}

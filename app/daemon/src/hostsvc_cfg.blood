@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const HS_S_IFMT: u16 = 0xF000u16
+priv const HS_S_IFSOCK: u16 = 0xC000u16
+
+pub linear struct HostSvcTunnelJob {
+    pub vm_key: str,
+    pub vsock_fd: std.os.Fd,
+}
+
+pub fn close_hostsvc_tunnel_job(move job: HostSvcTunnelJob) needs { std.sys.Net } {
+    let HostSvcTunnelJob { vm_key: _, vsock_fd } = move job
+    std.sys.Net.close_quiet(move vsock_fd)
+}
+
+priv struct HostSvcCfgInner {
+    ssh_auth_sock: str = "",
+    clipboard_enabled: bool = true,
+}
+
+/// Shareable configuration for the host-services bridge (`SSH_AUTH_SOCK` + bounded clipboard policy).
+pub struct HostSvcConfig {
+    priv state: std.sync.Shared<std.sync.Mutex<HostSvcCfgInner>>,
+}
+
+pub fn HostSvcConfig.new(ssh_auth_sock: str, clipboard_enabled: bool) -> HostSvcConfig {
+    HostSvcConfig {
+        state: std.sync.Shared.new_mutex<HostSvcCfgInner>(HostSvcCfgInner {
+            ssh_auth_sock: ssh_auth_sock.clone(),
+            clipboard_enabled,
+        }),
+    }
+}
+
+pub fn HostSvcConfig.share(c: HostSvcConfig) -> HostSvcConfig {
+    HostSvcConfig { state: c.state.share() }
+}
+
+pub fn HostSvcConfig.release(move c: HostSvcConfig) {
+    let HostSvcConfig { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn HostSvcConfig.ssh_auth_sock(c: HostSvcConfig) -> str {
+    std.sync.Shared.with_mutex(c.state, |mut st| st.ssh_auth_sock.clone())
+}
+
+pub fn HostSvcConfig.clipboard_enabled(c: HostSvcConfig) -> bool {
+    std.sync.Shared.with_mutex(c.state, |mut st| st.clipboard_enabled)
+}
+
+/// Validates that `path` refers to an existing Unix domain socket before adopting it as active `SSH_AUTH_SOCK`.
+pub fn HostSvcConfig.try_update_ssh_auth_sock(c: HostSvcConfig, path: str) -> bool needs { std.sys.Fs } {
+    let clean = path.trim()
+    if clean.is_empty() || clean.len() > 256u64 || clean.byte(0u64) != 47u8 {
+        return false
+    }
+    let st_opt = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(clean)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Stat>.None,
+    }
+    let .Some(st) = st_opt else { return false }
+    if (st.mode & HS_S_IFMT) != HS_S_IFSOCK {
+        return false
+    }
+    std.sync.Shared.with_mutex(c.state, |mut st_cfg| {
+        st_cfg.ssh_auth_sock = clean.clone()
+    })
+    true
+}
+
+pub fn run_host_pbpaste() -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pbpaste")
+    cmd.timeout_ns = 2000000000u64
+    let res = try {
+        Result<std.sys.Output, u8>.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Output, u8>.Err(1u8),
+    }
+    match move res {
+        .Ok(out) => {
+            let raw = std.bytes.of_str(out.stdout)
+            if raw.len() > bloodcrate_wire.MAX_CLIPBOARD_BYTES {
+                let capped = std.bytes.Bytes.with_capacity(bloodcrate_wire.MAX_CLIPBOARD_BYTES)
+                capped.push_bytes(raw.view_of()[0u64..bloodcrate_wire.MAX_CLIPBOARD_BYTES])
+                Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move capped))
+            } else {
+                Option<Vec<u8>>.Some(move raw)
+            }
+        },
+        .Err(_) => Option<Vec<u8>>.None,
+    }
+}
+
+pub fn run_host_pbcopy(data: [u8]) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pbcopy")
+    cmd.timeout_ns = 2000000000u64
+    let child_opt = try {
+        Option<std.sys.PipeChild>.Some(std.sys.spawn_stdin(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.PipeChild>.None,
+    }
+    let .Some(child) = move child_opt else { return }
+    let write_ok = try {
+        if !data.is_empty() {
+            child.write_all(data)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if write_ok {
+        let _ = try { let _ = child.close()?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        child.abort()
+    }
+}

@@ -11,12 +11,24 @@ pub linear struct UpgradeHandshakeJob {
     pub client_fd: std.os.Fd,
     pub client_init: Vec<u8>,
     pub is_shell: bool,
+    pub target_machine: str,
+    pub vsock_port: u32,
+    pub vsock_init: Vec<u8>,
     pub attach_cid: str,
     pub req_wire: Vec<u8>,
 }
 
 pub fn close_upgrade_handshake_job(move job: UpgradeHandshakeJob) needs { std.sys.Net } {
-    let UpgradeHandshakeJob { client_fd, client_init: _, is_shell: _, attach_cid: _, req_wire: _ } = move job
+    let UpgradeHandshakeJob {
+        client_fd,
+        client_init: _,
+        is_shell: _,
+        target_machine: _,
+        vsock_port: _,
+        vsock_init: _,
+        attach_cid: _,
+        req_wire: _,
+    } = move job
     std.sys.Net.close_quiet(move client_fd)
 }
 
@@ -195,28 +207,42 @@ priv fn step_hs_slot(
 priv fn admit_hs_job(
     move job: UpgradeHandshakeJob,
     vmm_cli: VmmClient,
+    machines: MachineClient,
     mux_sink: std.sync.Sink<MuxSession>,
     tty_cache: ContainerTtyCache,
     mut slots: Vec<HandshakeSlot>,
 ) needs { std.sys.Net } {
-    let UpgradeHandshakeJob { client_fd, client_init, is_shell, attach_cid, req_wire } = move job
-    let port = if is_shell {
+    let UpgradeHandshakeJob { client_fd, client_init, is_shell, target_machine, vsock_port, vsock_init, attach_cid, req_wire } = move job
+    let port = if vsock_port > 0u32 {
+        vsock_port
+    } else if is_shell {
         bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
     } else {
         bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
     }
-    let vsock_res = vmm_cli.connect_vsock(port)
+    let vsock_res = if !target_machine.is_empty() {
+        machines.connect_vsock(target_machine, port)
+    } else {
+        vmm_cli.connect_vsock(port)
+    }
     let .Ok(vsock_fd) = move vsock_res else {
         tty_cache.end_attach(attach_cid)
         std.sys.Net.close_quiet(move client_fd)
         return
     }
     let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
-    if is_shell {
+    if is_shell || !target_machine.is_empty() {
         tty_cache.end_attach(attach_cid)
+        let merged_init = std.bytes.Bytes.with_capacity(vsock_init.len() + client_init.len())
+        if !vsock_init.is_empty() {
+            merged_init.push_bytes(vsock_init.view_of())
+        }
+        if !client_init.is_empty() {
+            merged_init.push_bytes(client_init.view_of())
+        }
         let sess = MuxSession {
             left_fd: move client_fd,
-            left_init: move client_init,
+            left_init: std.bytes.Bytes.into_vec(move merged_init),
             right_fd: move vsock_fd,
             right_init: [],
         }
@@ -257,6 +283,7 @@ priv fn admit_hs_job(
 pub fn run_upgrade_handshaker(
     ch: std.sync.Channel<UpgradeHandshakeJob>,
     vmm_cli: VmmClient,
+    machines: MachineClient,
     mux_sink: std.sync.Sink<MuxSession>,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
@@ -276,7 +303,7 @@ pub fn run_upgrade_handshaker(
     while true {
         while !ch_closed {
             match ch.try_recv() {
-                .Ok(job) => admit_hs_job(move job, vmm_cli, mux_sink, tty_cache, mut slots),
+                .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, tty_cache, mut slots),
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     ch_closed = true
@@ -308,7 +335,7 @@ pub fn run_upgrade_handshaker(
         }
         if active_count == 0u64 {
             match ch.recv_timeout(50000000u64) {
-                .Ok(job) => admit_hs_job(move job, vmm_cli, mux_sink, tty_cache, mut slots),
+                .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, tty_cache, mut slots),
                 .Err(.Timeout) => (),
                 .Err(.Closed) => ch_closed = true,
             }

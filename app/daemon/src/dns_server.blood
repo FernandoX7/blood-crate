@@ -8,6 +8,7 @@ priv struct DnsStoreInner {
     active_port: u16 = 0u16,
     guest_ipv4_be: u32 = bloodcrate_core.IPV4_LOOPBACK_BE,
     containers: Vec<bloodcrate_core.DnsContainerRecord> = [],
+    machines: Vec<bloodcrate_core.DnsContainerRecord> = [],
 }
 
 pub struct DnsZoneStore {
@@ -56,6 +57,15 @@ pub fn DnsZoneStore.update_zone(
     })
 }
 
+pub fn DnsZoneStore.update_machines(
+    s: DnsZoneStore,
+    move machines: Vec<bloodcrate_core.DnsContainerRecord>,
+) {
+    std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.machines = move machines
+    })
+}
+
 pub fn DnsZoneStore.snapshot(s: DnsZoneStore) -> bloodcrate_core.DnsZoneSnapshot {
     std.sync.Shared.with_mutex(s.state, |mut st| {
         let out: Vec<bloodcrate_core.DnsContainerRecord> = Vec.with_capacity<bloodcrate_core.DnsContainerRecord>(st.containers.len())
@@ -65,9 +75,17 @@ pub fn DnsZoneStore.snapshot(s: DnsZoneStore) -> bloodcrate_core.DnsZoneSnapshot
                 ipv4_be: rec.ipv4_be,
             })
         }
+        let mout: Vec<bloodcrate_core.DnsContainerRecord> = Vec.with_capacity<bloodcrate_core.DnsContainerRecord>(st.machines.len())
+        for rec in st.machines {
+            mout.push(bloodcrate_core.DnsContainerRecord {
+                label: rec.label.clone(),
+                ipv4_be: rec.ipv4_be,
+            })
+        }
         bloodcrate_core.DnsZoneSnapshot {
             guest_ipv4_be: st.guest_ipv4_be,
             containers: move out,
+            machines: move mout,
         }
     })
 }
@@ -79,6 +97,11 @@ pub fn DnsZoneStore.hostnames(s: DnsZoneStore) -> Vec<str> {
             "vm.bloodcrate.local",
             "guest.bloodcrate.local",
         ]
+        for rec in st.machines {
+            if !rec.label.is_empty() {
+                out.push("${rec.label}.bloodcrate.local")
+            }
+        }
         for rec in st.containers {
             if !rec.label.is_empty() {
                 out.push("${rec.label}.bloodcrate.local")

@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+test "bind_rewrite_resolves_missing_leaf_under_symlink_and_ssh_agent_sock" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-bind-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let fake_home = std.path.join(base, "home")
+        let real_proj = std.path.join(fake_home, "real-proj")
+        std.sys.Fs.make_dir_all(real_proj)?
+        let sym_link = std.path.join(base, "proj-link")
+        assert bloodcrate_sys_darwin.create_symlink(real_proj, sym_link) == 0i32
+
+        let missing_leaf = "$sym_link/does-not-exist-yet/sub/file.txt"
+        let fake_agent = std.path.join(base, "agent.sock")
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("HostConfig")
+        w.begin_object()
+        w.key("Binds")
+        w.begin_array()
+        w.str("$missing_leaf:/app/file.txt:rw")
+        w.str("/run/host-services/ssh-auth.sock:/ssh-agent")
+        w.str("$fake_agent:/ssh2")
+        w.end_array()
+        w.key("Mounts")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("Type", "bind")
+        w.field_str("Source", "$sym_link/nested-new")
+        w.field_str("Target", "/nested")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        let body = w.finish_bytes()
+        let roots = bloodcrate_core.HostMountRoots {
+            home_dir: fake_home,
+            tmp_dir: "/private/tmp",
+            tmpdir_dir: "",
+            ssh_auth_sock: fake_agent,
+        }
+        let rewritten = rewrite_container_create_body(body.view_of(), roots)
+        let text = std.text.from_utf8_lossy(rewritten.view_of())
+        assert text.contains("/mnt/hosthome/real-proj/does-not-exist-yet/sub/file.txt:/app/file.txt:rw")
+        assert text.contains("/run/bloodcrate-ssh-agent.sock:/ssh-agent")
+        assert text.contains("/run/bloodcrate-ssh-agent.sock:/ssh2")
+        assert text.contains("/mnt/hosthome/real-proj/nested-new")
+    }
+}
+
+test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 991u64) % 1000000u64
+        let sock_path = "/tmp/bc-pr-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(sock_path)
+        defer { let _ = remove_sock_quiet(sock_path) }
+
+        let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(8u64)
+        defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let pipe_ch = std.sync.Channel.new<PipeJob>(16u64)
+        defer std.sync.Channel.close_drain(move pipe_ch) { move _j => () }
+        let pipe_tbl = DockerPipeTable.new()
+        defer pipe_tbl.release()
+        let tty_cache = ContainerTtyCache.new()
+        defer tty_cache.release()
+        let ready_ch = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer std.sync.Channel.close_drain(move ready_ch) { move h => h.release() }
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(16u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: false }, vmm_ch.sink())
+        defer vmm_cli.release()
+
+        // 5 upstream pairs: first 4 stall indefinitely, 5th responds 200 OK immediately!
+        let host_fds: Vec<i32> = []
+        let peer_fds: Vec<i32> = []
+        for _i in 0u64..5u64 {
+            let (h, p) = std.sys.Unix.pair_nonblocking()?
+            host_fds.push(std.os.into_raw(move h))
+            peer_fds.push(std.os.into_raw(move p))
+        }
+        let fast_peer_raw = peer_fds[4u64]
+
+        scope {
+            let actor_t = fork { run_multi_stalled_actor(vmm_ch, host_fds) }
+            let srv_t = fork {
+                let c = vmm_cli.share()
+                let pt = pipe_tbl.share()
+                let tc = tty_cache.share()
+                defer c.release()
+                defer pt.release()
+                defer tc.release()
+                run_unix_docker_server(sock_path, c, hs_ch, pipe_ch, pt, tc, ready_ch)
+            }
+            let fast_peer_t = fork {
+                let fp = std.os.from_raw(fast_peer_raw)
+                defer std.sys.Net.close_quiet(move fp)
+                let _ = poll_read_exact(fp, 20u64, 2500u64)
+                let _ = try {
+                    send_all_blocking(fp, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nFAST_OK")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+
+            let handle_opt = try { Option<http.ServerHandle>.Some(ready_ch.recv()?) } catch { std.sync.ChannelClosed => Option<http.ServerHandle>.None }
+            let ok = match move handle_opt {
+                .None => false,
+                .Some(handle) => {
+                    let pipe_t = fork {
+                        let c = vmm_cli.share()
+                        let pt = pipe_tbl.share()
+                        let h = handle.share()
+                        defer c.release()
+                        defer pt.release()
+                        defer h.release()
+                        run_pipe_reactor(pipe_ch, c, pt, h)
+                    }
+                    let stalled_conns: Vec<i32> = []
+                    let io_ok = try {
+                        for k in 0u64..4u64 {
+                            let sc = std.sys.Unix.connect(sock_path)?
+                            let sent = try {
+                                send_all_blocking(sc, "POST /exec/s$k/start HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"Detach\":true}")?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            stalled_conns.push(std.os.into_raw(move sc))
+                            assert sent
+                        }
+                        poll_sleep_ms(40u64)
+                        let t0 = std.perf.now_ns()
+                        let fast_cli = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move fast_cli)
+                        send_all_blocking(fast_cli, "POST /exec/fast/start HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 15\r\n\r\n{\"Detach\":true}")?
+                        let resp = recv_until_eof_or_len(fast_cli, 4096u64)?
+                        let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+                        let txt = std.text.from_utf8_lossy(resp.view_of())
+                        txt.contains("200 OK") && txt.contains("FAST_OK") && dt_ms < 500u64
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    for raw_c in stalled_conns {
+                        std.sys.Net.close_quiet(std.os.from_raw(raw_c))
+                    }
+                    handle.shutdown()
+                    std.sync.Channel.close(pipe_ch)
+                    std.tasks.Task.join_ok(move pipe_t)
+                    handle.release()
+                    io_ok
+                },
+            }
+
+            for k in 0u64..4u64 {
+                std.sys.Net.close_quiet(std.os.from_raw(peer_fds[k]))
+            }
+            std.sync.Channel.close(hs_ch)
+            std.sync.Channel.close(pipe_ch)
+            vmm_cli.close_sink()
+            std.sync.Channel.close(vmm_ch)
+            std.tasks.Task.join_ok(move fast_peer_t)
+            std.tasks.Task.join_ok(move srv_t)
+            std.tasks.Task.join_ok(move actor_t)
+            assert ok
+        }
+    }
+}
+
+test "machine_store_apfs_clone_snapshot_export_import_and_docker_df_parse" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-mstore-")?
+        let base = dir.path().clone()
+        defer {
+            let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let cache = std.path.join(base, "cache")
+        let root = std.path.join(base, "data")
+        let mcache = std.path.join(cache, "machines")
+        std.sys.Fs.make_dir_all(mcache)?
+        std.sys.Fs.make_dir_all(std.path.join(root, "run"))?
+        let base_img = std.path.join(mcache, "base-alpine.raw")
+        {
+            let fd = std.sys.Fs.open(base_img, std.sys.OpenHow.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, 0u64, "ALPINE_BASE_V1")?
+            std.sys.Fs.truncate(fd, 16777216u64)?
+        }
+
+        let spec = MachineCreateSpec {
+            root_dir: root.clone(),
+            cache_root: cache.clone(),
+            raw_name: "dev1",
+            raw_distro: "alpine",
+            cpus: 2u32,
+            memory_mib: 1024u64,
+            epoch_s: 1735400000u64,
+            is_default_root: false,
+        }
+        let created = store_create_machine(spec)
+        assert created.is_ok()
+        assert store_create_machine(spec).is_err()
+
+        assert store_snapshot_create(root, "dev1", "snap1").is_ok()
+        let snaps = list_machine_snapshots(root, "dev1")
+        assert snaps.len() == 1u64
+        assert snaps[0u64].name == "snap1"
+
+        // Mutate dev1 disk, then restore snap1 and confirm original bytes return.
+        let mp1 = bloodcrate_core.machine_paths(root, "dev1")
+        {
+            let fd = std.sys.Fs.open(mp1.disk_path, std.sys.OpenHow.ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, 0u64, "MUTATED_DISK!!")?
+        }
+        assert store_snapshot_restore(root, "dev1", "snap1").is_ok()
+        {
+            let fd = std.sys.Fs.open(mp1.disk_path, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let got = std.sys.Fs.read_exact_at(fd, 0u64, 14u64)?
+            assert std.text.from_utf8_lossy(got.view_of()) == "ALPINE_BASE_V1"
+        }
+
+        assert store_clone_machine(root, "dev1", "dev2", 1735400010u64, false).is_ok()
+        let names = list_stored_machine_names(root)
+        assert names.len() == 2u64
+
+        let arch = std.path.join(base, "dev1.bcimg")
+        assert store_export_machine(root, "dev1", arch).is_ok()
+        assert store_import_machine(root, "dev3", arch, 1735400020u64, false).is_ok()
+        assert list_stored_machine_names(root).len() == 3u64
+        assert store_snapshot_delete(root, "dev1", "snap1").is_ok()
+
+        let ssh_cfg = std.sys.Fs.read_text(std.path.join(std.path.join(root, "ssh"), "config"))?
+        assert ssh_cfg.contains("Host dev1.bloodcrate.local")
+        assert ssh_cfg.contains("Host dev3.bloodcrate.local")
+
+        let df_raw = r#"{"Images":[{"Size":8000000,"Containers":1},{"Size":4000000,"Containers":0}],"Containers":[{"SizeRw":12345}],"Volumes":[{"UsageData":{"Size":65536}}],"BuildCache":[{"Size":99999,"InUse":false}]}"#
+        let df = parse_docker_df_json(df_raw)
+        assert df.available
+        assert df.images_count == 2u64
+        assert df.images_size == 12000000u64
+        assert df.images_reclaimable == 4000000u64
+        assert df.containers_count == 1u64
+        assert df.volumes_size == 65536u64
+        assert df.buildcache_reclaimable == 99999u64
+    }
+}
+
+test "hostsvc_bridge_forwards_ssh_agent_frames_over_unix_socket" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 333u64) % 1000000u64
+        let agent_sock = "/tmp/bc-ag-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(agent_sock)
+        defer { let _ = remove_sock_quiet(agent_sock) }
+
+        let listener = std.sys.Unix.listen(agent_sock, 8i32)?
+        let listener_raw = std.os.into_raw(move listener)
+        let (tun_host, tun_guest) = std.sys.Unix.pair_nonblocking()?
+
+        let cfg = HostSvcConfig.new("", false)
+        defer cfg.release()
+        assert cfg.try_update_ssh_auth_sock(agent_sock)
+
+        let ch = std.sync.Channel.new<HostSvcTunnelJob>(4u64)
+        defer std.sync.Channel.close_drain(move ch) { move j => close_hostsvc_tunnel_job(move j) }
+        let stop = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let agent_srv = fork {
+                let lfd = std.os.from_raw(listener_raw)
+                defer std.sys.Net.close_quiet(move lfd)
+                let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(lfd)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+                match move cli_opt {
+                    .None => (),
+                    .Some(cli) => {
+                        defer std.sys.Net.close_quiet(move cli)
+                        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+                        let got = poll_read_exact(cli, 5u64, 2000u64)
+                        if got is .Some(_) {
+                            let _ = try { send_all_blocking(cli, "AGENT_KEYS_OK")?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    },
+                }
+            }
+            let bridge_t = fork {
+                let c = cfg.share()
+                defer c.release()
+                run_hostsvc_bridge(ch, c, stop)
+            }
+
+            let ok = try {
+                let sink = ch.sink()
+                let send_res = sink.try_send(HostSvcTunnelJob { vm_key: "m:dev", vsock_fd: move tun_host })
+                match move send_res {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => close_hostsvc_tunnel_job(move item),
+                }
+                std.sync.Sink.release(move sink)
+
+                let out = std.bytes.Bytes.new()
+                bloodcrate_wire.encode_hostsvc_open(1u32, bloodcrate_wire.HOSTSVC_KIND_SSH_AGENT, mut out)
+                bloodcrate_wire.encode_hostsvc_data(1u32, [0u8, 0u8, 0u8, 1u8, 11u8], mut out)
+                send_all_blocking(tun_guest, out.view_of())?
+
+                let rx_opt = poll_read_exact(tun_guest, 22u64, 2500u64)
+                match move rx_opt {
+                    .Some(raw) => {
+                        let rx = move raw
+                        let fr = try { bloodcrate_wire.try_decode_hostsvc_frame(mut rx)? } catch {
+                            bloodcrate_wire.WireError.Truncated
+                            | bloodcrate_wire.WireError.BadMagic
+                            | bloodcrate_wire.WireError.FrameTooLarge
+                            | bloodcrate_wire.WireError.Malformed => Option<bloodcrate_wire.HostSvcFrame>.None
+                        }
+                        match move fr {
+                            .Some(.Data { conn_id: 1u32, payload }) => std.text.from_utf8_lossy(payload.view_of()) == "AGENT_KEYS_OK",
+                            _ => false,
+                        }
+                    },
+                    .None => false,
+                }
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+
+            std.sys.Net.close_quiet(move tun_guest)
+            stop.store(true, std.sync.Ordering.Release)
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move bridge_t)
+            std.tasks.Task.join_ok(move agent_srv)
+            assert ok
+        }
+    }
+}

@@ -10,6 +10,7 @@ pub enum VmmActorOp {
     Restart,
     Trim,
     ListPorts,
+    SyncClock,
     Status,
 }
 
@@ -174,6 +175,14 @@ pub fn VmmClient.list_guest_ports(c: VmmClient) -> Result<GuestPortSnapshot, str
     }
 }
 
+pub fn VmmClient.sync_clock(c: VmmClient) -> Result<(), str> needs { std.sys.Net } {
+    match c.call(VmmActorOp.SyncClock) {
+        .Ok => Result<(), str>.Ok(()),
+        .Err { message } => Result<(), str>.Err(message),
+        _ => Result<(), str>.Err("unexpected_reply"),
+    }
+}
+
 pub fn VmmClient.status(c: VmmClient) -> DaemonStatusInfo needs { std.sys.Net } {
     match c.call(VmmActorOp.Status) {
         .Status { info } => info,
@@ -186,8 +195,10 @@ pub fn VmmClient.status(c: VmmClient) -> DaemonStatusInfo needs { std.sys.Net } 
 pub fn run_vmm_actor(
     sup: VmmSupervisor,
     ch: std.sync.Channel<VmmActorReq>,
+    hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
     locale: bloodcrate_l10n.Locale,
 ) needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -202,6 +213,12 @@ pub fn run_vmm_actor(
         idle_shrink_ticks: 0u32,
     }
     let last_balloon_ns = std.perf.now_ns()
+    let last_clock_ns = std.perf.now_ns()
+    let hostsvc_attached = false
+    if cfg.enabled {
+        sync_guest_clock_on_sup(sup)
+        hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
+    }
 
     while true {
         match ch.recv_timeout(500000000u64) {
@@ -216,18 +233,25 @@ pub fn run_vmm_actor(
                         .Ok(()) => {
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
+                            sync_guest_clock_on_sup(sup)
+                            hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Stop => match sup.stop() {
-                        .Ok(()) => VmmActorReply.Ok,
+                        .Ok(()) => {
+                            hostsvc_attached = false
+                            VmmActorReply.Ok
+                        },
                         .Err(message) => VmmActorReply.Err { message },
                     },
                     .Restart => match sup.restart() {
                         .Ok(()) => {
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
+                            sync_guest_clock_on_sup(sup)
+                            hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
@@ -239,6 +263,12 @@ pub fn run_vmm_actor(
                     .ListPorts => match sup.list_guest_ports() {
                         .Ok(snap) => VmmActorReply.Ports { snap: move snap },
                         .Err(message) => VmmActorReply.Err { message },
+                    },
+                    .SyncClock => {
+                        if cfg.enabled {
+                            sync_guest_clock_on_sup(sup)
+                        }
+                        VmmActorReply.Ok
                     },
                     .Status => VmmActorReply.Status { info: sup.status() },
                 }
@@ -252,6 +282,8 @@ pub fn run_vmm_actor(
                 if sup.recover_if_crashed() {
                     bal_state.current_target_mib = cfg.memory_mib
                     bal_state.idle_shrink_ticks = 0u32
+                    sync_guest_clock_on_sup(sup)
+                    hostsvc_attached = attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink)
                     write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
                 }
             },
@@ -261,6 +293,14 @@ pub fn run_vmm_actor(
         if cfg.enabled && now >= last_balloon_ns && (now - last_balloon_ns) >= 1500000000u64 {
             last_balloon_ns = now
             run_adaptive_balloon_tick(sup, mut bal_state)
+            if !hostsvc_attached && attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+                hostsvc_attached = true
+                sync_guest_clock_on_sup(sup)
+            }
+        }
+        if cfg.enabled && now >= last_clock_ns && (now - last_clock_ns) >= 30000000000u64 {
+            last_clock_ns = now
+            sync_guest_clock_on_sup(sup)
         }
     }
 }

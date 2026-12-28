@@ -113,3 +113,80 @@ pub fn run_adaptive_balloon_tick(
         host_pressure_code: pressure_code,
     })
 }
+
+priv fn read_host_clock_sync_req() -> bloodcrate_wire.GuestRequest needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.wall()
+    let epoch_secs = now.ns / 1000000000i64
+    let tz_off = try { std.sys.Clock.zone_offset(now)? } catch { std.sys.IoError { .. } => 0i64 }
+    let link = (try std.sys.Fs.read_link("/etc/localtime")).ok() ?? ""
+    let tz_name = bloodcrate_core.extract_iana_timezone_from_localtime_link(link)
+    bloodcrate_wire.GuestRequest.SyncClock { epoch_secs, tz_offset_secs: tz_off, tz_name }
+}
+
+pub fn sync_guest_clock_on_sup(sup: VmmSupervisor) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let req = read_host_clock_sync_req()
+    match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT) {
+        .Ok(fd) => {
+            let _ = guest_rpc_call(move fd, req, 2000u64)
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn attach_hostsvc_tunnel_for_sup(
+    sup: VmmSupervisor,
+    vm_key: str,
+    hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+) -> bool needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_HOSTSVC_PORT) {
+        .Ok(fd) => {
+            let job = HostSvcTunnelJob { vm_key: vm_key.clone(), vsock_fd: move fd }
+            match hostsvc_sink.try_send(move job) {
+                .Ok(()) => true,
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    close_hostsvc_tunnel_job(move item)
+                    false
+                },
+            }
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn wait_machine_guest_ready(sup: VmmSupervisor, timeout_ms: u64) -> str needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let ip = ""
+    while std.perf.now_ns() < deadline {
+        let st = sup.status()
+        if !st.guest_ip.is_empty() {
+            ip = st.guest_ip
+        }
+        if st.disk_mounted && st.net_up {
+            break
+        }
+        poll_sleep_ms(100u64)
+    }
+    ip
+}

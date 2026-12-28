@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub const RT_BC_DF: u32 = 78u32
+pub const RT_BC_COMPACT: u32 = 79u32
+pub const RT_BC_SSH_AGENT: u32 = 80u32
+pub const RT_BC_CLOCK_SYNC: u32 = 81u32
+pub const RT_BC_MACHINES_LIST: u32 = 82u32
+pub const RT_BC_MACHINES_CREATE: u32 = 83u32
+pub const RT_BC_MACHINE_START: u32 = 84u32
+pub const RT_BC_MACHINE_STOP: u32 = 85u32
+pub const RT_BC_MACHINE_DELETE: u32 = 86u32
+pub const RT_BC_MACHINE_CLONE: u32 = 87u32
+pub const RT_BC_MACHINE_SNAPS_LIST: u32 = 88u32
+pub const RT_BC_MACHINE_SNAPS_CREATE: u32 = 89u32
+pub const RT_BC_MACHINE_SNAPS_RESTORE: u32 = 100u32
+pub const RT_BC_MACHINE_SNAPS_DELETE: u32 = 101u32
+pub const RT_BC_MACHINE_EXPORT: u32 = 102u32
+pub const RT_BC_MACHINE_IMPORT: u32 = 103u32
+pub const RT_BC_MACHINE_SHELL: u32 = 104u32
+pub const RT_BC_MACHINE_EXEC: u32 = 105u32
+pub const RT_BC_MACHINE_PROXY: u32 = 106u32
+
+pub fn is_machine_control_route(route_id: u32) -> bool {
+    (route_id >= RT_BC_DF && route_id <= RT_BC_MACHINE_SNAPS_CREATE)
+        || (route_id >= RT_BC_MACHINE_SNAPS_RESTORE && route_id <= RT_BC_MACHINE_IMPORT)
+}
+
+pub fn is_machine_upgrade_route(route_id: u32) -> bool {
+    route_id == RT_BC_MACHINE_SHELL || route_id == RT_BC_MACHINE_EXEC || route_id == RT_BC_MACHINE_PROXY
+}
+
+priv fn machine_err_response(code: str, locale: bloodcrate_l10n.Locale) -> http.Outcome {
+    let (status, key): (u16, str) = if code == "machine_invalid" {
+        (400u16, "daemon.err_machine_invalid")
+    } else if code == "machine_exists" {
+        (409u16, "daemon.err_machine_exists")
+    } else if code == "machine_not_found" {
+        (404u16, "daemon.err_machine_not_found")
+    } else if code == "machine_running" {
+        (409u16, "daemon.err_machine_running")
+    } else if code == "machine_not_running" {
+        (409u16, "daemon.err_machine_not_running")
+    } else if code == "machine_base_missing" {
+        (500u16, "daemon.err_machine_base_missing")
+    } else if code == "snapshot_not_found" {
+        (404u16, "daemon.err_snapshot_not_found")
+    } else if code == "snapshot_exists" {
+        (409u16, "daemon.err_snapshot_exists")
+    } else {
+        (500u16, "daemon.err_machine_io")
+    }
+    http.Outcome.Reply(docker_json_error(status, locale, key))
+}
+
+priv fn json_outcome(status: u16, move payload: Vec<u8>) -> http.Outcome {
+    http.Outcome.Reply(http.Response.bytes(status, move payload).with_content_type("application/json"))
+}
+
+pub fn extract_machine_name_from_path(path_bytes: [u8]) -> str {
+    let path = std.text.from_utf8_lossy(path_bytes)
+    let marker = "/_bloodcrate/machines/"
+    let idx = try { path.find(marker)? } catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    if start >= path.len() {
+        return ""
+    }
+    let rest = path[start..path.len()]
+    let end = try { rest.find("/")? } catch { std.NotFound => rest.len() }
+    rest[0u64..end].clone()
+}
+
+priv fn extract_snapshot_name_from_path(path_bytes: [u8]) -> str {
+    let path = std.text.from_utf8_lossy(path_bytes)
+    let marker = "/snapshots/"
+    let idx = try { path.find(marker)? } catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    if start >= path.len() {
+        return ""
+    }
+    let rest = path[start..path.len()]
+    let end = try { rest.find("/")? } catch { std.NotFound => rest.len() }
+    rest[0u64..end].clone()
+}
+
+priv fn extract_json_u64(body: [u8], field: str) -> u64 {
+    if body.is_empty() {
+        return 0u64
+    }
+    let cur = std.json.Cursor.new(body)
+    try { cur.u64_or(field, 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+}
+
+priv fn write_machine_info_json(mut w: std.json.Writer, m: MachineInfo) {
+    w.begin_object()
+    w.field_str("name", m.name)
+    w.field_str("distro", m.distro)
+    w.field_bool("running", m.running)
+    w.field_u64("cpus", m.cpus.to_u64())
+    w.field_u64("memory_mib", m.memory_mib)
+    w.field_str("guest_ip", m.guest_ip)
+    w.field_u64("disk_logical_bytes", m.disk_logical_bytes)
+    w.field_u64("disk_allocated_bytes", m.disk_allocated_bytes)
+    w.field_u64("snapshot_count", m.snapshot_count)
+    w.field_u64("snapshots_allocated_bytes", m.snapshots_allocated_bytes)
+    w.end_object()
+}
+
+priv fn encode_machines_list_json(items: Vec<MachineInfo>) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("machines")
+    w.begin_array()
+    for m in items {
+        write_machine_info_json(mut w, m)
+    }
+    w.end_array()
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+priv fn encode_df_json(rep: UnifiedDfReport) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("docker")
+    w.begin_object()
+    w.field_bool("available", rep.docker.available)
+    w.field_u64("images_count", rep.docker.images_count)
+    w.field_u64("images_size", rep.docker.images_size)
+    w.field_u64("images_reclaimable", rep.docker.images_reclaimable)
+    w.field_u64("containers_count", rep.docker.containers_count)
+    w.field_u64("containers_size", rep.docker.containers_size)
+    w.field_u64("volumes_count", rep.docker.volumes_count)
+    w.field_u64("volumes_size", rep.docker.volumes_size)
+    w.field_u64("buildcache_count", rep.docker.buildcache_count)
+    w.field_u64("buildcache_size", rep.docker.buildcache_size)
+    w.field_u64("buildcache_reclaimable", rep.docker.buildcache_reclaimable)
+    w.end_object()
+    w.field_bool("docker_vm_running", rep.docker_vm_running)
+    w.field_u64("docker_disk_logical", rep.docker_disk_logical)
+    w.field_u64("docker_disk_allocated", rep.docker_disk_allocated)
+    w.key("machines")
+    w.begin_array()
+    for m in rep.machines {
+        write_machine_info_json(mut w, m)
+    }
+    w.end_array()
+    w.field_u64("total_logical_bytes", rep.total_logical_bytes)
+    w.field_u64("total_allocated_bytes", rep.total_allocated_bytes)
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+priv fn encode_compact_json(items: Vec<DiskCompactResult>) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    let total_reclaimed: u64 = 0u64
+    w.begin_object()
+    w.key("results")
+    w.begin_array()
+    for it in items {
+        total_reclaimed = total_reclaimed + it.reclaimed_bytes
+        w.begin_object()
+        w.field_str("name", it.name)
+        w.field_u64("before_bytes", it.before_bytes)
+        w.field_u64("after_bytes", it.after_bytes)
+        w.field_u64("reclaimed_bytes", it.reclaimed_bytes)
+        w.field_u64("trimmed_bytes", it.trimmed_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("total_reclaimed_bytes", total_reclaimed)
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn handle_machine_control_route(
+    route_id: u32,
+    req: http.Request,
+    vmm_cli: VmmClient,
+    machines: MachineClient,
+    hostsvc_cfg: HostSvcConfig,
+    locale: bloodcrate_l10n.Locale,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Net } {
+    let body = req.body_bytes()
+    if route_id == RT_BC_DF {
+        return match machines.call(MachineActorOp.Df, 30000000000u64) {
+            .DfDone { report } => json_outcome(200u16, encode_df_json(report)),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_COMPACT {
+        let target = extract_json_str(body, "target") ?? "all"
+        return match machines.call(MachineActorOp.Compact { target }, 120000000000u64) {
+            .CompactDone { items } => json_outcome(200u16, encode_compact_json(items)),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_SSH_AGENT {
+        let sock = extract_json_str(body, "ssh_auth_sock") ?? ""
+        if hostsvc_cfg.try_update_ssh_auth_sock(sock) {
+            return ok_json_response()
+        }
+        return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_ssh_agent_invalid"))
+    }
+    if route_id == RT_BC_CLOCK_SYNC {
+        let _ = vmm_cli.sync_clock()
+        let _ = machines.call(MachineActorOp.SyncClockAll, 10000000000u64)
+        return ok_json_response()
+    }
+    if route_id == RT_BC_MACHINES_LIST {
+        return match machines.call(MachineActorOp.List, 15000000000u64) {
+            .Machines { items } => json_outcome(200u16, encode_machines_list_json(items)),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINES_CREATE {
+        let name = extract_json_str(body, "name") ?? ""
+        let distro = extract_json_str(body, "distro") ?? "alpine"
+        let cpus = extract_json_u64(body, "cpus").to_u32()
+        let memory_mib = extract_json_u64(body, "memory_mib")
+        return match machines.call(MachineActorOp.Create { name, distro, cpus, memory_mib }, 240000000000u64) {
+            .Created { name: cn, distro: cd, elapsed_ms } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("name", cn)
+                w.field_str("distro", cd)
+                w.field_u64("elapsed_ms", elapsed_ms)
+                w.end_object()
+                json_outcome(201u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            },
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_IMPORT {
+        let name = extract_json_str(body, "name") ?? ""
+        let input = extract_json_str(body, "input") ?? ""
+        return match machines.call(MachineActorOp.Import { name, input }, 180000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+
+    let mname = extract_machine_name_from_path(req.path())
+    if route_id == RT_BC_MACHINE_START {
+        return match machines.call(MachineActorOp.Start { name: mname }, 30000000000u64) {
+            .Started { name: sn, guest_ip } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("name", sn)
+                w.field_str("guest_ip", guest_ip)
+                w.end_object()
+                json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            },
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_STOP {
+        return match machines.call(MachineActorOp.Stop { name: mname }, 20000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_DELETE {
+        return match machines.call(MachineActorOp.Delete { name: mname }, 20000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_CLONE {
+        let target = extract_json_str(body, "target") ?? ""
+        return match machines.call(MachineActorOp.Clone { source: mname, target }, 30000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_SNAPS_LIST {
+        return match machines.call(MachineActorOp.SnapshotList { name: mname }, 15000000000u64) {
+            .Snapshots { items } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("snapshots")
+                w.begin_array()
+                for sn in items {
+                    w.begin_object()
+                    w.field_str("name", sn.name)
+                    w.field_u64("logical_bytes", sn.logical_bytes)
+                    w.field_u64("allocated_bytes", sn.allocated_bytes)
+                    w.end_object()
+                }
+                w.end_array()
+                w.end_object()
+                json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            },
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_SNAPS_CREATE {
+        let snap = extract_json_str(body, "snapshot") ?? ""
+        return match machines.call(MachineActorOp.SnapshotCreate { name: mname, snapshot: snap }, 30000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_SNAPS_RESTORE {
+        let snap = extract_json_str(body, "snapshot") ?? ""
+        return match machines.call(MachineActorOp.SnapshotRestore { name: mname, snapshot: snap }, 30000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_SNAPS_DELETE {
+        let snap = extract_snapshot_name_from_path(req.path())
+        return match machines.call(MachineActorOp.SnapshotDelete { name: mname, snapshot: snap }, 15000000000u64) {
+            .Ok => ok_json_response(),
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    if route_id == RT_BC_MACHINE_EXPORT {
+        let output = extract_json_str(body, "output") ?? ""
+        return match machines.call(MachineActorOp.Export { name: mname, output }, 180000000000u64) {
+            .Exported { bytes } => {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_u64("bytes", bytes)
+                w.end_object()
+                json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            },
+            .Err { code } => machine_err_response(code, locale),
+            _ => machine_err_response("machine_io", locale),
+        }
+    }
+    http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
+}

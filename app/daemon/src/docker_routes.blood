@@ -86,6 +86,7 @@ priv fn forward_docker_request(
     tty_cache: ContainerTtyCache,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
+    hostsvc_cfg: HostSvcConfig,
     locale: bloodcrate_l10n.Locale,
 ) -> http.Outcome needs {
     std.sys.Fs,
@@ -134,6 +135,7 @@ priv fn forward_docker_request(
         home_dir: cfg.home_dir,
         tmp_dir: cfg.tmp_dir,
         tmpdir_dir: cfg.tmpdir_dir,
+        ssh_auth_sock: hostsvc_cfg.ssh_auth_sock(),
     }
     let rewritten: Vec<u8> = if is_create_container_route(meta.route_id) && !body_bytes.is_empty() {
         rewrite_container_create_body(body_bytes, roots)
@@ -208,13 +210,42 @@ priv fn handle_upgrade_request(
     upgrades: PendingUpgradeTable,
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
+    hostsvc_cfg: HostSvcConfig,
     locale: bloodcrate_l10n.Locale,
-) -> http.Outcome {
+) -> http.Outcome needs { std.sys.Fs } {
+    if req.header("X-BloodCrate-Ssh-Auth-Sock") is .Some(agent_sock) {
+        let _ = hostsvc_cfg.try_update_ssh_auth_sock(agent_sock)
+    }
     if meta.route_id == RT_BC_SHELL {
         let .Some(head) = build_101_response_head("tcp", "") else {
             return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
         }
         let .Some(flight) = upgrades.insert(true, "", [], tty_cache) else {
+            return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
+        }
+        return http.Outcome.Upgrade { head: move head, flight }
+    }
+    if is_machine_upgrade_route(meta.route_id) {
+        let mname = extract_machine_name_from_path(req.path())
+        if mname.is_empty() {
+            return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_machine_invalid"))
+        }
+        let .Some(head) = build_101_response_head("tcp", "") else {
+            return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+        }
+        let (vport, vinit): (u32, Vec<u8>) = if meta.route_id == RT_BC_MACHINE_EXEC {
+            (bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT, [])
+        } else if meta.route_id == RT_BC_MACHINE_PROXY {
+            let hdr = bloodcrate_wire.encode_fwd_target(bloodcrate_wire.FwdTarget {
+                family: bloodcrate_wire.FWD_FAMILY_IPV4,
+                ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE,
+                port: 22u16,
+            })
+            (bloodcrate_core.DEFAULT_VSOCK_FWD_PORT, move hdr)
+        } else {
+            (bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT, [])
+        }
+        let .Some(flight) = upgrades.insert_target(true, mname, vport, move vinit, "", [], tty_cache) else {
             return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
         }
         return http.Outcome.Upgrade { head: move head, flight }
@@ -323,6 +354,25 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(http.Method.Post, "/_bloodcrate/vm/trim", RT_BC_VM_TRIM, wp)?
     b.add(http.Method.Post, "/_bloodcrate/daemon/stop", RT_BC_DAEMON_STOP, wp)?
     b.add(http.Method.Post, "/_bloodcrate/shell", RT_BC_SHELL, up)?
+    b.add(http.Method.Get, "/_bloodcrate/df", RT_BC_DF, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/compact", RT_BC_COMPACT, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/ssh-agent", RT_BC_SSH_AGENT, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/clock/sync", RT_BC_CLOCK_SYNC, wp)?
+    b.add(http.Method.Get, "/_bloodcrate/machines", RT_BC_MACHINES_LIST, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines", RT_BC_MACHINES_CREATE, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/import", RT_BC_MACHINE_IMPORT, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/start", RT_BC_MACHINE_START, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/stop", RT_BC_MACHINE_STOP, wp)?
+    b.add(http.Method.Delete, "/_bloodcrate/machines/{name}", RT_BC_MACHINE_DELETE, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/clone", RT_BC_MACHINE_CLONE, wp)?
+    b.add(http.Method.Get, "/_bloodcrate/machines/{name}/snapshots", RT_BC_MACHINE_SNAPS_LIST, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/snapshots", RT_BC_MACHINE_SNAPS_CREATE, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/snapshots/restore", RT_BC_MACHINE_SNAPS_RESTORE, wp)?
+    b.add(http.Method.Delete, "/_bloodcrate/machines/{name}/snapshots/{snap}", RT_BC_MACHINE_SNAPS_DELETE, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/export", RT_BC_MACHINE_EXPORT, wp)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/shell", RT_BC_MACHINE_SHELL, up)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/exec", RT_BC_MACHINE_EXEC, up)?
+    b.add(http.Method.Post, "/_bloodcrate/machines/{name}/proxy", RT_BC_MACHINE_PROXY, up)?
 
     b.add(http.Method.Get, "/*rest", RT_CATCH_GET, wp)?
     b.add(http.Method.Post, "/*rest", RT_CATCH_POST, wp)?
@@ -332,10 +382,12 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 
 pub layer DockerWorkerHandler(
     sup: VmmClient,
+    machines: MachineClient,
     pulls: PullStreamTable,
     tty_cache: ContainerTtyCache,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
+    hostsvc_cfg: HostSvcConfig,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
 ): http.WorkerHandler needs {
@@ -345,20 +397,25 @@ pub layer DockerWorkerHandler(
 } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, sup, ports_store, dns_store, server_handle, locale)
+            return handle_bloodcrate_control(meta.route_id, sup, machines, ports_store, dns_store, server_handle, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, locale)
+        if is_machine_control_route(meta.route_id) {
+            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
+        }
+        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
     }
 }
 
 pub layer DockerExchange(
     sup: VmmClient,
+    machines: MachineClient,
     pulls: PullStreamTable,
     upgrades: PendingUpgradeTable,
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
+    hostsvc_cfg: HostSvcConfig,
     hs_sink: std.sync.Sink<UpgradeHandshakeJob>,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
@@ -381,13 +438,17 @@ pub layer DockerExchange(
             || meta.route_id == RT_GRPC
             || meta.route_id == RT_V_GRPC
             || meta.route_id == RT_BC_SHELL
+            || is_machine_upgrade_route(meta.route_id)
         {
-            return handle_upgrade_request(meta, req, upgrades, pipe_tbl, tty_cache, locale)
+            return handle_upgrade_request(meta, req, upgrades, pipe_tbl, tty_cache, hostsvc_cfg, locale)
         }
         if meta.route_id >= RT_BC_STATUS && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, sup, ports_store, dns_store, server_handle, locale)
+            return handle_bloodcrate_control(meta.route_id, sup, machines, ports_store, dns_store, server_handle, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, locale)
+        if is_machine_control_route(meta.route_id) {
+            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
+        }
+        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -408,6 +469,9 @@ pub layer DockerExchange(
             client_fd: move client_fd,
             client_init: std.bytes.Bytes.into_vec(move buffered),
             is_shell: up_meta.is_shell,
+            target_machine: up_meta.target_machine,
+            vsock_port: up_meta.vsock_port,
+            vsock_init: move up_meta.vsock_init,
             attach_cid: up_meta.attach_cid,
             req_wire: move up_meta.req_wire,
         }

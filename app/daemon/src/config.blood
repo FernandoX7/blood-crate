@@ -15,6 +15,7 @@ pub struct DaemonOpts {
     pub memory_mib: u64 = 2048u64,
     pub balloon_min_mib: u64 = 256u64,
     pub enable_rosetta: bool = true,
+    pub enable_clipboard: bool = true,
     pub dns_port: u16 = bloodcrate_core.DEFAULT_DNS_PORT,
     pub no_vmm: bool = false,
     pub symlink_docker_sock: bool = false,
@@ -111,6 +112,9 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
         } else if a == "--no-rosetta" {
             opts.enable_rosetta = false
             i = i + 1u64
+        } else if a == "--no-clipboard" {
+            opts.enable_clipboard = false
+            i = i + 1u64
         } else if a == "--symlink-docker-sock" {
             opts.symlink_docker_sock = true
             i = i + 1u64
@@ -171,4 +175,132 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
         }
     }
     Result<DaemonOpts, str>.Ok(move opts)
+}
+
+pub struct DaemonEnv {
+    pub sup: VmmSupervisor,
+    pub machine_cfg: MachineActorConfig,
+    pub sock_path: str,
+    pub daemon_pid_file: str,
+    pub daemon_pid: i32,
+    pub symlink_docker_sock: bool,
+    pub docker_sock_link: str,
+    pub dns_port: u16,
+    pub ssh_auth_sock: str,
+    pub enable_clipboard: bool,
+}
+
+priv fn localize_vmm_start_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail == "vmm_boot_timeout" {
+        return bloodcrate_l10n.t(locale, "daemon.err_vmm_boot_timeout")
+    }
+    if detail == "missing_vmm_paths" {
+        return bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths")
+    }
+    if detail.starts_with("spawn_failed_") {
+        let code = detail[13u64..detail.len()].clone()
+        return bloodcrate_l10n.t1(locale, "daemon.err_vmm_spawn_failed", "code", code)
+    }
+    detail.clone()
+}
+
+pub fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Result<DaemonEnv, u8> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let paths = if opts.data_dir.is_empty() {
+        bloodcrate_core.runtime_paths_from_home(home)
+    } else {
+        bloodcrate_core.runtime_paths_from_root(opts.data_dir)
+    }
+    ensure_dir_quiet(paths.run_dir)
+    ensure_dir_quiet(paths.data_dir)
+    ensure_dir_quiet(paths.logs_dir)
+
+    let sock_path = if opts.listen_sock.is_empty() { paths.docker_sock.clone() } else { opts.listen_sock.clone() }
+    match prepare_unix_socket_path(sock_path, locale) {
+        .Ok(()) => (),
+        .Err(msg) => {
+            write_line(msg)
+            return Result<DaemonEnv, u8>.Err(1u8)
+        },
+    }
+
+    let cache = resolve_cache_root(home)
+    let vmm_bin = if opts.vmm_bin.is_empty() { resolve_default_vmm_bin() } else { opts.vmm_bin.clone() }
+    let kernel = if opts.kernel_path.is_empty() { std.path.join(std.path.join(cache, "kernel"), "Image") } else { opts.kernel_path.clone() }
+    let initrd = if opts.initrd_path.is_empty() { std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz") } else { opts.initrd_path.clone() }
+    let disk = if opts.disk_path.is_empty() { std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw") } else { opts.disk_path.clone() }
+    let tmpdir_val = std.sys.Env.var("TMPDIR") ?? ""
+    let ssh_auth_sock = std.sys.Env.var("SSH_AUTH_SOCK") ?? ""
+    let is_default_root = opts.data_dir.is_empty()
+
+    let sup = VmmSupervisor.new(VmmSupervisorConfig {
+        enabled: !opts.no_vmm,
+        vmm_bin: vmm_bin.clone(),
+        kernel_path: kernel.clone(),
+        initrd_path: initrd.clone(),
+        disk_path: disk.clone(),
+        vmm_sock: paths.vmm_sock.clone(),
+        vmm_pid_file: paths.vmm_pid.clone(),
+        console_log: paths.console_log.clone(),
+        docker_sock: sock_path.clone(),
+        home_dir: home.clone(),
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: tmpdir_val.clone(),
+        cpus: opts.cpus,
+        memory_mib: opts.memory_mib,
+        balloon_min_mib: opts.balloon_min_mib,
+        enable_rosetta: opts.enable_rosetta,
+        dns_port: opts.dns_port,
+    })
+
+    let machine_cfg = MachineActorConfig {
+        root_dir: paths.root_dir.clone(),
+        cache_root: move cache,
+        is_default_root,
+        vmm_bin: move vmm_bin,
+        kernel_path: move kernel,
+        initrd_path: move initrd,
+        docker_disk_path: move disk,
+        home_dir: home.clone(),
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: move tmpdir_val,
+        enable_rosetta: opts.enable_rosetta,
+        vmm_enabled: !opts.no_vmm,
+    }
+
+    if !opts.no_vmm {
+        match sup.start() {
+            .Ok(()) => (),
+            .Err(detail) => {
+                sup.release()
+                let localized = localize_vmm_start_err(locale, detail)
+                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", localized))
+                return Result<DaemonEnv, u8>.Err(1u8)
+            },
+        }
+    }
+
+    let dpid = bloodcrate_sys_darwin.current_pid()
+    let _ = try { std.sys.write_text(paths.daemon_pid, "$dpid\n")?; true } catch { std.sys.IoError { .. } => false }
+    Result<DaemonEnv, u8>.Ok(DaemonEnv {
+        sup: move sup,
+        machine_cfg: move machine_cfg,
+        sock_path: move sock_path,
+        daemon_pid_file: paths.daemon_pid.clone(),
+        daemon_pid: dpid,
+        symlink_docker_sock: opts.symlink_docker_sock,
+        docker_sock_link: opts.docker_sock_link.clone(),
+        dns_port: opts.dns_port,
+        ssh_auth_sock: move ssh_auth_sock,
+        enable_clipboard: opts.enable_clipboard,
+    })
 }

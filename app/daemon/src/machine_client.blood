@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct MachineActorConfig {
+    pub root_dir: str = "",
+    pub cache_root: str = "",
+    pub is_default_root: bool = true,
+    pub vmm_bin: str = "",
+    pub kernel_path: str = "",
+    pub initrd_path: str = "",
+    pub docker_disk_path: str = "",
+    pub home_dir: str = "",
+    pub tmp_dir: str = "",
+    pub tmpdir_dir: str = "",
+    pub enable_rosetta: bool = true,
+    pub vmm_enabled: bool = true,
+}
+
+pub enum MachineActorOp {
+    List,
+    Create { name: str, distro: str, cpus: u32, memory_mib: u64 },
+    Start { name: str },
+    Stop { name: str },
+    Delete { name: str },
+    Clone { source: str, target: str },
+    SnapshotList { name: str },
+    SnapshotCreate { name: str, snapshot: str },
+    SnapshotRestore { name: str, snapshot: str },
+    SnapshotDelete { name: str, snapshot: str },
+    Export { name: str, output: str },
+    Import { name: str, input: str },
+    ConnectVsock { name: str, port: u32 },
+    Compact { target: str },
+    Df,
+    SyncClockAll,
+    StopAll,
+}
+
+pub enum MachineActorReply {
+    Machines { items: Vec<MachineInfo> },
+    Created { name: str, distro: str, elapsed_ms: u64 },
+    Started { name: str, guest_ip: str },
+    Snapshots { items: Vec<SnapshotInfo> },
+    Exported { bytes: u64 },
+    Connected { raw_fd: i32 },
+    CompactDone { items: Vec<DiskCompactResult> },
+    DfDone { report: UnifiedDfReport },
+    Ok,
+    Err { code: str },
+}
+
+pub linear struct MachineActorReq {
+    pub op: MachineActorOp,
+    pub reply: std.sync.Sink<MachineActorReply>,
+}
+
+pub fn close_machine_actor_req(move req: MachineActorReq) {
+    let MachineActorReq { op: _, reply } = move req
+    std.sync.Sink.release(move reply)
+}
+
+pub fn drop_machine_reply(move rep: MachineActorReply) needs { std.sys.Net } {
+    match move rep {
+        .Connected { raw_fd } => {
+            if raw_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Shareable pure-Blood (zero-FFI) client talking to `run_machine_actor`.
+pub struct MachineClient {
+    priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<MachineActorReq>>>>,
+}
+
+pub fn MachineClient.new(move sink: std.sync.Sink<MachineActorReq>) -> MachineClient {
+    MachineClient {
+        sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<MachineActorReq>>>(
+            Option<std.sync.Sink<MachineActorReq>>.Some(move sink)
+        ),
+    }
+}
+
+pub fn MachineClient.share(c: MachineClient) -> MachineClient {
+    MachineClient { sink: c.sink.share() }
+}
+
+pub fn MachineClient.close_sink(c: MachineClient) {
+    std.sync.Shared.with_mutex(c.sink, |mut slot| {
+        let taken = std.mem.replace<Option<std.sync.Sink<MachineActorReq>>>(mut slot, Option<std.sync.Sink<MachineActorReq>>.None)
+        match move taken {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => (),
+        }
+    })
+}
+
+pub fn MachineClient.release(move c: MachineClient) {
+    let MachineClient { sink } = move c
+    std.sync.Shared.release_mutex_with(move sink, |move opt| {
+        match move opt {
+            .Some(s) => std.sync.Sink.release(move s),
+            .None => (),
+        }
+    })
+}
+
+pub fn MachineClient.call(c: MachineClient, move op: MachineActorOp, timeout_ns: u64) -> MachineActorReply needs { std.sys.Net } {
+    let rch = std.sync.Channel.new<MachineActorReply>(1u64)
+    defer std.sync.Channel.close_drain(move rch) { move rep => drop_machine_reply(move rep) }
+    let req = MachineActorReq { op: move op, reply: rch.sink() }
+    let sent = std.sync.Shared.with_mutex(c.sink, |mut slot| {
+        match slot {
+            .Some(s) => match s.try_send(move req) {
+                .Ok(()) => true,
+                .Err(.Full { item }) | .Err(.Closed { item }) => {
+                    close_machine_actor_req(move item)
+                    false
+                },
+            },
+            .None => {
+                close_machine_actor_req(move req)
+                false
+            },
+        }
+    })
+    if !sent {
+        return MachineActorReply.Err { code: "machine_actor_unavailable" }
+    }
+    match rch.recv_timeout(timeout_ns) {
+        .Ok(rep) => rep,
+        .Err(_) => MachineActorReply.Err { code: "machine_actor_timeout" },
+    }
+}
+
+pub fn MachineClient.connect_vsock(c: MachineClient, name: str, port: u32) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    match c.call(MachineActorOp.ConnectVsock { name: name.clone(), port }, 15000000000u64) {
+        .Connected { raw_fd } => {
+            if raw_fd >= 0i32 {
+                Result<std.os.Fd, str>.Ok(std.os.from_raw(raw_fd))
+            } else {
+                Result<std.os.Fd, str>.Err("invalid_fd")
+            }
+        },
+        .Err { code } => Result<std.os.Fd, str>.Err(code),
+        _ => Result<std.os.Fd, str>.Err("unexpected_reply"),
+    }
+}
+
+/// Parses Docker Engine `GET /system/df` JSON into `DockerDfStats`.
+pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
+    let out = DockerDfStats {}
+    if body.is_empty() {
+        return out
+    }
+    let cur = std.json.Cursor.new(body)
+    let ok = try {
+        out.available = true
+        if cur.opt_field("Images")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    out.images_count = out.images_count + 1u64
+                    let sz = el.u64_or("Size", 0u64)?
+                    let cnt = el.i64_or("Containers", 0i64)?
+                    out.images_size = out.images_size + sz
+                    if cnt <= 0i64 {
+                        out.images_reclaimable = out.images_reclaimable + sz
+                    }
+                }
+            }
+        }
+        if cur.opt_field("Containers")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    out.containers_count = out.containers_count + 1u64
+                    out.containers_size = out.containers_size + el.u64_or("SizeRw", 0u64)?
+                }
+            }
+        }
+        if cur.opt_field("Volumes")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    out.volumes_count = out.volumes_count + 1u64
+                    if el.opt_field("UsageData")? is .Some(ud) {
+                        let sz = ud.i64_or("Size", 0i64)?
+                        if sz > 0i64 {
+                            out.volumes_size = out.volumes_size + sz.to_u64()
+                        }
+                    }
+                }
+            }
+        }
+        if cur.opt_field("BuildCache")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    out.buildcache_count = out.buildcache_count + 1u64
+                    let sz = el.u64_or("Size", 0u64)?
+                    let in_use = el.bool_or("InUse", false)?
+                    out.buildcache_size = out.buildcache_size + sz
+                    if !in_use {
+                        out.buildcache_reclaimable = out.buildcache_reclaimable + sz
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        out.available = false
+    }
+    out
+}

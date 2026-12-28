@@ -41,20 +41,6 @@ priv fn is_own_pid_file(pid_path: str, my_pid: i32) -> bool needs { std.sys.Fs }
     trimmed == "$my_pid"
 }
 
-priv fn localize_vmm_start_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
-    if detail == "vmm_boot_timeout" {
-        return bloodcrate_l10n.t(locale, "daemon.err_vmm_boot_timeout")
-    }
-    if detail == "missing_vmm_paths" {
-        return bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths")
-    }
-    if detail.starts_with("spawn_failed_") {
-        let code = detail[13u64..detail.len()].clone()
-        return bloodcrate_l10n.t1(locale, "daemon.err_vmm_spawn_failed", "code", code)
-    }
-    detail.clone()
-}
-
 priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     let _ = try {
         std.sys.Signals.close(move w)?
@@ -100,97 +86,6 @@ priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv struct DaemonEnv {
-    sup: VmmSupervisor,
-    sock_path: str,
-    daemon_pid_file: str,
-    daemon_pid: i32,
-    symlink_docker_sock: bool,
-    docker_sock_link: str,
-    dns_port: u16,
-}
-
-priv fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Result<DaemonEnv, u8> needs {
-    std.sys.Env,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    std.sys.Stdio,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let paths = if opts.data_dir.is_empty() {
-        bloodcrate_core.runtime_paths_from_home(home)
-    } else {
-        bloodcrate_core.runtime_paths_from_root(opts.data_dir)
-    }
-    ensure_dir_quiet(paths.run_dir)
-    ensure_dir_quiet(paths.data_dir)
-    ensure_dir_quiet(paths.logs_dir)
-
-    let sock_path = if opts.listen_sock.is_empty() { paths.docker_sock.clone() } else { opts.listen_sock.clone() }
-    match prepare_unix_socket_path(sock_path, locale) {
-        .Ok(()) => (),
-        .Err(msg) => {
-            write_line(msg)
-            return Result<DaemonEnv, u8>.Err(1u8)
-        },
-    }
-
-    let cache = resolve_cache_root(home)
-    let vmm_bin = if opts.vmm_bin.is_empty() { resolve_default_vmm_bin() } else { opts.vmm_bin.clone() }
-    let kernel = if opts.kernel_path.is_empty() { std.path.join(std.path.join(cache, "kernel"), "Image") } else { opts.kernel_path.clone() }
-    let initrd = if opts.initrd_path.is_empty() { std.path.join(std.path.join(cache, "guest"), "initramfs.cpio.gz") } else { opts.initrd_path.clone() }
-    let disk = if opts.disk_path.is_empty() { std.path.join(std.path.join(cache, "rootfs"), "rootfs.raw") } else { opts.disk_path.clone() }
-    let tmpdir_val = std.sys.Env.var("TMPDIR") ?? ""
-
-    let sup = VmmSupervisor.new(VmmSupervisorConfig {
-        enabled: !opts.no_vmm,
-        vmm_bin: move vmm_bin,
-        kernel_path: move kernel,
-        initrd_path: move initrd,
-        disk_path: move disk,
-        vmm_sock: paths.vmm_sock.clone(),
-        vmm_pid_file: paths.vmm_pid.clone(),
-        console_log: paths.console_log.clone(),
-        docker_sock: sock_path.clone(),
-        home_dir: home.clone(),
-        tmp_dir: "/private/tmp",
-        tmpdir_dir: move tmpdir_val,
-        cpus: opts.cpus,
-        memory_mib: opts.memory_mib,
-        balloon_min_mib: opts.balloon_min_mib,
-        enable_rosetta: opts.enable_rosetta,
-        dns_port: opts.dns_port,
-    })
-
-    if !opts.no_vmm {
-        match sup.start() {
-            .Ok(()) => (),
-            .Err(detail) => {
-                sup.release()
-                let localized = localize_vmm_start_err(locale, detail)
-                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", localized))
-                return Result<DaemonEnv, u8>.Err(1u8)
-            },
-        }
-    }
-
-    let dpid = bloodcrate_sys_darwin.current_pid()
-    let _ = try { std.sys.write_text(paths.daemon_pid, "$dpid\n")?; true } catch { std.sys.IoError { .. } => false }
-    Result<DaemonEnv, u8>.Ok(DaemonEnv {
-        sup: move sup,
-        sock_path: move sock_path,
-        daemon_pid_file: paths.daemon_pid.clone(),
-        daemon_pid: dpid,
-        symlink_docker_sock: opts.symlink_docker_sock,
-        docker_sock_link: opts.docker_sock_link.clone(),
-        dns_port: opts.dns_port,
-    })
-}
-
 priv fn open_signal_channel() -> std.sync.Channel<std.sys.SignalWatcher> needs { std.sys.Signals } {
     let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
     let sig_open = try {
@@ -231,7 +126,18 @@ pub fn main() -> u8 {
             .Ok(e) => move e,
             .Err(code) => return code,
         }
-        let DaemonEnv { sup, sock_path, daemon_pid_file, daemon_pid, symlink_docker_sock, docker_sock_link, dns_port } = move env
+        let DaemonEnv {
+            sup,
+            machine_cfg,
+            sock_path,
+            daemon_pid_file,
+            daemon_pid,
+            symlink_docker_sock,
+            docker_sock_link,
+            dns_port,
+            ssh_auth_sock,
+            enable_clipboard,
+        } = move env
         defer sup.release()
         defer {
             if is_own_pid_file(daemon_pid_file, daemon_pid) {
@@ -304,6 +210,10 @@ pub fn main() -> u8 {
         defer std.sync.Channel.close_drain(move sig_ch) { move w => close_signal_watcher_quiet(move w) }
         let vmm_ch = std.sync.Channel.new<VmmActorReq>(64u64)
         defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let machine_ch = std.sync.Channel.new<MachineActorReq>(64u64)
+        defer std.sync.Channel.close_drain(move machine_ch) { move r => close_machine_actor_req(move r) }
+        let hostsvc_ch = std.sync.Channel.new<HostSvcTunnelJob>(32u64)
+        defer std.sync.Channel.close_drain(move hostsvc_ch) { move j => close_hostsvc_tunnel_job(move j) }
 
         let pulls = PullStreamTable.new()
         defer pulls.release()
@@ -317,9 +227,13 @@ pub fn main() -> u8 {
         defer ports_store.release()
         let dns_store = DnsZoneStore.new()
         defer dns_store.release()
+        let hostsvc_cfg = HostSvcConfig.new(ssh_auth_sock, enable_clipboard)
+        defer hostsvc_cfg.release()
         let stop_bg = std.sync.Atomic.new<bool>(false)
         let vmm_cli = VmmClient.new(sup.config(), vmm_ch.sink())
         defer vmm_cli.release()
+        let machines_cli = MachineClient.new(machine_ch.sink())
+        defer machines_cli.release()
 
         let hs_sink = hs_ch.sink()
         defer std.sync.Sink.release(move hs_sink)
@@ -330,22 +244,40 @@ pub fn main() -> u8 {
         write_line(bloodcrate_l10n.t1(locale, "daemon.listening", "socket", sock_path))
 
         let cli_w = vmm_cli.share()
+        let mac_w = machines_cli.share()
         let pulls_w = pulls.share()
         let tty_w = tty_cache.share()
         let ports_w = ports_store.share()
         let dns_w = dns_store.share()
+        let hsc_w = hostsvc_cfg.share()
         let h_w = handle.share()
         let h_ex = handle.share()
 
         provide {
-            DockerWorkerHandler(cli_w, pulls_w, tty_w, ports_w, dns_w, h_w, locale),
+            DockerWorkerHandler(cli_w, mac_w, pulls_w, tty_w, ports_w, dns_w, hsc_w, h_w, locale),
             http.SseHub.None,
         } {
             scope {
                 let actor_task = fork {
                     let sup_actor = sup.share()
+                    let hs_tun_s = hostsvc_ch.sink()
                     defer sup_actor.release()
-                    run_vmm_actor(sup_actor, vmm_ch, locale)
+                    defer std.sync.Sink.release(move hs_tun_s)
+                    run_vmm_actor(sup_actor, vmm_ch, hs_tun_s, locale)
+                }
+                let machine_task = fork {
+                    let c = vmm_cli.share()
+                    let ds = dns_store.share()
+                    let hs_tun_s = hostsvc_ch.sink()
+                    defer c.release()
+                    defer ds.release()
+                    defer std.sync.Sink.release(move hs_tun_s)
+                    run_machine_actor(machine_cfg, machine_ch, c, ds, hs_tun_s)
+                }
+                let hostsvc_task = fork {
+                    let hsc = hostsvc_cfg.share()
+                    defer hsc.release()
+                    run_hostsvc_bridge(hostsvc_ch, hsc, stop_bg)
                 }
                 let worker_task = fork {
                     let wpool_run = wpool.share()
@@ -355,30 +287,23 @@ pub fn main() -> u8 {
                 let mux_task = fork { run_relay_mux(mux_ch) }
                 let hs_task = fork {
                     let c = vmm_cli.share()
+                    let mc = machines_cli.share()
                     let ms = mux_ch.sink()
                     let tc = tty_cache.share()
                     defer c.release()
+                    defer mc.release()
                     defer std.sync.Sink.release(move ms)
                     defer tc.release()
-                    run_upgrade_handshaker(hs_ch, c, ms, tc)
+                    run_upgrade_handshaker(hs_ch, c, mc, ms, tc)
                 }
-                let pipe_task_1 = fork {
+                let pipe_task = fork {
                     let c = vmm_cli.share()
                     let pt = pipe_tbl.share()
                     let h = handle.share()
                     defer c.release()
                     defer pt.release()
                     defer h.release()
-                    run_pipe_worker(pipe_ch, c, pt, h)
-                }
-                let pipe_task_2 = fork {
-                    let c = vmm_cli.share()
-                    let pt = pipe_tbl.share()
-                    let h = handle.share()
-                    defer c.release()
-                    defer pt.release()
-                    defer h.release()
-                    run_pipe_worker(pipe_ch, c, pt, h)
+                    run_pipe_reactor(pipe_ch, c, pt, h)
                 }
                 let dns_task = fork {
                     let ds = dns_store.share()
@@ -426,7 +351,7 @@ pub fn main() -> u8 {
                 }
 
                 provide {
-                    DockerExchange(vmm_cli, pulls, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hs_sink, h_ex, locale),
+                    DockerExchange(vmm_cli, machines_cli, pulls, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, h_ex, locale),
                     http.Ticker.None,
                     http.WorkerLane.FromPool(wpool),
                     DockerPipeLane(pipe_tbl, pipe_sink),
@@ -450,13 +375,15 @@ pub fn main() -> u8 {
                 std.sync.Channel.close(hs_ch)
                 std.sync.Channel.close(pipe_ch)
                 std.sync.Channel.close(fwd_ch)
+                machines_cli.close_sink()
+                std.sync.Channel.close(machine_ch)
+                std.sync.Channel.close(hostsvc_ch)
                 vmm_cli.close_sink()
                 std.sync.Channel.close(vmm_ch)
                 std.sync.Channel.close(mux_ch)
                 std.tasks.Task.join_ok(move worker_task)
                 std.tasks.Task.join_ok(move hs_task)
-                std.tasks.Task.join_ok(move pipe_task_1)
-                std.tasks.Task.join_ok(move pipe_task_2)
+                std.tasks.Task.join_ok(move pipe_task)
                 std.tasks.Task.join_ok(move dns_task)
                 std.tasks.Task.join_ok(move fwd_task)
                 std.tasks.Task.join_ok(move fwd_conn_task)
@@ -464,14 +391,18 @@ pub fn main() -> u8 {
                 std.tasks.Task.join_ok(move mux_task)
                 std.tasks.Task.join_ok(move wake_task)
                 std.tasks.Task.join_ok(move sig_task)
+                std.tasks.Task.join_ok(move machine_task)
+                std.tasks.Task.join_ok(move hostsvc_task)
                 std.tasks.Task.join_ok(move actor_task)
             }
         }
         cli_w.release()
+        mac_w.release()
         pulls_w.release()
         tty_w.release()
         ports_w.release()
         dns_w.release()
+        hsc_w.release()
         h_w.release()
 
         upgrades.close_all()

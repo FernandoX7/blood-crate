@@ -8,6 +8,9 @@ priv const MAX_TTY_CACHE_ENTRIES: u64 = 128u64
 
 pub struct PendingUpgradeMeta {
     pub is_shell: bool = false,
+    pub target_machine: str = "",
+    pub vsock_port: u32 = 0u32,
+    pub vsock_init: Vec<u8> = [],
     pub attach_cid: str = "",
     pub req_wire: Vec<u8> = [],
 }
@@ -17,6 +20,9 @@ priv struct PendingUpgrade {
     flight_id: u64 = 0u64,
     created_ns: u64 = 0u64,
     is_shell: bool = false,
+    target_machine: str = "",
+    vsock_port: u32 = 0u32,
+    vsock_init: Vec<u8> = [],
     attach_cid: str = "",
     req_wire: Vec<u8> = [],
 }
@@ -64,6 +70,9 @@ pub fn PendingUpgradeTable.reap_stale(t: PendingUpgradeTable, max_age_ns: u64) -
                 st.items[i].flight_id = 0u64
                 st.items[i].created_ns = 0u64
                 st.items[i].is_shell = false
+                st.items[i].target_machine = ""
+                st.items[i].vsock_port = 0u32
+                st.items[i].vsock_init = []
                 st.items[i].req_wire = []
                 reaped.push(cid)
             }
@@ -79,12 +88,25 @@ pub fn PendingUpgradeTable.insert(
     move req_wire: Vec<u8>,
     tty_cache: ContainerTtyCache,
 ) -> Option<http.FlightId> {
+    t.insert_target(is_shell, "", 0u32, [], attach_cid, move req_wire, tty_cache)
+}
+
+pub fn PendingUpgradeTable.insert_target(
+    t: PendingUpgradeTable,
+    is_shell: bool,
+    target_machine: str,
+    vsock_port: u32,
+    move vsock_init: Vec<u8>,
+    attach_cid: str,
+    move req_wire: Vec<u8>,
+    tty_cache: ContainerTtyCache,
+) -> Option<http.FlightId> {
     let reaped1 = t.reap_stale(PENDING_UPGRADE_TTL_NS)
     for cid in reaped1 {
         tty_cache.end_attach(cid)
     }
     let now = std.perf.now_ns()
-    let id_opt = try_insert_pending(t, is_shell, attach_cid, mut req_wire, now)
+    let id_opt = try_insert_pending(t, is_shell, target_machine, vsock_port, mut vsock_init, attach_cid, mut req_wire, now)
     if id_opt is .None {
         let reaped2 = t.reap_stale(PENDING_UPGRADE_PRESSURE_TTL_NS)
         let had = !reaped2.is_empty()
@@ -92,7 +114,7 @@ pub fn PendingUpgradeTable.insert(
             tty_cache.end_attach(cid)
         }
         if had {
-            id_opt = try_insert_pending(t, is_shell, attach_cid, mut req_wire, std.perf.now_ns())
+            id_opt = try_insert_pending(t, is_shell, target_machine, vsock_port, mut vsock_init, attach_cid, mut req_wire, std.perf.now_ns())
         }
     }
     match id_opt {
@@ -104,6 +126,9 @@ pub fn PendingUpgradeTable.insert(
 priv fn try_insert_pending(
     t: PendingUpgradeTable,
     is_shell: bool,
+    target_machine: str,
+    vsock_port: u32,
+    mut vsock_init: Vec<u8>,
     attach_cid: str,
     mut req_wire: Vec<u8>,
     now: u64,
@@ -117,6 +142,9 @@ priv fn try_insert_pending(
                 st.items[i].flight_id = fid
                 st.items[i].created_ns = now
                 st.items[i].is_shell = is_shell
+                st.items[i].target_machine = target_machine.clone()
+                st.items[i].vsock_port = vsock_port
+                st.items[i].vsock_init = std.mem.replace<Vec<u8>>(mut vsock_init, [])
                 st.items[i].attach_cid = attach_cid.clone()
                 st.items[i].req_wire = std.mem.replace<Vec<u8>>(mut req_wire, [])
                 return Option<u64>.Some(fid)
@@ -132,13 +160,24 @@ pub fn PendingUpgradeTable.take(t: PendingUpgradeTable, flight: http.FlightId) -
         for i in 0u64..st.items.len() {
             if st.items[i].active && st.items[i].flight_id == fid {
                 let is_shell = st.items[i].is_shell
+                let target_machine = std.mem.replace<str>(mut st.items[i].target_machine, "")
+                let vsock_port = st.items[i].vsock_port
+                let vsock_init = std.mem.replace<Vec<u8>>(mut st.items[i].vsock_init, [])
                 let attach_cid = std.mem.replace<str>(mut st.items[i].attach_cid, "")
                 let wire = std.mem.replace<Vec<u8>>(mut st.items[i].req_wire, [])
                 st.items[i].active = false
                 st.items[i].flight_id = 0u64
                 st.items[i].created_ns = 0u64
                 st.items[i].is_shell = false
-                return Option<PendingUpgradeMeta>.Some(PendingUpgradeMeta { is_shell, attach_cid, req_wire: move wire })
+                st.items[i].vsock_port = 0u32
+                return Option<PendingUpgradeMeta>.Some(PendingUpgradeMeta {
+                    is_shell,
+                    target_machine,
+                    vsock_port,
+                    vsock_init: move vsock_init,
+                    attach_cid,
+                    req_wire: move wire,
+                })
             }
         }
         Option<PendingUpgradeMeta>.None
@@ -152,6 +191,9 @@ pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) {
             st.items[i].flight_id = 0u64
             st.items[i].created_ns = 0u64
             st.items[i].is_shell = false
+            st.items[i].target_machine = ""
+            st.items[i].vsock_port = 0u32
+            st.items[i].vsock_init = []
             st.items[i].attach_cid = ""
             st.items[i].req_wire = []
         }

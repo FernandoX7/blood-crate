@@ -170,12 +170,16 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
             let actor_t = fork { run_multi_stalled_actor(vmm_ch, host_fds) }
             let hs_t = fork {
                 let c = vmm_cli.share()
+                let mch = std.sync.Channel.new<MachineActorReq>(1u64)
+                let mc = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
                 let tc = tty_cache.share()
                 defer c.release()
+                defer mc.release()
+                defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
                 defer tc.release()
-                run_upgrade_handshaker(hs_ch, c, ms, tc)
+                run_upgrade_handshaker(hs_ch, c, mc, ms, tc)
             }
             let mux_t = fork { run_relay_mux(mux_ch) }
 
@@ -192,6 +196,9 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
                         client_fd: move c_srv,
                         client_init: [],
                         is_shell: false,
+                        target_machine: "",
+                        vsock_port: 0u32,
+                        vsock_init: [],
                         attach_cid: "",
                         req_wire: std.bytes.of_str("POST /exec/x/start HTTP/1.1\r\nHost: localhost\r\nUpgrade: tcp\r\n\r\n"),
                     }
@@ -208,6 +215,9 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
                     client_fd: move sh_srv,
                     client_init: std.bytes.of_str("BSH1"),
                     is_shell: true,
+                    target_machine: "",
+                    vsock_port: 0u32,
+                    vsock_init: [],
                     attach_cid: "",
                     req_wire: [],
                 }

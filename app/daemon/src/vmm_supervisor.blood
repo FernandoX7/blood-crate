@@ -7,6 +7,7 @@ pub struct VmmSupervisorConfig {
     pub kernel_path: str = "",
     pub initrd_path: str = "",
     pub disk_path: str = "",
+    pub cmdline: str = "",
     pub vmm_sock: str = "",
     pub vmm_pid_file: str = "",
     pub console_log: str = "",
@@ -96,6 +97,10 @@ priv fn spawn_vmm_process(cfg: VmmSupervisorConfig) -> Result<i32, str> needs { 
     if !cfg.disk_path.is_empty() {
         args.push("--disk")
         args.push(cfg.disk_path.clone())
+    }
+    if !cfg.cmdline.is_empty() {
+        args.push("--cmdline")
+        args.push(cfg.cmdline.clone())
     }
     if !cfg.home_dir.is_empty() {
         args.push("--home-dir")

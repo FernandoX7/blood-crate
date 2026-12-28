@@ -1,15 +1,78 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv fn resolve_host_path_with_fs(raw_path: str) -> str needs { std.sys.Fs } {
+priv fn split_last_component(path: str) -> Option<(str, str)> {
+    if path.len() <= 1u64 {
+        return Option<(str, str)>.None
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end <= 1u64 {
+        return Option<(str, str)>.None
+    }
+    let slash = end - 1u64
+    while slash > 0u64 && path.byte(slash) != 47u8 {
+        slash = slash - 1u64
+    }
+    let parent = if slash == 0u64 { "/" } else { path[0u64..slash].clone() }
+    let leaf = path[(slash + 1u64)..end].clone()
+    if leaf.is_empty() {
+        Option<(str, str)>.None
+    } else {
+        Option<(str, str)>.Some((parent, leaf))
+    }
+}
+
+/// Resolves symlinks for `raw_path`, walking up to the nearest existing ancestor directory when
+/// `std.sys.Fs.resolve` hits `ENOENT` on a not-yet-created bind mount leaf under a macOS symlink.
+pub fn resolve_host_path_with_fs(raw_path: str) -> str needs { std.sys.Fs } {
     if raw_path.is_empty() || raw_path.byte(0u64) != 47u8 {
         return raw_path.clone()
     }
-    try {
-        std.sys.Fs.resolve(raw_path)?
+    let direct = try {
+        Option<str>.Some(std.sys.Fs.resolve(raw_path)?)
     } catch {
-        std.sys.IoError { .. } => bloodcrate_core.normalize_posix_path(raw_path),
+        std.sys.IoError { .. } => Option<str>.None,
     }
+    if direct is .Some(resolved) {
+        return resolved
+    }
+    let clean = bloodcrate_core.normalize_posix_path(raw_path)
+    let clean_res = try {
+        Option<str>.Some(std.sys.Fs.resolve(clean)?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    if clean_res is .Some(resolved) {
+        return resolved
+    }
+    let cur = clean.clone()
+    let tail: Vec<str> = []
+    for _depth in 0u64..64u64 {
+        let .Some((parent, leaf)) = split_last_component(cur) else { break }
+        tail.push(leaf)
+        cur = parent
+        let anc_res = try {
+            Option<str>.Some(std.sys.Fs.resolve(cur)?)
+        } catch {
+            std.sys.IoError { .. } => Option<str>.None,
+        }
+        if anc_res is .Some(resolved_anc) {
+            let rebuilt = resolved_anc
+            let idx = tail.len()
+            while idx > 0u64 {
+                idx = idx - 1u64
+                rebuilt = std.path.join(rebuilt, tail[idx])
+            }
+            return bloodcrate_core.normalize_posix_path(rebuilt)
+        }
+        if cur == "/" {
+            break
+        }
+    }
+    clean
 }
 
 pub fn resolve_mount_roots(roots: bloodcrate_core.HostMountRoots) -> bloodcrate_core.HostMountRoots needs { std.sys.Fs } {
@@ -17,6 +80,7 @@ pub fn resolve_mount_roots(roots: bloodcrate_core.HostMountRoots) -> bloodcrate_
         home_dir: if roots.home_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.home_dir) },
         tmp_dir: if roots.tmp_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.tmp_dir) },
         tmpdir_dir: if roots.tmpdir_dir.is_empty() { "" } else { resolve_host_path_with_fs(roots.tmpdir_dir) },
+        ssh_auth_sock: if roots.ssh_auth_sock.is_empty() { "" } else { resolve_host_path_with_fs(roots.ssh_auth_sock) },
     }
 }
 
@@ -24,7 +88,13 @@ priv fn translate_bind_src(src: str, roots: bloodcrate_core.HostMountRoots, reso
     if src.is_empty() || src.byte(0u64) != 47u8 {
         return src.clone()
     }
+    if src == bloodcrate_core.HOST_SERVICES_SSH_SOCK {
+        return bloodcrate_core.GUEST_SSH_AGENT_SOCK
+    }
     let resolved = if resolve_symlinks { resolve_host_path_with_fs(src) } else { src.clone() }
+    if !roots.ssh_auth_sock.is_empty() && (resolved == roots.ssh_auth_sock || src == roots.ssh_auth_sock) {
+        return bloodcrate_core.GUEST_SSH_AGENT_SOCK
+    }
     let mapped = bloodcrate_core.translate_host_path_to_guest(resolved, roots)
     if mapped != resolved {
         return mapped

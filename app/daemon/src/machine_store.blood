@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct SnapshotInfo {
+    pub name: str = "",
+    pub logical_bytes: u64 = 0u64,
+    pub allocated_bytes: u64 = 0u64,
+}
+
+pub struct MachineInfo {
+    pub name: str = "",
+    pub distro: str = "",
+    pub running: bool = false,
+    pub cpus: u32 = bloodcrate_core.DEFAULT_MACHINE_CPUS,
+    pub memory_mib: u64 = bloodcrate_core.DEFAULT_MACHINE_MEMORY_MIB,
+    pub guest_ip: str = "",
+    pub disk_logical_bytes: u64 = 0u64,
+    pub disk_allocated_bytes: u64 = 0u64,
+    pub snapshot_count: u64 = 0u64,
+    pub snapshots_allocated_bytes: u64 = 0u64,
+}
+
+pub struct DiskCompactResult {
+    pub name: str = "",
+    pub before_bytes: u64 = 0u64,
+    pub after_bytes: u64 = 0u64,
+    pub reclaimed_bytes: u64 = 0u64,
+    pub trimmed_bytes: u64 = 0u64,
+}
+
+pub struct DockerDfStats {
+    pub available: bool = false,
+    pub images_count: u64 = 0u64,
+    pub images_size: u64 = 0u64,
+    pub images_reclaimable: u64 = 0u64,
+    pub containers_count: u64 = 0u64,
+    pub containers_size: u64 = 0u64,
+    pub volumes_count: u64 = 0u64,
+    pub volumes_size: u64 = 0u64,
+    pub buildcache_count: u64 = 0u64,
+    pub buildcache_size: u64 = 0u64,
+    pub buildcache_reclaimable: u64 = 0u64,
+}
+
+pub struct UnifiedDfReport {
+    pub docker: DockerDfStats = DockerDfStats {},
+    pub docker_vm_running: bool = false,
+    pub docker_disk_logical: u64 = 0u64,
+    pub docker_disk_allocated: u64 = 0u64,
+    pub machines: Vec<MachineInfo> = [],
+    pub total_logical_bytes: u64 = 0u64,
+    pub total_allocated_bytes: u64 = 0u64,
+}
+
+pub fn resolve_bcrate_bin_path() -> str needs { std.sys.Fs, std.sys.Process } {
+    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option<str>.None }
+    if self_opt is .Some(self_p) {
+        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
+        if parent_opt is .Some(dir) {
+            let sib = std.path.join(dir, "bcrate")
+            let ex = try { std.sys.Fs.exists(sib)? } catch { std.sys.IoError { .. } => false }
+            if ex {
+                return sib
+            }
+        }
+    }
+    "bcrate"
+}
+
+priv fn resolve_distro_fetcher_script() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let direct = "scripts/vm/fetch-distro-rootfs.sh"
+    if (try std.sys.Fs.exists(direct)).ok() ?? false {
+        return Option<str>.Some(direct)
+    }
+    let self_opt = try { Option<str>.Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => Option<str>.None }
+    if self_opt is .Some(self_p) {
+        let p1 = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
+        if p1 is .Some(d1) {
+            let p2 = try { Option<str>.Some(std.path.parent(d1)?) } catch { std.NotFound => Option<str>.None }
+            if p2 is .Some(d2) {
+                let cand = std.path.join(d2, direct)
+                if (try std.sys.Fs.exists(cand)).ok() ?? false {
+                    return Option<str>.Some(cand)
+                }
+            }
+        }
+    }
+    Option<str>.None
+}
+
+/// Ensures `$CACHE_ROOT/machines/base-<distro>.raw` exists (invoking pinned-SHA-256 fetcher script if missing).
+pub fn ensure_distro_base_image(
+    cache_root: str,
+    distro: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let base_img = std.path.join(std.path.join(cache_root, "machines"), "base-$distro.raw")
+    if (try std.sys.Fs.exists(base_img)).ok() ?? false {
+        return Result<str, str>.Ok(base_img)
+    }
+    let .Some(script) = resolve_distro_fetcher_script() else {
+        return Result<str, str>.Err("machine_base_missing")
+    }
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = [script, distro.clone(), base_img.clone()]
+    cmd.timeout_ns = 240000000000u64
+    let res = try {
+        Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err("machine_base_missing"),
+    }
+    match move res {
+        .Ok(_) => {
+            if (try std.sys.Fs.exists(base_img)).ok() ?? false {
+                Result<str, str>.Ok(base_img)
+            } else {
+                Result<str, str>.Err("machine_base_missing")
+            }
+        },
+        .Err(e) => Result<str, str>.Err(e),
+    }
+}
+
+/// Performs zero-copy APFS `clonefile(2)` from `src` to `dst`, falling back to file copy only on non-APFS (`ENOTSUP`/`EXDEV`).
+pub fn clone_disk_apfs(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    let rc = bloodcrate_sys_darwin.clonefile(src, dst)
+    if rc == 0i32 {
+        return Result<(), str>.Ok(())
+    }
+    let err = -rc
+    if err == 45i32 || err == 18i32 {
+        let copied = try {
+            let _ = std.sys.Fs.copy_file(src, dst)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if copied {
+            return Result<(), str>.Ok(())
+        }
+    }
+    Result<(), str>.Err("machine_io")
+}
+
+pub fn read_machine_meta(root_dir: str, name: str) -> Option<bloodcrate_core.MachineMeta> needs { std.sys.Fs } {
+    let mp = bloodcrate_core.machine_paths(root_dir, name)
+    let raw = try { std.sys.Fs.read_regular_bounded(mp.meta_json, 16384u64)? } catch {
+        std.sys.IoError { .. } => return Option<bloodcrate_core.MachineMeta>.None,
+    }
+    bloodcrate_core.parse_machine_meta_json(raw.view_of())
+}
+
+pub fn list_machine_snapshots(root_dir: str, name: str) -> Vec<SnapshotInfo> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    let mp = bloodcrate_core.machine_paths(root_dir, name)
+    let entries = try { std.sys.Fs.list(mp.snapshots_dir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let out: Vec<SnapshotInfo> = []
+    for e in entries {
+        if e.kind != std.sys.FileKind.File || !e.name.ends_with(".raw") || e.name.len() <= 4u64 {
+            continue
+        }
+        let snap = e.name[0u64..(e.name.len() - 4u64)].clone()
+        let full = std.path.join(mp.snapshots_dir, e.name)
+        let st = match bloodcrate_sys_darwin.stat_disk_usage(full) {
+            .Ok(s) => s,
+            .Err(_) => bloodcrate_sys_darwin.DiskUsageStat {},
+        }
+        out.push(SnapshotInfo {
+            name: snap,
+            logical_bytes: st.logical_bytes,
+            allocated_bytes: st.allocated_bytes,
+        })
+    }
+    out
+}
+
+pub fn list_stored_machine_names(root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let mdir = std.path.join(root_dir, "machines")
+    let entries = try { std.sys.Fs.list(mdir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir && read_machine_meta(root_dir, e.name) is .Some(_) {
+            names.push(e.name.clone())
+        }
+    }
+    names
+}
+
+pub fn sync_managed_ssh_config(root_dir: str, is_default_root: bool) needs { std.sys.Fs, std.sys.Process } {
+    let names = list_stored_machine_names(root_dir)
+    let ssh_dir = std.path.join(root_dir, "ssh")
+    ensure_dir_quiet(ssh_dir)
+    let cfg_path = std.path.join(ssh_dir, "config")
+    let bin = resolve_bcrate_bin_path()
+    let data_arg = if is_default_root { "" } else { root_dir }
+    let content = bloodcrate_core.format_ssh_config_entries(names.view_of(), bin, data_arg)
+    let _ = try { std.sys.write_text(cfg_path, content)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub struct MachineCreateSpec {
+    pub root_dir: str,
+    pub cache_root: str,
+    pub raw_name: str,
+    pub raw_distro: str,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    pub epoch_s: u64,
+    pub is_default_root: bool,
+}
+
+pub fn store_create_machine(
+    spec: MachineCreateSpec,
+) -> Result<bloodcrate_core.MachineMeta, str> needs { std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    let name = match bloodcrate_core.validate_machine_name(spec.raw_name) {
+        .Ok(n) => n,
+        .Err(_) => return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid"),
+    }
+    let distro = match bloodcrate_core.normalize_distro(spec.raw_distro) {
+        .Ok(d) => d,
+        .Err(_) => return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid"),
+    }
+    let eff_cpus = if spec.cpus == 0u32 { bloodcrate_core.DEFAULT_MACHINE_CPUS } else { spec.cpus }
+    let eff_mem = if spec.memory_mib == 0u64 { bloodcrate_core.DEFAULT_MACHINE_MEMORY_MIB } else { spec.memory_mib }
+    let eff_bal = if bloodcrate_core.DEFAULT_MACHINE_BALLOON_MIN_MIB <= eff_mem {
+        bloodcrate_core.DEFAULT_MACHINE_BALLOON_MIN_MIB
+    } else {
+        eff_mem
+    }
+    if bloodcrate_core.validate_machine_resources(eff_cpus, eff_mem, eff_bal).is_err() {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid")
+    }
+    let mp = bloodcrate_core.machine_paths(spec.root_dir, name)
+    if (try std.sys.Fs.exists(mp.meta_json)).ok() ?? false {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
+    }
+    let base_img = ensure_distro_base_image(spec.cache_root, distro)?
+    ensure_dir_quiet(mp.dir)
+    ensure_dir_quiet(mp.snapshots_dir)
+    if (try std.sys.Fs.exists(mp.disk_path)).ok() ?? false {
+        remove_path_quiet(mp.disk_path)
+    }
+    clone_disk_apfs(base_img, mp.disk_path)?
+    let meta = bloodcrate_core.MachineMeta {
+        name: name.clone(),
+        distro,
+        cpus: eff_cpus,
+        memory_mib: eff_mem,
+        balloon_min_mib: eff_bal,
+        created_epoch_s: spec.epoch_s,
+        ssh_user: "root",
+    }
+    let raw_meta = bloodcrate_core.encode_machine_meta_json(meta)
+    let wrote = try { std.sys.Fs.write_atomic(mp.meta_json, raw_meta.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove_tree(mp.dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_io")
+    }
+    sync_managed_ssh_config(spec.root_dir, spec.is_default_root)
+    Result<bloodcrate_core.MachineMeta, str>.Ok(meta)
+}
+
+pub fn store_clone_machine(
+    root_dir: str,
+    src_raw: str,
+    dst_raw: str,
+    epoch_s: u64,
+    is_default_root: bool,
+) -> Result<bloodcrate_core.MachineMeta, str> needs { std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    let dst_name = match bloodcrate_core.validate_machine_name(dst_raw) {
+        .Ok(n) => n,
+        .Err(_) => return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid"),
+    }
+    let .Some(src_meta) = read_machine_meta(root_dir, src_raw) else {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_not_found")
+    }
+    let src_mp = bloodcrate_core.machine_paths(root_dir, src_meta.name)
+    let dst_mp = bloodcrate_core.machine_paths(root_dir, dst_name)
+    if (try std.sys.Fs.exists(dst_mp.meta_json)).ok() ?? false {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
+    }
+    ensure_dir_quiet(dst_mp.dir)
+    ensure_dir_quiet(dst_mp.snapshots_dir)
+    clone_disk_apfs(src_mp.disk_path, dst_mp.disk_path)?
+    let dst_meta = bloodcrate_core.MachineMeta {
+        name: dst_name.clone(),
+        distro: src_meta.distro,
+        cpus: src_meta.cpus,
+        memory_mib: src_meta.memory_mib,
+        balloon_min_mib: src_meta.balloon_min_mib,
+        created_epoch_s: epoch_s,
+        ssh_user: src_meta.ssh_user,
+    }
+    let raw_meta = bloodcrate_core.encode_machine_meta_json(dst_meta)
+    let wrote = try { std.sys.Fs.write_atomic(dst_mp.meta_json, raw_meta.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove_tree(dst_mp.dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_io")
+    }
+    sync_managed_ssh_config(root_dir, is_default_root)
+    Result<bloodcrate_core.MachineMeta, str>.Ok(dst_meta)
+}
+
+pub fn store_snapshot_create(
+    root_dir: str,
+    name: str,
+    raw_snap: str,
+) -> Result<str, str> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    let snap = match bloodcrate_core.validate_snapshot_name(raw_snap) {
+        .Ok(s) => s,
+        .Err(_) => return Result<str, str>.Err("machine_invalid"),
+    }
+    let .Some(meta) = read_machine_meta(root_dir, name) else {
+        return Result<str, str>.Err("machine_not_found")
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, meta.name)
+    ensure_dir_quiet(mp.snapshots_dir)
+    let dst = bloodcrate_core.machine_snapshot_path(mp, snap)
+    if (try std.sys.Fs.exists(dst)).ok() ?? false {
+        return Result<str, str>.Err("snapshot_exists")
+    }
+    clone_disk_apfs(mp.disk_path, dst)?
+    Result<str, str>.Ok(snap)
+}
+
+pub fn store_snapshot_restore(
+    root_dir: str,
+    name: str,
+    raw_snap: str,
+) -> Result<(), str> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    let snap = match bloodcrate_core.validate_snapshot_name(raw_snap) {
+        .Ok(s) => s,
+        .Err(_) => return Result<(), str>.Err("machine_invalid"),
+    }
+    let .Some(meta) = read_machine_meta(root_dir, name) else {
+        return Result<(), str>.Err("machine_not_found")
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, meta.name)
+    let src = bloodcrate_core.machine_snapshot_path(mp, snap)
+    if !((try std.sys.Fs.exists(src)).ok() ?? false) {
+        return Result<(), str>.Err("snapshot_not_found")
+    }
+    let tmp = "${mp.disk_path}.restore.tmp"
+    remove_path_quiet(tmp)
+    clone_disk_apfs(src, tmp)?
+    let ok = try { std.sys.Fs.rename(tmp, mp.disk_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        remove_path_quiet(tmp)
+        return Result<(), str>.Err("machine_io")
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn store_snapshot_delete(root_dir: str, name: str, raw_snap: str) -> Result<(), str> needs { std.sys.Fs } {
+    let snap = match bloodcrate_core.validate_snapshot_name(raw_snap) {
+        .Ok(s) => s,
+        .Err(_) => return Result<(), str>.Err("machine_invalid"),
+    }
+    let .Some(meta) = read_machine_meta(root_dir, name) else {
+        return Result<(), str>.Err("machine_not_found")
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, meta.name)
+    let target = bloodcrate_core.machine_snapshot_path(mp, snap)
+    if !((try std.sys.Fs.exists(target)).ok() ?? false) {
+        return Result<(), str>.Err("snapshot_not_found")
+    }
+    try {
+        std.sys.Fs.remove(target)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("machine_io"),
+    }
+}
+
+pub fn store_export_machine(
+    root_dir: str,
+    name: str,
+    out_path: str,
+) -> Result<u64, str> needs { std.sys.Fs, bloodcrate_sys_darwin.DarwinNative } {
+    if out_path.is_empty() {
+        return Result<u64, str>.Err("machine_invalid")
+    }
+    let .Some(meta) = read_machine_meta(root_dir, name) else {
+        return Result<u64, str>.Err("machine_not_found")
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, meta.name)
+    let raw_meta = bloodcrate_core.encode_machine_meta_json(meta)
+    let rc = bloodcrate_sys_darwin.export_sparse_archive(mp.disk_path, raw_meta.view_of(), out_path)
+    if rc != 0i32 {
+        return Result<u64, str>.Err("machine_io")
+    }
+    match bloodcrate_sys_darwin.stat_disk_usage(out_path) {
+        .Ok(st) => Result<u64, str>.Ok(st.logical_bytes),
+        .Err(_) => Result<u64, str>.Ok(0u64),
+    }
+}
+
+pub fn store_import_machine(
+    root_dir: str,
+    raw_name: str,
+    archive_path: str,
+    epoch_s: u64,
+    is_default_root: bool,
+) -> Result<bloodcrate_core.MachineMeta, str> needs { std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    let name = match bloodcrate_core.validate_machine_name(raw_name) {
+        .Ok(n) => n,
+        .Err(_) => return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid"),
+    }
+    if archive_path.is_empty() {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_invalid")
+    }
+    let mp = bloodcrate_core.machine_paths(root_dir, name)
+    if (try std.sys.Fs.exists(mp.meta_json)).ok() ?? false {
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_exists")
+    }
+    ensure_dir_quiet(mp.dir)
+    ensure_dir_quiet(mp.snapshots_dir)
+    let meta_bytes = match bloodcrate_sys_darwin.import_sparse_archive(archive_path, mp.disk_path) {
+        .Ok(b) => move b,
+        .Err(_) => {
+            let _ = try { std.sys.Fs.remove_tree(mp.dir)?; true } catch { std.sys.IoError { .. } => false }
+            return Result<bloodcrate_core.MachineMeta, str>.Err("machine_io")
+        },
+    }
+    let parsed = bloodcrate_core.parse_machine_meta_json(meta_bytes.view_of()) ?? bloodcrate_core.MachineMeta { name: name.clone() }
+    let final_meta = bloodcrate_core.MachineMeta {
+        name: name.clone(),
+        distro: parsed.distro,
+        cpus: parsed.cpus,
+        memory_mib: parsed.memory_mib,
+        balloon_min_mib: parsed.balloon_min_mib,
+        created_epoch_s: epoch_s,
+        ssh_user: parsed.ssh_user,
+    }
+    let encoded = bloodcrate_core.encode_machine_meta_json(final_meta)
+    let wrote = try { std.sys.Fs.write_atomic(mp.meta_json, encoded.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove_tree(mp.dir)?; true } catch { std.sys.IoError { .. } => false }
+        return Result<bloodcrate_core.MachineMeta, str>.Err("machine_io")
+    }
+    sync_managed_ssh_config(root_dir, is_default_root)
+    Result<bloodcrate_core.MachineMeta, str>.Ok(final_meta)
+}

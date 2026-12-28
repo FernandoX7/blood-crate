@@ -334,12 +334,16 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
             }
             let hs_t = fork {
                 let c = vmm_cli.share()
+                let mch = std.sync.Channel.new<MachineActorReq>(1u64)
+                let mc = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
                 let tc = tty_cache.share()
                 defer c.release()
+                defer mc.release()
+                defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
                 defer tc.release()
-                run_upgrade_handshaker(hs_ch, c, ms, tc)
+                run_upgrade_handshaker(hs_ch, c, mc, ms, tc)
             }
             let peer2_t = fork {
                 let p2 = std.os.from_raw(raw_peer2)
@@ -361,7 +365,7 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
                         defer c.release()
                         defer pt.release()
                         defer h.release()
-                        run_pipe_worker(pipe_ch, c, pt, h)
+                        run_pipe_reactor(pipe_ch, c, pt, h)
                     }
                     let io_ok = try {
                         let stalled_cli = std.sys.Unix.connect(sock_path)?

@@ -18,7 +18,7 @@ priv struct PipeTableInner {
 }
 
 /// Shareable state bridging non-upgrade requests on `RouteKind.Upgrade` routes
-/// (such as `POST /exec/{id}/start` with `Detach: true`) onto off-loop background pipe workers.
+/// (such as `POST /exec/{id}/start` with `Detach: true`) onto the non-blocking `Poll` pipe reactor.
 pub struct DockerPipeTable {
     priv state: std.sync.Shared<std.sync.Mutex<PipeTableInner>>,
 }
@@ -118,114 +118,6 @@ pub fn DockerPipeTable.drain_actions(t: DockerPipeTable, mut out: Vec<http.PipeA
     })
     for act in move taken {
         out.push(move act)
-    }
-}
-
-priv fn upstream_headers_to_client_headers(head: UpstreamHead) -> http.ClientHeaders {
-    let h = http.ClientHeaders.new()
-    if !head.content_type.is_empty() {
-        let _ = try { h.set("Content-Type", head.content_type)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    for pair in head.headers {
-        let _ = try { h.append(pair.0, pair.1)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    move h
-}
-
-/// Runs off the HTTP Exchange loop to serve non-upgrade requests on Upgrade routes (`POST /exec/{id}/start` `Detach: true`).
-pub fn run_pipe_worker(
-    ch: std.sync.Channel<PipeJob>,
-    vmm_cli: VmmClient,
-    pipe_tbl: DockerPipeTable,
-    handle: http.ServerHandle,
-) needs { std.sys.Net, std.sys.Poll } {
-    while true {
-        let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
-        if pipe_tbl.is_cancelled(job.conn) {
-            continue
-        }
-        let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT)
-        let .Ok(vsock_fd) = move vsock_res else {
-            if !pipe_tbl.is_cancelled(job.conn) {
-                pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                    conn: job.conn,
-                    meta: job.meta,
-                    status: 503u16,
-                    head_only: job.head_only,
-                })
-                handle.wake()
-            }
-            continue
-        }
-        let head_res = upstream_send_and_read_head(vsock_fd, job.req_wire.view_of(), 60000u64)
-        match move head_res {
-            .Err(_) => {
-                std.sys.Net.close_quiet(move vsock_fd)
-                if !pipe_tbl.is_cancelled(job.conn) {
-                    pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                        conn: job.conn,
-                        meta: job.meta,
-                        status: 502u16,
-                        head_only: job.head_only,
-                    })
-                    handle.wake()
-                }
-            },
-            .Ok((head, trailing)) => {
-                let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 60000u64, job.head_only)
-                std.sys.Net.close_quiet(move vsock_fd)
-                if pipe_tbl.is_cancelled(job.conn) {
-                    continue
-                }
-                match move body_res {
-                    .Err(_) => {
-                        pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                            conn: job.conn,
-                            meta: job.meta,
-                            status: 502u16,
-                            head_only: job.head_only,
-                        })
-                    },
-                    .Ok(body) => {
-                        let has_body = !job.head_only
-                            && head.status != 204u16
-                            && head.status != 304u16
-                            && !(head.status >= 100u16 && head.status < 200u16)
-                        let headers = upstream_headers_to_client_headers(head)
-                        pipe_tbl.push_action(http.PipeAction.OpenedHead {
-                            conn: job.conn,
-                            meta: job.meta,
-                            status: head.status,
-                            headers: move headers,
-                            head_only: job.head_only,
-                            minor: job.minor,
-                            has_body,
-                        })
-                        if has_body {
-                            pipe_tbl.push_action(http.PipeAction.Chunk {
-                                conn: job.conn,
-                                meta: job.meta,
-                                flight: job.flight,
-                                chunk: move body,
-                                done: true,
-                                minor: job.minor,
-                            })
-                        }
-                    },
-                }
-                handle.wake()
-            },
-        }
     }
 }
 
