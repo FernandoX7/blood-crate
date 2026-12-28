@@ -5,6 +5,7 @@ priv const VSOCK_RPC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_PORT
 priv const VSOCK_DOCKER_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
 priv const VSOCK_SHELL_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
 priv const SIGTERM_NUM: i32 = 15i32
+priv const SIGKILL_NUM: i32 = 9i32
 priv const RESTART_BACKOFF_NS: u64 = 2000000000u64
 
 priv fn log_line(msg: str) needs { bloodcrate_sys_linux.LinuxNative } {
@@ -34,6 +35,8 @@ priv fn mount_or_log(source: str, target: str, fstype: str) needs { bloodcrate_s
 
 priv fn load_boot_modules() needs { bloodcrate_sys_linux.LinuxNative } {
     let mods: Vec<str> = [
+        "/lib/modules/rng-core.ko",
+        "/lib/modules/virtio-rng.ko",
         "/lib/modules/vsock.ko",
         "/lib/modules/vmw_vsock_virtio_transport_common.ko",
         "/lib/modules/vmw_vsock_virtio_transport.ko",
@@ -166,6 +169,8 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
         let _ = bloodcrate_sys_linux.write_file_bytes("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
     }
 
+    state.containerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/containerd")
+    state.dockerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/dockerd")
     state.containerd_pid = start_containerd()
     state.dockerd_pid = start_dockerd()
     log_line("rootfs=ok ip=${state.ip_addr} containerd_pid=${state.containerd_pid} dockerd_pid=${state.dockerd_pid}")
@@ -173,8 +178,6 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
 }
 
 pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.LinuxNative } {
-    let restart_containerd = false
-    let restart_dockerd = false
     while true {
         let pid = bloodcrate_sys_linux.reap_one()
         if pid <= 0i32 {
@@ -182,39 +185,82 @@ pub fn reap_and_supervise(mut state: RuntimeState) needs { bloodcrate_sys_linux.
         }
         if state.disk_mounted && pid == state.containerd_pid {
             state.containerd_pid = -1i32
-            restart_containerd = true
         } else if state.disk_mounted && pid == state.dockerd_pid {
             state.dockerd_pid = -1i32
-            restart_dockerd = true
         }
     }
-    if !state.disk_mounted || (!restart_containerd && !restart_dockerd) {
+    if !state.disk_mounted {
+        return
+    }
+    let need_containerd = state.containerd_enabled && state.containerd_pid <= 0i32
+    let need_dockerd = state.dockerd_enabled && state.dockerd_pid <= 0i32
+    if !need_containerd && !need_dockerd {
         return
     }
     let now = std.perf.now_ns()
-    if now >= state.last_restart_ns && (now - state.last_restart_ns) < RESTART_BACKOFF_NS {
+    if state.last_restart_ns > 0u64 && now >= state.last_restart_ns && (now - state.last_restart_ns) < RESTART_BACKOFF_NS {
         return
     }
-    state.last_restart_ns = now
-    if restart_containerd && state.containerd_pid <= 0i32 {
+    state.last_restart_ns = if now == 0u64 { 1u64 } else { now }
+    if need_containerd {
         state.containerd_pid = start_containerd()
         log_line("restarted containerd pid=${state.containerd_pid}")
     }
-    if restart_dockerd && state.dockerd_pid <= 0i32 {
+    if need_dockerd {
         state.dockerd_pid = start_dockerd()
         log_line("restarted dockerd pid=${state.dockerd_pid}")
     }
 }
 
-priv fn stop_supervised_daemons(state: RuntimeState) needs { bloodcrate_sys_linux.LinuxNative } {
+priv fn poll_sleep_guest_ms(ms: u64) needs { std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer {
+        let _ = close_poller_quiet(mut poller)
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    let _ = try {
+        std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(ms * 1000000u64))?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}
+
+priv fn stop_supervised_daemons(mut state: RuntimeState) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
     if state.dockerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGTERM_NUM)
     }
     if state.containerd_pid > 1i32 {
         let _ = bloodcrate_sys_linux.kill_pid(state.containerd_pid, SIGTERM_NUM)
     }
+    let deadline = std.perf.now_ns() + 1500000000u64
+    while (state.dockerd_pid > 1i32 || state.containerd_pid > 1i32) && std.perf.now_ns() < deadline {
+        while true {
+            let pid = bloodcrate_sys_linux.reap_one()
+            if pid <= 0i32 {
+                break
+            }
+            if pid == state.dockerd_pid {
+                state.dockerd_pid = -1i32
+            } else if pid == state.containerd_pid {
+                state.containerd_pid = -1i32
+            }
+        }
+        if state.dockerd_pid <= 1i32 && state.containerd_pid <= 1i32 {
+            break
+        }
+        poll_sleep_guest_ms(25u64)
+    }
+    if state.dockerd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.dockerd_pid, SIGKILL_NUM)
+    }
+    if state.containerd_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(state.containerd_pid, SIGKILL_NUM)
+    }
     if state.dockerd_pid > 1i32 || state.containerd_pid > 1i32 {
-        let _ = bloodcrate_sys_linux.run_shell_wait("sleep 0.4; sync", 2000u32)
+        poll_sleep_guest_ms(50u64)
+        while bloodcrate_sys_linux.reap_one() > 0i32 {}
     }
 }
 
@@ -278,7 +324,7 @@ pub fn main() -> u8 {
 
         let rc = run_guest_reactor(rpc_listener, docker_listener, shell_listener, mut state)
         log_line("BLOODCRATE_GUEST_SHUTDOWN")
-        stop_supervised_daemons(state)
+        stop_supervised_daemons(mut state)
         let _ = bloodcrate_sys_linux.poweroff()
         rc
     }

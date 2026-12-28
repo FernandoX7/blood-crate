@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_guest_init
+
+priv const MAX_RX_BYTES: u64 = bloodcrate_wire.MAX_FRAME_BYTES + bloodcrate_wire.FRAME_HEADER_BYTES
+priv const MAX_TX_BYTES: u64 = 131072u64
+
+pub struct RpcSlot {
+    pub active: bool = false,
+    pub fd: i32 = -1i32,
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub read_eof: bool = false,
+    pub write_closed: bool = false,
+    pub alloc: bloodcrate_sys_linux.AllocSlot = bloodcrate_sys_linux.AllocSlot {},
+}
+
+pub fn close_rpc_slot(mut poller: std.sys.Poller, mut s: RpcSlot) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if !s.active {
+        return
+    }
+    let _ = sync_raw_interest(mut poller, s.fd, 0u64, mut s.reg, false, false)
+    bloodcrate_sys_linux.close_raw_fd(s.fd)
+    let _ = bloodcrate_sys_linux.free_pages_slot(mut s.alloc)
+    s.active = false
+    s.fd = -1i32
+    s.rx.clear()
+    s.tx.clear()
+    s.read_eof = false
+    s.write_closed = false
+}
+
+priv fn read_meminfo() -> (u64, u64) needs { bloodcrate_sys_linux.LinuxNative } {
+    match bloodcrate_sys_linux.read_file_bounded("/proc/meminfo", 8192u64) {
+        .Ok(raw) => {
+            let text = std.text.from_utf8_lossy(raw.view_of())
+            let avail = bloodcrate_core.parse_meminfo_kb(text, "MemAvailable:") ?? 0u64
+            let total = bloodcrate_core.parse_meminfo_kb(text, "MemTotal:") ?? 0u64
+            (avail, total)
+        },
+        .Err(_) => (0u64, 0u64),
+    }
+}
+
+priv fn handle_rpc_request(
+    move req: bloodcrate_wire.GuestRequest,
+    mut slot: RpcSlot,
+    state: RuntimeState,
+    mut should_shutdown: bool,
+) -> bloodcrate_wire.GuestResponse needs { bloodcrate_sys_linux.LinuxNative } {
+    match req {
+        .Ping { seq, payload } => {
+            let now = std.perf.now_ns()
+            let elapsed_ms = if now >= state.boot_ns { (now - state.boot_ns) / 1000000u64 } else { 0u64 }
+            bloodcrate_wire.GuestResponse.Pong { seq, echo: payload, guest_uptime_ms: elapsed_ms }
+        },
+        .VirtioFsProbe { path } => {
+            match bloodcrate_sys_linux.read_file_bounded(path, 4096u64) {
+                .Ok(raw) => bloodcrate_wire.GuestResponse.VirtioFsResult {
+                    ok: true,
+                    content: std.text.from_utf8_lossy(raw.view_of()),
+                    error_code: 0i32,
+                },
+                .Err(code) => bloodcrate_wire.GuestResponse.VirtioFsResult { ok: false, content: "", error_code: code },
+            }
+        },
+        .AllocMem { megabytes, fill_byte } => {
+            let rc = bloodcrate_sys_linux.alloc_pages_slot(mut slot.alloc, megabytes, fill_byte)
+            if rc < 0i64 {
+                bloodcrate_wire.GuestResponse.Error { code: (-rc).to_i32(), message: "alloc_pages failed" }
+            } else {
+                let (avail, total) = read_meminfo()
+                bloodcrate_wire.GuestResponse.MemResult {
+                    allocated_mb: slot.alloc.megabytes,
+                    mem_available_kb: avail,
+                    mem_total_kb: total,
+                }
+            }
+        },
+        .FreeMem => {
+            let _ = bloodcrate_sys_linux.free_pages_slot(mut slot.alloc)
+            let (avail, total) = read_meminfo()
+            bloodcrate_wire.GuestResponse.MemResult {
+                allocated_mb: 0u32,
+                mem_available_kb: avail,
+                mem_total_kb: total,
+            }
+        },
+        .MemInfo => {
+            let (avail, total) = read_meminfo()
+            bloodcrate_wire.GuestResponse.MemResult {
+                allocated_mb: slot.alloc.megabytes,
+                mem_available_kb: avail,
+                mem_total_kb: total,
+            }
+        },
+        .RunTrim { path } => {
+            let target = if path.is_empty() { "/" } else { path }
+            match bloodcrate_sys_linux.fstrim_mount(target) {
+                .Ok(trimmed) => bloodcrate_wire.GuestResponse.TrimResult { ok: true, trimmed_bytes: trimmed, error_code: 0i32 },
+                .Err(code) => bloodcrate_wire.GuestResponse.TrimResult { ok: false, trimmed_bytes: 0u64, error_code: code },
+            }
+        },
+        .RuntimeStatus => {
+            let now = std.perf.now_ns()
+            let up = if now >= state.boot_ns { (now - state.boot_ns) / 1000000u64 } else { 0u64 }
+            let docker_ready = bloodcrate_sys_linux.path_exists(DOCKER_SOCK_PATH)
+            bloodcrate_wire.GuestResponse.RuntimeInfo {
+                disk_mounted: state.disk_mounted,
+                net_up: state.net_up,
+                docker_ready,
+                ip_addr: state.ip_addr.clone(),
+                guest_uptime_ms: up,
+            }
+        },
+        .Shutdown => {
+            should_shutdown = true
+            bloodcrate_wire.GuestResponse.Ack
+        },
+    }
+}
+
+pub fn step_rpc_slot(
+    ev: std.sys.PollEvent,
+    mut slot: RpcSlot,
+    state: RuntimeState,
+    mut scratch: std.bytes.Bytes,
+    mut shutdown_requested: bool,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if !slot.active {
+        return
+    }
+    if ev.writable && !slot.tx.is_empty() && !slot.write_closed {
+        if !flush_raw_tx(slot.fd, mut slot.tx) {
+            slot.write_closed = true
+        }
+    }
+    if (ev.readable || ev.hangup) && !slot.read_eof && !shutdown_requested && slot.tx.len() < MAX_TX_BYTES {
+        while slot.rx.len() < MAX_RX_BYTES {
+            let room = MAX_RX_BYTES - slot.rx.len()
+            let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+            match bloodcrate_sys_linux.try_read_raw(slot.fd, mut scratch.slice_mut(0u64, want)) {
+                .Bytes(n) => slot.rx.push_bytes(scratch.view_range(0u64, n)),
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof => {
+                    slot.read_eof = true
+                    break
+                },
+                .Error { .. } => {
+                    slot.read_eof = true
+                    slot.write_closed = true
+                    break
+                },
+            }
+        }
+        while !slot.write_closed && !shutdown_requested {
+            let maybe = try { bloodcrate_wire.try_extract_frame(mut slot.rx)? } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => {
+                    slot.read_eof = true
+                    slot.write_closed = true
+                    Option<Vec<u8>>.None
+                }
+            }
+            let .Some(payload) = maybe else { break }
+            let resp = try {
+                let req = bloodcrate_wire.decode_request(payload.view_of())?
+                handle_rpc_request(move req, mut slot, state, mut shutdown_requested)
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed =>
+                    bloodcrate_wire.GuestResponse.Error { code: 22i32, message: "malformed frame" }
+            }
+            let encoded = try { bloodcrate_wire.encode_response(resp)? } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => break
+            }
+            slot.tx.push_bytes(encoded.view_of())
+        }
+        if !slot.tx.is_empty() && !slot.write_closed {
+            if !flush_raw_tx(slot.fd, mut slot.tx) {
+                slot.write_closed = true
+            }
+        }
+    }
+    if ev.error {
+        slot.read_eof = true
+        slot.write_closed = true
+    }
+}
+
+pub fn accept_rpc_clients(listener: std.os.Fd, mut slots: Vec<RpcSlot>) needs { bloodcrate_sys_linux.LinuxNative } {
+    while true {
+        match bloodcrate_sys_linux.vsock_accept(listener) {
+            .Ok(client) => {
+                let raw = std.os.into_raw(move client)
+                let placed = for i in 0u64..slots.len() {
+                    if !slots[i].active {
+                        slots[i].active = true
+                        slots[i].fd = raw
+                        slots[i].rx.clear()
+                        slots[i].tx.clear()
+                        slots[i].reg = Option<std.sys.Interest>.None
+                        slots[i].read_eof = false
+                        slots[i].write_closed = false
+                        slots[i].alloc = bloodcrate_sys_linux.AllocSlot {}
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !placed {
+                    bloodcrate_sys_linux.close_raw_fd(raw)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}

@@ -6,7 +6,7 @@ Package {
         symbols: ["bc_linux_*"]
         common: Link { include_dirs: ["csrc"] }
         linux: Link {
-            c_sources: ["csrc/sys_linux.c"]
+            c_sources: ["csrc/sys_linux.c", "csrc/sys_linux_proc.c"]
             c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
         }
         macos: Link {

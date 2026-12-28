@@ -2,10 +2,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -14,11 +12,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
-#include <sys/wait.h>
-#include <sys/reboot.h>
-#include <linux/reboot.h>
 #include <linux/vm_sockets.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "sys_linux.h"
@@ -30,13 +24,6 @@ struct bc_fstrim_range {
 };
 
 #define BC_FITRIM _IOWR('X', 121, struct bc_fstrim_range)
-
-static char *const BC_DEFAULT_ENVP[] = {
-    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME=/root",
-    "TERM=xterm-256color",
-    NULL
-};
 
 static void bc_mkdir_p(const char *path) {
     if (path == NULL || path[0] == '\0') {
@@ -364,175 +351,4 @@ int32_t bc_linux_fstrim(const char *mount_path, uint64_t *trimmed_bytes_out) {
     }
     close(fd);
     return rc;
-}
-
-int32_t bc_linux_spawn_shell_bg(const char *cmd, const char *log_path) {
-    if (cmd == NULL || cmd[0] == '\0') {
-        return -EINVAL;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        return -errno;
-    }
-    if (pid == 0) {
-        (void)setsid();
-        int dn = open("/dev/null", O_RDONLY);
-        if (dn >= 0) {
-            (void)dup2(dn, 0);
-            if (dn > 2) close(dn);
-        }
-        if (log_path != NULL && log_path[0] != '\0') {
-            int lf = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (lf >= 0) {
-                (void)dup2(lf, 1);
-                (void)dup2(lf, 2);
-                if (lf > 2) close(lf);
-            }
-        }
-        char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
-        _exit(127);
-    }
-    return (int32_t)pid;
-}
-
-int32_t bc_linux_run_shell_wait(const char *cmd, uint32_t timeout_ms) {
-    if (cmd == NULL || cmd[0] == '\0') {
-        return -EINVAL;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        return -errno;
-    }
-    if (pid == 0) {
-        char *argv[] = { "/bin/sh", "-c", (char *)cmd, NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
-        _exit(127);
-    }
-    uint32_t waited = 0;
-    for (;;) {
-        int status = 0;
-        pid_t got = waitpid(pid, &status, WNOHANG);
-        if (got == pid) {
-            if (WIFEXITED(status)) {
-                return WEXITSTATUS(status);
-            }
-            return 128 + WTERMSIG(status);
-        }
-        if (got < 0) {
-            return -errno;
-        }
-        if (timeout_ms > 0 && waited >= timeout_ms) {
-            (void)kill(pid, SIGKILL);
-            (void)waitpid(pid, &status, 0);
-            return -ETIMEDOUT;
-        }
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
-        (void)nanosleep(&ts, NULL);
-        waited += 20u;
-    }
-}
-
-int32_t bc_linux_open_pty_shell(int32_t *child_pid_out) {
-    if (child_pid_out != NULL) {
-        *child_pid_out = -1;
-    }
-    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
-    if (master < 0) {
-        return -errno;
-    }
-    int unlock = 0;
-    if (ioctl(master, TIOCSPTLCK, &unlock) != 0) {
-        int saved = errno;
-        close(master);
-        return -saved;
-    }
-    unsigned int ptn = 0;
-    if (ioctl(master, TIOCGPTN, &ptn) != 0) {
-        int saved = errno;
-        close(master);
-        return -saved;
-    }
-    char slave_path[64];
-    snprintf(slave_path, sizeof(slave_path), "/dev/pts/%u", ptn);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        int saved = errno;
-        close(master);
-        return -saved;
-    }
-    if (pid == 0) {
-        close(master);
-        (void)setsid();
-        int slave = open(slave_path, O_RDWR);
-        if (slave < 0) {
-            _exit(126);
-        }
-        (void)ioctl(slave, TIOCSCTTY, 0);
-        (void)dup2(slave, 0);
-        (void)dup2(slave, 1);
-        (void)dup2(slave, 2);
-        if (slave > 2) {
-            close(slave);
-        }
-        char *argv[] = { "-sh", NULL };
-        execve("/bin/sh", argv, BC_DEFAULT_ENVP);
-        _exit(127);
-    }
-    if (child_pid_out != NULL) {
-        *child_pid_out = (int32_t)pid;
-    }
-    return master;
-}
-
-int32_t bc_linux_reap_one(int32_t *exit_code_out) {
-    int status = 0;
-    pid_t got = waitpid(-1, &status, WNOHANG);
-    if (got <= 0) {
-        return 0;
-    }
-    if (exit_code_out != NULL) {
-        *exit_code_out = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    }
-    return (int32_t)got;
-}
-
-int32_t bc_linux_kill_pid(int32_t pid, int32_t sig) {
-    if (pid <= 1) {
-        return -EINVAL;
-    }
-    if (kill((pid_t)pid, (int)sig) != 0) {
-        return -errno;
-    }
-    return 0;
-}
-
-int64_t bc_linux_write_console(const uint8_t *buf, size_t len) {
-    if (buf == NULL || len == 0) {
-        return 0;
-    }
-    size_t written = 0;
-    while (written < len) {
-        ssize_t n = write(1, buf + written, len - written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        if (n == 0) {
-            break;
-        }
-        written += (size_t)n;
-    }
-    return (int64_t)written;
-}
-
-int32_t bc_linux_poweroff(void) {
-    sync();
-    if (reboot(LINUX_REBOOT_CMD_POWER_OFF) != 0) {
-        return -errno;
-    }
-    return 0;
 }

@@ -14,6 +14,8 @@ KERNEL_SHA="0f83056e9cdd366f7e75eba4dc738c823b573d04c194a4c196285f351b4878ea"
 KVER="6.12.123-0-virt"
 
 BOOT_MODS=(
+  "kernel/drivers/char/hw_random/rng-core.ko.gz"
+  "kernel/drivers/char/hw_random/virtio-rng.ko.gz"
   "kernel/net/vmw_vsock/vsock.ko.gz"
   "kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz"
   "kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz"
