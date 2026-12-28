@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <malloc/malloc.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -28,6 +29,10 @@ int64_t bc_darwin_phys_footprint(int32_t pid) {
         return -(int64_t)errno;
     }
     return (int64_t)ri.ri_phys_footprint;
+}
+
+void bc_darwin_relieve_malloc_pressure(void) {
+    (void)malloc_zone_pressure_relief(NULL, 0);
 }
 
 int64_t bc_darwin_fd_read_nonblock(int32_t fd, uint8_t *buf, size_t len) {

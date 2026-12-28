@@ -4,6 +4,7 @@ namespace bloodcrate_sys_darwin
 pub shareable extern service DarwinNative {
     fn getpid() -> i32 = "bc_darwin_getpid"
     fn phys_footprint(pid: i32) -> i64 = "bc_darwin_phys_footprint"
+    fn relieve_malloc_pressure() = "bc_darwin_relieve_malloc_pressure"
     fn fd_read_nonblock(fd: i32, mut buf: [u8]) -> i64 = "bc_darwin_fd_read_nonblock"
     fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_darwin_fd_write_nonblock"
     fn set_nonblocking(fd: i32) -> i32 = "bc_darwin_set_nonblocking"
@@ -62,6 +63,10 @@ pub fn self_phys_footprint_bytes() -> Option<u64> needs { DarwinNative } {
     } else {
         Option<u64>.Some(raw.to_u64())
     }
+}
+
+pub fn relieve_malloc_pressure() needs { DarwinNative } {
+    DarwinNative.relieve_malloc_pressure()
 }
 
 pub fn try_read_fd(fd: std.os.Fd, mut scratch: [u8]) -> NonblockIo needs { DarwinNative } {

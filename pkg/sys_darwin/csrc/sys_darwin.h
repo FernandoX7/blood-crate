@@ -7,6 +7,7 @@
 
 int32_t bc_darwin_getpid(void);
 int64_t bc_darwin_phys_footprint(int32_t pid);
+void bc_darwin_relieve_malloc_pressure(void);
 int64_t bc_darwin_fd_read_nonblock(int32_t fd, uint8_t *buf, size_t len);
 int64_t bc_darwin_fd_write_nonblock(int32_t fd, const uint8_t *buf, size_t len);
 int32_t bc_darwin_set_nonblocking(int32_t fd);

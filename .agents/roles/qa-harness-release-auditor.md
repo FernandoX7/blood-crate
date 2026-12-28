@@ -18,6 +18,7 @@ owns:
   - scripts/verify-e2e-net.sh
   - scripts/verify-e2e-machines.sh
   - scripts/verify-e2e-gui.sh
+  - scripts/profile-perf.sh
 reads:
   - workspace.blood
   - package.lock

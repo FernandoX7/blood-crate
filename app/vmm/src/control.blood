@@ -367,6 +367,7 @@ priv fn handle_control_client(
                         }
                     }
                     if set_ok {
+                        bloodcrate_sys_darwin.relieve_malloc_pressure()
                         send_vmm_reply_only(client, bloodcrate_wire.VmmReply.Ack)
                     }
                 },
@@ -451,6 +452,7 @@ pub fn serve_vmm_control_loop(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
     let console_eof = false
     let echo_stdout = log_raw < 0i32
+    bloodcrate_sys_darwin.relieve_malloc_pressure()
 
     while !console_eof {
         let n_ev = try {

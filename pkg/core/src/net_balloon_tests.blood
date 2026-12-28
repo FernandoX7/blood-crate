@@ -115,7 +115,9 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     let raw_under = build_test_dns_query(0x1235u16, "api_web.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_under) = parse_dns_query(raw_under.view_of()) else { assert false; return }
     assert resolve_bloodcrate_dns(q_under, zone) == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
-    let resp_api = build_dns_response(q_api, lu_api)
+    let resp_api_b = std.bytes.Bytes.with_capacity(64u64)
+    build_dns_response_into(q_api, lu_api, mut resp_api_b)
+    let resp_api = resp_api_b.view_of()
     assert resp_api.len() >= 12u64 + q_api.question_wire.len() + 16u64
     // Transaction ID echoed, ANCOUNT == 1, last 4 bytes == 127.0.0.1
     assert resp_api[0u64] == 0x12u8
@@ -135,7 +137,9 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     let .Some(q_aaaa) = parse_dns_query(raw_aaaa.view_of()) else { assert false; return }
     let lu_aaaa = resolve_bloodcrate_dns(q_aaaa, zone)
     assert lu_aaaa == DnsLookup.NoData
-    let resp_aaaa = build_dns_response(q_aaaa, lu_aaaa)
+    let resp_aaaa_b = std.bytes.Bytes.with_capacity(64u64)
+    build_dns_response_into(q_aaaa, lu_aaaa, mut resp_aaaa_b)
+    let resp_aaaa = resp_aaaa_b.view_of()
     assert (resp_aaaa[3u64] & 0x0Fu8) == DNS_RCODE_NOERROR
     assert resp_aaaa[7u64] == 0u8
 

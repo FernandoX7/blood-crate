@@ -36,13 +36,6 @@ priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn check_ssh_config_installed(root_dir: str, home_dir: str) -> bool needs { std.sys.Fs } {
-    let managed = std.path.join(std.path.join(root_dir, "ssh"), "config")
-    let user_cfg = std.path.join(std.path.join(home_dir, ".ssh"), "config")
-    let existing = (try std.sys.Fs.read_text(user_cfg)).ok() ?? ""
-    existing.contains(managed)
-}
-
 priv fn install_ssh_config(cfg: BackendConfig, machines: [MachineItem]) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
     let ssh_dir = std.path.join(cfg.root_dir, "ssh")
     let managed = std.path.join(ssh_dir, "config")
@@ -99,78 +92,6 @@ pub fn resolve_sibling_tool(name: str, fallback: str) -> str needs { std.sys.Fs,
         }
     }
     fallback.clone()
-}
-
-pub fn fetch_dashboard_snapshot(cfg: BackendConfig) -> DashboardSnapshot needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-} {
-    let snap = DashboardSnapshot {}
-    let dns_installed = file_exists_quiet(bloodcrate_core.DEFAULT_RESOLVER_PATH)
-    let ssh_installed = check_ssh_config_installed(cfg.root_dir, cfg.home_dir)
-    snap.telemetry.docker_sock = cfg.docker_sock.clone()
-    snap.telemetry.dns_resolver_installed = dns_installed
-    snap.telemetry.ssh_config_installed = ssh_installed
-
-    let st_resp = match gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 2500u64) {
-        .Ok(r) => move r,
-        .Err(_) => return snap,
-    }
-    if st_resp.status != 200u16 {
-        return snap
-    }
-    let .Some(tel) = parse_telemetry_json(st_resp.body.view_of()) else {
-        return snap
-    }
-    tel.dns_resolver_installed = dns_installed
-    tel.ssh_config_installed = ssh_installed
-    if tel.docker_sock.is_empty() {
-        tel.docker_sock = cfg.docker_sock.clone()
-    }
-    let dom = tel.dns_domain.clone()
-    snap.telemetry = move tel
-
-    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines", b"", 4000u64) is .Ok(mr) {
-        if mr.status == 200u16 {
-            let ms = parse_machines_list(mr.body.view_of(), dom)
-            for i in 0u64..ms.len() {
-                if ms[i].snapshot_count > 0u64 {
-                    let mname = ms[i].name.clone()
-                    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines/$mname/snapshots", b"", 4000u64) is .Ok(sr) {
-                        if sr.status == 200u16 {
-                            ms[i].snapshots = parse_machine_snapshots(sr.body.view_of())
-                        }
-                    }
-                }
-            }
-            snap.machines = move ms
-        }
-    }
-    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/df", b"", 8000u64) is .Ok(dr) {
-        if dr.status == 200u16 {
-            snap.storage = parse_storage_summary(dr.body.view_of())
-        }
-    }
-    if snap.telemetry.docker_ready {
-        if gui_http_request(cfg.docker_sock, "GET", "/containers/json?all=1", b"", 4000u64) is .Ok(cr) {
-            if cr.status == 200u16 {
-                snap.containers = parse_containers_list(cr.body.view_of(), dom)
-            }
-        }
-        if gui_http_request(cfg.docker_sock, "GET", "/images/json", b"", 4000u64) is .Ok(ir) {
-            if ir.status == 200u16 {
-                snap.images = parse_images_list(ir.body.view_of())
-            }
-        }
-        if gui_http_request(cfg.docker_sock, "GET", "/volumes", b"", 4000u64) is .Ok(vr) {
-            if vr.status == 200u16 {
-                snap.volumes = parse_volumes_list(vr.body.view_of())
-            }
-        }
-    }
-    snap
 }
 
 priv fn handle_start_runtime(cfg: BackendConfig) -> Result<(), str> needs {
@@ -423,7 +344,7 @@ priv fn exec_backend_mutation(
             }
         },
         .SetupSshConfig => {
-            let snap = fetch_dashboard_snapshot(cfg)
+            let snap = fetch_dashboard_snapshot(cfg, false, DashboardSnapshot {})
             match install_ssh_config(cfg, snap.machines.view_of()) {
                 .Ok(()) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ssh_ready", detail: "" }),
                 .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
@@ -435,11 +356,14 @@ priv fn exec_backend_mutation(
 }
 
 /// Non-blocking daemon control actor running completely off the Metal render thread.
-/// Coalesces queued periodic `RefreshAll` requests so slow operations never accumulate refresh backlogs.
+/// Drives periodic background polling itself and suppresses duplicate Snapshot events when
+/// visible state has not changed, keeping Metal UI idle CPU near zero.
 pub fn run_daemon_worker(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<BackendCmd>,
     ev_sink: std.sync.Sink<BackendEvent>,
+    win_visible: std.sync.Atomic<bool>,
+    active_tab: std.sync.Atomic<u64>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs {
     std.sys.Fs,
@@ -449,21 +373,41 @@ pub fn run_daemon_worker(
     std.sys.Process,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+    let last_snap = fetch_dashboard_snapshot(cfg, true, DashboardSnapshot {})
+    let last_assets_ns = std.perf.now_ns()
+    let last_status_emit_ns = last_assets_ns
+    let last_poll_ns = last_assets_ns
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(last_snap.clone()))
+
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let pending_refresh = false
+        let force_assets = false
         let shutdown_now = false
-        match cmd_ch.recv_timeout(150000000u64) {
+        match cmd_ch.recv_timeout(250000000u64) {
             .Ok(cmd) => match cmd {
                 .Shutdown => break,
-                .RefreshAll => pending_refresh = true,
+                .RefreshAll => {
+                    pending_refresh = true
+                    force_assets = true
+                },
                 .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
                 other => {
                     let _ = exec_backend_mutation(cfg, other, ev_sink)
                     pending_refresh = true
+                    force_assets = true
                 },
             },
-            .Err(.Timeout) => continue,
+            .Err(.Timeout) => {
+                let now = std.perf.now_ns()
+                let poll_ms = if win_visible.load(std.sync.Ordering.Acquire) {
+                    TOK_POLL_ACTIVE_MS
+                } else {
+                    TOK_POLL_IDLE_MS
+                }
+                if now >= last_poll_ns && (now - last_poll_ns) >= poll_ms * 1000000u64 {
+                    pending_refresh = true
+                }
+            },
             .Err(.Closed) => break,
         }
         // Drain any immediately queued commands; coalesce multiple RefreshAll into one snapshot.
@@ -471,11 +415,15 @@ pub fn run_daemon_worker(
             match cmd_ch.try_recv() {
                 .Ok(next_cmd) => match next_cmd {
                     .Shutdown => { shutdown_now = true; break },
-                    .RefreshAll => pending_refresh = true,
+                    .RefreshAll => {
+                        pending_refresh = true
+                        force_assets = true
+                    },
                     .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
                     other => {
                         let _ = exec_backend_mutation(cfg, other, ev_sink)
                         pending_refresh = true
+                        force_assets = true
                     },
                 },
                 .Err(.Empty) => break,
@@ -484,7 +432,26 @@ pub fn run_daemon_worker(
         }
         if shutdown_now { break }
         if pending_refresh {
-            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(fetch_dashboard_snapshot(cfg)))
+            let now = std.perf.now_ns()
+            let tab_id = active_tab.load(std.sync.Ordering.Acquire)
+            let on_storage = tab_id == 2u64
+            let on_settings = tab_id == 3u64
+            let need_assets = force_assets || on_storage || (now >= last_assets_ns && (now - last_assets_ns) >= 15000000000u64)
+            let allow_cosmetic = now >= last_status_emit_ns && (now - last_status_emit_ns) >= 10000000000u64
+            let next_snap = fetch_dashboard_snapshot(cfg, need_assets, last_snap)
+            last_poll_ns = std.perf.now_ns()
+            if need_assets {
+                last_assets_ns = last_poll_ns
+            }
+            let diff_opts = SnapshotDiffOpts {
+                on_settings_tab: on_settings,
+                include_status_text: allow_cosmetic,
+            }
+            if force_assets || !snapshot_visually_eq(last_snap, next_snap, diff_opts) {
+                last_snap = next_snap.clone()
+                last_status_emit_ns = last_poll_ns
+                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(move next_snap))
+            }
         }
     }
 }

@@ -110,9 +110,13 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
     framed.push_bytes([2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8])
     framed.push_str("err\n")
     let d0 = DockerLogDemuxer.new()
-    assert d0.feed(framed.view_of()) == "hello\nerr\n"
+    let d0_out = std.bytes.Bytes.new()
+    d0.feed_into(framed.view_of(), mut d0_out)
+    assert std.text.from_utf8_lossy(d0_out.view_of()) == "hello\nerr\n"
     let d1 = DockerLogDemuxer.new()
-    assert d1.feed(b"plain tty line\r\n") == "plain tty line\r\n"
+    let d1_out = std.bytes.Bytes.new()
+    d1.feed_into(b"plain tty line\r\n", mut d1_out)
+    assert std.text.from_utf8_lossy(d1_out.view_of()) == "plain tty line\r\n"
 
     // Incremental HTTP chunk decoding across partial boundaries (GuiChunkDecoder).
     let cdec = GuiChunkDecoder.new()
@@ -151,10 +155,10 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
     f2.push_str("SPLIT_2\n")
     let assembled = std.bytes.Bytes.new()
     let fv = f2.view_of()
-    assembled.push_str(dmx.feed(fv[0u64..3u64]))
-    assembled.push_str(dmx.feed(fv[3u64..11u64]))
-    assembled.push_str(dmx.feed(fv[11u64..21u64]))
-    assembled.push_str(dmx.feed(fv[21u64..fv.len()]))
+    dmx.feed_into(fv[0u64..3u64], mut assembled)
+    dmx.feed_into(fv[3u64..11u64], mut assembled)
+    dmx.feed_into(fv[11u64..21u64], mut assembled)
+    dmx.feed_into(fv[21u64..fv.len()], mut assembled)
     assert ((try assembled.to_str()).ok() ?? "") == "SPLIT_1\nSPLIT_2\n"
 
     // LogViewerState partial line + CRLF assembly.
@@ -354,10 +358,12 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             }
             assert srv_ok
 
+            let win_vis = std.sync.Atomic.new<bool>(true)
+            let act_tab = std.sync.Atomic.new<u64>(0u64)
             let d_t = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_bg)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, win_vis, act_tab, stop_bg)
             }
             let l_t = fork {
                 let es = ev_ch.sink()
@@ -457,4 +463,26 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             assert state.term_state.visible_lines()[0u64].trim() == "CTR_EXEC_READY"
         }
     }
+}
+
+test "snapshot_visually_eq throttles cosmetic relative-time ticks but never hides state changes" {
+    let a = DashboardSnapshot {}
+    a.telemetry.connected = true
+    a.telemetry.vm_uptime_ms = 1000u64
+    a.containers.push(ContainerItem {
+        id: "abcdef123456",
+        short_id: "abcdef123456",
+        name: "web",
+        image: "alpine",
+        state: "running",
+        status: "Up 10 seconds",
+    })
+    let b = a.clone()
+    b.telemetry.vm_uptime_ms = 2500u64
+    b.containers[0u64].status = "Up 12 seconds"
+    assert snapshot_visually_eq(a, b, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
+    assert !snapshot_visually_eq(a, b, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
+    let c = a.clone()
+    c.containers[0u64].state = "exited"
+    assert !snapshot_visually_eq(a, c, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
 }

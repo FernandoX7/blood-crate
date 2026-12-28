@@ -180,6 +180,7 @@ pub fn run_dns_server(
     }
 
     let rx = std.bytes.Bytes.with_capacity(MAX_DNS_PACKET)
+    let tx = std.bytes.Bytes.with_capacity(MAX_DNS_PACKET)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
@@ -206,9 +207,9 @@ pub fn run_dns_server(
             if bloodcrate_core.parse_dns_query(rx.view_of()) is .Some(query) {
                 let snap = store.snapshot()
                 let lookup = bloodcrate_core.resolve_bloodcrate_dns(query, snap)
-                let reply = bloodcrate_core.build_dns_response(query, lookup)
+                bloodcrate_core.build_dns_response_into(query, lookup, mut tx)
                 let _ = try {
-                    let _ = std.sys.Net.send_to(udp_fd, info.addr, reply.view_of())?
+                    let _ = std.sys.Net.send_to(udp_fd, info.addr, tx.view_of())?
                     true
                 } catch {
                     std.sys.IoError { .. } => false

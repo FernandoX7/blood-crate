@@ -13,6 +13,9 @@ int64_t bc_darwin_phys_footprint(int32_t pid) {
     return -ENOSYS;
 }
 
+void bc_darwin_relieve_malloc_pressure(void) {
+}
+
 int64_t bc_darwin_fd_read_nonblock(int32_t fd, uint8_t *buf, size_t len) {
     (void)fd;
     (void)buf;

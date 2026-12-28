@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn file_exists_quiet_snap(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn check_ssh_config_installed_snap(root_dir: str, home_dir: str) -> bool needs { std.sys.Fs } {
+    let managed = std.path.join(std.path.join(root_dir, "ssh"), "config")
+    let user_cfg = std.path.join(std.path.join(home_dir, ".ssh"), "config")
+    let existing = (try std.sys.Fs.read_text(user_cfg)).ok() ?? ""
+    existing.contains(managed)
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn containers_materially_eq(a: [ContainerItem], b: [ContainerItem]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        if ca.id != cb.id
+            || ca.short_id != cb.short_id
+            || ca.name != cb.name
+            || ca.image != cb.image
+            || ca.state != cb.state
+            || ca.dns_host != cb.dns_host
+            || ca.ports_text != cb.ports_text
+        {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct SnapshotDiffOpts {
+    pub on_settings_tab: bool = false,
+    pub include_status_text: bool = false,
+}
+
+/// Compares two snapshots for visually rendered changes, ignoring monotonic `vm_uptime_ms`,
+/// sub-4 MiB guest `/proc/meminfo` jitter (and guest-mem fields while outside Settings),
+/// and optionally relative-time-only `ContainerItem.status` ticks (`Up 12 seconds`) so
+/// steady-state background polling avoids redundant Metal GPU redraws.
+pub fn snapshot_visually_eq(
+    a: DashboardSnapshot,
+    b: DashboardSnapshot,
+    opts: SnapshotDiffOpts,
+) -> bool {
+    let ta = RuntimeTelemetry {
+        vm_uptime_ms: 0u64,
+        guest_mem_available_mib: 0u64,
+        guest_mem_cached_mib: 0u64,
+        ..a.telemetry.clone()
+    }
+    let tb = RuntimeTelemetry {
+        vm_uptime_ms: 0u64,
+        guest_mem_available_mib: 0u64,
+        guest_mem_cached_mib: 0u64,
+        ..b.telemetry.clone()
+    }
+    if ta != tb {
+        return false
+    }
+    if opts.on_settings_tab {
+        if abs_diff_u64(a.telemetry.guest_mem_available_mib, b.telemetry.guest_mem_available_mib) >= 4u64
+            || abs_diff_u64(a.telemetry.guest_mem_cached_mib, b.telemetry.guest_mem_cached_mib) >= 4u64
+        {
+            return false
+        }
+    }
+    let ctrs_eq = if opts.include_status_text {
+        a.containers == b.containers
+    } else {
+        containers_materially_eq(a.containers.view_of(), b.containers.view_of())
+    }
+    ctrs_eq
+        && a.machines == b.machines
+        && a.images == b.images
+        && a.volumes == b.volumes
+        && a.storage == b.storage
+}
+
+pub fn fetch_dashboard_snapshot(
+    cfg: BackendConfig,
+    include_storage_assets: bool,
+    prev: DashboardSnapshot,
+) -> DashboardSnapshot needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+} {
+    let snap = DashboardSnapshot {}
+    let dns_installed = file_exists_quiet_snap(bloodcrate_core.DEFAULT_RESOLVER_PATH)
+    let ssh_installed = check_ssh_config_installed_snap(cfg.root_dir, cfg.home_dir)
+    snap.telemetry.docker_sock = cfg.docker_sock.clone()
+    snap.telemetry.dns_resolver_installed = dns_installed
+    snap.telemetry.ssh_config_installed = ssh_installed
+
+    let st_resp = match gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 2500u64) {
+        .Ok(r) => move r,
+        .Err(_) => return snap,
+    }
+    if st_resp.status != 200u16 {
+        return snap
+    }
+    let .Some(tel) = parse_telemetry_json(st_resp.body.view_of()) else {
+        return snap
+    }
+    tel.dns_resolver_installed = dns_installed
+    tel.ssh_config_installed = ssh_installed
+    if tel.docker_sock.is_empty() {
+        tel.docker_sock = cfg.docker_sock.clone()
+    }
+    let dom = tel.dns_domain.clone()
+    snap.telemetry = move tel
+
+    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines", b"", 4000u64) is .Ok(mr) {
+        if mr.status == 200u16 {
+            let ms = parse_machines_list(mr.body.view_of(), dom)
+            for i in 0u64..ms.len() {
+                if ms[i].snapshot_count > 0u64 {
+                    let mname = ms[i].name.clone()
+                    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines/$mname/snapshots", b"", 4000u64) is .Ok(sr) {
+                        if sr.status == 200u16 {
+                            ms[i].snapshots = parse_machine_snapshots(sr.body.view_of())
+                        }
+                    }
+                }
+            }
+            snap.machines = move ms
+        }
+    }
+    if include_storage_assets {
+        if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/df", b"", 8000u64) is .Ok(dr) {
+            if dr.status == 200u16 {
+                snap.storage = parse_storage_summary(dr.body.view_of())
+            } else {
+                snap.storage = prev.storage.clone()
+            }
+        } else {
+            snap.storage = prev.storage.clone()
+        }
+    } else {
+        snap.storage = prev.storage.clone()
+    }
+    if snap.telemetry.docker_ready {
+        if gui_http_request(cfg.docker_sock, "GET", "/containers/json?all=1", b"", 4000u64) is .Ok(cr) {
+            if cr.status == 200u16 {
+                snap.containers = parse_containers_list(cr.body.view_of(), dom)
+            }
+        }
+        if include_storage_assets {
+            if gui_http_request(cfg.docker_sock, "GET", "/images/json", b"", 4000u64) is .Ok(ir) {
+                if ir.status == 200u16 {
+                    snap.images = parse_images_list(ir.body.view_of())
+                }
+            }
+            if gui_http_request(cfg.docker_sock, "GET", "/volumes", b"", 4000u64) is .Ok(vr) {
+                if vr.status == 200u16 {
+                    snap.volumes = parse_volumes_list(vr.body.view_of())
+                }
+            }
+        } else {
+            snap.images = prev.images.clone()
+            snap.volumes = prev.volumes.clone()
+        }
+    }
+    snap
+}

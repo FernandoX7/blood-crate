@@ -53,10 +53,12 @@ pub fn run_spike_proof(
     }
     defer client.close()
 
+    let rounds: u64 = 100u64
+    let samples: Vec<u64> = Vec.with_capacity<u64>(rounds)
     let min_us: u64 = std.u64.MAX
     let max_us: u64 = 0u64
     let sum_us: u64 = 0u64
-    for seq in 1u64..=10u64 {
+    for seq in 1u64..=rounds {
         let p0 = std.perf.now_ns()
         let resp = try {
             client.call(bloodcrate_wire.GuestRequest.Ping { seq, payload: "bloodcrate-ping-$seq" }, 3000u64)?
@@ -70,6 +72,7 @@ pub fn run_spike_proof(
         if dt_us < min_us { min_us = dt_us }
         if dt_us > max_us { max_us = dt_us }
         sum_us = sum_us + dt_us
+        samples.push(dt_us)
         match resp {
             .Pong { seq: got_seq, echo, .. } => {
                 if got_seq != seq || echo != "bloodcrate-ping-$seq" {
@@ -83,8 +86,20 @@ pub fn run_spike_proof(
             },
         }
     }
-    let avg_us = sum_us / 10u64
-    print_line("METRIC vsock_rtt_us min=$min_us avg=$avg_us max=$max_us rounds=10")
+    // Insertion sort 100 RTT samples to compute exact p50 and p99 microseconds.
+    for i in 1u64..samples.len() {
+        let key = samples[i]
+        let j = i
+        while j > 0u64 && samples[j - 1u64] > key {
+            samples[j] = samples[j - 1u64]
+            j = j - 1u64
+        }
+        samples[j] = key
+    }
+    let avg_us = sum_us / rounds
+    let p50_us = samples[49u64]
+    let p99_us = samples[98u64]
+    print_line("METRIC vsock_rtt_us min=$min_us avg=$avg_us p50=$p50_us p99=$p99_us max=$max_us rounds=$rounds")
 
     if !opts.cfg.share_dir.is_empty() {
         let vfs = try {

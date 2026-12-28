@@ -140,10 +140,12 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
             }
             assert (match srv_ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
 
+            let win_vis = std.sync.Atomic.new<bool>(true)
+            let act_tab = std.sync.Atomic.new<u64>(0u64)
             let d_t = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_bg)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, win_vis, act_tab, stop_bg)
             }
             let t_t = fork {
                 let es = ev_ch.sink()

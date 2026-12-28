@@ -77,8 +77,6 @@ pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
     sh.on_close(GuiMsg.WindowCloseReq)
     sh.on_quit(GuiMsg.QuitApp)
 
-    let poll_ms = if state.window_visible { TOK_POLL_ACTIVE_MS } else { TOK_POLL_IDLE_MS }
-    sh.every("daemon_poll", std.time.Duration { ns: (poll_ms * 1000000u64).to_i64() }, GuiMsg.PollTick)
     if state.wake_read_fd >= 0i32 {
         sh.fd(state.wake_read_fd, GuiMsg.BackendWake)
     }
@@ -241,6 +239,8 @@ pub fn main() -> u8 {
         let term_ch = std.sync.Channel.new<TermWorkerCmd>(64u64)
         defer std.sync.Channel.release(move term_ch)
         let stop_flag = std.sync.Atomic.new<bool>(false)
+        let win_visible = std.sync.Atomic.new<bool>(true)
+        let active_tab = std.sync.Atomic.new<u64>(0u64)
 
         let cmd_sink = cmd_ch.sink()
         defer std.sync.Sink.release(move cmd_sink)
@@ -257,7 +257,7 @@ pub fn main() -> u8 {
             let daemon_task = fork {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_flag)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, win_visible, active_tab, stop_flag)
             }
             let log_task = fork {
                 let es = ev_ch.sink()
@@ -303,6 +303,14 @@ pub fn main() -> u8 {
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
                     drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
+                    win_visible.store(s.window_visible, std.sync.Ordering.Release)
+                    let tab_ix: u64 = match s.tab {
+                        .Containers => 0u64,
+                        .Machines => 1u64,
+                        .Storage => 2u64,
+                        .Settings => 3u64,
+                    }
+                    active_tab.store(tab_ix, std.sync.Ordering.Release)
                     flush_backend_cmds(cmd_sink, log_sink, log_wp.write_fd, term_sink, term_wp.write_fd, move out_cmds)
                     sync_menubar_if_needed(mut s)
                 },

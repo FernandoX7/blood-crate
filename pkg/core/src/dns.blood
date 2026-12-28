@@ -235,9 +235,10 @@ pub fn resolve_bloodcrate_dns(q: DnsQuery, zone: DnsZoneSnapshot) -> DnsLookup {
     }
 }
 
-/// Builds a wire-format RFC 1035 DNS UDP response packet for `q` and `lookup`.
-pub fn build_dns_response(q: DnsQuery, lookup: DnsLookup) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(32u64 + q.question_wire.len())
+/// Writes a wire-format RFC 1035 DNS UDP response packet for `q` and `lookup` into reusable `out`
+/// (zero heap allocations once `out` has sufficient capacity).
+pub fn build_dns_response_into(q: DnsQuery, lookup: DnsLookup, mut out: std.bytes.Bytes) {
+    out.clear()
     let (rcode, ancount): (u8, u16) = match lookup {
         .AnswerA { .. } => (DNS_RCODE_NOERROR, 1u16),
         .NoData => (DNS_RCODE_NOERROR, 0u16),
@@ -263,7 +264,6 @@ pub fn build_dns_response(q: DnsQuery, lookup: DnsLookup) -> Vec<u8> {
         push_u16_be(mut out, 4u16)
         out.push_u32_be(ipv4_be)
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Formats the macOS `/etc/resolver/bloodcrate.local` file content pointing to `127.0.0.1:<port>`.

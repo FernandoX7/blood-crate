@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn sample_docker_log_frame() -> Vec<u8> {
+    let f = std.bytes.Bytes.with_capacity(64u64)
+    f.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 32u8])
+    f.push_str("2026-01-01T00:00:00Z ready ok!!\n")
+    std.bytes.Bytes.into_vec(move f)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_gui_chunk_and_demux_step(
+    mut cdec: GuiChunkDecoder,
+    mut dmx: DockerLogDemuxer,
+    chunk_wire: [u8],
+    mut decoded: std.bytes.Bytes,
+    mut demuxed: std.bytes.Bytes,
+) -> u64 {
+    decoded.clear()
+    demuxed.clear()
+    cdec.feed(chunk_wire, mut decoded)
+    dmx.feed_into(decoded.view_of(), mut demuxed)
+    demuxed.len()
+}
+
+test "budget_zero_alloc_gui_stream_hot_paths" {
+    let frame = sample_docker_log_frame()
+    let chunk = std.bytes.Bytes.with_capacity(80u64)
+    chunk.push_hex(frame.len(), 0u64, std.enc.Case.Lower)
+    chunk.push_str("\r\n")
+    chunk.push_bytes(frame.view_of())
+    chunk.push_str("\r\n")
+
+    let cdec = GuiChunkDecoder.new()
+    let dmx = DockerLogDemuxer.new()
+    let decoded = std.bytes.Bytes.with_capacity(256u64)
+    let demuxed = std.bytes.Bytes.with_capacity(256u64)
+
+    // Warm internal buffers once, then assert zero heap allocations per streamed log frame.
+    cdec.feed(chunk.view_of(), mut decoded)
+    dmx.feed_into(decoded.view_of(), mut demuxed)
+    assert demuxed.len() == 32u64
+
+    for _i in 0u64..16u64 {
+        assert zero_alloc_gui_chunk_and_demux_step(mut cdec, mut dmx, chunk.view_of(), mut decoded, mut demuxed) == 32u64
+    }
+}
+
+pub fn bench_gui_chunk_and_log_demux_zero_alloc(mut b: std.perf.Bencher) -> u64 {
+    let frame = sample_docker_log_frame()
+    let chunk = std.bytes.Bytes.with_capacity(80u64)
+    chunk.push_hex(frame.len(), 0u64, std.enc.Case.Lower)
+    chunk.push_str("\r\n")
+    chunk.push_bytes(frame.view_of())
+    chunk.push_str("\r\n")
+    let cdec = GuiChunkDecoder.new()
+    let dmx = DockerLogDemuxer.new()
+    let decoded = std.bytes.Bytes.with_capacity(256u64)
+    let demuxed = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        decoded.clear()
+        demuxed.clear()
+        cdec.feed(chunk.view_of(), mut decoded)
+        dmx.feed_into(decoded.view_of(), mut demuxed)
+        acc = acc.wrapping_add(demuxed.len())
+    }
+    acc
+}
+
+pub fn bench_gui_parse_http_head(mut b: std.perf.Bencher) -> u64 {
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+    let acc: u64 = 0u64
+    while b.step() {
+        let (st, chkd) = parse_http_head(head)
+        acc = acc.wrapping_add(st.to_u64() + (if chkd { 1u64 } else { 0u64 }))
+    }
+    acc
+}
+
+test "smoke_gui_benchmarks" {
+    let cfg = std.perf.BenchConfig {
+        target_batch_ns: 1000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        fixed_batch_iters: Option<u64>.Some(2u64),
+    }
+    let b0 = std.perf.Bencher.with_config("g_demux", cfg)
+    let b1 = std.perf.Bencher.with_config("g_head", cfg)
+    assert bench_gui_chunk_and_log_demux_zero_alloc(mut b0) > 0u64
+    assert bench_gui_parse_http_head(mut b1) > 0u64
+}

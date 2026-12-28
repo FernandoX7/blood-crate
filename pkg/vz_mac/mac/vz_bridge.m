@@ -4,6 +4,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc/malloc.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -313,6 +314,8 @@ int32_t bc_vz_vm_start(uint64_t handle, uint32_t timeout_ms, char *err_buf, size
         }
         if (rc != 0) {
             bc_copy_err(err_buf, err_cap, errMsg != nil ? errMsg.UTF8String : "VM start failed");
+        } else {
+            malloc_zone_pressure_relief(NULL, 0);
         }
         return rc;
     }

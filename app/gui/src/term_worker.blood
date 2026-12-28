@@ -207,7 +207,13 @@ pub fn run_term_streamer(
             }
         }
 
-        let wait_ns: u64 = if cmd_wake_rx >= 0i32 { 100000000u64 } else { 20000000u64 }
+        let wait_ns: u64 = if active_fd < 0i32 && cmd_wake_rx >= 0i32 {
+            1000000000u64
+        } else if cmd_wake_rx >= 0i32 {
+            100000000u64
+        } else {
+            20000000u64
+        }
         let n_ev = try {
             std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
         } catch {

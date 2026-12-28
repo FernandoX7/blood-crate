@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn make_bench_chunked_payload() -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(128u64)
+    raw.push_str("10\r\n0123456789abcdef\r\n10\r\nfedcba9876543210\r\n0\r\n\r\n")
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_daemon_chunk_step(
+    mut dec: ChunkDecoder,
+    chunk_wire: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    out.clear()
+    dec.feed(chunk_wire, mut out)
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_daemon_header_scan_step(head: [u8]) -> u64 {
+    let e = find_header_end(head) ?? 0u64
+    let c = find_crlf(head, 0u64) ?? 0u64
+    e + c
+}
+
+test "budget_zero_alloc_daemon_hot_paths" {
+    // Keep decoder active in steady state (non-terminating chunk frames) so buffer capacity is reused with 0 heap allocs.
+    let dec = ChunkDecoder.new()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let chunk = b"10\r\n0123456789abcdef\r\n"
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+    // Warm internal decoder buffer once.
+    dec.feed(chunk, mut out)
+    assert out.len() == 16u64
+
+    for _i in 0u64..16u64 {
+        assert zero_alloc_daemon_chunk_step(mut dec, chunk, mut out) == 16u64
+        assert zero_alloc_daemon_header_scan_step(head) > 0u64
+    }
+}
+
+pub fn bench_daemon_chunk_decoder(mut b: std.perf.Bencher) -> u64 {
+    let wire = make_bench_chunked_payload()
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let dec = ChunkDecoder.new()
+        out.clear()
+        dec.feed(wire.view_of(), mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_daemon_parse_upstream_head(mut b: std.perf.Bencher) -> u64 {
+    let head = b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nServer: Docker/28.3.3\r\n"
+    let acc: u64 = 0u64
+    while b.step() {
+        if parse_upstream_head(head) is .Ok(h) {
+            acc = acc.wrapping_add(h.status.to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_daemon_containers_net_json(mut b: std.perf.Bencher) -> u64 {
+    let body = r#"[{"Id":"abcdef1234567890","Names":["/web"],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}},"Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]}]"#
+    let raw = std.bytes.of_str(body)
+    let acc: u64 = 0u64
+    while b.step() {
+        let parsed = parse_containers_net_json(raw.view_of())
+        acc = acc.wrapping_add(parsed.explicit_ports.len() + parsed.dns_records.len())
+    }
+    acc
+}
+
+test "smoke_daemon_benchmarks" {
+    let cfg = std.perf.BenchConfig {
+        target_batch_ns: 1000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        fixed_batch_iters: Option<u64>.Some(2u64),
+    }
+    let b0 = std.perf.Bencher.with_config("d_chunk", cfg)
+    let b1 = std.perf.Bencher.with_config("d_head", cfg)
+    let b2 = std.perf.Bencher.with_config("d_cnet", cfg)
+    assert bench_daemon_chunk_decoder(mut b0) > 0u64
+    assert bench_daemon_parse_upstream_head(mut b1) > 0u64
+    assert bench_daemon_containers_net_json(mut b2) > 0u64
+}

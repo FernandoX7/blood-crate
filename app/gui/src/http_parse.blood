@@ -223,16 +223,6 @@ pub fn DockerLogDemuxer.feed_into(mut d: DockerLogDemuxer, input: [u8], mut out:
     }
 }
 
-pub fn DockerLogDemuxer.feed(mut d: DockerLogDemuxer, input: [u8]) -> str {
-    if input.is_empty() { return "" }
-    if d.mode == 2u8 {
-        return std.text.from_utf8_lossy(input)
-    }
-    let out = std.bytes.Bytes.new()
-    d.feed_into(input, mut out)
-    std.text.from_utf8_lossy(out.view_of())
-}
-
 pub fn decode_chunked_full(raw: [u8]) -> Vec<u8> {
     let dec = GuiChunkDecoder.new()
     let out = std.bytes.Bytes.new()

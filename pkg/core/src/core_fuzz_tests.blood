@@ -48,9 +48,10 @@ test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
         if !q.qname.ends_with(".bloodcrate.local") && q.qname != DEFAULT_DNS_DOMAIN {
             assert lk == DnsLookup.Refused
         }
-        let resp = build_dns_response(q, lk)
+        let resp = std.bytes.Bytes.with_capacity(64u64)
+        build_dns_response_into(q, lk, mut resp)
         assert resp.len() >= 12u64
-        assert (resp[2u64] & 0x84u8) == 0x84u8
+        assert (resp.view_of()[2u64] & 0x84u8) == 0x84u8
     }
 
     // 2. Structured query property test (arbitrary labels + qtypes).
@@ -73,7 +74,8 @@ test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
         if qname.ends_with(".example.com") {
             assert lk2 == DnsLookup.Refused
         }
-        let r2 = build_dns_response(q2, lk2)
+        let r2 = std.bytes.Bytes.with_capacity(64u64)
+        build_dns_response_into(q2, lk2, mut r2)
         assert r2.len() >= 12u64 + q2.question_wire.len()
     }
 }

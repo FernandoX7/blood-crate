@@ -15,8 +15,9 @@ test "fuzz_gui_chunk_demux_http_and_json_parsers" (_seed: u64, mut t: std.Tape) 
 
     // 2. DockerLogDemuxer on arbitrary bytes + roundtrip property on framed stdout/stderr.
     let dmx = DockerLogDemuxer.new()
-    let _ = dmx.feed(v[0u64..split])
-    let _ = dmx.feed(v[split..v.len()])
+    let dmx_out = std.bytes.Bytes.new()
+    dmx.feed_into(v[0u64..split], mut dmx_out)
+    dmx.feed_into(v[split..v.len()], mut dmx_out)
 
     let msg = t.ascii(64u64)
     let framed = std.bytes.Bytes.with_capacity(8u64 + msg.len())
@@ -27,9 +28,10 @@ test "fuzz_gui_chunk_demux_http_and_json_parsers" (_seed: u64, mut t: std.Tape) 
     let dmx2 = DockerLogDemuxer.new()
     let fv = framed.view_of()
     let sp_f = t.pick(fv.len() + 1u64)
-    let part_a = dmx2.feed(fv[0u64..sp_f])
-    let part_b = dmx2.feed(fv[sp_f..fv.len()])
-    assert "$part_a$part_b" == msg
+    let part_out = std.bytes.Bytes.with_capacity(msg.len())
+    dmx2.feed_into(fv[0u64..sp_f], mut part_out)
+    dmx2.feed_into(fv[sp_f..fv.len()], mut part_out)
+    assert std.text.from_utf8_lossy(part_out.view_of()) == msg
 
     // 3. HTTP head/status/hex parsers on raw bytes and HTTP/1.1-prefixed lines (including non-ASCII status lines).
     let _ = find_header_end(v)

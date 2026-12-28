@@ -386,7 +386,7 @@ pub fn update_app(
             out_cmds.push(BackendCmd.SetRosetta { enabled: next, restart: false })
         },
         .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
-        .RefreshNow | .PollTick => out_cmds.push(BackendCmd.RefreshAll),
+        .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
         .BackendWake | .MenuBarWake => (),
         .WindowCloseReq => {
             if s.menubar_enabled {

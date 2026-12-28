@@ -39,6 +39,7 @@ pub enum TerminalTarget {
     ContainerShell { id: str, name: str },
 }
 
+@derive(std.Eq)
 pub struct ContainerItem {
     pub id: str = "",
     pub short_id: str = "",
@@ -57,6 +58,7 @@ pub struct MachineSnapshotItem {
     pub allocated_bytes: u64 = 0u64,
 }
 
+@derive(std.Eq)
 pub struct MachineItem {
     pub name: str = "",
     pub distro: str = "",
@@ -72,6 +74,7 @@ pub struct MachineItem {
     pub snapshots: Vec<MachineSnapshotItem> = [],
 }
 
+@derive(std.Eq)
 pub struct ImageItem {
     pub id: str = "",
     pub short_id: str = "",
@@ -80,12 +83,14 @@ pub struct ImageItem {
     pub size: u64 = 0u64,
 }
 
+@derive(std.Eq)
 pub struct VolumeItem {
     pub name: str = "",
     pub driver: str = "",
     pub mountpoint: str = "",
 }
 
+@derive(std.Eq)
 pub struct StorageSummary {
     pub docker_available: bool = false,
     pub images_count: u64 = 0u64,
@@ -105,6 +110,7 @@ pub struct StorageSummary {
     pub total_allocated_bytes: u64 = 0u64,
 }
 
+@derive(std.Eq)
 pub struct RuntimeTelemetry {
     pub connected: bool = false,
     pub version: str = "",
@@ -135,6 +141,7 @@ pub struct RuntimeTelemetry {
     pub ssh_config_installed: bool = false,
 }
 
+@derive(std.Eq)
 pub struct DashboardSnapshot {
     pub telemetry: RuntimeTelemetry = RuntimeTelemetry {},
     pub containers: Vec<ContainerItem> = [],
@@ -222,7 +229,6 @@ pub enum GuiMsg {
     RefreshNow,
     BackendWake,
     MenuBarWake,
-    PollTick,
     WindowCloseReq,
     DismissToast,
     SmokeQuit,

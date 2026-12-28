@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_extract_frame_step(
+    frame_bytes: [u8],
+    mut rx: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    rx.clear()
+    rx.push_bytes(frame_bytes)
+    let ok = try { try_extract_frame_into(mut rx, mut out)? } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false,
+    }
+    if ok { out.len() } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_encode_shell_and_hostsvc_step(
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    out.clear()
+    encode_shell_resize(32u16, 120u16, mut out)
+    encode_shell_data(payload, mut out)
+    encode_hostsvc_open(7u32, HOSTSVC_KIND_SSH_AGENT, mut out)
+    encode_hostsvc_data(7u32, payload, mut out)
+    encode_hostsvc_close(7u32, mut out)
+    out.len()
+}
+
+test "budget_zero_alloc_wire_hot_paths" {
+    let encoded = encode_request(GuestRequest.Ping { seq: 42u64, payload: "hot-vsock-ping" })?
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let enc_out = std.bytes.Bytes.with_capacity(512u64)
+    let payload = b"0123456789abcdef0123456789abcdef"
+
+    let n0 = zero_alloc_extract_frame_step(encoded.view_of(), mut rx, mut out)
+    assert n0 > 0u64
+    let m0 = zero_alloc_encode_shell_and_hostsvc_step(payload, mut enc_out)
+    assert m0 > 0u64
+
+    for _i in 0u64..16u64 {
+        assert zero_alloc_extract_frame_step(encoded.view_of(), mut rx, mut out) == n0
+        assert zero_alloc_encode_shell_and_hostsvc_step(payload, mut enc_out) == m0
+    }
+}
+
+pub fn bench_wire_extract_frame_into(mut b: std.perf.Bencher) -> u64 {
+    let frame = try {
+        encode_request(GuestRequest.Ping { seq: 99u64, payload: "bloodcrate-vsock-bench" })?
+    } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => []
+    }
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        rx.clear()
+        rx.push_bytes(frame.view_of())
+        let ok = try { try_extract_frame_into(mut rx, mut out)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false,
+        }
+        if ok {
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_wire_request_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let req = GuestRequest.Ping { seq: 99u64, payload: "bloodcrate-vsock-bench" }
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let ok = try {
+            let wire = encode_request(req)?
+            rx.clear()
+            rx.push_bytes(wire.view_of())
+            if try_extract_frame_into(mut rx, mut out)? {
+                let _ = decode_request(out.view_of())?
+                true
+            } else {
+                false
+            }
+        } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false,
+        }
+        if ok {
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_wire_hostsvc_decode(mut b: std.perf.Bencher) -> u64 {
+    let src = std.bytes.Bytes.with_capacity(256u64)
+    encode_hostsvc_data(7u32, b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", mut src)
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        rx.clear()
+        rx.push_bytes(src.view_of())
+        let fr = try { try_decode_hostsvc_frame(mut rx)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => Option<HostSvcFrame>.None,
+        }
+        if fr is .Some(.Data { payload, .. }) {
+            acc = acc.wrapping_add(payload.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_wire_shell_decode(mut b: std.perf.Bencher) -> u64 {
+    let src = std.bytes.Bytes.with_capacity(256u64)
+    encode_shell_data(b"echo hello from bloodcrate pty benchmark\r\n", mut src)
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        rx.clear()
+        rx.push_bytes(src.view_of())
+        let fr = try { try_decode_shell_frame(mut rx)? } catch {
+            WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => Option<ShellFrame>.None,
+        }
+        if fr is .Some(.Data { payload }) {
+            acc = acc.wrapping_add(payload.len())
+        }
+    }
+    acc
+}
+
+test "smoke_wire_benchmarks" {
+    let cfg = std.perf.BenchConfig {
+        target_batch_ns: 1000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        fixed_batch_iters: Option<u64>.Some(2u64),
+    }
+    let b0 = std.perf.Bencher.with_config("wire_extract", cfg)
+    let b1 = std.perf.Bencher.with_config("wire_rt", cfg)
+    let b2 = std.perf.Bencher.with_config("wire_hostsvc", cfg)
+    let b3 = std.perf.Bencher.with_config("wire_shell", cfg)
+    assert bench_wire_extract_frame_into(mut b0) > 0u64
+    assert bench_wire_request_roundtrip(mut b1) > 0u64
+    assert bench_wire_hostsvc_decode(mut b2) > 0u64
+    assert bench_wire_shell_decode(mut b3) > 0u64
+}
