@@ -1,0 +1,12 @@
+Package {
+    name: "bloodcrate_cli"
+    version: "0.1.0"
+    entry: "bloodcrate_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloodcrate_core", caps: [] }
+        Dep { name: "bloodcrate_l10n", caps: [] }
+        Dep { name: "bloodcrate_sys_darwin", caps: [], allow_ffi: true }
+    ]
+}

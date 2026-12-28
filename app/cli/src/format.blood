@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+pub struct StatusInfo {
+    pub version: str = "",
+    pub daemon_pid: u64 = 0u64,
+    pub vm_running: bool = false,
+    pub vm_pid: u64 = 0u64,
+    pub vm_uptime_ms: u64 = 0u64,
+    pub cpus: u64 = 0u64,
+    pub memory_mib: u64 = 0u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub disk_mounted: bool = false,
+    pub net_up: bool = false,
+    pub docker_ready: bool = false,
+    pub guest_ip: str = "",
+    pub docker_sock: str = "",
+    pub disk_path: str = "",
+}
+
+pub struct ContainerRow {
+    pub id: str = "",
+    pub image: str = "",
+    pub status: str = "",
+    pub name: str = "",
+}
+
+pub struct ImageRow {
+    pub repo: str = "",
+    pub tag: str = "",
+    pub id: str = "",
+    pub size: u64 = 0u64,
+}
+
+pub struct DockerVersionInfo {
+    pub api_version: str = "",
+    pub server_version: str = "",
+}
+
+pub fn short_id(id: str) -> str {
+    let clean = if id.starts_with("sha256:") {
+        id[7u64..id.len()].clone()
+    } else {
+        id.clone()
+    }
+    if clean.len() > 12u64 {
+        clean[0u64..12u64].clone()
+    } else {
+        clean
+    }
+}
+
+priv fn pad_col(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    if s.len() >= width {
+        b.push_str(s[0u64..width])
+        return (try b.to_str()).ok() ?? s.clone()
+    }
+    b.push_str(s)
+    for _i in s.len()..width {
+        b.push_byte(32u8)
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+pub fn parse_status_json(body: [u8]) -> Option<StatusInfo> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let info = StatusInfo {
+            version: cur.str_or("version", "")?,
+            daemon_pid: cur.u64_or("daemon_pid", 0u64)?,
+            vm_running: cur.bool_or("vm_running", false)?,
+            vm_pid: cur.u64_or("vm_pid", 0u64)?,
+            vm_uptime_ms: cur.u64_or("vm_uptime_ms", 0u64)?,
+            cpus: cur.u64_or("cpus", 0u64)?,
+            memory_mib: cur.u64_or("memory_mib", 0u64)?,
+            balloon_target_mib: cur.u64_or("balloon_target_mib", 0u64)?,
+            disk_mounted: cur.bool_or("disk_mounted", false)?,
+            net_up: cur.bool_or("net_up", false)?,
+            docker_ready: cur.bool_or("docker_ready", false)?,
+            guest_ip: cur.str_or("guest_ip", "")?,
+            docker_sock: cur.str_or("docker_sock", "")?,
+            disk_path: cur.str_or("disk_path", "")?,
+        }
+        Option<StatusInfo>.Some(move info)
+    } catch {
+        std.json.Bad { .. } => Option<StatusInfo>.None,
+    }
+}
+
+pub fn parse_docker_version_json(body: [u8]) -> Option<DockerVersionInfo> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let info = DockerVersionInfo {
+            api_version: cur.str_or("ApiVersion", "")?,
+            server_version: cur.str_or("Version", "")?,
+        }
+        if info.api_version.is_empty() && info.server_version.is_empty() {
+            Option<DockerVersionInfo>.None
+        } else {
+            Option<DockerVersionInfo>.Some(move info)
+        }
+    } catch {
+        std.json.Bad { .. } => Option<DockerVersionInfo>.None,
+    }
+}
+
+pub fn parse_containers_json(body: [u8]) -> Option<Vec<ContainerRow>> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let rows: Vec<ContainerRow> = []
+        while true {
+            let elem_opt = cur.next_elem()?
+            let .Some(el) = elem_opt else { break }
+            let id = short_id(el.str_or("Id", "")?)
+            let image = el.str_or("Image", "")?
+            let status = el.str_or("Status", "")?
+            let name = ""
+            if el.opt_field("Names")? is .Some(names_c) {
+                let nc = names_c
+                if nc.next_elem()? is .Some(n0) {
+                    let raw_n = n0.as_str()?
+                    name = if raw_n.starts_with("/") {
+                        raw_n[1u64..raw_n.len()].clone()
+                    } else {
+                        raw_n
+                    }
+                }
+            }
+            rows.push(ContainerRow { id, image, status, name })
+        }
+        Option<Vec<ContainerRow>>.Some(move rows)
+    } catch {
+        std.json.Bad { .. } => Option<Vec<ContainerRow>>.None,
+    }
+}
+
+priv fn split_repo_tag(rt: str) -> (str, str) {
+    let last_colon: u64 = rt.len()
+    let i: u64 = 0u64
+    while i < rt.len() {
+        if rt.byte(i) == 58u8 {
+            last_colon = i
+        }
+        i = i + 1u64
+    }
+    if last_colon < rt.len() && last_colon > 0u64 {
+        (rt[0u64..last_colon].clone(), rt[(last_colon + 1u64)..rt.len()].clone())
+    } else {
+        (rt.clone(), "<none>")
+    }
+}
+
+pub fn parse_images_json(body: [u8]) -> Option<Vec<ImageRow>> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let rows: Vec<ImageRow> = []
+        while true {
+            let elem_opt = cur.next_elem()?
+            let .Some(el) = elem_opt else { break }
+            let id = short_id(el.str_or("Id", "")?)
+            let size = el.u64_or("Size", 0u64)?
+            let pushed = false
+            if el.opt_field("RepoTags")? is .Some(rt_c) {
+                let rtc = rt_c
+                if rtc.kind()? == std.json.Kind.Array {
+                    while true {
+                        let tag_opt = rtc.next_elem()?
+                        let .Some(tc) = tag_opt else { break }
+                        let full = tc.as_str()?
+                        let (repo, tag) = split_repo_tag(full)
+                        rows.push(ImageRow { repo, tag, id: id.clone(), size })
+                        pushed = true
+                    }
+                }
+            }
+            if !pushed {
+                rows.push(ImageRow { repo: "<none>", tag: "<none>", id, size })
+            }
+        }
+        Option<Vec<ImageRow>>.Some(move rows)
+    } catch {
+        std.json.Bad { .. } => Option<Vec<ImageRow>>.None,
+    }
+}
+
+pub fn format_status_lines(
+    info: StatusInfo,
+    running_containers: Option<u64>,
+    locale: bloodcrate_l10n.Locale,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push(bloodcrate_l10n.t(locale, "cli.status_header"))
+    if info.vm_running {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_running"))
+    } else {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_stopped"))
+    }
+    if info.vm_pid > 0u64 {
+        let pid_s = info.vm_pid
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_pid", "pid", "$pid_s"))
+    }
+    let cpus_s = info.cpus
+    let mem_s = info.memory_mib
+    let bal_s = info.balloon_target_mib
+    lines.push(bloodcrate_l10n.t3(
+        locale,
+        "cli.status_vm_resources",
+        "cpus",
+        "$cpus_s",
+        "mem_mib",
+        "$mem_s",
+        "balloon_mib",
+        "$bal_s",
+    ))
+    let up_s = info.vm_uptime_ms
+    lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_uptime", "ms", "$up_s"))
+    if !info.guest_ip.is_empty() {
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_guest_ip", "ip", info.guest_ip))
+    }
+    if info.docker_ready {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_docker_ready"))
+    } else {
+        lines.push(bloodcrate_l10n.t(locale, "cli.status_docker_starting"))
+    }
+    if running_containers is .Some(n) {
+        lines.push(bloodcrate_l10n.format_count(locale, "cli.containers_running", n))
+    }
+    if !info.docker_sock.is_empty() {
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", info.docker_sock))
+    }
+    if !info.disk_path.is_empty() {
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_disk", "disk", info.disk_path))
+    }
+    lines
+}
+
+pub fn format_ps_lines(rows: Vec<ContainerRow>, locale: bloodcrate_l10n.Locale) -> Vec<str> {
+    let lines: Vec<str> = []
+    if rows.is_empty() {
+        lines.push(bloodcrate_l10n.t(locale, "cli.ps_empty"))
+        return lines
+    }
+    lines.push(bloodcrate_l10n.t(locale, "cli.ps_header"))
+    for r in rows {
+        let c0 = pad_col(r.id, 14u64)
+        let c1 = pad_col(r.image, 22u64)
+        let c2 = pad_col(r.status, 22u64)
+        let c3 = r.name
+        lines.push("$c0 $c1 $c2 $c3")
+    }
+    lines.push(bloodcrate_l10n.format_count(locale, "cli.ps_summary", rows.len()))
+    lines
+}
+
+pub fn format_images_lines(rows: Vec<ImageRow>, locale: bloodcrate_l10n.Locale) -> Vec<str> {
+    let lines: Vec<str> = []
+    if rows.is_empty() {
+        lines.push(bloodcrate_l10n.t(locale, "cli.images_empty"))
+        return lines
+    }
+    lines.push(bloodcrate_l10n.t(locale, "cli.images_header"))
+    for r in rows {
+        let c0 = pad_col(r.repo, 24u64)
+        let c1 = pad_col(r.tag, 12u64)
+        let c2 = pad_col(r.id, 14u64)
+        let c3 = bloodcrate_l10n.format_bytes(locale, r.size)
+        lines.push("$c0 $c1 $c2 $c3")
+    }
+    lines.push(bloodcrate_l10n.format_count(locale, "cli.images_summary", rows.len()))
+    lines
+}

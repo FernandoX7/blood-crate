@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+@derive(cli.Command, std.Eq, std.Show)
+@cli.Command(name: "bcrate", version: "0.1.0", about: "BloodCrate Linux VM and container runtime CLI")
+pub enum BcrateCmd {
+    @cli.Command(help: "Start the BloodCrate daemon and Linux VM")
+    Start {
+        @cli.Command(long: "cpus", default: "2", help: "Virtual CPU count")
+        cpus: u32 = 2u32,
+        @cli.Command(long: "memory-mib", default: "2048", help: "VM memory in MiB")
+        memory_mib: u64 = 2048u64,
+        @cli.Command(long: "symlink-docker-sock", help: "Symlink /var/run/docker.sock to BloodCrate")
+        symlink_docker_sock: bool = false,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Stop the BloodCrate daemon and Linux VM")
+    Stop {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Show Linux VM and container runtime status")
+    Status {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "List containers")
+    Ps {
+        @cli.Command(short: "a", long: "all", help: "Include stopped containers")
+        all: bool = false,
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "List container images")
+    Images {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Open an interactive shell inside the Linux VM")
+    Shell {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Run BloodCrate environment diagnostics")
+    Doctor {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+    @cli.Command(help: "Show BloodCrate and Docker Engine versions")
+    Version {
+        @cli.Command(long: "data-dir", help: "Runtime state directory")
+        data_dir: Option<str> = Option<str>.None,
+    },
+}
+
+priv fn detect_cli_locale() -> bloodcrate_l10n.Locale needs { std.sys.Env } {
+    bloodcrate_l10n.detect_locale(
+        std.sys.Env.var("LC_ALL"),
+        std.sys.Env.var("LC_MESSAGES"),
+        std.sys.Env.var("LANG"),
+    )
+}
+
+priv fn dispatch(cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Stdio,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match cmd {
+        .Start { cpus, memory_mib, symlink_docker_sock, data_dir } => {
+            cmd_start(cpus, memory_mib, symlink_docker_sock, data_dir, locale)
+        },
+        .Stop { data_dir } => cmd_stop(data_dir, locale),
+        .Status { data_dir } => cmd_status(data_dir, locale),
+        .Ps { all, data_dir } => cmd_ps(all, data_dir, locale),
+        .Images { data_dir } => cmd_images(data_dir, locale),
+        .Shell { data_dir } => cmd_shell(data_dir, locale),
+        .Doctor { data_dir } => cmd_doctor(data_dir, locale),
+        .Version { data_dir } => cmd_version(data_dir, locale),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let locale = detect_cli_locale()
+        cli.run<BcrateCmd>(|cmd| dispatch(cmd, locale))
+    }
+}

@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+priv const MAX_HTTP_BODY: u64 = 16777216u64
+priv const TOK_SOCK: u64 = 1u64
+priv const TOK_STDIN: u64 = 2u64
+
+pub struct UnixHttpResp {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len() < 2u64 || from >= data.len() - 1u64 {
+        return Option<u64>.None
+    }
+    let i = from
+    while i + 1u64 < data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 {
+        return Option<u64>.None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn parse_hex_u64(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return Option<u64>.None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 59u8 || b == 32u8 || b == 9u8 {
+            break
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return Option<u64>.None
+        }
+        if val > 0x0FFF_FFFF_FFFF_FFFFu64 {
+            return Option<u64>.None
+        }
+        val = (val << 4u64) | d
+        digits = digits + 1u64
+    }
+    if digits == 0u64 { Option<u64>.None } else { Option<u64>.Some(val) }
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let .Some(eol) = find_crlf(raw, pos) else { break }
+        let .Some(sz) = parse_hex_u64(raw[pos..eol]) else { break }
+        pos = eol + 2u64
+        if sz == 0u64 {
+            break
+        }
+        if sz > raw.len() - pos {
+            out.push_bytes(raw[pos..raw.len()])
+            break
+        }
+        out.push_bytes(raw[pos..(pos + sz)])
+        pos = pos + sz
+        if pos + 2u64 <= raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+            pos = pos + 2u64
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_status_code(line: str) -> u16 {
+    let sp = (try line.find(" ")).ok() ?? line.len()
+    if sp >= line.len() {
+        return 0u16
+    }
+    let rest = line[(sp + 1u64)..line.len()].trim()
+    if rest.len() < 3u64 {
+        return 0u16
+    }
+    let code_str = rest[0u64..3u64]
+    let n = (try std.num.parse_u64(code_str)).ok() ?? 0u64
+    if n > 999u64 { 0u16 } else { n.to_u16() }
+}
+
+priv fn bytes_slice_to_str(data: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    (try b.to_str()).ok()
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn poll_fd_wait(fd: std.os.Fd, readable: bool, writable: bool, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    let p_res = try {
+        Result<std.sys.Poller, str>.Ok(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Poller, str>.Err("poll")
+    }
+    let .Ok(poller) = move p_res else { return false }
+    defer close_poller_quiet(mut poller)
+    let interest = if readable && writable {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if writable {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let added = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_SOCK }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !added {
+        return false
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    try {
+        let n = std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(timeout_ms * 1000000u64))?
+        n > 0u64
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn send_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let sent: u64 = 0u64
+    let waited: u64 = 0u64
+    while sent < data.len() {
+        let step = try {
+            Result<u64, i32>.Ok(std.sys.Net.send_from(fd, data, sent)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.EINTR { Result<u64, i32>.Err(-1i32) } else { Result<u64, i32>.Err(-2i32) }
+            },
+            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+        }
+        match step {
+            .Ok(0u64) => return false,
+            .Ok(n) => sent = sent + n,
+            .Err(-1i32) => {
+                if waited >= timeout_ms {
+                    return false
+                }
+                let slice = if timeout_ms - waited > 100u64 { 100u64 } else { timeout_ms - waited }
+                let _ = poll_fd_wait(fd, false, true, slice)
+                waited = waited + slice
+            },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+pub fn unix_http_request(
+    sock_path: str,
+    method: str,
+    target: str,
+    body: [u8],
+    timeout_ms: u64,
+) -> Result<UnixHttpResp, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let conn = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => return Result<UnixHttpResp, str>.Err("connect"),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try { std.sys.Net.set_nonblocking(conn, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let req = std.bytes.Bytes.new()
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(target)
+    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if !body.is_empty() {
+        let blen = body.len()
+        req.push_str("Content-Type: application/json\r\nContent-Length: $blen\r\n\r\n")
+        req.push_bytes(body)
+    } else {
+        req.push_str("Content-Length: 0\r\n\r\n")
+    }
+
+    if !send_all_nb(conn, req, timeout_ms) {
+        return Result<UnixHttpResp, str>.Err("send")
+    }
+
+    let raw = std.bytes.Bytes.new()
+    let waited: u64 = 0u64
+    let eof = false
+    while !eof && raw.len() < MAX_HTTP_BODY {
+        let step = try {
+            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut raw, 8192u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.EINTR { Result<u64, i32>.Err(-1i32) } else { Result<u64, i32>.Err(-2i32) }
+            },
+            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+        }
+        match step {
+            .Ok(0u64) => eof = true,
+            .Ok(_) => (),
+            .Err(-1i32) => {
+                if waited >= timeout_ms {
+                    return Result<UnixHttpResp, str>.Err("timeout")
+                }
+                let slice = if timeout_ms - waited > 100u64 { 100u64 } else { timeout_ms - waited }
+                let _ = poll_fd_wait(conn, true, false, slice)
+                waited = waited + slice
+            },
+            .Err(_) => return Result<UnixHttpResp, str>.Err("recv"),
+        }
+    }
+
+    let .Some(hend) = find_header_end(raw.view_of()) else {
+        return Result<UnixHttpResp, str>.Err("http_head")
+    }
+    let .Some(head_str) = bytes_slice_to_str(raw.view_range(0u64, hend)) else {
+        return Result<UnixHttpResp, str>.Err("http_utf8")
+    }
+    let status: u16 = 0u16
+    let is_chunked = false
+    let first = true
+    for line in head_str.lines() {
+        let clean = line.trim()
+        if first {
+            first = false
+            status = parse_status_code(clean)
+            continue
+        }
+        if clean.is_empty() {
+            continue
+        }
+        let colon = (try clean.find(":")).ok() ?? clean.len()
+        if colon < clean.len() {
+            let k = clean[0u64..colon].trim()
+            let v = clean[(colon + 1u64)..clean.len()].trim()
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && (v.eq_ignore_ascii_case("chunked") || v.contains("chunked") || v.contains("Chunked"))
+            {
+                is_chunked = true
+            }
+        }
+    }
+
+    let body_slice = raw.view_range(hend + 4u64, raw.len())
+    let body_out: Vec<u8> = if is_chunked {
+        decode_chunked_body(body_slice)
+    } else {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(body_slice)
+        std.bytes.Bytes.into_vec(move b)
+    }
+    Result<UnixHttpResp, str>.Ok(UnixHttpResp { status, body: move body_out })
+}
+
+priv fn write_stdout_raw(data: [u8]) needs { bloodcrate_sys_darwin.DarwinNative } {
+    let off: u64 = 0u64
+    let retries: u64 = 0u64
+    while off < data.len() && retries < 200u64 {
+        match bloodcrate_sys_darwin.try_write_raw(1i32, data[off..data.len()]) {
+            .Bytes(n) => {
+                if n == 0u64 { break }
+                off = off + n
+            },
+            .Interrupted | .WouldBlock => retries = retries + 1u64,
+            .Eof | .Error { .. } => break,
+        }
+    }
+}
+
+priv fn register_raw_fd(mut poller: std.sys.Poller, raw_fd: i32, tok: u64) -> bool needs { std.sys.Poll } {
+    let tmp = std.os.from_raw(raw_fd)
+    let ok = try {
+        std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move tmp)
+    ok
+}
+
+priv fn deregister_raw_fd(mut poller: std.sys.Poller, raw_fd: i32) needs { std.sys.Poll } {
+    let tmp = std.os.from_raw(raw_fd)
+    let _ = try {
+        std.sys.Poll.deregister_fd(mut poller, tmp.borrow())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move tmp)
+}
+
+pub fn unix_http_upgrade_shell(sock_path: str) -> Result<(), str> needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let conn = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => return Result<(), str>.Err("connect"),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try { std.sys.Net.set_nonblocking(conn, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let req_bytes = std.bytes.Bytes.new()
+    req_bytes.push_str("POST /_bloodcrate/shell HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Length: 0\r\n\r\n")
+    if !send_all_nb(conn, req_bytes, 5000u64) {
+        return Result<(), str>.Err("send")
+    }
+
+    let head_buf = std.bytes.Bytes.new()
+    let waited: u64 = 0u64
+    let hend_opt = Option<u64>.None
+    while head_buf.len() < 4096u64 {
+        if find_header_end(head_buf.view_of()) is .Some(pos) {
+            hend_opt = Option<u64>.Some(pos)
+            break
+        }
+        let step = try {
+            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut head_buf, 1024u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.EINTR { Result<u64, i32>.Err(-1i32) } else { Result<u64, i32>.Err(-2i32) }
+            },
+            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+        }
+        match step {
+            .Ok(0u64) => return Result<(), str>.Err("eof"),
+            .Ok(_) => (),
+            .Err(-1i32) => {
+                if waited >= 10000u64 {
+                    return Result<(), str>.Err("timeout")
+                }
+                let _ = poll_fd_wait(conn, true, false, 100u64)
+                waited = waited + 100u64
+            },
+            .Err(_) => return Result<(), str>.Err("recv"),
+        }
+    }
+    let .Some(hend) = hend_opt else {
+        return Result<(), str>.Err("upgrade_head")
+    }
+    let .Some(head_str) = bytes_slice_to_str(head_buf.view_range(0u64, hend)) else {
+        return Result<(), str>.Err("upgrade_utf8")
+    }
+    let status: u16 = 0u16
+    for line in head_str.lines() {
+        status = parse_status_code(line.trim())
+        break
+    }
+    if status != 101u16 {
+        return Result<(), str>.Err("http_$status")
+    }
+
+    let raw_tty = bloodcrate_sys_darwin.is_tty_fd(0i32)
+    if raw_tty {
+        let _ = bloodcrate_sys_darwin.enter_raw_tty(0i32)
+    }
+    defer {
+        if raw_tty {
+            let _ = bloodcrate_sys_darwin.restore_tty(0i32)
+        }
+    }
+
+    if hend + 4u64 < head_buf.len() {
+        write_stdout_raw(head_buf.view_range(hend + 4u64, head_buf.len()))
+    }
+
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return Result<(), str>.Err("poll"),
+    }
+    defer close_poller_quiet(mut poller)
+
+    let _ = try {
+        std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: TOK_SOCK }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => return Result<(), str>.Err("poll_add_sock")
+    }
+    let stdin_open = register_raw_fd(mut poller, 0i32, TOK_STDIN)
+
+    let to_sock = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(4096u64)
+    let sock_rx = std.bytes.Bytes.new()
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let sock_want_w = false
+    let running = true
+
+    while running {
+        let want_w = !to_sock.is_empty()
+        if want_w != sock_want_w {
+            let interest = if want_w {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            let _ = try {
+                std.sys.Poll.modify_fd(mut poller, conn.borrow(), std.sys.Token { raw: TOK_SOCK }, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            sock_want_w = want_w
+        }
+        evs.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(250000000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        for i in 0u64..evs.len() {
+            let ev = evs[i]
+            if ev.token.raw == TOK_STDIN && stdin_open {
+                match bloodcrate_sys_darwin.try_read_raw(0i32, mut scratch.slice_mut(0u64, 4096u64)) {
+                    .Bytes(n) => {
+                        to_sock.push_bytes(scratch.view_range(0u64, n))
+                    },
+                    .Eof | .Error { .. } => {
+                        stdin_open = false
+                        deregister_raw_fd(mut poller, 0i32)
+                    },
+                    .WouldBlock | .Interrupted => (),
+                }
+            }
+            if ev.token.raw == TOK_SOCK {
+                if ev.readable || ev.hangup || ev.error {
+                    while running {
+                        sock_rx.clear()
+                        let rstep = try {
+                            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut sock_rx, 4096u64)?)
+                        } catch {
+                            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+                            std.sys.IoError { kind: .Other { code }, .. } => {
+                                if code == std.os.EINTR { Result<u64, i32>.Err(-1i32) } else { Result<u64, i32>.Err(-2i32) }
+                            },
+                            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+                        }
+                        match rstep {
+                            .Ok(0u64) => running = false,
+                            .Ok(_) => write_stdout_raw(sock_rx.view_of()),
+                            .Err(-1i32) => break,
+                            .Err(_) => running = false,
+                        }
+                    }
+                }
+            }
+        }
+        while !to_sock.is_empty() && running {
+            let wstep = try {
+                Result<u64, i32>.Ok(std.sys.Net.send_from(conn, to_sock, 0u64)?)
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+                std.sys.IoError { kind: .Other { code }, .. } => {
+                    if code == std.os.EINTR { Result<u64, i32>.Err(-1i32) } else { Result<u64, i32>.Err(-2i32) }
+                },
+                std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+            }
+            match wstep {
+                .Ok(0u64) => running = false,
+                .Ok(n) => to_sock.consume(n),
+                .Err(-1i32) => break,
+                .Err(_) => running = false,
+            }
+        }
+    }
+    Result<(), str>.Ok(())
+}

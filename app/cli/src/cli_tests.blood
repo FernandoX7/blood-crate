@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+test "cli_parses_all_subcommands" {
+    let start_cmd = try {
+        cli.parse<BcrateCmd>(["start", "--cpus", "4", "--memory-mib", "4096", "--symlink-docker-sock"])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    match start_cmd {
+        .Start { cpus, memory_mib, symlink_docker_sock, data_dir } => {
+            assert cpus == 4u32
+            assert memory_mib == 4096u64
+            assert symlink_docker_sock
+            assert data_dir is .None
+        },
+        _ => assert false,
+    }
+
+    let ps_cmd = try {
+        cli.parse<BcrateCmd>(["ps", "-a", "--data-dir", "/tmp/bc-test"])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    match ps_cmd {
+        .Ps { all, data_dir } => {
+            assert all
+            assert (data_dir ?? "") == "/tmp/bc-test"
+        },
+        _ => assert false,
+    }
+
+    let cmds: Vec<str> = ["stop", "status", "images", "shell", "doctor", "version"]
+    for name in cmds {
+        let parsed_ok = try {
+            let _ = cli.parse<BcrateCmd>([name.clone()])?
+            true
+        } catch {
+            cli.Usage { .. } => false
+        }
+        assert parsed_ok
+    }
+}
+
+test "status_parse_and_format_en_es" {
+    let raw = std.bytes.of_str(r#"{"version":"0.1.0","daemon_pid":123,"vm_running":true,"vm_pid":456,"vm_uptime_ms":2500,"cpus":2,"memory_mib":2048,"balloon_target_mib":256,"disk_mounted":true,"net_up":true,"docker_ready":true,"guest_ip":"192.168.64.5","docker_sock":"/tmp/docker.sock","disk_path":"/tmp/rootfs.raw"}"#)
+    let .Some(info) = parse_status_json(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert info.vm_pid == 456u64
+    assert info.guest_ip == "192.168.64.5"
+
+    let en = format_status_lines(info, Option<u64>.Some(1u64), bloodcrate_l10n.Locale.En)
+    let es = format_status_lines(info, Option<u64>.Some(2u64), bloodcrate_l10n.Locale.Es)
+    assert en.len() >= 8u64
+    assert en[0u64] == "BloodCrate Runtime Status"
+    assert es[0u64] == "Estado del entorno BloodCrate"
+
+    let has_en_one = false
+    for l in en {
+        if l.contains("1 running container") {
+            has_en_one = true
+        }
+    }
+    assert has_en_one
+
+    let has_es_two = false
+    for l in es {
+        if l.contains("2 contenedores en ejecucion") {
+            has_es_two = true
+        }
+    }
+    assert has_es_two
+}
+
+test "ps_and_images_format_en_es" {
+    let ps_raw = std.bytes.of_str(r#"[{"Id":"abcdef0123456789","Image":"alpine:latest","Status":"Up 5 seconds","Names":["/demo"]}]"#)
+    let .Some(ps_rows) = parse_containers_json(ps_raw.view_of()) else {
+        assert false
+        return
+    }
+    assert ps_rows.len() == 1u64
+    assert ps_rows[0u64].id == "abcdef012345"
+    assert ps_rows[0u64].name == "demo"
+
+    let ps_en = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.En)
+    let ps_es = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.Es)
+    assert ps_en[ps_en.len() - 1u64] == "Total: 1 container"
+    assert ps_es[ps_es.len() - 1u64] == "Total: 1 contenedor"
+
+    let img_raw = std.bytes.of_str(r#"[{"Id":"sha256:0123456789abcdef0123","RepoTags":["alpine:latest","busybox:1.36"],"Size":8388608}]"#)
+    let .Some(img_rows) = parse_images_json(img_raw.view_of()) else {
+        assert false
+        return
+    }
+    assert img_rows.len() == 2u64
+    assert img_rows[0u64].repo == "alpine"
+    assert img_rows[0u64].tag == "latest"
+
+    let img_en = format_images_lines(img_rows, bloodcrate_l10n.Locale.En)
+    let img_es = format_images_lines(img_rows, bloodcrate_l10n.Locale.Es)
+    assert img_en[img_en.len() - 1u64] == "Total: 2 images"
+    assert img_es[img_es.len() - 1u64] == "Total: 2 imagenes"
+
+    let empty_ps = format_ps_lines([], bloodcrate_l10n.Locale.Es)
+    assert empty_ps[0u64] == "No se encontraron contenedores"
+}
+
+test "docker_version_parse" {
+    let raw = std.bytes.of_str(r#"{"Version":"28.3.3","ApiVersion":"1.51"}"#)
+    let .Some(v) = parse_docker_version_json(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert v.server_version == "28.3.3"
+    assert v.api_version == "1.51"
+}
