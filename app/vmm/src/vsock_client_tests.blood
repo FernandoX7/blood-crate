@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_vmm
+
+priv layer CountingPoll(waits: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        std.sys.Poll.open()?
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = waits.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+    }
+}
+
+priv fn build_large_payload(len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _i in 0u64..len {
+        b.push_byte(65u8)
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn peer_write_frame(fd: std.os.Fd, resp: bloodcrate_wire.GuestResponse) -> bool needs { std.sys.Net } {
+    let encoded = try { bloodcrate_wire.encode_response(resp)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => return false
+    }
+    try {
+        std.sys.Net.send(fd, encoded.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn peer_read_frame(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<bloodcrate_wire.GuestRequest> needs { std.sys.Net, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return Option<bloodcrate_wire.GuestRequest>.None }
+    defer { let _ = close_poller_best_effort(mut poller) }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg { return Option<bloodcrate_wire.GuestRequest>.None }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + 5000000000u64
+    while std.perf.now_ns() < deadline {
+        let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
+            bloodcrate_wire.WireError.Truncated
+            | bloodcrate_wire.WireError.BadMagic
+            | bloodcrate_wire.WireError.FrameTooLarge
+            | bloodcrate_wire.WireError.Malformed => return Option<bloodcrate_wire.GuestRequest>.None
+        }
+        if maybe is .Some(payload) {
+            return try {
+                Option<bloodcrate_wire.GuestRequest>.Some(bloodcrate_wire.decode_request(payload.view_of())?)
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => Option<bloodcrate_wire.GuestRequest>.None
+            }
+        }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))? } catch {
+            std.sys.IoError { .. } => return Option<bloodcrate_wire.GuestRequest>.None
+        }
+        while true {
+            let got = try {
+                let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+                if n == 0u64 { return Option<bloodcrate_wire.GuestRequest>.None }
+                true
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => false,
+                std.sys.IoError { .. } => return Option<bloodcrate_wire.GuestRequest>.None,
+            }
+            if !got { break }
+        }
+    }
+    Option<bloodcrate_wire.GuestRequest>.None
+}
+
+priv fn peer_backpressure_then_slow_reply(raw_peer_fd: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let peer = std.os.from_raw(raw_peer_fd)
+    defer std.sys.Net.close_quiet(move peer)
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+
+    // Pre-queue Pong #1 before draining Ping #1 so the client sees ev.writable + ev.readable together.
+    if !peer_write_frame(peer, bloodcrate_wire.GuestResponse.Pong { seq: 1u64, echo: "ok1", guest_uptime_ms: 1u64 }) {
+        return false
+    }
+    let .Some(req1) = peer_read_frame(peer, mut rx) else { return false }
+    match req1 {
+        .Ping { seq, .. } => {
+            if seq != 1u64 { return false }
+        },
+        _ => return false,
+    }
+
+    let .Some(req2) = peer_read_frame(peer, mut rx) else { return false }
+    match req2 {
+        .Ping { seq, .. } => {
+            if seq != 2u64 { return false }
+        },
+        _ => return false,
+    }
+    // Hold reply #2 for 150 ms so any leaked Writable interest causes Poll.wait to spin wildly.
+    sleep_poll_ms(150u64)
+    peer_write_frame(peer, bloodcrate_wire.GuestResponse.Pong { seq: 2u64, echo: "ok2", guest_uptime_ms: 2u64 })
+}
+
+priv fn run_counting_calls(
+    move client_fd: std.os.Fd,
+    waits: std.sync.Atomic<u64>,
+) -> bool needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    provide { CountingPoll(waits) } {
+        let client = try { VsockClient.open(move client_fd)? } catch {
+            RpcError { .. } => return false
+        }
+        defer client.close()
+
+        // 64 KiB Ping forces initial WouldBlock and enables Writable interest on poller.
+        let big = build_large_payload(65536u64)
+        let r1 = try { client.call(bloodcrate_wire.GuestRequest.Ping { seq: 1u64, payload: big }, 3000u64)? } catch {
+            RpcError { .. } => return false
+        }
+        let exp1 = bloodcrate_wire.GuestResponse.Pong { seq: 1u64, echo: "ok1", guest_uptime_ms: 1u64 }
+        if r1 != exp1 {
+            return false
+        }
+
+        waits.store(0u64, std.sync.Ordering.SeqCst)
+        let r2 = try { client.call(bloodcrate_wire.GuestRequest.Ping { seq: 2u64, payload: "tiny" }, 3000u64)? } catch {
+            RpcError { .. } => return false
+        }
+        let exp2 = bloodcrate_wire.GuestResponse.Pong { seq: 2u64, echo: "ok2", guest_uptime_ms: 2u64 }
+        r2 == exp2
+    }
+}
+
+test "vsock_client_clears_writable_interest_between_calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let (client_fd, peer_fd) = std.sys.Unix.pair_nonblocking()?
+        let raw_peer = std.os.into_raw(move peer_fd)
+        let waits = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let peer_task = fork {
+                peer_backpressure_then_slow_reply(raw_peer)
+            }
+
+            let ok = run_counting_calls(move client_fd, waits)
+            let peer_ok = std.tasks.Task.join_ok(move peer_task)
+            assert ok
+            assert peer_ok
+            let wait_count = waits.load(std.sync.Ordering.SeqCst)
+            assert wait_count < 20u64
+        }
+    }
+}
+
+priv fn peer_ack_and_close_immediately(raw_peer_fd: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let peer = std.os.from_raw(raw_peer_fd)
+    defer std.sys.Net.close_quiet(move peer)
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let .Some(req) = peer_read_frame(peer, mut rx) else { return false }
+    if req != bloodcrate_wire.GuestRequest.Shutdown {
+        return false
+    }
+    peer_write_frame(peer, bloodcrate_wire.GuestResponse.Ack)
+}
+
+test "vsock_client_returns_buffered_ack_on_immediate_peer_close" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let (client_fd, peer_fd) = std.sys.Unix.pair_nonblocking()?
+        let raw_peer = std.os.into_raw(move peer_fd)
+        scope {
+            let peer_task = fork {
+                peer_ack_and_close_immediately(raw_peer)
+            }
+            let client_ok = try {
+                let client = VsockClient.open(move client_fd)?
+                defer client.close()
+
+                let resp = client.call(bloodcrate_wire.GuestRequest.Shutdown, 2000u64)?
+                if resp == bloodcrate_wire.GuestResponse.Ack {
+                    try {
+                        let _ = client.call(bloodcrate_wire.GuestRequest.MemInfo, 500u64)?
+                        false
+                    } catch {
+                        RpcError { .. } => true
+                    }
+                } else {
+                    false
+                }
+            } catch {
+                RpcError { .. } => false
+            }
+            let peer_ok = std.tasks.Task.join_ok(move peer_task)
+            assert client_ok
+            assert peer_ok
+        }
+    }
+}

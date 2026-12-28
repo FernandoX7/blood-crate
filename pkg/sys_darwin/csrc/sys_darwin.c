@@ -69,7 +69,11 @@ int32_t bc_darwin_set_nonblocking(int32_t fd) {
         (void)fcntl((int)fd, F_SETFD, fdflags | FD_CLOEXEC);
     }
     int one = 1;
-    (void)setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    if (setsockopt((int)fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) != 0) {
+#ifdef F_SETNOSIGPIPE
+        (void)fcntl((int)fd, F_SETNOSIGPIPE, 1);
+#endif
+    }
     return 0;
 }
 

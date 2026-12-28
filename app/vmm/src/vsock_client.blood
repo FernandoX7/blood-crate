@@ -17,6 +17,7 @@ pub linear struct VsockClient {
     priv fd: std.os.Fd,
     priv poller: std.sys.Poller,
     priv rx: std.bytes.Bytes,
+    priv want_write: bool,
 }
 
 priv fn close_poller_best_effort(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
@@ -56,11 +57,12 @@ pub fn VsockClient.open(move fd: std.os.Fd) -> VsockClient needs { std.sys.Poll,
         fd: move fd,
         poller: move poller,
         rx: std.bytes.Bytes.with_capacity(8192u64),
+        want_write: false,
     }
 }
 
 pub fn VsockClient.close(move c: VsockClient) needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
-    let VsockClient { fd, poller, rx: _ } = move c
+    let VsockClient { fd, poller, rx: _, want_write: _ } = move c
     let _ = try {
         std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
         true
@@ -71,11 +73,52 @@ pub fn VsockClient.close(move c: VsockClient) needs { std.sys.Poll, bloodcrate_s
     bloodcrate_sys_darwin.close_owned_fd(move fd)
 }
 
+priv fn sync_vsock_interest(
+    mut c: VsockClient,
+    next_write: bool,
+) needs { std.sys.Poll } fails { RpcError } {
+    if next_write == c.want_write {
+        return
+    }
+    let interest = if next_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    try {
+        std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: TOKEN_VSOCK }, interest)?
+    } catch {
+        std.sys.IoError { .. } => fail RpcError { message: "Poll.modify_fd failed" }
+    }
+    c.want_write = next_write
+}
+
+priv fn clear_write_interest_quiet(mut c: VsockClient) needs { std.sys.Poll } {
+    if !c.want_write {
+        return
+    }
+    let ok = try {
+        std.sys.Poll.modify_fd(
+            mut c.poller,
+            c.fd.borrow(),
+            std.sys.Token { raw: TOKEN_VSOCK },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        c.want_write = false
+    }
+}
+
 pub fn VsockClient.call(
     mut c: VsockClient,
     req: bloodcrate_wire.GuestRequest,
     timeout_ms: u64,
 ) -> bloodcrate_wire.GuestResponse needs { std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } fails { RpcError } {
+    defer clear_write_interest_quiet(mut c)
     let encoded = try { bloodcrate_wire.encode_request(req)? } catch {
         bloodcrate_wire.WireError.Truncated
         | bloodcrate_wire.WireError.BadMagic
@@ -87,7 +130,6 @@ pub fn VsockClient.call(
     let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
     let clamped_ms = if timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { timeout_ms }
     let deadline_ns = std.perf.now_ns() + clamped_ms * 1000000u64
-    let want_write = false
     let peer_eof = false
 
     while !tx.is_empty() {
@@ -128,20 +170,7 @@ pub fn VsockClient.call(
         let rem_ns = deadline_ns - now
         let wait_ns = if rem_ns > 100000000u64 { 100000000u64 } else { rem_ns }
 
-        let next_write = !tx.is_empty()
-        if next_write != want_write {
-            let interest = if next_write {
-                std.sys.Interest.of(.Readable).with(.Writable)
-            } else {
-                std.sys.Interest.of(.Readable)
-            }
-            try {
-                std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: TOKEN_VSOCK }, interest)?
-            } catch {
-                std.sys.IoError { .. } => fail RpcError { message: "Poll.modify_fd failed" }
-            }
-            want_write = next_write
-        }
+        sync_vsock_interest(mut c, !tx.is_empty())?
 
         let n_ev = try {
             std.sys.Poll.wait(mut c.poller, mut events, Option<u64>.Some(wait_ns))?
@@ -168,12 +197,11 @@ pub fn VsockClient.call(
                     }
                 }
             }
-            if (ev.readable || ev.hangup) && !peer_eof {
-                while true {
-                    if c.rx.len() > MAX_RX_BYTES {
-                        fail RpcError { message: "vsock rx buffer limit exceeded" }
-                    }
-                    match bloodcrate_sys_darwin.try_read_fd(c.fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+            if (ev.readable || ev.hangup || ev.error) && !peer_eof {
+                while c.rx.len() < MAX_RX_BYTES {
+                    let room = MAX_RX_BYTES - c.rx.len()
+                    let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+                    match bloodcrate_sys_darwin.try_read_fd(c.fd, mut scratch.slice_mut(0u64, want)) {
                         .Bytes(n) => c.rx.push_bytes(scratch.view_range(0u64, n)),
                         .WouldBlock => break,
                         .Interrupted => continue,
@@ -181,12 +209,18 @@ pub fn VsockClient.call(
                             peer_eof = true
                             break
                         },
-                        .Error { code } => fail RpcError { message: "vsock read error $code" },
+                        .Error { code } => {
+                            if !c.rx.is_empty() {
+                                peer_eof = true
+                                break
+                            }
+                            fail RpcError { message: "vsock read error $code" }
+                        },
                     }
                 }
             }
             if ev.error {
-                fail RpcError { message: "vsock poll error" }
+                peer_eof = true
             }
         }
     }

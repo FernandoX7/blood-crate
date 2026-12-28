@@ -84,15 +84,29 @@ static int bc_configure_fd_nonblock(int fd) {
 @interface BcVmBox : NSObject
 @property (nonatomic, strong) VZVirtualMachine *vm;
 @property (nonatomic, strong) dispatch_queue_t queue;
-@property (nonatomic, assign) int consoleReadFd;
 @property (nonatomic, assign) int consoleWriteFd;
+- (instancetype)initWithConsoleReadFd:(int)readFd;
+- (int)takeConsoleReadFd;
 @end
 
-@implementation BcVmBox
+@implementation BcVmBox {
+    _Atomic int _consoleReadFd;
+}
+- (instancetype)initWithConsoleReadFd:(int)readFd {
+    self = [super init];
+    if (self != nil) {
+        atomic_init(&_consoleReadFd, readFd);
+        _consoleWriteFd = -1;
+    }
+    return self;
+}
+- (int)takeConsoleReadFd {
+    return atomic_exchange(&_consoleReadFd, -1);
+}
 - (void)dealloc {
-    if (self.consoleReadFd >= 0) {
-        close(self.consoleReadFd);
-        self.consoleReadFd = -1;
+    int readFd = atomic_exchange(&_consoleReadFd, -1);
+    if (readFd >= 0) {
+        close(readFd);
     }
     if (self.consoleWriteFd >= 0) {
         close(self.consoleWriteFd);
@@ -141,8 +155,11 @@ uint64_t bc_vz_vm_create(
         }
         NSString *shareDirNs = nil;
         NSString *shareTagNs = nil;
-        if (share_dir != NULL && share_dir[0] != '\0' &&
-            share_tag != NULL && share_tag[0] != '\0') {
+        if (share_dir != NULL && share_dir[0] != '\0') {
+            if (share_tag == NULL || share_tag[0] == '\0') {
+                bc_copy_err(err_buf, err_cap, "share_dir specified with empty share_tag");
+                return 0;
+            }
             struct stat st;
             if (stat(share_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
                 bc_copy_err(err_buf, err_cap, "share_dir does not exist or is not a directory");
@@ -244,10 +261,9 @@ uint64_t bc_vz_vm_create(
             return 0;
         }
 
-        BcVmBox *box = [[BcVmBox alloc] init];
+        BcVmBox *box = [[BcVmBox alloc] initWithConsoleReadFd:out_pipe[0]];
         box.vm = vm;
         box.queue = queue;
-        box.consoleReadFd = out_pipe[0];
         box.consoleWriteFd = in_pipe[1];
 
         return (uint64_t)(uintptr_t)CFBridgingRetain(box);
@@ -260,12 +276,8 @@ int32_t bc_vz_vm_take_console_read_fd(uint64_t handle) {
     }
     @autoreleasepool {
         BcVmBox *box = (__bridge BcVmBox *)(void *)(uintptr_t)handle;
-        int fd = box.consoleReadFd;
-        if (fd < 0) {
-            return -EBADF;
-        }
-        box.consoleReadFd = -1;
-        return fd;
+        int fd = [box takeConsoleReadFd];
+        return fd >= 0 ? fd : -EBADF;
     }
 }
 

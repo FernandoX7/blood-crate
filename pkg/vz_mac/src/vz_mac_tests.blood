@@ -36,5 +36,39 @@ test "vz_rejects_missing_kernel_cleanly" {
             VzError { message, .. } => !message.is_empty()
         }
         assert empty_failed
+
+        let empty_tag_failed = try {
+            let vm = VzVm.create(VzCreateSpec {
+                cpus: 1u32,
+                memory_bytes: 268435456u64,
+                kernel_path: "/bin/sh",
+                initrd_path: "/bin/sh",
+                cmdline: "console=hvc0",
+                share_dir: "/tmp",
+                share_tag: "",
+            })?
+            vm.stop_and_destroy(100u32)
+            false
+        } catch {
+            VzError { message, .. } => !message.is_empty()
+        }
+        assert empty_tag_failed
+
+        let bad_share_dir = try {
+            let vm = VzVm.create(VzCreateSpec {
+                cpus: 1u32,
+                memory_bytes: 268435456u64,
+                kernel_path: "/bin/sh",
+                initrd_path: "/bin/sh",
+                cmdline: "console=hvc0",
+                share_dir: "/nonexistent-bloodcrate-share-dir",
+                share_tag: "bloodcrate",
+            })?
+            vm.stop_and_destroy(100u32)
+            false
+        } catch {
+            VzError { message, .. } => !message.is_empty()
+        }
+        assert bad_share_dir
     }
 }

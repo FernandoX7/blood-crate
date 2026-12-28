@@ -3,6 +3,7 @@ namespace bloodcrate_vmm
 
 priv const TOKEN_CONSOLE: u64 = 1u64
 priv const CONSOLE_CHUNK: u64 = 4096u64
+priv const MAX_CONSOLE_WINDOW: u64 = 65536u64
 priv const MAX_BALLOON_WAIT_MS: u64 = 600000u64
 priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 
@@ -47,8 +48,25 @@ priv fn parse_u32_opt(raw: str, flag_name: str) -> Result<u32, str> {
     Result<u32, str>.Ok(v.to_u32())
 }
 
+priv fn is_value_flag(flag: str) -> bool {
+    flag == "--kernel"
+        || flag == "--initrd"
+        || flag == "--cmdline"
+        || flag == "--share-dir"
+        || flag == "--share-tag"
+        || flag == "--checkpoint-dir"
+        || flag == "--cpus"
+        || flag == "--memory-mib"
+        || flag == "--balloon-min-mib"
+        || flag == "--balloon-target-mib"
+        || flag == "--alloc-mb"
+        || flag == "--balloon-wait-ms"
+        || flag == "--vsock-port"
+}
+
 priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
     let opts = CliOpts { cfg: bloodcrate_core.VmConfig {} }
+    let balloon_target_set = false
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
@@ -57,6 +75,8 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
         } else if a == "--spike-proof" {
             opts.spike_proof = true
             i = i + 1u64
+        } else if !is_value_flag(a) {
+            return Result<CliOpts, str>.Err("unknown argument: $a")
         } else if i + 1u64 < args.len() {
             let v = args[i + 1u64].clone()
             if a == "--kernel" {
@@ -79,6 +99,7 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
                 opts.cfg.balloon_min_mib = parse_u64_opt(v, "--balloon-min-mib")?
             } else if a == "--balloon-target-mib" {
                 opts.balloon_target_mib = parse_u64_opt(v, "--balloon-target-mib")?
+                balloon_target_set = true
             } else if a == "--alloc-mb" {
                 opts.alloc_mb = parse_u32_opt(v, "--alloc-mb")?
             } else if a == "--balloon-wait-ms" {
@@ -89,13 +110,14 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
                 opts.balloon_wait_ms = wait_ms
             } else if a == "--vsock-port" {
                 opts.cfg.vsock_port = parse_u32_opt(v, "--vsock-port")?
-            } else {
-                return Result<CliOpts, str>.Err("unknown argument: $a")
             }
             i = i + 2u64
         } else {
             return Result<CliOpts, str>.Err("missing value for $a")
         }
+    }
+    if !balloon_target_set {
+        opts.balloon_target_mib = opts.cfg.balloon_min_mib
     }
     Result<CliOpts, str>.Ok(move opts)
 }
@@ -159,6 +181,11 @@ priv fn wait_for_console_marker(
                     if bloodcrate_core.contains_bytes(acc.view_of(), marker) {
                         let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000u64
                         return (true, elapsed_ms)
+                    }
+                    if acc.len() > MAX_CONSOLE_WINDOW {
+                        let keep = marker.len()
+                        let drop_n = if acc.len() > keep { acc.len() - keep } else { 0u64 }
+                        acc.consume(drop_n)
                     }
                 },
                 .WouldBlock => break,
