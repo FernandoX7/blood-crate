@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+test "request_roundtrip_all_variants" {
+    let reqs: Vec<GuestRequest> = [
+        GuestRequest.Ping { seq: 42u64, payload: "hello-vsock" },
+        GuestRequest.VirtioFsProbe { path: "/mnt/host/probe.txt" },
+        GuestRequest.AllocMem { megabytes: 128u32, fill_byte: 0x5Au8 },
+        GuestRequest.FreeMem,
+        GuestRequest.MemInfo,
+        GuestRequest.Shutdown,
+    ]
+    for req in reqs {
+        let wire = encode_request(req)?
+        let rx = std.bytes.Bytes.from_vec(move wire)
+        let frame = try_extract_frame(mut rx)?
+        let .Some(payload) = frame else { assert false }
+        let decoded = decode_request(payload.view_of())?
+        assert decoded == req
+        assert rx.is_empty()
+    }
+}
+
+test "response_roundtrip_all_variants" {
+    let resps: Vec<GuestResponse> = [
+        GuestResponse.Pong { seq: 7u64, echo: "ok", guest_uptime_ms: 1234u64 },
+        GuestResponse.VirtioFsResult { ok: true, content: "host-token", error_code: 0i32 },
+        GuestResponse.MemResult { allocated_mb: 256u32, mem_available_kb: 400000u64, mem_total_kb: 1024000u64 },
+        GuestResponse.Ack,
+        GuestResponse.Error { code: 22i32, message: "invalid" },
+    ]
+    for resp in resps {
+        let wire = encode_response(resp)?
+        let rx = std.bytes.Bytes.from_vec(move wire)
+        let frame = try_extract_frame(mut rx)?
+        let .Some(payload) = frame else { assert false }
+        let decoded = decode_response(payload.view_of())?
+        assert decoded == resp
+        assert rx.is_empty()
+    }
+}
+
+test "incremental_and_pipelined_frames" {
+    let f1 = encode_request(GuestRequest.Ping { seq: 1u64, payload: "one" })?
+    let f2 = encode_request(GuestRequest.MemInfo)?
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(f1.view_of())
+    combined.push_bytes(f2.view_of())
+    let raw = combined.view_of()
+
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<GuestRequest> = []
+    for i in 0u64..raw.len() {
+        rx.push_byte(raw[i])
+        let maybe = try_extract_frame(mut rx)?
+        if maybe is .Some(p) {
+            got.push(decode_request(p.view_of())?)
+        }
+    }
+    assert rx.is_empty()
+    assert got.len() == 2u64
+    assert got[0u64] == GuestRequest.Ping { seq: 1u64, payload: "one" }
+    assert got[1u64] == GuestRequest.MemInfo
+}
+
+test "rejects_bad_magic_and_oversized_frame" {
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_be(0xDEADBEEFu32)
+    bad.push_u32_be(4u32)
+    let got_bad = try { let _ = try_extract_frame(mut bad)?; false } catch {
+        WireError.BadMagic => true,
+        WireError.Truncated | WireError.FrameTooLarge | WireError.Malformed => false,
+    }
+    assert got_bad
+
+    let huge = std.bytes.Bytes.new()
+    huge.push_u32_be(WIRE_MAGIC)
+    huge.push_u32_be((MAX_FRAME_BYTES + 1u64).to_u32())
+    let got_huge = try { let _ = try_extract_frame(mut huge)?; false } catch {
+        WireError.FrameTooLarge => true,
+        WireError.Truncated | WireError.BadMagic | WireError.Malformed => false,
+    }
+    assert got_huge
+}
+
+test "rejects_trailing_garbage_in_payload" {
+    let f = encode_request(GuestRequest.FreeMem)?
+    let rx = std.bytes.Bytes.from_vec(move f)
+    let .Some(payload) = try_extract_frame(mut rx)? else { assert false }
+    let dirty = std.bytes.Bytes.from_vec(move payload)
+    dirty.push_byte(0xFFu8)
+    let rejected = try { let _ = decode_request(dirty.view_of())?; false } catch {
+        WireError.Malformed => true,
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
+    }
+    assert rejected
+}

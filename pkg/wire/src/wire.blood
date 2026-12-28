@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+pub const WIRE_MAGIC: u32 = 0x42435254u32
+pub const FRAME_HEADER_BYTES: u64 = 8u64
+pub const MAX_FRAME_BYTES: u64 = 1048576u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WireError {
+    Truncated,
+    BadMagic,
+    FrameTooLarge,
+    Malformed,
+}
+
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum GuestRequest {
+    Ping { seq: u64, payload: str },
+    VirtioFsProbe { path: str },
+    AllocMem { megabytes: u32, fill_byte: u8 },
+    FreeMem,
+    MemInfo,
+    Shutdown,
+}
+
+@derive(bind.Pack, std.Eq, std.Show)
+pub enum GuestResponse {
+    Pong { seq: u64, echo: str, guest_uptime_ms: u64 },
+    VirtioFsResult { ok: bool, content: str, error_code: i32 },
+    MemResult { allocated_mb: u32, mem_available_kb: u64, mem_total_kb: u64 },
+    Ack,
+    Error { code: i32, message: str },
+}
+
+priv fn frame_payload(payload: [u8]) -> Vec<u8> fails { WireError } {
+    if payload.len() > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES + payload.len())
+    out.push_u32_be(WIRE_MAGIC)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_request(req: GuestRequest) -> Vec<u8> fails { WireError } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    req.pack(mut raw)
+    frame_payload(raw.view_of())?
+}
+
+pub fn decode_request(payload: [u8]) -> GuestRequest fails { WireError } {
+    if payload.len() > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let r = try { bind.reader(payload)? } catch { bind.TooLarge => fail WireError.FrameTooLarge }
+    try {
+        let req = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        req
+    } catch {
+        std.Malformed { .. } => fail WireError.Malformed
+    }
+}
+
+pub fn encode_response(resp: GuestResponse) -> Vec<u8> fails { WireError } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    resp.pack(mut raw)
+    frame_payload(raw.view_of())?
+}
+
+pub fn decode_response(payload: [u8]) -> GuestResponse fails { WireError } {
+    if payload.len() > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let r = try { bind.reader(payload)? } catch { bind.TooLarge => fail WireError.FrameTooLarge }
+    try {
+        let resp = bind.Pack.unpack(payload, mut r)?
+        bind.finished(payload, r)?
+        resp
+    } catch {
+        std.Malformed { .. } => fail WireError.Malformed
+    }
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1u64].to_u32()
+    let b2 = data[at + 2u64].to_u32()
+    let b3 = data[at + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Extracts one complete framed payload from `rx`, consuming its header and body.
+/// Returns `Option.None` when fewer than a full frame have arrived.
+pub fn try_extract_frame(mut rx: std.bytes.Bytes) -> Option<Vec<u8>> fails { WireError } {
+    if rx.len() < FRAME_HEADER_BYTES {
+        return Option<Vec<u8>>.None
+    }
+    let view = rx.view_of()
+    let magic = read_u32_be(view, 0u64)
+    if magic != WIRE_MAGIC {
+        fail WireError.BadMagic
+    }
+    let payload_len = read_u32_be(view, 4u64).to_u64()
+    if payload_len > MAX_FRAME_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let total_len = FRAME_HEADER_BYTES + payload_len
+    if rx.len() < total_len {
+        return Option<Vec<u8>>.None
+    }
+    let out = std.bytes.Bytes.with_capacity(payload_len)
+    if payload_len > 0u64 {
+        out.push_bytes(view[FRAME_HEADER_BYTES..total_len])
+    }
+    rx.consume(total_len)
+    Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move out))
+}

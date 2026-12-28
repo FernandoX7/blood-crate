@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const DEFAULT_VSOCK_PORT: u32 = 5000u32
+pub const DEFAULT_VIRTIOFS_TAG: str = "bloodcrate"
+pub const MIN_MEMORY_MIB: u64 = 128u64
+pub const MAX_MEMORY_MIB: u64 = 65536u64
+pub const MIN_CPUS: u32 = 1u32
+pub const MAX_CPUS: u32 = 32u32
+pub const BYTES_PER_MIB: u64 = 1048576u64
+pub const MAX_VIRTIOFS_TAG_LEN: u64 = 36u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfigError {
+    InvalidCpus,
+    InvalidMemory,
+    InvalidBalloonTarget,
+    EmptyPath,
+    InvalidShareTag,
+    InvalidVsockPort,
+}
+
+pub struct VmConfig {
+    pub cpus: u32 = 2u32,
+    pub memory_mib: u64 = 1024u64,
+    pub balloon_min_mib: u64 = 256u64,
+    pub kernel_path: str = "",
+    pub initrd_path: str = "",
+    pub cmdline: str = "console=hvc0 rdinit=/init quiet init_on_alloc=0",
+    pub share_dir: str = "",
+    pub share_tag: str = DEFAULT_VIRTIOFS_TAG,
+    pub vsock_port: u32 = DEFAULT_VSOCK_PORT,
+}
+
+pub fn mib_to_bytes(mib: u64) -> u64 fails { ConfigError } {
+    if mib > MAX_MEMORY_MIB {
+        fail ConfigError.InvalidMemory
+    }
+    mib * BYTES_PER_MIB
+}
+
+pub fn is_valid_share_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > MAX_VIRTIOFS_TAG_LEN {
+        return false
+    }
+    for i in 0u64..tag.len() {
+        let b = tag.byte(i)
+        let ok_alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let ok_digit = b >= 48u8 && b <= 57u8
+        let ok_sym = b == 45u8 || b == 95u8 || b == 46u8
+        if !ok_alpha && !ok_digit && !ok_sym {
+            return false
+        }
+    }
+    true
+}
+
+pub fn VmConfig.validate(config: VmConfig) fails { ConfigError } {
+    if config.cpus < MIN_CPUS || config.cpus > MAX_CPUS {
+        fail ConfigError.InvalidCpus
+    }
+    if config.memory_mib < MIN_MEMORY_MIB || config.memory_mib > MAX_MEMORY_MIB {
+        fail ConfigError.InvalidMemory
+    }
+    if config.balloon_min_mib < MIN_MEMORY_MIB || config.balloon_min_mib > config.memory_mib {
+        fail ConfigError.InvalidBalloonTarget
+    }
+    if config.kernel_path.is_empty() || config.initrd_path.is_empty() {
+        fail ConfigError.EmptyPath
+    }
+    if !config.share_dir.is_empty() && !is_valid_share_tag(config.share_tag) {
+        fail ConfigError.InvalidShareTag
+    }
+    if config.vsock_port == 0u32 {
+        fail ConfigError.InvalidVsockPort
+    }
+}
+
+pub fn compute_balloon_target_bytes(config: VmConfig, target_mib: u64) -> u64 fails { ConfigError } {
+    if target_mib < config.balloon_min_mib || target_mib > config.memory_mib {
+        fail ConfigError.InvalidBalloonTarget
+    }
+    mib_to_bytes(target_mib)?
+}
+
+/// Parses a `Key:   12345 kB` line from Linux `/proc/meminfo`.
+pub fn parse_meminfo_kb(meminfo: str, key: str) -> Option<u64> {
+    let lines = meminfo.lines()
+    for line in lines {
+        if !line.starts_with(key) {
+            continue
+        }
+        let rest = line[key.len()..line.len()].trim()
+        let digits = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                digits.push_byte(b)
+                i = i + 1u64
+            } else {
+                break
+            }
+        }
+        if digits.is_empty() {
+            return Option<u64>.None
+        }
+        let num_str = try { digits.to_str()? } catch {
+            std.Malformed { .. } => return Option<u64>.None
+        }
+        let parsed = try { std.num.parse_u64(num_str)? } catch {
+            std.Malformed { .. } | std.Overflow => return Option<u64>.None
+        }
+        return Option<u64>.Some(parsed)
+    }
+    Option<u64>.None
+}
+
+/// Checks whether `marker` appears in `buf` (UTF-8 safe byte scan for serial console output).
+pub fn contains_bytes(buf: [u8], marker: str) -> bool {
+    if marker.is_empty() {
+        return true
+    }
+    let end = buf.len()
+    let pos = std.bytes.find(buf, 0u64, end, marker)
+    pos < end
+}

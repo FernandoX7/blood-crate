@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_l10n
+
+test "locale_negotiation" {
+    assert negotiate_locale("es-MX") == Locale.Es
+    assert negotiate_locale("es") == Locale.Es
+    assert negotiate_locale("en-US") == Locale.En
+    assert negotiate_locale("fr-FR") == Locale.En
+    assert negotiate_locale("") == Locale.En
+}
+
+test "all_keys_localized_en_and_es" {
+    let keys: Vec<MessageKey> = [
+        MessageKey.DaemonReady,
+        MessageKey.VmBooting,
+        MessageKey.VmReady,
+        MessageKey.VmStopped,
+        MessageKey.HijackAttached,
+    ]
+    for k in keys {
+        let en = format_message(Locale.En, k)
+        let es = format_message(Locale.Es, k)
+        assert !en.is_empty()
+        assert !es.is_empty()
+        assert en != es
+    }
+}

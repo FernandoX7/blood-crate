@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_l10n
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Locale {
+    En,
+    Es,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MessageKey {
+    DaemonReady,
+    VmBooting,
+    VmReady,
+    VmStopped,
+    HijackAttached,
+}
+
+pub fn negotiate_locale(tag: str) -> Locale {
+    let clean = tag.trim()
+    if clean.starts_with("es") || clean.starts_with("ES") {
+        Locale.Es
+    } else {
+        Locale.En
+    }
+}
+
+pub fn format_message(locale: Locale, key: MessageKey) -> str {
+    match locale {
+        Locale.En => match key {
+            MessageKey.DaemonReady => "BloodCrate daemon ready",
+            MessageKey.VmBooting => "Booting Linux virtual machine",
+            MessageKey.VmReady => "Linux virtual machine ready",
+            MessageKey.VmStopped => "Linux virtual machine stopped",
+            MessageKey.HijackAttached => "Attached interactive stream",
+        },
+        Locale.Es => match key {
+            MessageKey.DaemonReady => "Servicio BloodCrate listo",
+            MessageKey.VmBooting => "Iniciando maquina virtual Linux",
+            MessageKey.VmReady => "Maquina virtual Linux lista",
+            MessageKey.VmStopped => "Maquina virtual Linux detenida",
+            MessageKey.HijackAttached => "Flujo interactivo conectado",
+        },
+    }
+}

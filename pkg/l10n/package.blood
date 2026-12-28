@@ -1,0 +1,5 @@
+Package {
+    name: "bloodcrate_l10n"
+    version: "0.1.0"
+    caps: []
+}
