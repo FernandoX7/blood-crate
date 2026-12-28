@@ -199,10 +199,22 @@ fi
 
 mkdir -p "$(dirname "$KERNEL_APK")" "$DL_DIR" "$(dirname "$OUT_IMG")"
 
-if [ ! -f "$KERNEL_APK" ]; then
+ACTIVE_TMP=""
+STAGE=""
+TMP_IMG=""
+cleanup() {
+  [ -n "$ACTIVE_TMP" ] && rm -f "$ACTIVE_TMP"
+  [ -n "$STAGE" ] && rm -rf "$STAGE"
+  [ -n "$TMP_IMG" ] && rm -f "$TMP_IMG"
+}
+trap cleanup EXIT
+
+if [ ! -f "$KERNEL_APK" ] || [ ! -s "$KERNEL_APK" ]; then
   echo "[build-rootfs] downloading main/$KERNEL_APK_NAME"
-  curl -fsSL --retry 3 -o "$KERNEL_APK.tmp" "$BASE_URL/main/aarch64/$KERNEL_APK_NAME"
-  mv "$KERNEL_APK.tmp" "$KERNEL_APK"
+  ACTIVE_TMP="${KERNEL_APK}.tmp.$$"
+  curl -fsSL --retry 3 -o "$ACTIVE_TMP" "$BASE_URL/main/aarch64/$KERNEL_APK_NAME"
+  mv "$ACTIVE_TMP" "$KERNEL_APK"
+  ACTIVE_TMP=""
 fi
 got_ksha="$(shasum -a 256 "$KERNEL_APK" | awk '{print $1}')"
 if [ "$got_ksha" != "$KERNEL_APK_SHA" ]; then
@@ -214,10 +226,12 @@ fi
 for entry in "${ROOTFS_APKS[@]}"; do
   IFS='|' read -r repo pkg expected_sha <<< "$entry"
   dst="$DL_DIR/$pkg"
-  if [ ! -f "$dst" ]; then
+  if [ ! -f "$dst" ] || [ ! -s "$dst" ]; then
     echo "[build-rootfs] downloading $repo/$pkg"
-    curl -fsSL --retry 3 -o "$dst.tmp" "$BASE_URL/$repo/aarch64/$pkg"
-    mv "$dst.tmp" "$dst"
+    ACTIVE_TMP="${dst}.tmp.$$"
+    curl -fsSL --retry 3 -o "$ACTIVE_TMP" "$BASE_URL/$repo/aarch64/$pkg"
+    mv "$ACTIVE_TMP" "$dst"
+    ACTIVE_TMP=""
   fi
   got_sha="$(shasum -a 256 "$dst" | awk '{print $1}')"
   if [ "$got_sha" != "$expected_sha" ]; then
@@ -230,10 +244,6 @@ echo "[build-rootfs] verified all ${#ROOTFS_APKS[@]} pinned Alpine v3.22 aarch64
 
 STAGE="$(mktemp -d)"
 TMP_IMG="${OUT_IMG}.tmp.$$"
-cleanup() {
-  rm -rf "$STAGE" "$TMP_IMG"
-}
-trap cleanup EXIT
 
 BOOTROOT="$STAGE/bootroot"
 mkdir -p "$BOOTROOT/proc" "$BOOTROOT/sys" "$BOOTROOT/dev" "$BOOTROOT/tmp" "$BOOTROOT/run" "$BOOTROOT/mnt/target" "$BOOTROOT/apks"

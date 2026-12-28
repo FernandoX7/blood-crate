@@ -143,7 +143,7 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `shadow_popover_alpha` | `0.30` | Floating overlay shadow opacity (0..1) |
 | `opacity_full` | `1.0` | Fully opaque active element |
 | `opacity_hover` | `0.92` | Subtle hover feedback opacity |
-| `opacity_disabled` | `0.45` | Disabled control opacity |
+| `opacity_disabled` | `0.62` | Disabled control opacity |
 | `meter_warn_ratio` | `0.70` | Telemetry progress meter warning threshold ratio (0..1) |
 | `meter_danger_ratio` | `0.90` | Telemetry progress meter danger threshold ratio (0..1) |
 <!-- TOKENS:ELEVATION:END -->

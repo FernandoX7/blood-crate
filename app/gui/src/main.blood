@@ -150,7 +150,13 @@ priv fn drain_menubar_actions(
                 state.window_visible = true
                 let _ = bloodcrate_sys_darwin.menubar_activate_app()
             },
-            .StartVm => out_cmds.push(BackendCmd.StartRuntime),
+            .StartVm => {
+                if !state.bootstrapping {
+                    state.bootstrapping = true
+                    state.bootstrap_stage_key = "gui.bootstrap_stage_starting"
+                    out_cmds.push(BackendCmd.StartRuntime)
+                }
+            },
             .StopVm => out_cmds.push(BackendCmd.StopRuntime),
             .ContainerStart { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Start }),
             .ContainerStop { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Stop }),
@@ -248,6 +254,7 @@ pub fn main() -> u8 {
         let cfg = BackendConfig {
             root_dir: paths.root_dir.clone(),
             cache_root: resolve_gui_cache_root(home),
+            guest_init_override: std.sys.Env.var("BLOODCRATE_GUEST_INIT") ?? "",
             docker_sock: paths.docker_sock.clone(),
             daemon_log: paths.daemon_log.clone(),
             home_dir: home.clone(),

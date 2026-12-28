@@ -169,9 +169,30 @@ pub fn cmd_start(
             write_line(bloodcrate_l10n.t1(locale, "cli.start_already_running", "socket", paths.docker_sock))
             return 0u8
         }
+        if !st.vm_running {
+            match ensure_runtime_bootstrapped(locale) {
+                .Ok(()) => (),
+                .Err(detail) => {
+                    write_line(bloodcrate_l10n.t1(locale, "cli.bootstrap_failed", "detail", detail))
+                    return 1u8
+                },
+            }
+        }
         write_line(bloodcrate_l10n.t(locale, "cli.start_starting"))
         let t0 = std.sys.Clock.now()
-        let _ = unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/vm/start", b"", 15000u64)
+        match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/vm/start", b"", 15000u64) {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    let det = extract_daemon_err(resp, locale)
+                    write_line(bloodcrate_l10n.t1(locale, "cli.start_failed", "detail", det))
+                    return 1u8
+                }
+            },
+            .Err(_) => {
+                write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+                return 1u8
+            },
+        }
         for _step in 0u64..400u64 {
             if query_status(paths.docker_sock, 1500u64) is .Some(cur) {
                 if cur.vm_running && cur.docker_ready {

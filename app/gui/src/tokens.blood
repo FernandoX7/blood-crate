@@ -200,7 +200,7 @@ pub const TOK_SHADOW_POPOVER_DY: f32 = 6.0
 pub const TOK_SHADOW_POPOVER_ALPHA: f32 = 0.3
 pub const TOK_OPACITY_FULL: f32 = 1.0
 pub const TOK_OPACITY_HOVER: f32 = 0.92
-pub const TOK_OPACITY_DISABLED: f32 = 0.45
+pub const TOK_OPACITY_DISABLED: f32 = 0.62
 pub const TOK_METER_WARN_RATIO: f32 = 0.7
 pub const TOK_METER_DANGER_RATIO: f32 = 0.9
 

@@ -57,7 +57,10 @@ priv fn resolve_gui_vm_script(script_name: str) -> Option<str> needs { std.sys.F
     Option<str>.None
 }
 
-priv fn resolve_gui_guest_init(cache_root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn resolve_gui_guest_init(cache_root: str, override_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !override_path.is_empty() && gui_file_exists(override_path) {
+        return Option<str>.Some(override_path.clone())
+    }
     if resolve_gui_self_dir() is .Some(d1) {
         let p2 = try { Option<str>.Some(std.path.parent(d1)?) } catch { std.NotFound => Option<str>.None }
         if p2 is .Some(d2) {
@@ -152,7 +155,7 @@ pub fn ensure_gui_runtime_bootstrapped(
     }
 
     let vmm_bin = resolve_sibling_tool("bloodcrate-vmm", "dist/bloodcrate-vmm")
-    let guest_bin_opt = resolve_gui_guest_init(cache)
+    let guest_bin_opt = resolve_gui_guest_init(cache, cfg.guest_init_override)
 
     if need_kernel {
         let .Some(fk) = resolve_gui_vm_script("fetch-kernel.sh") else {
@@ -216,4 +219,100 @@ pub fn ensure_gui_runtime_bootstrapped(
         stage_key: "gui.bootstrap_stage_starting",
     })
     Result<bool, str>.Ok(true)
+}
+
+pub fn handle_start_runtime(
+    cfg: BackendConfig,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<bool, str> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let ran_bootstrap = false
+    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 1500u64) is .Ok(st_r) {
+        if st_r.status == 200u16 {
+            if parse_telemetry_json(st_r.body.view_of()) is .Some(tel) {
+                if tel.vm_running && tel.docker_ready {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+                    return Result<bool, str>.Ok(false)
+                }
+                if !tel.vm_running {
+                    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink) {
+                        .Ok(ran) => ran,
+                        .Err(detail) => {
+                            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+                            return Result<bool, str>.Err("bootstrap:$detail")
+                        },
+                    }
+                }
+            }
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
+                active: true,
+                stage_key: "gui.bootstrap_stage_starting",
+            })
+            let res = gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/start", b"", 20000u64)
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return match res {
+                .Ok(r) => if r.status == 200u16 { Result<bool, str>.Ok(ran_bootstrap) } else { Result<bool, str>.Err(extract_err_detail(r)) },
+                .Err(e) => Result<bool, str>.Err(e),
+            }
+        }
+    }
+
+    let daemon_bin = resolve_sibling_tool("bloodcrate-daemon", "dist/bloodcrate-daemon")
+    if !gui_file_exists(daemon_bin) {
+        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+        return Result<bool, str>.Err(daemon_bin)
+    }
+    ran_bootstrap = match ensure_gui_runtime_bootstrapped(cfg, ev_sink) {
+        .Ok(ran) => ran,
+        .Err(detail) => {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return Result<bool, str>.Err("bootstrap:$detail")
+        },
+    }
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress {
+        active: true,
+        stage_key: "gui.bootstrap_stage_starting",
+    })
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "run"))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(cfg.root_dir, "logs"))?; true } catch { std.sys.IoError { .. } => false }
+    let args: Vec<str> = ["--data-dir", cfg.root_dir.clone()]
+    let spawned_pid = match bloodcrate_sys_darwin.spawn_detached(daemon_bin, args.view_of(), cfg.daemon_log) {
+        .Ok(pid) => pid,
+        .Err(code) => {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return Result<bool, str>.Err("spawn_$code")
+        },
+    }
+
+    for _step in 0u64..250u64 {
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return Result<bool, str>.Ok(ran_bootstrap)
+        }
+        if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 1000u64) is .Ok(r) {
+            if r.status == 200u16 {
+                if parse_telemetry_json(r.body.view_of()) is .Some(tel) {
+                    if tel.vm_running && tel.docker_ready {
+                        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+                        return Result<bool, str>.Ok(ran_bootstrap)
+                    }
+                }
+            }
+        }
+        if bloodcrate_sys_darwin.waitpid_nonblock(spawned_pid) > 0i32 {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+            return Result<bool, str>.Err(cfg.daemon_log.clone())
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000i64 })
+    }
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
+    Result<bool, str>.Err("timeout")
 }

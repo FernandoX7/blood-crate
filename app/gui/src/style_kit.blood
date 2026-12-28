@@ -217,12 +217,12 @@ pub fn draw_action_btn(
             radius: TOK_RADIUS_SM,
             corners: ui.CornerShape.Squircle,
             border_w: TOK_BORDER_HAIRLINE,
-            bg: Option<ui.Color>.Some(bg),
-            border: Option<ui.Color>.Some(bdr),
+            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
+            border: Option<ui.Color>.Some(pal.border_default),
             opacity: TOK_OPACITY_DISABLED,
         })
         let txt_st = v.style(ui.Style {
-            color: Option<ui.Color>.Some(fg),
+            color: Option<ui.Color>.Some(pal.text_primary),
             font: fnt,
         })
         v.row(key, ui.Box { style: box_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }) { mut v =>

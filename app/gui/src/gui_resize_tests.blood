@@ -240,5 +240,9 @@ test "gui_bootstrap_progress_state_and_window_arg_parsing" {
     apply_backend_event(mut st, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
     assert !st.bootstrapping
     update_app(mut st, GuiMsg.StartRuntime, mut cmds, mut out_cmds)
+    assert st.bootstrapping
+    assert out_cmds.len() == 1u64
+    // Immediate double-click before backend ack must be debounced.
+    update_app(mut st, GuiMsg.StartRuntime, mut cmds, mut out_cmds)
     assert out_cmds.len() == 1u64
 }

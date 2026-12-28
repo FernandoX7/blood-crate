@@ -119,14 +119,26 @@ ALPINE_SSH_APKS=(
   "openssh-server-10.0_p1-r12.apk|e26c116d1b1e8f33ef4e9e500b16902c9143b7fc60a4c9c27075331713885d8d"
 )
 
+ACTIVE_TMP=""
+STAGE=""
+TMP_IMG=""
+cleanup() {
+  [ -n "$ACTIVE_TMP" ] && rm -f "$ACTIVE_TMP"
+  [ -n "$STAGE" ] && rm -rf "$STAGE"
+  [ -n "$TMP_IMG" ] && rm -f "$TMP_IMG"
+}
+trap cleanup EXIT
+
 verify_fetch() {
   local url="$1"
   local dst="$2"
   local expected="$3"
-  if [ ! -f "$dst" ]; then
+  if [ ! -f "$dst" ] || [ ! -s "$dst" ]; then
     echo "[fetch-distro] downloading $(basename "$dst")"
-    curl -fsSL --retry 3 -o "$dst.tmp" "$url"
-    mv "$dst.tmp" "$dst"
+    ACTIVE_TMP="${dst}.tmp.$$"
+    curl -fsSL --retry 3 -o "$ACTIVE_TMP" "$url"
+    mv "$ACTIVE_TMP" "$dst"
+    ACTIVE_TMP=""
   fi
   local got
   got="$(shasum -a 256 "$dst" | awk '{print $1}')"
@@ -254,10 +266,6 @@ echo "[fetch-distro] verified $DISTRO ($TAR_FILE)"
 
 STAGE="$(mktemp -d)"
 TMP_IMG="${OUT_IMG}.tmp.$$"
-cleanup() {
-  rm -rf "$STAGE" "$TMP_IMG"
-}
-trap cleanup EXIT
 
 BOOTROOT="$STAGE/bootroot"
 mkdir -p "$BOOTROOT/proc" "$BOOTROOT/sys" "$BOOTROOT/dev" "$BOOTROOT/tmp" "$BOOTROOT/run" "$BOOTROOT/mnt/target" "$BOOTROOT/apks"

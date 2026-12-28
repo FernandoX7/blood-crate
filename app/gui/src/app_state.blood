@@ -385,6 +385,8 @@ pub fn update_app(
         },
         .StartRuntime => {
             if !s.bootstrapping {
+                s.bootstrapping = true
+                s.bootstrap_stage_key = "gui.bootstrap_stage_starting"
                 out_cmds.push(BackendCmd.StartRuntime)
             }
         },

@@ -46,12 +46,12 @@ BOOT_MODS=(
 mkdir -p "$DL_DIR" "$MOD_DIR"
 
 all_ready=1
-if [ ! -f "$KERNEL_DIR/Image" ]; then
+if [ ! -f "$KERNEL_DIR/Image" ] || [ ! -s "$KERNEL_DIR/Image" ]; then
   all_ready=0
 fi
 for rel in "${BOOT_MODS[@]}"; do
   base="$(basename "$rel" .gz)"
-  if [ ! -f "$MOD_DIR/$base" ]; then
+  if [ ! -f "$MOD_DIR/$base" ] || [ ! -s "$MOD_DIR/$base" ]; then
     all_ready=0
     break
   fi
@@ -61,11 +61,21 @@ if [ "$all_ready" -eq 1 ]; then
   exit 0
 fi
 
+TMP_DIR=""
+ACTIVE_TMP=""
+cleanup() {
+  [ -n "$ACTIVE_TMP" ] && rm -f "$ACTIVE_TMP"
+  [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
 APK="$DL_DIR/$KERNEL_PKG"
-if [ ! -f "$APK" ]; then
+if [ ! -f "$APK" ] || [ ! -s "$APK" ]; then
   echo "[fetch-kernel] downloading $KERNEL_PKG"
-  curl -fsSL --retry 3 -o "$APK.tmp" "$BASE_URL/$KERNEL_PKG"
-  mv "$APK.tmp" "$APK"
+  ACTIVE_TMP="${APK}.tmp.$$"
+  curl -fsSL --retry 3 -o "$ACTIVE_TMP" "$BASE_URL/$KERNEL_PKG"
+  mv "$ACTIVE_TMP" "$APK"
+  ACTIVE_TMP=""
 fi
 
 GOT_SHA="$(shasum -a 256 "$APK" | awk '{print $1}')"
@@ -76,7 +86,6 @@ if [ "$GOT_SHA" != "$KERNEL_SHA" ]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
 
 TAR_ENTRIES=("boot/vmlinuz-virt")
 for rel in "${BOOT_MODS[@]}"; do
@@ -101,7 +110,8 @@ tar -xzf "$APK" -C "$TMP_DIR" "${TAR_ENTRIES[@]}" 2>/dev/null || true
   close $out or die "close $dst: $!\n";
 ' "$TMP_DIR/boot/vmlinuz-virt" "$TMP_DIR/vmlinuz-payload.gz"
 
-gzip -dc "$TMP_DIR/vmlinuz-payload.gz" > "$KERNEL_DIR/Image.tmp"
+ACTIVE_TMP="${KERNEL_DIR}/Image.tmp.$$"
+gzip -dc "$TMP_DIR/vmlinuz-payload.gz" > "$ACTIVE_TMP"
 IMG_BYTES="$(/usr/bin/perl -e '
   use strict;
   use warnings;
@@ -113,15 +123,18 @@ IMG_BYTES="$(/usr/bin/perl -e '
   my $sz = -s $fh;
   close $fh;
   print $sz;
-' "$KERNEL_DIR/Image.tmp")"
-mv "$KERNEL_DIR/Image.tmp" "$KERNEL_DIR/Image"
+' "$ACTIVE_TMP")"
+mv "$ACTIVE_TMP" "$KERNEL_DIR/Image"
+ACTIVE_TMP=""
 echo "[fetch-kernel] extracted ARM64 Image (${IMG_BYTES} bytes)"
 
 for rel in "${BOOT_MODS[@]}"; do
   src="$TMP_DIR/lib/modules/$KVER/$rel"
   base="$(basename "$rel" .gz)"
-  gzip -dc "$src" > "$MOD_DIR/$base.tmp"
-  mv "$MOD_DIR/$base.tmp" "$MOD_DIR/$base"
+  ACTIVE_TMP="${MOD_DIR}/${base}.tmp.$$"
+  gzip -dc "$src" > "$ACTIVE_TMP"
+  mv "$ACTIVE_TMP" "$MOD_DIR/$base"
+  ACTIVE_TMP=""
 done
 
 echo "[fetch-kernel] ready: $KERNEL_DIR/Image + ${#BOOT_MODS[@]} modules"

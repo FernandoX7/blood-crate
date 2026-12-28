@@ -90,8 +90,8 @@ if [ -f "$FETCH_KERNEL_SCRIPT" ] && [ -x "$FETCH_KERNEL_SCRIPT" ]; then
 fi
 
 for mod in "${REQUIRED_MODS[@]}"; do
-  if [ ! -f "$KERNEL_MODS/$mod" ]; then
-    echo "[pack-initramfs] missing required kernel module $KERNEL_MODS/$mod (run fetch-kernel.sh first)" >&2
+  if [ ! -f "$KERNEL_MODS/$mod" ] || [ ! -s "$KERNEL_MODS/$mod" ]; then
+    echo "[pack-initramfs] missing or empty required kernel module $KERNEL_MODS/$mod (run fetch-kernel.sh first)" >&2
     exit 1
   fi
 done
