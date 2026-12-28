@@ -20,6 +20,8 @@ priv fn draw_selected_machine_inspector(
     let loc = state.locale
     let cst = card_style(mut v, pal, true)
     let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_callout() })
+    let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
     let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
     let in_st = input_style(mut v, pal)
 
@@ -75,6 +77,43 @@ priv fn draw_selected_machine_inspector(
                     pal,
                     GuiMsg.SnapCreateSubmit,
                 )
+            }
+        }
+        draw_divider(mut v, "sdiv", pal)
+        v.text("shdr", bloodcrate_l10n.t(loc, "gui.machine_snaps_heading"), sub_st)
+        if m.snapshots.is_empty() {
+            v.text("sempty", bloodcrate_l10n.t(loc, "gui.machine_snaps_empty"), muted_st)
+        } else {
+            let srow_st = list_row_style(mut v, pal, false)
+            v.col("slist", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                for si in 0u64..m.snapshots.len() {
+                    let sn = m.snapshots[si]
+                    let sn_meta = bloodcrate_l10n.t_args(loc, "gui.machine_snap_meta", [
+                        bloodcrate_l10n.arg("name", sn.name),
+                        bloodcrate_l10n.arg("allocated", bloodcrate_l10n.format_bytes(loc, sn.allocated_bytes)),
+                    ])
+                    v.row_at("srow", si, ui.Box { style: srow_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.text("sn", sn_meta, mono_st)
+                        v.row("sacts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                            draw_action_btn(
+                                mut v,
+                                "rst",
+                                bloodcrate_l10n.t(loc, "gui.machine_snap_restore_btn"),
+                                BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
+                                pal,
+                                GuiMsg.SnapRestore { name: m.name.clone(), snapshot: sn.name.clone() },
+                            )
+                            draw_action_btn(
+                                mut v,
+                                "del",
+                                bloodcrate_l10n.t(loc, "gui.action_delete"),
+                                BtnSpec { variant: ActionVariant.Danger, compact: true, disabled: m.running },
+                                pal,
+                                GuiMsg.SnapDelete { name: m.name.clone(), snapshot: sn.name.clone() },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -197,6 +236,6 @@ pub fn draw_machines_pane(
     }
 
     if state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, pal, loc)
+        draw_terminal_pane(mut v, state.term_state, compute_detail_panel_h(state.window_h), pal, loc)
     }
 }

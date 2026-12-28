@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn short_hex_id(id: str) -> str {
+    let clean = if id.starts_with("sha256:") {
+        id[7u64..id.len()]
+    } else {
+        id
+    }
+    if clean.len() <= 12u64 {
+        return clean.clone()
+    }
+    let end: u64 = 12u64
+    while end > 0u64 && (clean.byte(end) & 0xC0u8) == 0x80u8 {
+        end = end - 1u64
+    }
+    clean[0u64..end].clone()
+}
+
+priv fn count_json_array(cur: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    let .Some(arr) = cur.opt_field(name)? else { return 0u64 }
+    if arr.kind()? != std.json.Kind.Array { return 0u64 }
+    let it = arr
+    let cnt: u64 = 0u64
+    while true {
+        let .Some(_) = it.next_elem()? else { break }
+        cnt = cnt + 1u64
+    }
+    cnt
+}
+
+pub fn parse_telemetry_json(body: [u8]) -> Option<RuntimeTelemetry> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let ros_en = cur.bool_or("rosetta_enabled", false)?
+        let ros_cfg = cur.bool_or("rosetta_configured", ros_en)?
+        let ros_rst = cur.bool_or("rosetta_restart_required", false)?
+        Option<RuntimeTelemetry>.Some(RuntimeTelemetry {
+            connected: true,
+            version: cur.str_or("version", "")?,
+            daemon_pid: cur.u64_or("daemon_pid", 0u64)?,
+            vm_running: cur.bool_or("vm_running", false)?,
+            vm_pid: cur.u64_or("vm_pid", 0u64)?,
+            vm_uptime_ms: cur.u64_or("vm_uptime_ms", 0u64)?,
+            cpus: cur.u64_or("cpus", 0u64)?,
+            memory_mib: cur.u64_or("memory_mib", 0u64)?,
+            balloon_min_mib: cur.u64_or("balloon_min_mib", 256u64)?,
+            balloon_target_mib: cur.u64_or("balloon_target_mib", 0u64)?,
+            guest_mem_total_mib: cur.u64_or("guest_mem_total_mib", 0u64)?,
+            guest_mem_available_mib: cur.u64_or("guest_mem_available_mib", 0u64)?,
+            guest_mem_cached_mib: cur.u64_or("guest_mem_cached_mib", 0u64)?,
+            host_mem_pressure: cur.str_or("host_mem_pressure", "normal")?,
+            docker_ready: cur.bool_or("docker_ready", false)?,
+            rosetta_enabled: ros_en,
+            rosetta_configured: ros_cfg,
+            rosetta_restart_required: ros_rst,
+            clipboard_enabled: cur.bool_or("clipboard_enabled", true)?,
+            ssh_agent_configured: cur.bool_or("ssh_agent_configured", false)?,
+            guest_ip: cur.str_or("guest_ip", "")?,
+            docker_sock: cur.str_or("docker_sock", "")?,
+            dns_port: cur.u64_or("dns_port", 0u64)?,
+            dns_domain: cur.str_or("dns_domain", bloodcrate_core.DEFAULT_DNS_DOMAIN)?,
+            forwarded_ports_count: count_json_array(cur, "forwarded_ports")?,
+        })
+    } catch {
+        std.json.Bad { .. } => Option<RuntimeTelemetry>.None,
+    }
+}
+
+priv fn format_container_ports(el: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(arr) = el.opt_field("Ports")? else { return "" }
+    if arr.kind()? != std.json.Kind.Array { return "" }
+    let out = std.bytes.Bytes.new()
+    let it = arr
+    let count: u64 = 0u64
+    while count < 4u64 {
+        let .Some(p) = it.next_elem()? else { break }
+        if p.kind()? != std.json.Kind.Object { continue }
+        let priv_p = p.u64_or("PrivatePort", 0u64)?
+        let pub_p = p.u64_or("PublicPort", 0u64)?
+        if priv_p == 0u64 { continue }
+        if !out.is_empty() { out.push_str(", ") }
+        if pub_p > 0u64 {
+            out.push_str("$pub_p->$priv_p")
+        } else {
+            out.push_str("$priv_p")
+        }
+        count = count + 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn parse_containers_list(body: [u8], domain: str) -> Vec<ContainerItem> {
+    let cur = std.json.Cursor.new(body)
+    let dom = if domain.is_empty() { bloodcrate_core.DEFAULT_DNS_DOMAIN } else { domain }
+    try {
+        if cur.kind()? != std.json.Kind.Array { return [] }
+        let items: Vec<ContainerItem> = []
+        while true {
+            let .Some(el) = cur.next_elem()? else { break }
+            if el.kind()? != std.json.Kind.Object { continue }
+            let id = el.str_or("Id", "")?
+            let short = short_hex_id(id)
+            let image = el.str_or("Image", "")?
+            let state = el.str_or("State", "")?
+            let status = el.str_or("Status", "")?
+            let name = short.clone()
+            if el.opt_field("Names")? is .Some(names_c) {
+                if names_c.kind()? == std.json.Kind.Array {
+                    let nc = names_c
+                    if nc.next_elem()? is .Some(n0) {
+                        if n0.kind()? == std.json.Kind.Str {
+                            let raw_n = n0.as_str()?
+                            name = if raw_n.starts_with("/") { raw_n[1u64..raw_n.len()].clone() } else { raw_n }
+                        }
+                    }
+                }
+            }
+            let dns_host = if !name.is_empty() { "$name.$dom" } else { "" }
+            let ports_text = format_container_ports(el)?
+            items.push(ContainerItem { id, short_id: short, name, image, state, status, dns_host, ports_text })
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn parse_machines_list(body: [u8], domain: str) -> Vec<MachineItem> {
+    let cur = std.json.Cursor.new(body)
+    let dom = if domain.is_empty() { bloodcrate_core.DEFAULT_DNS_DOMAIN } else { domain }
+    try {
+        let items: Vec<MachineItem> = []
+        if cur.opt_field("machines")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? != std.json.Kind.Object { continue }
+                    let name = el.str_or("name", "")?
+                    items.push(MachineItem {
+                        name: name.clone(),
+                        distro: el.str_or("distro", "alpine")?,
+                        running: el.bool_or("running", false)?,
+                        cpus: el.u64_or("cpus", 2u64)?,
+                        memory_mib: el.u64_or("memory_mib", 1024u64)?,
+                        guest_ip: el.str_or("guest_ip", "")?,
+                        dns_host: "$name.$dom",
+                        disk_logical_bytes: el.u64_or("disk_logical_bytes", 0u64)?,
+                        disk_allocated_bytes: el.u64_or("disk_allocated_bytes", 0u64)?,
+                        snapshot_count: el.u64_or("snapshot_count", 0u64)?,
+                        snapshots_allocated_bytes: el.u64_or("snapshots_allocated_bytes", 0u64)?,
+                    })
+                }
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn parse_machine_snapshots(body: [u8]) -> Vec<MachineSnapshotItem> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let items: Vec<MachineSnapshotItem> = []
+        if cur.opt_field("snapshots")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? != std.json.Kind.Object { continue }
+                    let name = el.str_or("name", "")?
+                    if name.is_empty() { continue }
+                    items.push(MachineSnapshotItem {
+                        name,
+                        logical_bytes: el.u64_or("logical_bytes", 0u64)?,
+                        allocated_bytes: el.u64_or("allocated_bytes", 0u64)?,
+                    })
+                }
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+priv fn split_image_tag(rt: str) -> (str, str) {
+    let last_colon = rt.len()
+    for i in 0u64..rt.len() {
+        if rt.byte(i) == 58u8 { last_colon = i }
+    }
+    if last_colon < rt.len() && last_colon > 0u64 {
+        (rt[0u64..last_colon].clone(), rt[(last_colon + 1u64)..rt.len()].clone())
+    } else {
+        (rt.clone(), "latest")
+    }
+}
+
+pub fn parse_images_list(body: [u8]) -> Vec<ImageItem> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Array { return [] }
+        let items: Vec<ImageItem> = []
+        while true {
+            let .Some(el) = cur.next_elem()? else { break }
+            if el.kind()? != std.json.Kind.Object { continue }
+            let id = el.str_or("Id", "")?
+            let short = short_hex_id(id)
+            let size = el.u64_or("Size", 0u64)?
+            let pushed = false
+            if el.opt_field("RepoTags")? is .Some(rt_c) {
+                if rt_c.kind()? == std.json.Kind.Array {
+                    let rtc = rt_c
+                    while true {
+                        let .Some(tc) = rtc.next_elem()? else { break }
+                        if tc.kind()? != std.json.Kind.Str { continue }
+                        let (repo, tag) = split_image_tag(tc.as_str()?)
+                        items.push(ImageItem { id: id.clone(), short_id: short.clone(), repo, tag, size })
+                        pushed = true
+                    }
+                }
+            }
+            if !pushed {
+                items.push(ImageItem { id, short_id: short, repo: "<none>", tag: "<none>", size })
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn parse_volumes_list(body: [u8]) -> Vec<VolumeItem> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let items: Vec<VolumeItem> = []
+        if cur.opt_field("Volumes")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while true {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? != std.json.Kind.Object { continue }
+                    items.push(VolumeItem {
+                        name: el.str_or("Name", "")?,
+                        driver: el.str_or("Driver", "local")?,
+                        mountpoint: el.str_or("Mountpoint", "")?,
+                    })
+                }
+            }
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+pub fn parse_storage_summary(body: [u8]) -> StorageSummary {
+    let cur = std.json.Cursor.new(body)
+    try {
+        let s = StorageSummary {
+            docker_vm_running: cur.bool_or("docker_vm_running", false)?,
+            docker_disk_logical: cur.u64_or("docker_disk_logical", 0u64)?,
+            docker_disk_allocated: cur.u64_or("docker_disk_allocated", 0u64)?,
+            total_logical_bytes: cur.u64_or("total_logical_bytes", 0u64)?,
+            total_allocated_bytes: cur.u64_or("total_allocated_bytes", 0u64)?,
+        }
+        if cur.opt_field("docker")? is .Some(dc) {
+            if dc.kind()? == std.json.Kind.Object {
+                s.docker_available = dc.bool_or("available", false)?
+                s.images_count = dc.u64_or("images_count", 0u64)?
+                s.images_size = dc.u64_or("images_size", 0u64)?
+                s.images_reclaimable = dc.u64_or("images_reclaimable", 0u64)?
+                s.containers_count = dc.u64_or("containers_count", 0u64)?
+                s.containers_size = dc.u64_or("containers_size", 0u64)?
+                s.volumes_count = dc.u64_or("volumes_count", 0u64)?
+                s.volumes_size = dc.u64_or("volumes_size", 0u64)?
+                s.buildcache_count = dc.u64_or("buildcache_count", 0u64)?
+                s.buildcache_size = dc.u64_or("buildcache_size", 0u64)?
+                s.buildcache_reclaimable = dc.u64_or("buildcache_reclaimable", 0u64)?
+            }
+        }
+        s
+    } catch {
+        std.json.Bad { .. } => StorageSummary {},
+    }
+}

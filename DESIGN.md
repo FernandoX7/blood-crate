@@ -125,9 +125,12 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `col_w_meta` | `150.0` | Secondary metadata column width |
 | `col_w_status` | `110.0` | Status badge column width |
 | `col_w_size` | `110.0` | Storage size column width |
+| `term_char_advance_pt` | `7.2` | Monospace terminal glyph advance width at 12 pt (`SF Mono`) |
+| `term_chrome_overhead_pt` | `132.0` | Combined terminal drawer header, hint, command bar, padding, and gaps |
+| `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
 <!-- TOKENS:METRICS:END -->
 
-## Elevation & Opacity
+## Elevation, Opacity & Meter Thresholds
 
 <!-- TOKENS:ELEVATION:BEGIN -->
 | Token | Value | Role |
@@ -141,6 +144,8 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `opacity_full` | `1.0` | Fully opaque active element |
 | `opacity_hover` | `0.92` | Subtle hover feedback opacity |
 | `opacity_disabled` | `0.45` | Disabled control opacity |
+| `meter_warn_ratio` | `0.70` | Telemetry progress meter warning threshold ratio (0..1) |
+| `meter_danger_ratio` | `0.90` | Telemetry progress meter danger threshold ratio (0..1) |
 <!-- TOKENS:ELEVATION:END -->
 
 ## Motion & Polling Timings

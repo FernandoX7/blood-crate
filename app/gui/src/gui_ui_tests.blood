@@ -269,3 +269,87 @@ test "compact_error_resets_flag_stale_streams_ignored_and_rosetta_persists" {
     apply_backend_event(mut state, BackendEvent.Snapshot(move snap2))
     assert !state.snap.telemetry.rosetta_configured && state.snap.telemetry.rosetta_restart_required
 }
+
+test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
+    // 1. Dynamic PTY grid scales monotonically with window size and clamps safely.
+    let (r_min, c_min) = compute_terminal_grid(TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)
+    let (r_def, c_def) = compute_terminal_grid(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let (r_big, c_big) = compute_terminal_grid(1600.0, 1000.0)
+    assert r_min >= 6u16 && c_min >= 40u16
+    assert c_def > c_min && c_big > c_def
+    assert r_big > r_def
+
+    let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    state.snap = sample_snapshot()
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out: Vec<BackendCmd> = []
+
+    update_app(mut state, GuiMsg.OpenMachineTerm("dev-alp"), mut cmds, mut out)
+    out.clear()
+    update_app(mut state, GuiMsg.WindowResized { w: 1600u64, h: 1000u64 }, mut cmds, mut out)
+    assert state.term_state.rows == r_big && state.term_state.cols == c_big
+    assert state.term_state.term.rows() == r_big.to_u64()
+    assert out.len() == 1u64
+    let emitted_resize = match out[0u64] {
+        .TermResize { rows, cols } => rows == r_big && cols == c_big,
+        _ => false,
+    }
+    assert emitted_resize
+
+    // Identical size is a no-op (no duplicate TermResize).
+    out.clear()
+    update_app(mut state, GuiMsg.WindowResized { w: 1600u64, h: 1000u64 }, mut cmds, mut out)
+    assert out.is_empty()
+
+    // 2. Inline machine snapshot list + Restore & Delete button clicks in ui.Scene.
+    let snap_json = r#"{"snapshots":[{"name":"clean","logical_bytes":1048576,"allocated_bytes":4096}]}"#
+    let parsed_snaps = parse_machine_snapshots(std.bytes.of_str(snap_json).view_of())
+    assert parsed_snaps.len() == 1u64 && parsed_snaps[0u64].name == "clean"
+
+    let sc = ui.Scene.open<GuiMsg>(512u64, 1160.0, 740.0)
+    let sh = ui.FakeShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.snap.machines[1u64].snapshot_count = 1u64
+    h.state.snap.machines[1u64].snapshots = move parsed_snaps
+    h.state.tab = GuiTab.Machines
+    h.state.selected_machine_name = "dev-deb"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let srow_id = ui.Id.root()
+        .child("root").child("main").child("body").child("m_insp")
+        .child("slist").child("srow").index(0u64).child("sacts")
+    let rst_rect = sc.rect_of(srow_id.child("rst"))
+    let del_rect = sc.rect_of(srow_id.child("del"))
+    assert rst_rect is .Some(_) && del_rect is .Some(_)
+    if rst_rect is .Some(rr) {
+        click_rect_center(mut sc, mut sh, mut h, rr)
+    }
+    if del_rect is .Some(dr) {
+        click_rect_center(mut sc, mut sh, mut h, dr)
+    }
+    assert h.out_cmds.len() == 2u64
+    let got_rst = match h.out_cmds[0u64] {
+        .MachineSnapshotRestore { name, snapshot } => name == "dev-deb" && snapshot == "clean",
+        _ => false,
+    }
+    let got_del = match h.out_cmds[1u64] {
+        .MachineSnapshotDelete { name, snapshot } => name == "dev-deb" && snapshot == "clean",
+        _ => false,
+    }
+    assert got_rst && got_del
+
+    // Running machine disables snapshot restore/delete clicks cleanly.
+    h.out_cmds.clear()
+    h.state.snap.machines[1u64].running = true
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    if sc.rect_of(srow_id.child("rst")) is .Some(rr2) {
+        click_rect_center(mut sc, mut sh, mut h, rr2)
+    }
+    assert h.out_cmds.is_empty()
+
+    // 3. Semantic meter thresholds come from DESIGN.md (strictly ordered in (0, 1)).
+    assert TOK_METER_WARN_RATIO > 0.0 && TOK_METER_WARN_RATIO < TOK_METER_DANGER_RATIO
+    assert TOK_METER_DANGER_RATIO < 1.0
+}

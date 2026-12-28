@@ -1,12 +1,60 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-pub const TERM_ROWS: u64 = 14u64
-pub const TERM_COLS: u64 = 96u64
 priv const MAX_LOG_LINES: u64 = 400u64
+priv const MIN_TERM_ROWS: u64 = 6u64
+priv const MAX_TERM_ROWS: u64 = 60u64
+priv const MIN_TERM_COLS: u64 = 40u64
+priv const MAX_TERM_COLS: u64 = 240u64
+
+pub fn compute_detail_panel_h(win_h: f32) -> f32 {
+    if !std.f32.is_finite(win_h) || win_h <= TOK_WINDOW_MIN_H {
+        return TOK_DETAIL_PANEL_H
+    }
+    let scaled = win_h * TOK_TERM_HEIGHT_RATIO
+    if scaled > TOK_DETAIL_PANEL_H { scaled } else { TOK_DETAIL_PANEL_H }
+}
+
+pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
+    let h_chrome = TOK_SIDEBAR_WIDTH
+        + TOK_SPACE_LG + TOK_SPACE_LG
+        + TOK_SPACE_MD + TOK_SPACE_MD
+        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+    let eff_w = if std.f32.is_finite(win_w) && win_w > h_chrome {
+        win_w - h_chrome
+    } else {
+        TOK_WINDOW_MIN_W - h_chrome
+    }
+    let raw_cols = (eff_w / TOK_TERM_CHAR_ADVANCE_PT).to_u64()
+    let cols = if raw_cols < MIN_TERM_COLS {
+        MIN_TERM_COLS
+    } else if raw_cols > MAX_TERM_COLS {
+        MAX_TERM_COLS
+    } else {
+        raw_cols
+    }
+
+    let panel_h = compute_detail_panel_h(win_h)
+    let usable_h = if panel_h > TOK_TERM_CHROME_OVERHEAD_PT {
+        panel_h - TOK_TERM_CHROME_OVERHEAD_PT
+    } else {
+        TOK_LINE_HEIGHT_TERMINAL_PT
+    }
+    let raw_rows = (usable_h / TOK_LINE_HEIGHT_TERMINAL_PT).to_u64()
+    let rows = if raw_rows < MIN_TERM_ROWS {
+        MIN_TERM_ROWS
+    } else if raw_rows > MAX_TERM_ROWS {
+        MAX_TERM_ROWS
+    } else {
+        raw_rows
+    }
+    (rows.to_u16(), cols.to_u16())
+}
 
 pub struct TerminalSurfaceState {
     pub term: vt.Terminal,
+    pub rows: u16,
+    pub cols: u16,
     pub open: bool = false,
     pub connecting: bool = false,
     pub connected: bool = false,
@@ -15,17 +63,29 @@ pub struct TerminalSurfaceState {
 }
 
 pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
+    let (rows, cols) = compute_terminal_grid(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
     TerminalSurfaceState {
-        term: vt.Terminal.new(TERM_ROWS, TERM_COLS),
+        term: vt.Terminal.new(rows.to_u64(), cols.to_u64()),
+        rows,
+        cols,
     }
 }
 
 pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
-    s.term = vt.Terminal.new(TERM_ROWS, TERM_COLS)
+    s.term = vt.Terminal.new(s.rows.to_u64(), s.cols.to_u64())
     s.open = true
     s.connecting = true
     s.connected = false
     s.label = label.clone()
+}
+
+pub fn TerminalSurfaceState.resize(mut s: TerminalSurfaceState, rows: u16, cols: u16) {
+    if rows == 0u16 || cols == 0u16 {
+        return
+    }
+    s.rows = rows
+    s.cols = cols
+    s.term.resize(rows.to_u64(), cols.to_u64())
 }
 
 pub fn TerminalSurfaceState.feed_bytes(mut s: TerminalSurfaceState, bytes: [u8]) {
@@ -152,6 +212,7 @@ pub fn encode_ui_input_for_vt(term: vt.Terminal, ev: ui.InputEvent) -> Option<Ve
 pub fn draw_terminal_pane(
     mut v: ui.View<GuiMsg>,
     ts: TerminalSurfaceState,
+    panel_h: f32,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
 ) {
@@ -189,7 +250,7 @@ pub fn draw_terminal_pane(
         StatusTone.Stopped
     }
 
-    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_DETAIL_PANEL_H }, gap: TOK_SPACE_SM }) { mut v =>
+    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: panel_h }, gap: TOK_SPACE_SM }) { mut v =>
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                 v.text("ttl", heading, title_st)
@@ -257,6 +318,7 @@ pub fn draw_terminal_pane(
 pub fn draw_log_viewer_pane(
     mut v: ui.View<GuiMsg>,
     lv: LogViewerState,
+    panel_h: f32,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
 ) {
@@ -274,7 +336,7 @@ pub fn draw_log_viewer_pane(
     let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
     let heading = bloodcrate_l10n.t1(locale, "gui.logs_title", "name", lv.container_name)
 
-    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_DETAIL_PANEL_H }, gap: TOK_SPACE_SM }) { mut v =>
+    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: panel_h }, gap: TOK_SPACE_SM }) { mut v =>
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.text("ttl", heading, title_st)
             v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>

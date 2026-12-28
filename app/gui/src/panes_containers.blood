@@ -114,9 +114,10 @@ pub fn draw_containers_pane(
         }
     }
 
+    let panel_h = compute_detail_panel_h(state.window_h)
     match state.detail_mode {
-        .Logs => draw_log_viewer_pane(mut v, state.logs, pal, loc),
-        .Terminal => draw_terminal_pane(mut v, state.term_state, pal, loc),
+        .Logs => draw_log_viewer_pane(mut v, state.logs, panel_h, pal, loc),
+        .Terminal => draw_terminal_pane(mut v, state.term_state, panel_h, pal, loc),
         .None => (),
     }
 }

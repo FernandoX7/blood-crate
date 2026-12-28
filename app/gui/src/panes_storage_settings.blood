@@ -200,7 +200,7 @@ pub fn draw_settings_pane(
             }
             v.row("bal_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("b", bal_line, body_st)
-                ui.kit.meter(mut v, "bal_m", ratio, TOK_OPACITY_DISABLED, TOK_OPACITY_HOVER, TOK_METER_WIDTH, th)
+                ui.kit.meter(mut v, "bal_m", ratio, TOK_METER_WARN_RATIO, TOK_METER_DANGER_RATIO, TOK_METER_WIDTH, th)
             }
             let gm_line = bloodcrate_l10n.t_args(loc, "gui.settings_guest_mem", [
                 bloodcrate_l10n.arg("avail", "${tel.guest_mem_available_mib}"),

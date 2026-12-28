@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn send_raw_resp(cli: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let resp = std.bytes.Bytes.new()
+    resp.push_str(text)
+    let _ = send_all_nb(cli, resp, 2000u64)
+}
+
+priv fn run_resize_and_error_mock_server(
+    sock_path: str,
+    ready_sink: std.sync.Sink<bool>,
+    stop_srv: std.sync.Atomic<bool>,
+    saw_bsh_resize: std.sync.Atomic<bool>,
+    saw_exec_resize: std.sync.Atomic<bool>,
+    saw_snap_restore: std.sync.Atomic<bool>,
+    saw_snap_delete: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let listener = try { std.sys.Unix.listen(sock_path, 16i32)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = ready_sink.try_send(false)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ready_sink.try_send(true)
+
+    while !stop_srv.load(std.sync.Ordering.Acquire) {
+        let _ = poll_fd_wait_ns(listener, PollDir.Read, 40000000u64)
+        let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+        let .Some(cli) = move cli_opt else { continue }
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let req = std.bytes.Bytes.new()
+        for _i in 0u64..40u64 {
+            let _ = try { let _ = std.sys.Net.recv_upto(cli, mut req, 4096u64)?; true } catch { std.sys.IoError { .. } => false }
+            if find_header_end(req.view_of()) is .Some(_) { break }
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 20000000u64)
+        }
+        let txt = std.text.from_utf8_lossy(req.view_of())
+        if txt.starts_with("POST /_bloodcrate/vm/stop ") {
+            let body = r#"{"message":"vmm_stop_failed"}"#
+            send_raw_resp(cli, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        } else if txt.starts_with("POST /_bloodcrate/machines/m1/snapshots/restore ") {
+            saw_snap_restore.store(true, std.sync.Ordering.Release)
+            send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+        } else if txt.starts_with("DELETE /_bloodcrate/machines/m1/snapshots/clean ") {
+            saw_snap_delete.store(true, std.sync.Ordering.Release)
+            send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+        } else if txt.starts_with("POST /_bloodcrate/shell ") {
+            send_raw_resp(cli, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            let rx = std.bytes.Bytes.new()
+            let dl = std.perf.now_ns() + 1500000000u64
+            while std.perf.now_ns() < dl {
+                let _ = poll_fd_wait_ns(cli, PollDir.Read, 30000000u64)
+                let _ = try { let _ = std.sys.Net.recv_upto(cli, mut rx, 1024u64)?; true } catch { std.sys.IoError { .. } => false }
+                if rx.len() >= 14u64 {
+                    let v = rx.view_of()
+                    let last5 = v[(v.len() - 5u64)..v.len()]
+                    if last5[0u64] == 1u8 && last5[1u64] == 0u8 && last5[2u64] == 28u8 && last5[3u64] == 0u8 && last5[4u64] == 140u8 {
+                        saw_bsh_resize.store(true, std.sync.Ordering.Release)
+                        break
+                    }
+                }
+            }
+        } else if txt.starts_with("POST /containers/c1/exec ") {
+            let body = r#"{"Id":"ex42"}"#
+            send_raw_resp(cli, "HTTP/1.1 201 Created\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        } else if txt.starts_with("POST /exec/ex42/start ") {
+            send_raw_resp(cli, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 400000000u64)
+        } else if txt.starts_with("POST /exec/ex42/resize?h=28&w=140 ") {
+            saw_exec_resize.store(true, std.sync.Ordering.Release)
+            send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else if txt.starts_with("POST /exec/ex42/resize") {
+            send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else {
+            send_raw_resp(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        }
+        std.sys.Net.close_quiet(move cli)
+    }
+}
+
+test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 733u64) % 1000000u64
+        let sock_path = "/tmp/bc-gui-stop-err-$pid-$stamp.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let wp_opt = bloodcrate_sys_darwin.open_wake_pipe()
+        assert wp_opt is .Some(_)
+        let .Some(wp) = wp_opt else { return }
+        defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let twp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(twp)
+
+        let cfg = BackendConfig {
+            root_dir: "/tmp",
+            docker_sock: sock_path.clone(),
+            daemon_log: "/tmp/bc-gui-err.log",
+            home_dir: "/tmp",
+            ssh_auth_sock: "",
+            is_default_root: false,
+            wake_write_fd: wp.write_fd,
+        }
+
+        let cmd_ch = std.sync.Channel.new<BackendCmd>(16u64)
+        defer std.sync.Channel.release(move cmd_ch)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(32u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let term_ch = std.sync.Channel.new<TermWorkerCmd>(16u64)
+        defer std.sync.Channel.release(move term_ch)
+        let stop_bg = std.sync.Atomic.new<bool>(false)
+        let stop_srv = std.sync.Atomic.new<bool>(false)
+        let srv_ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move srv_ready)
+        let saw_bsh_resize = std.sync.Atomic.new<bool>(false)
+        let saw_exec_resize = std.sync.Atomic.new<bool>(false)
+        let saw_snap_restore = std.sync.Atomic.new<bool>(false)
+        let saw_snap_delete = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let srv = fork {
+                let rs = srv_ready.sink()
+                defer std.sync.Sink.release(move rs)
+                run_resize_and_error_mock_server(
+                    sock_path,
+                    rs,
+                    stop_srv,
+                    saw_bsh_resize,
+                    saw_exec_resize,
+                    saw_snap_restore,
+                    saw_snap_delete,
+                )
+            }
+            assert (match srv_ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
+
+            let d_t = fork {
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_daemon_worker(cfg.clone(), cmd_ch, es, stop_bg)
+            }
+            let t_t = fork {
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_term_streamer(cfg.clone(), term_ch, twp.read_fd, es, stop_bg)
+            }
+
+            let csink = cmd_ch.sink()
+            let tsink = term_ch.sink()
+            let _ = csink.try_send(BackendCmd.StopRuntime)
+            let _ = csink.try_send(BackendCmd.MachineSnapshotRestore { name: "m1", snapshot: "clean" })
+            let _ = csink.try_send(BackendCmd.MachineSnapshotDelete { name: "m1", snapshot: "clean" })
+            let _ = tsink.try_send(TermWorkerCmd.Open { session_id: 1u64, target: TerminalTarget.VmShell, rows: 14u16, cols: 96u16 })
+            let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 20u16, cols: 110u16 })
+            let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 28u16, cols: 140u16 })
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+
+            let saw_err_toast = false
+            let dl = std.perf.now_ns() + 2500000000u64
+            while std.perf.now_ns() < dl
+                && !(saw_err_toast
+                    && saw_bsh_resize.load(std.sync.Ordering.Acquire)
+                    && saw_snap_restore.load(std.sync.Ordering.Acquire)
+                    && saw_snap_delete.load(std.sync.Ordering.Acquire))
+            {
+                if ev_ch.recv_timeout(80000000u64) is .Ok(ev) {
+                    if ev is .Toast { is_err: true, detail, .. } {
+                        if detail == "vmm_stop_failed" { saw_err_toast = true }
+                    }
+                }
+            }
+
+            let _ = tsink.try_send(TermWorkerCmd.Open {
+                session_id: 2u64,
+                target: TerminalTarget.ContainerShell { id: "c1", name: "c1" },
+                rows: 14u16,
+                cols: 96u16,
+            })
+            let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 28u16, cols: 140u16 })
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+
+            let dl2 = std.perf.now_ns() + 2500000000u64
+            while std.perf.now_ns() < dl2 && !saw_exec_resize.load(std.sync.Ordering.Acquire) {
+                let _ = ev_ch.recv_timeout(50000000u64)
+            }
+
+            std.sync.Sink.release(move csink)
+            std.sync.Sink.release(move tsink)
+            stop_bg.store(true, std.sync.Ordering.Release)
+            stop_srv.store(true, std.sync.Ordering.Release)
+            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(term_ch)
+            std.tasks.Task.join_ok(move d_t)
+            std.tasks.Task.join_ok(move t_t)
+            std.tasks.Task.join_ok(move srv)
+
+            assert saw_err_toast
+            assert saw_bsh_resize.load(std.sync.Ordering.Acquire)
+            assert saw_exec_resize.load(std.sync.Ordering.Acquire)
+            assert saw_snap_restore.load(std.sync.Ordering.Acquire)
+            assert saw_snap_delete.load(std.sync.Ordering.Acquire)
+        }
+    }
+}

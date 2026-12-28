@@ -134,7 +134,18 @@ pub fn fetch_dashboard_snapshot(cfg: BackendConfig) -> DashboardSnapshot needs {
 
     if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines", b"", 4000u64) is .Ok(mr) {
         if mr.status == 200u16 {
-            snap.machines = parse_machines_list(mr.body.view_of(), dom)
+            let ms = parse_machines_list(mr.body.view_of(), dom)
+            for i in 0u64..ms.len() {
+                if ms[i].snapshot_count > 0u64 {
+                    let mname = ms[i].name.clone()
+                    if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines/$mname/snapshots", b"", 4000u64) is .Ok(sr) {
+                        if sr.status == 200u16 {
+                            ms[i].snapshots = parse_machine_snapshots(sr.body.view_of())
+                        }
+                    }
+                }
+            }
+            snap.machines = move ms
         }
     }
     if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/df", b"", 8000u64) is .Ok(dr) {
@@ -207,8 +218,14 @@ priv fn exec_backend_mutation(
             .Err(d) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: d }),
         },
         .StopRuntime => {
-            let _ = gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/stop", b"", 15000u64)
-            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/stop", b"", 15000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
         },
         .RestartVm => {
             match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/vm/restart", b"", 25000u64) {
@@ -291,6 +308,31 @@ priv fn exec_backend_mutation(
             w.end_object()
             let body = w.finish_bytes()
             match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines/$name/snapshots", body.view_of(), 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineSnapshotRestore { name, snapshot } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("snapshot", snapshot)
+            w.end_object()
+            let body = w.finish_bytes()
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines/$name/snapshots/restore", body.view_of(), 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: extract_err_detail(r) })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: true, key: "gui.toast_failed", detail: e }),
+            }
+        },
+        .MachineSnapshotDelete { name, snapshot } => {
+            match gui_http_request(cfg.docker_sock, "DELETE", "/_bloodcrate/machines/$name/snapshots/$snapshot", b"", 15000u64) {
                 .Ok(r) => if r.status == 200u16 {
                     emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: "gui.toast_ok", detail: "" })
                 } else {
