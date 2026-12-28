@@ -10,11 +10,13 @@ test "docker_route_table_compiles_without_conflicts" {
 }
 
 test "rewrite_container_create_translates_virtiofs_binds_and_mounts" {
-    let fake_home = "/var/fakehome/dev"
-    let fake_tmp = "/private/tmp"
-    let fake_tmpdir = "/var/folders/xx/yy/T"
+    let roots = bloodcrate_core.HostMountRoots {
+        home_dir: "/var/fakehome/dev",
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: "/var/folders/xx/yy/T",
+    }
     let input = r#"{"Image":"alpine","Cmd":["ls","/work"],"HostConfig":{"AutoRemove":true,"Binds":["/var/fakehome/dev/proj:/work:rw","/tmp/scratch:/scratch:ro","namedvol:/data"],"Mounts":[{"Type":"bind","Source":"/var/folders/xx/yy/T/ctx","Target":"/ctx","ReadOnly":true},{"Type":"volume","Source":"myvol","Target":"/vol"}]}}"#
-    let rewritten = rewrite_container_create_body(input, fake_home, fake_tmp, fake_tmpdir)
+    let rewritten = rewrite_container_create_body(input, roots)
     let text = std.text.from_utf8_lossy(rewritten.view_of())
     assert text.contains("/mnt/hosthome/proj:/work:rw")
     assert text.contains("/mnt/hosttmp/scratch:/scratch:ro")
@@ -24,7 +26,7 @@ test "rewrite_container_create_translates_virtiofs_binds_and_mounts" {
     assert text.contains("\"AutoRemove\":true")
 
     // Invalid JSON falls back safely without trapping.
-    let bad = rewrite_container_create_body("not-json{", fake_home, fake_tmp, fake_tmpdir)
+    let bad = rewrite_container_create_body("not-json{", roots)
     assert std.text.from_utf8_lossy(bad.view_of()) == "not-json{"
 }
 
@@ -142,5 +144,93 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
             assert ok_send
             assert io_ok
         }
+    }
+}
+
+priv fn send_and_close_peer(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move fd)
+    send_all_blocking(fd, data)?
+}
+
+test "upstream_read_full_body_rejects_truncated_and_malformed_streams" {
+    provide { std.sys.Host } {
+        // 1. Truncated Content-Length must fail instead of returning partial Ok.
+        let (cli1, srv1) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli1)
+        send_and_close_peer(move srv1, "abc")?
+        let h1 = UpstreamHead { status: 200u16, content_length: Option<u64>.Some(10u64) }
+        let tr1 = std.bytes.Bytes.new()
+        let r1 = upstream_read_full_body(cli1, h1, mut tr1, 2000u64, false)
+        assert r1 is .Err(_)
+
+        // 2. Truncated chunked body (missing 0\r\n\r\n terminator) must fail.
+        let (cli2, srv2) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli2)
+        send_and_close_peer(move srv2, "4\r\nWiki\r\n")?
+        let h2 = UpstreamHead { status: 200u16, is_chunked: true }
+        let tr2 = std.bytes.Bytes.new()
+        let r2 = upstream_read_full_body(cli2, h2, mut tr2, 2000u64, false)
+        assert r2 is .Err(_)
+
+        // 3. HEAD request must succeed immediately without trying to read Content-Length body.
+        let (cli3, srv3) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli3)
+        defer std.sys.Net.close_quiet(move srv3)
+        let h3 = UpstreamHead { status: 200u16, content_length: Option<u64>.Some(9999u64) }
+        let tr3 = std.bytes.Bytes.new()
+        let r3 = upstream_read_full_body(cli3, h3, mut tr3, 1000u64, true)
+        assert r3 is .Ok(_)
+    }
+}
+
+test "pending_upgrade_table_reaps_abandoned_slots_without_exhaustion" {
+    provide { std.sys.Host } {
+        let tbl = PendingUpgradeTable.new()
+        defer tbl.release()
+        for _i in 0u64..64u64 {
+            let (a, b) = std.sys.Unix.pair_nonblocking()?
+            std.sys.Net.close_quiet(move b)
+            let inserted = tbl.insert(move a, [])
+            assert inserted is .Some(_)
+        }
+        // Reap all entries with 0 ns max age -> simulates TTL expiry after aborted handshakes.
+        let reaped = tbl.reap_stale(0u64)
+        assert reaped == 64u64
+        let (a_next, b_next) = std.sys.Unix.pair_nonblocking()?
+        std.sys.Net.close_quiet(move b_next)
+        let next_flight = tbl.insert(move a_next, [])
+        assert next_flight is .Some(_)
+        tbl.close_all()
+    }
+}
+
+test "pull_stream_cancel_on_close_reclaims_slot_and_closes_fd" {
+    provide { std.sys.Host } {
+        let pulls = PullStreamTable.new()
+        defer pulls.release()
+        let first_flight = Option<http.FlightId>.None
+        for i in 1u64..=64u64 {
+            let (a, b) = std.sys.Unix.pair_nonblocking()?
+            std.sys.Net.close_quiet(move b)
+            let head = UpstreamHead { status: 200u16, is_chunked: true }
+            let reg = pulls.register(i, move a, head, std.bytes.Bytes.new())
+            assert reg is .Some(_)
+            if i == 1u64 {
+                first_flight = reg
+            }
+        }
+        // Table is now saturated; cancelling all 64 requests + draining reclaims every slot.
+        for i in 1u64..=64u64 {
+            pulls.cancel_request(i)
+        }
+        let .Some(flight) = first_flight else { assert false }
+        let out = std.bytes.Bytes.new()
+        assert pulls.step_pull(flight, mut out) == http.PullStep.Done
+        pulls.close_all()
+        let (a_next, b_next) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move b_next)
+        let reg_next = pulls.register(999u64, move a_next, UpstreamHead { status: 200u16, is_chunked: true }, std.bytes.Bytes.new())
+        assert reg_next is .Some(_)
+        pulls.close_all()
     }
 }

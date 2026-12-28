@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const S_IFMT: u16 = 0xF000u16
+priv const S_IFSOCK: u16 = 0xC000u16
+
+pub struct DaemonOpts {
+    pub listen_sock: str = "",
+    pub data_dir: str = "",
+    pub vmm_bin: str = "",
+    pub kernel_path: str = "",
+    pub initrd_path: str = "",
+    pub disk_path: str = "",
+    pub cpus: u32 = 2u32,
+    pub memory_mib: u64 = 2048u64,
+    pub balloon_min_mib: u64 = 256u64,
+    pub no_vmm: bool = false,
+    pub symlink_docker_sock: bool = false,
+    pub show_help: bool = false,
+}
+
+pub fn prepare_unix_socket_path(
+    sock_path: str,
+    locale: bloodcrate_l10n.Locale,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let st_opt = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(sock_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
+        std.sys.IoError { .. } => return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stat", "path", sock_path)),
+    }
+    let .Some(st) = st_opt else {
+        return Result<(), str>.Ok(())
+    }
+    if (st.mode & S_IFMT) != S_IFSOCK {
+        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_not_sock", "path", sock_path))
+    }
+    let active = try {
+        let probe = std.sys.Unix.connect(sock_path)?
+        std.sys.Net.close_quiet(move probe)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if active {
+        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_active", "path", sock_path))
+    }
+    try {
+        std.sys.Fs.remove(sock_path)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stale", "path", sock_path))
+    }
+}
+
+pub fn resolve_default_vmm_bin() -> str needs { std.sys.Fs, std.sys.Process } {
+    let self_opt = try {
+        Option<str>.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option<str>.None,
+    }
+    if self_opt is .Some(self_p) {
+        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
+        if parent_opt is .Some(dir) {
+            let sibling = std.path.join(dir, "bloodcrate-vmm")
+            let ex = try { std.sys.Fs.exists(sibling)? } catch { std.sys.IoError { .. } => false }
+            if ex {
+                return sibling
+            }
+        }
+    }
+    "dist/bloodcrate-vmm"
+}
+
+pub fn resolve_cache_root(home_dir: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODCRATE_CACHE_DIR") is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) {
+        if !v.is_empty() {
+            return std.path.join(v, "bloodcrate")
+        }
+    }
+    std.path.join(std.path.join(home_dir, ".cache"), "bloodcrate")
+}
+
+pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Result<DaemonOpts, str> {
+    let opts = DaemonOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.show_help = true
+            return Result<DaemonOpts, str>.Ok(move opts)
+        } else if a == "--no-vmm" {
+            opts.no_vmm = true
+            i = i + 1u64
+        } else if a == "--symlink-docker-sock" {
+            opts.symlink_docker_sock = true
+            i = i + 1u64
+        } else if a == "--listen"
+            || a == "--data-dir"
+            || a == "--vmm-bin"
+            || a == "--kernel"
+            || a == "--initrd"
+            || a == "--disk"
+            || a == "--cpus"
+            || a == "--memory-mib"
+            || a == "--balloon-min-mib"
+        {
+            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
+                return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
+            }
+            let v = args[i + 1u64].clone()
+            if a == "--listen" {
+                opts.listen_sock = v
+            } else if a == "--data-dir" {
+                opts.data_dir = v
+            } else if a == "--vmm-bin" {
+                opts.vmm_bin = v
+            } else if a == "--kernel" {
+                opts.kernel_path = v
+            } else if a == "--initrd" {
+                opts.initrd_path = v
+            } else if a == "--disk" {
+                opts.disk_path = v
+            } else if a == "--cpus" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 2u64
+                if n >= 1u64 && n <= 32u64 {
+                    opts.cpus = n.to_u32()
+                }
+            } else if a == "--memory-mib" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 2048u64
+                if n >= 128u64 && n <= 65536u64 {
+                    opts.memory_mib = n
+                }
+            } else if a == "--balloon-min-mib" {
+                let n = (try std.num.parse_u64(v)).ok() ?? 256u64
+                if n >= 128u64 && n <= 65536u64 {
+                    opts.balloon_min_mib = n
+                }
+            }
+            i = i + 2u64
+        } else {
+            return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_unknown_arg", "arg", a))
+        }
+    }
+    Result<DaemonOpts, str>.Ok(move opts)
+}

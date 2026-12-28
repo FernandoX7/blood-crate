@@ -99,6 +99,15 @@ pub fn format_message(locale: Locale, key: MessageKey) -> str {
     t(locale, message_key_str(key))
 }
 
+pub struct L10nArg {
+    pub name: str,
+    pub value: str,
+}
+
+pub fn arg(name: str, value: str) -> L10nArg {
+    L10nArg { name: name.clone(), value: value.clone() }
+}
+
 pub fn t(locale: Locale, key: str) -> str {
     let empty: Vec<i18n.ArgEntry> = []
     translator(locale).t_or_key(key, empty.view_of())
@@ -109,26 +118,11 @@ pub fn t1(locale: Locale, key: str, name: str, val: str) -> str {
     translator(locale).t_or_key(key, args.view_of())
 }
 
-pub fn t2(locale: Locale, key: str, n1: str, v1: str, n2: str, v2: str) -> str {
-    let args: Vec<i18n.ArgEntry> = [i18n.arg_str(n1, v1), i18n.arg_str(n2, v2)]
-    translator(locale).t_or_key(key, args.view_of())
-}
-
-pub fn t3(
-    locale: Locale,
-    key: str,
-    n1: str,
-    v1: str,
-    n2: str,
-    v2: str,
-    n3: str,
-    v3: str,
-) -> str {
-    let args: Vec<i18n.ArgEntry> = [
-        i18n.arg_str(n1, v1),
-        i18n.arg_str(n2, v2),
-        i18n.arg_str(n3, v3),
-    ]
+pub fn t_args(locale: Locale, key: str, entries: [L10nArg]) -> str {
+    let args: Vec<i18n.ArgEntry> = Vec.with_capacity<i18n.ArgEntry>(entries.len())
+    for e in entries {
+        args.push(i18n.arg_str(e.name, e.value))
+    }
     translator(locale).t_or_key(key, args.view_of())
 }
 

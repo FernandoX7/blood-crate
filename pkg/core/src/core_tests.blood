@@ -72,20 +72,22 @@ test "runtime_paths_and_virtiofs_translation" {
     assert p.vmm_sock == "/var/tmp/bcroot/run/vmm.sock"
     assert p.console_log == "/var/tmp/bcroot/logs/vm-console.log"
 
-    let fake_home = "/var/fakehome/alice"
-    let fake_tmp = "/private/tmp"
-    let fake_tmpdir = "/var/folders/aa/bb/T"
+    let roots = HostMountRoots {
+        home_dir: "/var/fakehome/alice",
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: "/var/folders/aa/bb/T",
+    }
 
-    assert translate_host_path_to_guest("/var/fakehome/alice/proj", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosthome/proj"
-    assert translate_host_path_to_guest("/var/fakehome/alice", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosthome"
+    assert translate_host_path_to_guest("/var/fakehome/alice/proj", roots) == "/mnt/hosthome/proj"
+    assert translate_host_path_to_guest("/var/fakehome/alice", roots) == "/mnt/hosthome"
     // Must not falsely match sibling directory with shared prefix!
-    assert translate_host_path_to_guest("/var/fakehome/alice2/proj", fake_home, fake_tmp, fake_tmpdir) == "/var/fakehome/alice2/proj"
-    assert translate_host_path_to_guest("/tmp/work", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmp/work"
-    assert translate_host_path_to_guest("/private/tmp/work", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmp/work"
-    assert translate_host_path_to_guest("/var/folders/aa/bb/T/dir1", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmpdir/dir1"
-    assert translate_host_path_to_guest("/private/var/folders/aa/bb/T/dir1", fake_home, fake_tmp, fake_tmpdir) == "/mnt/hosttmpdir/dir1"
+    assert translate_host_path_to_guest("/var/fakehome/alice2/proj", roots) == "/var/fakehome/alice2/proj"
+    assert translate_host_path_to_guest("/tmp/work", roots) == "/mnt/hosttmp/work"
+    assert translate_host_path_to_guest("/private/tmp/work", roots) == "/mnt/hosttmp/work"
+    assert translate_host_path_to_guest("/var/folders/aa/bb/T/dir1", roots) == "/mnt/hosttmpdir/dir1"
+    assert translate_host_path_to_guest("/private/var/folders/aa/bb/T/dir1", roots) == "/mnt/hosttmpdir/dir1"
     // Named Docker volumes stay untouched.
-    assert translate_host_path_to_guest("my-named-vol", fake_home, fake_tmp, fake_tmpdir) == "my-named-vol"
+    assert translate_host_path_to_guest("my-named-vol", roots) == "my-named-vol"
     // Guest-only paths stay untouched.
-    assert translate_host_path_to_guest("/var/run/docker.sock", fake_home, fake_tmp, fake_tmpdir) == "/var/run/docker.sock"
+    assert translate_host_path_to_guest("/var/run/docker.sock", roots) == "/var/run/docker.sock"
 }

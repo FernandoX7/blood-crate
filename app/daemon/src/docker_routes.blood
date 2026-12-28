@@ -48,106 +48,6 @@ priv const RT_CATCH_PUT: u32 = 92u32
 priv const RT_CATCH_DELETE: u32 = 93u32
 
 priv const MAX_DOCKER_REQ_BODY: u64 = 67108864u64
-priv const MAX_PENDING_UPGRADES: u64 = 32u64
-
-priv struct PendingUpgrade {
-    active: bool = false,
-    flight_id: u64 = 0u64,
-    right_fd: i32 = -1i32,
-    right_init: Vec<u8> = [],
-}
-
-priv struct PendingUpgradeState {
-    next_id: u64 = 1u64,
-    items: Vec<PendingUpgrade> = [],
-}
-
-pub struct PendingUpgradeTable {
-    priv state: std.sync.Shared<std.sync.Mutex<PendingUpgradeState>>,
-}
-
-pub fn PendingUpgradeTable.new() -> PendingUpgradeTable {
-    let items: Vec<PendingUpgrade> = Vec.with_capacity<PendingUpgrade>(MAX_PENDING_UPGRADES)
-    for _i in 0u64..MAX_PENDING_UPGRADES {
-        items.push(PendingUpgrade {})
-    }
-    PendingUpgradeTable {
-        state: std.sync.Shared.new_mutex<PendingUpgradeState>(PendingUpgradeState {
-            next_id: 1u64,
-            items: move items,
-        }),
-    }
-}
-
-pub fn PendingUpgradeTable.release(move t: PendingUpgradeTable) {
-    let PendingUpgradeTable { state } = move t
-    std.sync.Shared.release_mutex(move state)
-}
-
-pub fn PendingUpgradeTable.insert(
-    t: PendingUpgradeTable,
-    move right_fd: std.os.Fd,
-    move right_init: Vec<u8>,
-) -> Option<http.FlightId> needs { std.sys.Net } {
-    let raw = std.os.into_raw(move right_fd)
-    let id_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
-        for i in 0u64..st.items.len() {
-            if !st.items[i].active {
-                let fid = st.next_id
-                st.next_id = st.next_id + 1u64
-                st.items[i].active = true
-                st.items[i].flight_id = fid
-                st.items[i].right_fd = raw
-                st.items[i].right_init = move right_init
-                return Option<u64>.Some(fid)
-            }
-        }
-        Option<u64>.None
-    })
-    match id_opt {
-        .Some(fid) => Option<http.FlightId>.Some(http.FlightId.new(fid)),
-        .None => {
-            std.sys.Net.close_quiet(std.os.from_raw(raw))
-            Option<http.FlightId>.None
-        },
-    }
-}
-
-pub fn PendingUpgradeTable.take(t: PendingUpgradeTable, flight: http.FlightId) -> Option<(std.os.Fd, Vec<u8>)> {
-    let fid = flight.raw()
-    let got: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex(t.state, |mut st| {
-        for i in 0u64..st.items.len() {
-            if st.items[i].active && st.items[i].flight_id == fid {
-                let raw = st.items[i].right_fd
-                let init = std.mem.replace<Vec<u8>>(mut st.items[i].right_init, [])
-                st.items[i].active = false
-                st.items[i].right_fd = -1i32
-                return Option<(i32, Vec<u8>)>.Some((raw, move init))
-            }
-        }
-        Option<(i32, Vec<u8>)>.None
-    })
-    match move got {
-        .Some((raw, init)) => Option<(std.os.Fd, Vec<u8>)>.Some((std.os.from_raw(raw), move init)),
-        .None => Option<(std.os.Fd, Vec<u8>)>.None,
-    }
-}
-
-pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) needs { std.sys.Net } {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        for i in 0u64..st.items.len() {
-            if st.items[i].active {
-                let raw = st.items[i].right_fd
-                st.items[i].active = false
-                st.items[i].right_fd = -1i32
-                st.items[i].right_init = []
-                if raw >= 0i32 {
-                    std.sys.Net.close_quiet(std.os.from_raw(raw))
-                }
-            }
-        }
-    })
-}
 
 priv fn docker_json_error(status: u16, locale: bloodcrate_l10n.Locale, key: str) -> http.Response {
     let msg = bloodcrate_l10n.t(locale, key)
@@ -208,8 +108,8 @@ priv fn build_pull_head_from_upstream(head: UpstreamHead) -> http.ResponseHead {
     out
 }
 
-priv fn is_streaming_route(route_id: u32, head: UpstreamHead) -> bool {
-    if head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 {
+priv fn is_streaming_route(route_id: u32, head: UpstreamHead, is_head: bool) -> bool {
+    if is_head || head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 {
         return false
     }
     route_id == RT_IMAGES_CREATE
@@ -248,8 +148,13 @@ priv fn forward_docker_request(
     }
 
     let body_bytes = req.body_bytes()
+    let roots = bloodcrate_core.HostMountRoots {
+        home_dir: cfg.home_dir,
+        tmp_dir: cfg.tmp_dir,
+        tmpdir_dir: cfg.tmpdir_dir,
+    }
     let rewritten: Vec<u8> = if is_create_container_route(meta.route_id) && !body_bytes.is_empty() {
-        rewrite_container_create_body(body_bytes, cfg.home_dir, cfg.tmp_dir, cfg.tmpdir_dir)
+        rewrite_container_create_body(body_bytes, roots)
     } else {
         []
     }
@@ -259,6 +164,7 @@ priv fn forward_docker_request(
         body_bytes
     }
 
+    let is_head = req.method() == http.Method.Head
     let req_wire = build_upstream_http_request(
         req.method(),
         req.path(),
@@ -275,14 +181,14 @@ priv fn forward_docker_request(
             http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable"))
         },
         .Ok((head, trailing)) => {
-            if is_streaming_route(meta.route_id, head) {
+            if is_streaming_route(meta.route_id, head, is_head) {
                 let resp_head = build_pull_head_from_upstream(head)
-                match pulls.register(move vsock_fd, head, move trailing) {
+                match pulls.register(meta.request_id, move vsock_fd, head, move trailing) {
                     .Some(flight) => http.Outcome.Pull { head: move resp_head, flight },
                     .None => http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
                 }
             } else {
-                let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 120000u64)
+                let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 120000u64, is_head)
                 std.sys.Net.close_quiet(move vsock_fd)
                 match move body_res {
                     .Ok(body) => http.Outcome.Reply(build_reply_from_upstream(head, move body)),
@@ -314,6 +220,14 @@ priv fn encode_status_json(info: DaemonStatusInfo) -> Vec<u8> {
     std.bytes.Bytes.into_vec(w.finish_bytes())
 }
 
+priv fn ok_json_response() -> http.Outcome {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.end_object()
+    http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+}
+
 priv fn handle_bloodcrate_control(
     route_id: u32,
     sup: VmmClient,
@@ -328,33 +242,17 @@ priv fn handle_bloodcrate_control(
     }
     if route_id == RT_BC_VM_START {
         return match sup.start() {
-            .Ok(()) => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.end_object()
-                http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
-            },
+            .Ok(()) => ok_json_response(),
             .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_VM_STOP {
         let _ = sup.stop()
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.end_object()
-        return http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+        return ok_json_response()
     }
     if route_id == RT_BC_VM_RESTART {
         return match sup.restart() {
-            .Ok(()) => {
-                let w = std.json.Writer.new()
-                w.begin_object()
-                w.field_bool("ok", true)
-                w.end_object()
-                http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
-            },
+            .Ok(()) => ok_json_response(),
             .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
         }
     }
@@ -374,11 +272,7 @@ priv fn handle_bloodcrate_control(
     if route_id == RT_BC_DAEMON_STOP {
         let _ = sup.stop()
         server_handle.shutdown()
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_bool("ok", true)
-        w.end_object()
-        return http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+        return ok_json_response()
     }
     http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
 }
@@ -413,15 +307,15 @@ priv fn handle_upgrade_request(
     std.sys.Poll,
 } {
     if meta.route_id == RT_BC_SHELL {
+        let .Some(head) = build_101_response_head("tcp", "") else {
+            return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+        }
         let shell_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT) {
             .Ok(fd) => move fd,
             .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_vmm_unavailable")),
         }
         let .Some(flight) = upgrades.insert(move shell_fd, []) else {
             return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
-        }
-        let .Some(head) = build_101_response_head("tcp", "") else {
-            return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
         }
         return http.Outcome.Upgrade { head: move head, flight }
     }
@@ -460,7 +354,7 @@ priv fn handle_upgrade_request(
                 }
                 http.Outcome.Upgrade { head: move resp_head, flight }
             } else {
-                let body_res = upstream_read_full_body(vsock_fd, up_head.clone(), mut trailing, 60000u64)
+                let body_res = upstream_read_full_body(vsock_fd, up_head.clone(), mut trailing, 60000u64, false)
                 std.sys.Net.close_quiet(move vsock_fd)
                 match move body_res {
                     .Ok(body) => http.Outcome.Reply(build_reply_from_upstream(up_head, move body)),
@@ -469,6 +363,11 @@ priv fn handle_upgrade_request(
             }
         },
     }
+}
+
+priv fn add_pair(mut b: http.RouterBuilder, m: http.Method, path: str, r0: u32, r1: u32, pol: http.RoutePolicy) fails { http.RouteConflict } {
+    b.add(m, path, r0, pol)?
+    b.add(m, "/{ver}$path", r1, pol)?
 }
 
 pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -481,47 +380,25 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         body_plan: http.BodyPlan.Buffer { max_bytes: Option<u64>.Some(1048576u64) },
     }
 
-    // Core Docker Engine API (unversioned + versioned /{ver}/...)
-    b.add(http.Method.Get, "/_ping", RT_PING, wp)?
-    b.add(http.Method.Get, "/{ver}/_ping", RT_V_PING, wp)?
-    b.add(http.Method.Get, "/version", RT_VERSION, wp)?
-    b.add(http.Method.Get, "/{ver}/version", RT_V_VERSION, wp)?
-    b.add(http.Method.Get, "/info", RT_INFO, wp)?
-    b.add(http.Method.Get, "/{ver}/info", RT_V_INFO, wp)?
+    add_pair(mut b, http.Method.Get, "/_ping", RT_PING, RT_V_PING, wp)?
+    add_pair(mut b, http.Method.Get, "/version", RT_VERSION, RT_V_VERSION, wp)?
+    add_pair(mut b, http.Method.Get, "/info", RT_INFO, RT_V_INFO, wp)?
+    add_pair(mut b, http.Method.Post, "/images/create", RT_IMAGES_CREATE, RT_V_IMAGES_CREATE, wp)?
+    add_pair(mut b, http.Method.Get, "/images/json", RT_IMAGES_JSON, RT_V_IMAGES_JSON, wp)?
+    add_pair(mut b, http.Method.Delete, "/images/{name}", RT_IMAGES_DELETE, RT_V_IMAGES_DELETE, wp)?
+    add_pair(mut b, http.Method.Post, "/containers/create", RT_CONTAINERS_CREATE, RT_V_CONTAINERS_CREATE, wp)?
+    add_pair(mut b, http.Method.Post, "/containers/{id}/start", RT_CONTAINERS_START, RT_V_CONTAINERS_START, wp)?
+    add_pair(mut b, http.Method.Post, "/containers/{id}/stop", RT_CONTAINERS_STOP, RT_V_CONTAINERS_STOP, wp)?
+    add_pair(mut b, http.Method.Delete, "/containers/{id}", RT_CONTAINERS_DELETE, RT_V_CONTAINERS_DELETE, wp)?
+    add_pair(mut b, http.Method.Get, "/containers/json", RT_CONTAINERS_JSON, RT_V_CONTAINERS_JSON, wp)?
+    add_pair(mut b, http.Method.Get, "/containers/{id}/logs", RT_CONTAINERS_LOGS, RT_V_CONTAINERS_LOGS, wp)?
+    add_pair(mut b, http.Method.Post, "/build", RT_BUILD, RT_V_BUILD, wp)?
 
-    b.add(http.Method.Post, "/images/create", RT_IMAGES_CREATE, wp)?
-    b.add(http.Method.Post, "/{ver}/images/create", RT_V_IMAGES_CREATE, wp)?
-    b.add(http.Method.Get, "/images/json", RT_IMAGES_JSON, wp)?
-    b.add(http.Method.Get, "/{ver}/images/json", RT_V_IMAGES_JSON, wp)?
-    b.add(http.Method.Delete, "/images/{name}", RT_IMAGES_DELETE, wp)?
-    b.add(http.Method.Delete, "/{ver}/images/{name}", RT_V_IMAGES_DELETE, wp)?
+    add_pair(mut b, http.Method.Post, "/containers/{id}/attach", RT_CONTAINERS_ATTACH, RT_V_CONTAINERS_ATTACH, up)?
+    add_pair(mut b, http.Method.Post, "/exec/{id}/start", RT_EXEC_START, RT_V_EXEC_START, up)?
+    add_pair(mut b, http.Method.Post, "/session", RT_SESSION, RT_V_SESSION, up)?
+    add_pair(mut b, http.Method.Post, "/grpc", RT_GRPC, RT_V_GRPC, up)?
 
-    b.add(http.Method.Post, "/containers/create", RT_CONTAINERS_CREATE, wp)?
-    b.add(http.Method.Post, "/{ver}/containers/create", RT_V_CONTAINERS_CREATE, wp)?
-    b.add(http.Method.Post, "/containers/{id}/start", RT_CONTAINERS_START, wp)?
-    b.add(http.Method.Post, "/{ver}/containers/{id}/start", RT_V_CONTAINERS_START, wp)?
-    b.add(http.Method.Post, "/containers/{id}/stop", RT_CONTAINERS_STOP, wp)?
-    b.add(http.Method.Post, "/{ver}/containers/{id}/stop", RT_V_CONTAINERS_STOP, wp)?
-    b.add(http.Method.Delete, "/containers/{id}", RT_CONTAINERS_DELETE, wp)?
-    b.add(http.Method.Delete, "/{ver}/containers/{id}", RT_V_CONTAINERS_DELETE, wp)?
-    b.add(http.Method.Get, "/containers/json", RT_CONTAINERS_JSON, wp)?
-    b.add(http.Method.Get, "/{ver}/containers/json", RT_V_CONTAINERS_JSON, wp)?
-    b.add(http.Method.Get, "/containers/{id}/logs", RT_CONTAINERS_LOGS, wp)?
-    b.add(http.Method.Get, "/{ver}/containers/{id}/logs", RT_V_CONTAINERS_LOGS, wp)?
-    b.add(http.Method.Post, "/build", RT_BUILD, wp)?
-    b.add(http.Method.Post, "/{ver}/build", RT_V_BUILD, wp)?
-
-    // HTTP 101 Upgrade hijack routes (attach, exec/start, BuildKit session/grpc, VM shell)
-    b.add(http.Method.Post, "/containers/{id}/attach", RT_CONTAINERS_ATTACH, up)?
-    b.add(http.Method.Post, "/{ver}/containers/{id}/attach", RT_V_CONTAINERS_ATTACH, up)?
-    b.add(http.Method.Post, "/exec/{id}/start", RT_EXEC_START, up)?
-    b.add(http.Method.Post, "/{ver}/exec/{id}/start", RT_V_EXEC_START, up)?
-    b.add(http.Method.Post, "/session", RT_SESSION, up)?
-    b.add(http.Method.Post, "/{ver}/session", RT_V_SESSION, up)?
-    b.add(http.Method.Post, "/grpc", RT_GRPC, up)?
-    b.add(http.Method.Post, "/{ver}/grpc", RT_V_GRPC, up)?
-
-    // BloodCrate daemon control API
     b.add(http.Method.Get, "/_bloodcrate/status", RT_BC_STATUS, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/start", RT_BC_VM_START, wp)?
     b.add(http.Method.Post, "/_bloodcrate/vm/stop", RT_BC_VM_STOP, wp)?
@@ -530,7 +407,6 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(http.Method.Post, "/_bloodcrate/daemon/stop", RT_BC_DAEMON_STOP, wp)?
     b.add(http.Method.Post, "/_bloodcrate/shell", RT_BC_SHELL, up)?
 
-    // Forward all remaining Docker CLI sub-endpoints (inspect, wait, resize, exec, networks, volumes, etc.)
     b.add(http.Method.Get, "/*rest", RT_CATCH_GET, wp)?
     b.add(http.Method.Post, "/*rest", RT_CATCH_POST, wp)?
     b.add(http.Method.Put, "/*rest", RT_CATCH_PUT, wp)?
@@ -592,6 +468,10 @@ pub layer DockerExchange(
         pulls.step_pull(flight, mut out)
     }
 
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        pulls.cancel_request(meta.request_id)
+    }
+
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let (client_fd, buffered) = http.DetachedConn.into_fd(move detached)
         let .Some((right_fd, right_init)) = upgrades.take(flight) else {
@@ -606,11 +486,7 @@ pub layer DockerExchange(
         }
         match mux_sink.try_send(move sess) {
             .Ok(()) => Option<http.DetachedConn>.None,
-            .Err(.Full { item }) => {
-                close_mux_session(move item)
-                Option<http.DetachedConn>.None
-            },
-            .Err(.Closed { item }) => {
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
                 close_mux_session(move item)
                 Option<http.DetachedConn>.None
             },

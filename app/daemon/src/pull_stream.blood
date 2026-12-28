@@ -9,6 +9,9 @@ priv struct PullEntry {
     active: bool = false,
     closing: bool = false,
     flight_id: u64 = 0u64,
+    request_id: u64 = 0u64,
+    step_seq: u64 = 0u64,
+    woke_seq: u64 = 0u64,
     fd: i32 = -1i32,
     is_chunked: bool = false,
     rem_len: Option<u64> = Option<u64>.None,
@@ -50,6 +53,7 @@ pub fn PullStreamTable.release(move t: PullStreamTable) {
 
 pub fn PullStreamTable.register(
     t: PullStreamTable,
+    request_id: u64,
     move fd: std.os.Fd,
     head: UpstreamHead,
     move initial: std.bytes.Bytes,
@@ -86,6 +90,9 @@ pub fn PullStreamTable.register(
                 st.entries[i].active = true
                 st.entries[i].closing = false
                 st.entries[i].flight_id = fid
+                st.entries[i].request_id = request_id
+                st.entries[i].step_seq = 1u64
+                st.entries[i].woke_seq = 0u64
                 st.entries[i].fd = raw
                 st.entries[i].is_chunked = head.is_chunked
                 st.entries[i].rem_len = rem_len
@@ -104,6 +111,23 @@ pub fn PullStreamTable.register(
             Option<http.FlightId>.None
         },
     }
+}
+
+/// Cancels any active streaming pull for `request_id` (invoked from `Exchange.on_close` on client abort).
+pub fn PullStreamTable.cancel_request(t: PullStreamTable, request_id: u64) {
+    if request_id == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.entries.len() {
+            if st.entries[i].active && st.entries[i].request_id == request_id {
+                st.entries[i].active = false
+                st.entries[i].closing = true
+                st.entries[i].pending.clear()
+                st.entries[i].done = true
+            }
+        }
+    })
 }
 
 priv fn recv_raw_nonblock_net(raw_fd: i32, mut tmp: std.bytes.Bytes, max_bytes: u64) -> Result<u64, u8> needs { std.sys.Net } {
@@ -132,6 +156,7 @@ pub fn PullStreamTable.step_pull(
             if !st.entries[i].active || st.entries[i].flight_id != fid {
                 continue
             }
+            st.entries[i].step_seq = st.entries[i].step_seq + 1u64
             if !st.entries[i].done && st.entries[i].pending.len() < 32768u64 && st.entries[i].fd >= 0i32 {
                 while st.entries[i].pending.len() < 32768u64 {
                     tmp.clear()
@@ -194,6 +219,7 @@ pub fn PullStreamTable.step_pull(
 }
 
 pub fn PullStreamTable.close_all(t: PullStreamTable) needs { std.sys.Net } {
+    let fds: Vec<i32> = []
     std.sync.Shared.with_mutex(t.state, |mut st| {
         for i in 0u64..st.entries.len() {
             if st.entries[i].active || st.entries[i].closing {
@@ -203,17 +229,21 @@ pub fn PullStreamTable.close_all(t: PullStreamTable) needs { std.sys.Net } {
                 st.entries[i].closing = false
                 st.entries[i].pending.clear()
                 if raw_fd >= 0i32 {
-                    std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                    fds.push(raw_fd)
                 }
             }
         }
     })
+    for raw_fd in fds {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+    }
 }
 
 /// Wakes the HTTP reactor whenever any active `Outcome.Pull` upstream vsock stream has data ready,
-/// and owns final fd closure after deregistration to prevent fd-reuse races.
+/// owns final fd closure after deregistration, and reaps stale pending upgrades.
 pub fn run_pull_wake_poller(
     table: PullStreamTable,
+    upgrades: PendingUpgradeTable,
     handle: http.ServerHandle,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll } {
@@ -224,9 +254,19 @@ pub fn run_pull_wake_poller(
         let _ = close_poller_quiet(mut poller)
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let last_reap_ns = std.perf.now_ns()
+
     while !stop_flag.load(std.sync.Ordering.Acquire) {
-        let active_fds: Vec<i32> = []
+        let now = std.perf.now_ns()
+        if now >= last_reap_ns && (now - last_reap_ns) >= 250000000u64 {
+            let _ = upgrades.reap_stale(PENDING_UPGRADE_TTL_NS)
+            last_reap_ns = now
+        }
+
+        let active_slots: Vec<(u64, i32, u64)> = []
+        let close_fds: Vec<i32> = []
         let has_ready_buffered = false
+        let any_pending_wake = false
         std.sync.Shared.with_mutex(table.state, |mut st| {
             for i in 0u64..st.entries.len() {
                 if st.entries[i].closing {
@@ -235,17 +275,29 @@ pub fn run_pull_wake_poller(
                     st.entries[i].closing = false
                     st.entries[i].pending.clear()
                     if raw_fd >= 0i32 {
-                        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+                        close_fds.push(raw_fd)
                     }
                 } else if st.entries[i].active {
                     if st.entries[i].done || !st.entries[i].pending.is_empty() {
-                        has_ready_buffered = true
+                        if st.entries[i].woke_seq != st.entries[i].step_seq {
+                            st.entries[i].woke_seq = st.entries[i].step_seq
+                            has_ready_buffered = true
+                        } else {
+                            any_pending_wake = true
+                        }
                     } else if st.entries[i].fd >= 0i32 {
-                        active_fds.push(st.entries[i].fd)
+                        if st.entries[i].woke_seq != st.entries[i].step_seq {
+                            active_slots.push((i, st.entries[i].fd, st.entries[i].step_seq))
+                        } else {
+                            any_pending_wake = true
+                        }
                     }
                 }
             }
         })
+        for raw_fd in close_fds {
+            std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+        }
         if has_ready_buffered {
             handle.wake()
             let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(10000000u64))? } catch {
@@ -253,38 +305,56 @@ pub fn run_pull_wake_poller(
             }
             continue
         }
-        if active_fds.is_empty() {
-            let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(20000000u64))? } catch {
+        if active_slots.is_empty() {
+            let sleep_ns = if any_pending_wake { 10000000u64 } else { 20000000u64 }
+            let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(sleep_ns))? } catch {
                 std.sys.IoError { .. } => 0u64
             }
             continue
         }
-        let reg_fds: Vec<i32> = []
-        for idx in 0u64..active_fds.len() {
-            let raw = active_fds[idx]
+        let reg_slots: Vec<(u64, i32, u64)> = []
+        for idx in 0u64..active_slots.len() {
+            let slot_i = active_slots[idx].0
+            let raw = active_slots[idx].1
+            let seen_seq = active_slots[idx].2
+            let tok = PULL_TOKEN_BASE + reg_slots.len()
             let tmp = std.os.from_raw(raw)
             let ok = try {
-                std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: PULL_TOKEN_BASE + idx }, std.sys.Interest.of(.Readable))?
+                std.sys.Poll.register_fd(mut poller, tmp.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
                 true
             } catch {
                 std.sys.IoError { .. } => false
             }
             let _ = std.os.into_raw(move tmp)
             if ok {
-                reg_fds.push(raw)
+                reg_slots.push((slot_i, raw, seen_seq))
             }
         }
         let n_ev = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(20000000u64))? } catch {
             std.sys.IoError { .. } => 0u64
         }
-        for raw in reg_fds {
-            let tmp = std.os.from_raw(raw)
+        for triple in reg_slots {
+            let tmp = std.os.from_raw(triple.1)
             let _ = try { std.sys.Poll.deregister_fd(mut poller, tmp.borrow())?; true } catch {
                 std.sys.IoError { .. } => false
             }
             let _ = std.os.into_raw(move tmp)
         }
         if n_ev > 0u64 {
+            std.sync.Shared.with_mutex(table.state, |mut st| {
+                for ev in events {
+                    if ev.token.raw >= PULL_TOKEN_BASE {
+                        let rel = ev.token.raw - PULL_TOKEN_BASE
+                        if rel < reg_slots.len() {
+                            let si = reg_slots[rel].0
+                            let seen_seq = reg_slots[rel].2
+                            if si < st.entries.len() && st.entries[si].active && st.entries[si].step_seq == seen_seq {
+                                st.entries[si].woke_seq = seen_seq
+                            }
+                        }
+                    }
+                }
+            })
             handle.wake()
         }
     }

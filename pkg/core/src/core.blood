@@ -205,35 +205,36 @@ priv fn rewrite_prefix(host_path: str, prefix: str, guest_base: str) -> Option<s
     Option<str>.None
 }
 
+pub struct HostMountRoots {
+    pub home_dir: str = "",
+    pub tmp_dir: str = "",
+    pub tmpdir_dir: str = "",
+}
+
 /// Translates a macOS host filesystem path into its VirtioFS mountpoint inside the Linux guest.
 /// Leaves named Docker volumes (non-absolute) and guest-native paths unchanged.
-pub fn translate_host_path_to_guest(
-    host_path: str,
-    home_dir: str,
-    tmp_dir: str,
-    tmpdir_dir: str,
-) -> str {
+pub fn translate_host_path_to_guest(host_path: str, roots: HostMountRoots) -> str {
     if host_path.is_empty() || host_path.byte(0u64) != 47u8 {
         return host_path.clone()
     }
-    if rewrite_prefix(host_path, home_dir, "/mnt/hosthome") is .Some(mapped) {
+    if rewrite_prefix(host_path, roots.home_dir, "/mnt/hosthome") is .Some(mapped) {
         return mapped
     }
-    if !tmpdir_dir.is_empty() {
-        if rewrite_prefix(host_path, tmpdir_dir, "/mnt/hosttmpdir") is .Some(mapped) {
+    if !roots.tmpdir_dir.is_empty() {
+        if rewrite_prefix(host_path, roots.tmpdir_dir, "/mnt/hosttmpdir") is .Some(mapped) {
             return mapped
         }
-        let priv_tmpdir = if tmpdir_dir.starts_with("/private/") {
-            tmpdir_dir[8u64..tmpdir_dir.len()].clone()
+        let priv_tmpdir = if roots.tmpdir_dir.starts_with("/private/") {
+            roots.tmpdir_dir[8u64..roots.tmpdir_dir.len()].clone()
         } else {
-            "/private$tmpdir_dir"
+            "/private${roots.tmpdir_dir}"
         }
         if rewrite_prefix(host_path, priv_tmpdir, "/mnt/hosttmpdir") is .Some(mapped) {
             return mapped
         }
     }
-    if !tmp_dir.is_empty() {
-        if rewrite_prefix(host_path, tmp_dir, "/mnt/hosttmp") is .Some(mapped) {
+    if !roots.tmp_dir.is_empty() {
+        if rewrite_prefix(host_path, roots.tmp_dir, "/mnt/hosttmp") is .Some(mapped) {
             return mapped
         }
         if rewrite_prefix(host_path, "/tmp", "/mnt/hosttmp") is .Some(mapped) {

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub struct UpstreamHead {
+    pub status: u16 = 200u16,
+    pub content_type: str = "",
+    pub upgrade_proto: str = "",
+    pub headers: Vec<(str, str)> = [],
+    pub is_chunked: bool = false,
+    pub content_length: Option<u64> = Option<u64>.None,
+}
+
+pub struct ChunkDecoder {
+    priv state: u8 = 0u8,
+    priv remaining: u64 = 0u64,
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub done: bool = false,
+    pub failed: bool = false,
+}
+
+pub fn ChunkDecoder.new() -> ChunkDecoder {
+    ChunkDecoder {}
+}
+
+priv fn parse_hex_u64(raw: [u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return Option<u64>.None
+    }
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 59u8 || b == 32u8 || b == 9u8 {
+            break
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return Option<u64>.None
+        }
+        if val > 0x0FFF_FFFF_FFFF_FFFFu64 {
+            return Option<u64>.None
+        }
+        val = (val << 4u64) | d
+        digits = digits + 1u64
+    }
+    if digits == 0u64 { Option<u64>.None } else { Option<u64>.Some(val) }
+}
+
+pub fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if data.len() < 2u64 || from >= data.len() - 1u64 {
+        return Option<u64>.None
+    }
+    let i = from
+    while i + 1u64 < data.len() {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return Option<u64>.None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option<u64>.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+/// Feeds raw HTTP/1.1 chunked bytes into `dec` and appends decoded payload bytes into `out`.
+pub fn ChunkDecoder.feed(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.Bytes) {
+    if dec.done || dec.failed {
+        return
+    }
+    if !input.is_empty() {
+        dec.buf.push_bytes(input)
+    }
+    while !dec.done && !dec.failed {
+        if dec.state == 0u8 {
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            let .Some(sz) = parse_hex_u64(dec.buf.view_range(0u64, eol)) else {
+                dec.failed = true
+                break
+            }
+            dec.buf.consume(eol + 2u64)
+            if sz == 0u64 {
+                dec.state = 3u8
+            } else {
+                dec.remaining = sz
+                dec.state = 1u8
+            }
+        } else if dec.state == 1u8 {
+            if dec.buf.is_empty() {
+                break
+            }
+            let take = if dec.buf.len() < dec.remaining { dec.buf.len() } else { dec.remaining }
+            out.push_bytes(dec.buf.view_range(0u64, take))
+            dec.buf.consume(take)
+            dec.remaining = dec.remaining - take
+            if dec.remaining == 0u64 {
+                dec.state = 2u8
+            }
+        } else if dec.state == 2u8 {
+            if dec.buf.len() < 2u64 {
+                break
+            }
+            let v = dec.buf.view_of()
+            if v[0u64] != 13u8 || v[1u64] != 10u8 {
+                dec.failed = true
+                break
+            }
+            dec.buf.consume(2u64)
+            dec.state = 0u8
+        } else {
+            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else { break }
+            dec.buf.consume(eol + 2u64)
+            if eol == 0u64 {
+                dec.done = true
+                break
+            }
+        }
+    }
+}
+
+priv fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+priv fn should_forward_req_header(name: str, keep_upgrade: bool) -> bool {
+    if name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("expect")
+    {
+        return false
+    }
+    if !keep_upgrade && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade")) {
+        return false
+    }
+    true
+}
+
+pub fn build_upstream_http_request(
+    method: http.Method,
+    path: [u8],
+    query: [u8],
+    raw_headers: [u8],
+    body: [u8],
+    keep_upgrade: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64 + body.len())
+    out.push_str(method_to_str(method))
+    out.push_byte(32u8)
+    if path.is_empty() {
+        out.push_str("/")
+    } else {
+        out.push_bytes(path)
+    }
+    if !query.is_empty() {
+        out.push_byte(63u8)
+        out.push_bytes(query)
+    }
+    out.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
+
+    let saw_conn = false
+    let pos: u64 = 0u64
+    let n = raw_headers.len()
+    while pos < n {
+        let eol = find_crlf(raw_headers, pos) ?? n
+        if eol > pos {
+            let colon = std.bytes.find_byte(raw_headers, pos, eol, 58u8)
+            if colon > pos && colon < eol {
+                let hname = std.text.from_utf8_lossy(raw_headers[pos..colon]).trim()
+                let hval = std.text.from_utf8_lossy(raw_headers[(colon + 1u64)..eol]).trim()
+                if should_forward_req_header(hname, keep_upgrade) {
+                    if hname.eq_ignore_ascii_case("connection") {
+                        saw_conn = true
+                    }
+                    out.push_str(hname)
+                    out.push_str(": ")
+                    out.push_str(hval)
+                    out.push_str("\r\n")
+                }
+            }
+        }
+        pos = if eol + 2u64 <= n { eol + 2u64 } else { n }
+    }
+
+    if !keep_upgrade && !saw_conn {
+        out.push_str("Connection: close\r\n")
+    }
+    if !body.is_empty() || method == http.Method.Post || method == http.Method.Put {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body)
+    }
+    move out
+}
+
+pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
+    let .Some(first_eol) = find_crlf(raw, 0u64) else {
+        return Result<UpstreamHead, str>.Err("missing_status_line")
+    }
+    let status_line = std.text.from_utf8_lossy(raw[0u64..first_eol])
+    let sp1 = try { status_line.find(" ")? } catch { std.NotFound => return Result<UpstreamHead, str>.Err("bad_status_line") }
+    let after_sp1 = status_line[(sp1 + 1u64)..status_line.len()].trim()
+    let code_end = try { after_sp1.find(" ")? } catch { std.NotFound => after_sp1.len() }
+    let code_u64 = try { std.num.parse_u64(after_sp1[0u64..code_end])? } catch {
+        std.Malformed { .. } | std.Overflow => return Result<UpstreamHead, str>.Err("bad_status_code")
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return Result<UpstreamHead, str>.Err("status_out_of_range")
+    }
+
+    let head = UpstreamHead { status: code_u64.to_u16() }
+    let pos = first_eol + 2u64
+    while pos < raw.len() {
+        let eol = find_crlf(raw, pos) ?? raw.len()
+        if eol > pos {
+            let colon = std.bytes.find_byte(raw, pos, eol, 58u8)
+            if colon > pos && colon < eol {
+                let name = std.text.from_utf8_lossy(raw[pos..colon]).trim()
+                let val = std.text.from_utf8_lossy(raw[(colon + 1u64)..eol]).trim()
+                if name.eq_ignore_ascii_case("content-type") {
+                    head.content_type = val.clone()
+                } else if name.eq_ignore_ascii_case("upgrade") {
+                    head.upgrade_proto = val.clone()
+                } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                    if std.text.ascii_lower_str(val).contains("chunked") {
+                        head.is_chunked = true
+                    }
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    if (try std.num.parse_u64(val)).ok() is .Some(cl) {
+                        head.content_length = Option<u64>.Some(cl)
+                    }
+                } else if !name.eq_ignore_ascii_case("connection") && !name.eq_ignore_ascii_case("trailer") {
+                    head.headers.push((name, val))
+                }
+            }
+        }
+        pos = if eol + 2u64 <= raw.len() { eol + 2u64 } else { raw.len() }
+    }
+    Result<UpstreamHead, str>.Ok(move head)
+}

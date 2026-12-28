@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const MAX_PENDING_UPGRADES: u64 = 64u64
+pub const PENDING_UPGRADE_TTL_NS: u64 = 1000000000u64
+priv const PENDING_UPGRADE_PRESSURE_TTL_NS: u64 = 100000000u64
+
+priv struct PendingUpgrade {
+    active: bool = false,
+    flight_id: u64 = 0u64,
+    created_ns: u64 = 0u64,
+    right_fd: i32 = -1i32,
+    right_init: Vec<u8> = [],
+}
+
+priv struct PendingUpgradeState {
+    next_id: u64 = 1u64,
+    items: Vec<PendingUpgrade> = [],
+}
+
+pub struct PendingUpgradeTable {
+    priv state: std.sync.Shared<std.sync.Mutex<PendingUpgradeState>>,
+}
+
+pub fn PendingUpgradeTable.new() -> PendingUpgradeTable {
+    let items: Vec<PendingUpgrade> = Vec.with_capacity<PendingUpgrade>(MAX_PENDING_UPGRADES)
+    for _i in 0u64..MAX_PENDING_UPGRADES {
+        items.push(PendingUpgrade {})
+    }
+    PendingUpgradeTable {
+        state: std.sync.Shared.new_mutex<PendingUpgradeState>(PendingUpgradeState {
+            next_id: 1u64,
+            items: move items,
+        }),
+    }
+}
+
+pub fn PendingUpgradeTable.share(t: PendingUpgradeTable) -> PendingUpgradeTable {
+    PendingUpgradeTable { state: t.state.share() }
+}
+
+pub fn PendingUpgradeTable.release(move t: PendingUpgradeTable) {
+    let PendingUpgradeTable { state } = move t
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Reaps abandoned `Outcome.Upgrade` slots whose client disconnected before `on_upgrade` fired.
+pub fn PendingUpgradeTable.reap_stale(t: PendingUpgradeTable, max_age_ns: u64) -> u64 needs { std.sys.Net } {
+    let now = std.perf.now_ns()
+    let stale_fds: Vec<i32> = []
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            if st.items[i].active && now >= st.items[i].created_ns && (now - st.items[i].created_ns) >= max_age_ns {
+                let raw = st.items[i].right_fd
+                st.items[i].active = false
+                st.items[i].flight_id = 0u64
+                st.items[i].created_ns = 0u64
+                st.items[i].right_fd = -1i32
+                st.items[i].right_init = []
+                if raw >= 0i32 {
+                    stale_fds.push(raw)
+                }
+            }
+        }
+    })
+    let count = stale_fds.len()
+    for raw in stale_fds {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+    count
+}
+
+pub fn PendingUpgradeTable.insert(
+    t: PendingUpgradeTable,
+    move right_fd: std.os.Fd,
+    move right_init: Vec<u8>,
+) -> Option<http.FlightId> needs { std.sys.Net } {
+    let _ = t.reap_stale(PENDING_UPGRADE_TTL_NS)
+    let raw = std.os.into_raw(move right_fd)
+    let now = std.perf.now_ns()
+    let id_opt = try_insert_pending(t, raw, mut right_init, now)
+    if id_opt is .None {
+        if t.reap_stale(PENDING_UPGRADE_PRESSURE_TTL_NS) > 0u64 {
+            id_opt = try_insert_pending(t, raw, mut right_init, std.perf.now_ns())
+        }
+    }
+    match id_opt {
+        .Some(fid) => Option<http.FlightId>.Some(http.FlightId.new(fid)),
+        .None => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            Option<http.FlightId>.None
+        },
+    }
+}
+
+priv fn try_insert_pending(
+    t: PendingUpgradeTable,
+    raw: i32,
+    mut right_init: Vec<u8>,
+    now: u64,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            if !st.items[i].active {
+                let fid = st.next_id
+                st.next_id = st.next_id + 1u64
+                st.items[i].active = true
+                st.items[i].flight_id = fid
+                st.items[i].created_ns = now
+                st.items[i].right_fd = raw
+                st.items[i].right_init = std.mem.replace<Vec<u8>>(mut right_init, [])
+                return Option<u64>.Some(fid)
+            }
+        }
+        Option<u64>.None
+    })
+}
+
+pub fn PendingUpgradeTable.take(t: PendingUpgradeTable, flight: http.FlightId) -> Option<(std.os.Fd, Vec<u8>)> {
+    let fid = flight.raw()
+    let got: Option<(i32, Vec<u8>)> = std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            if st.items[i].active && st.items[i].flight_id == fid {
+                let raw = st.items[i].right_fd
+                let init = std.mem.replace<Vec<u8>>(mut st.items[i].right_init, [])
+                st.items[i].active = false
+                st.items[i].flight_id = 0u64
+                st.items[i].created_ns = 0u64
+                st.items[i].right_fd = -1i32
+                return Option<(i32, Vec<u8>)>.Some((raw, move init))
+            }
+        }
+        Option<(i32, Vec<u8>)>.None
+    })
+    match move got {
+        .Some((raw, init)) => Option<(std.os.Fd, Vec<u8>)>.Some((std.os.from_raw(raw), move init)),
+        .None => Option<(std.os.Fd, Vec<u8>)>.None,
+    }
+}
+
+pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) needs { std.sys.Net } {
+    let fds: Vec<i32> = []
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            if st.items[i].active {
+                let raw = st.items[i].right_fd
+                st.items[i].active = false
+                st.items[i].flight_id = 0u64
+                st.items[i].created_ns = 0u64
+                st.items[i].right_fd = -1i32
+                st.items[i].right_init = []
+                if raw >= 0i32 {
+                    fds.push(raw)
+                }
+            }
+        }
+    })
+    for raw in fds {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}

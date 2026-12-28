@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv const S_IFMT: u16 = 0xF000u16
-priv const S_IFSOCK: u16 = 0xC000u16
-
-priv struct DaemonOpts {
-    listen_sock: str = "",
-    data_dir: str = "",
-    vmm_bin: str = "",
-    kernel_path: str = "",
-    initrd_path: str = "",
-    disk_path: str = "",
-    cpus: u32 = 2u32,
-    memory_mib: u64 = 2048u64,
-    balloon_min_mib: u64 = 256u64,
-    no_vmm: bool = false,
-    symlink_docker_sock: bool = false,
-    show_help: bool = false,
-}
-
 priv fn write_line(msg: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
     b.push_str(msg)
@@ -48,6 +30,67 @@ priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
+priv fn is_own_pid_file(pid_path: str, my_pid: i32) -> bool needs { std.sys.Fs } {
+    if my_pid <= 0i32 {
+        return true
+    }
+    let raw = try { std.sys.Fs.read_regular_bounded(pid_path, 64u64)? } catch {
+        std.sys.IoError { .. } => return true
+    }
+    let trimmed = std.text.from_utf8_lossy(raw.view_of()).trim()
+    trimmed == "$my_pid"
+}
+
+priv fn localize_vmm_start_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail == "vmm_boot_timeout" {
+        return bloodcrate_l10n.t(locale, "daemon.err_vmm_boot_timeout")
+    }
+    if detail == "missing_vmm_paths" {
+        return bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths")
+    }
+    if detail.starts_with("spawn_failed_") {
+        let code = detail[13u64..detail.len()].clone()
+        return bloodcrate_l10n.t1(locale, "daemon.err_vmm_spawn_failed", "code", code)
+    }
+    detail.clone()
+}
+
+priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        std.sys.Signals.close(move w)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_signal_watcher(
+    sig_ch: std.sync.Channel<std.sys.SignalWatcher>,
+    handle: http.ServerHandle,
+    stop_flag: std.sync.Atomic<bool>,
+    locale: bloodcrate_l10n.Locale,
+) needs { std.sys.Signals, std.sys.Stdio } {
+    let watcher_opt = try {
+        Option<std.sys.SignalWatcher>.Some(sig_ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed => Option<std.sys.SignalWatcher>.None,
+    }
+    let .Some(w) = move watcher_opt else { return }
+    defer close_signal_watcher_quiet(move w)
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let got = try {
+            std.sys.Signals.wait(w, Option<u64>.Some(100000000u64))?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got is .Some(_) {
+            write_line(bloodcrate_l10n.t(locale, "daemon.stopping"))
+            handle.shutdown()
+            break
+        }
+    }
+}
+
 priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     let _ = try {
         std.sys.Fs.make_dir_all(path)?
@@ -57,141 +100,11 @@ priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn prepare_unix_socket_path(
-    sock_path: str,
-    locale: bloodcrate_l10n.Locale,
-) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
-    let st_opt = try {
-        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(sock_path)?)
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
-        std.sys.IoError { .. } => return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stat", "path", sock_path)),
-    }
-    let .Some(st) = st_opt else {
-        return Result<(), str>.Ok(())
-    }
-    if (st.mode & S_IFMT) != S_IFSOCK {
-        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_not_sock", "path", sock_path))
-    }
-    let active = try {
-        let probe = std.sys.Unix.connect(sock_path)?
-        std.sys.Net.close_quiet(move probe)
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if active {
-        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_active", "path", sock_path))
-    }
-    try {
-        std.sys.Fs.remove(sock_path)?
-        Result<(), str>.Ok(())
-    } catch {
-        std.sys.IoError { .. } => Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stale", "path", sock_path))
-    }
-}
-
-priv fn resolve_default_vmm_bin() -> str needs { std.sys.Fs, std.sys.Process } {
-    let self_opt = try {
-        Option<str>.Some(std.sys.Process.self_path()?)
-    } catch {
-        std.sys.IoError { .. } => Option<str>.None,
-    }
-    if self_opt is .Some(self_p) {
-        let parent_opt = try { Option<str>.Some(std.path.parent(self_p)?) } catch { std.NotFound => Option<str>.None }
-        if parent_opt is .Some(dir) {
-            let sibling = std.path.join(dir, "bloodcrate-vmm")
-            let ex = try { std.sys.Fs.exists(sibling)? } catch { std.sys.IoError { .. } => false }
-            if ex {
-                return sibling
-            }
-        }
-    }
-    "dist/bloodcrate-vmm"
-}
-
-priv fn resolve_cache_root(home_dir: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODCRATE_CACHE_DIR") is .Some(v) {
-        if !v.is_empty() {
-            return v
-        }
-    }
-    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) {
-        if !v.is_empty() {
-            return std.path.join(v, "bloodcrate")
-        }
-    }
-    std.path.join(std.path.join(home_dir, ".cache"), "bloodcrate")
-}
-
-priv fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Result<DaemonOpts, str> {
-    let opts = DaemonOpts {}
-    let i: u64 = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--help" || a == "-h" {
-            opts.show_help = true
-            return Result<DaemonOpts, str>.Ok(move opts)
-        } else if a == "--no-vmm" {
-            opts.no_vmm = true
-            i = i + 1u64
-        } else if a == "--symlink-docker-sock" {
-            opts.symlink_docker_sock = true
-            i = i + 1u64
-        } else if a == "--listen"
-            || a == "--data-dir"
-            || a == "--vmm-bin"
-            || a == "--kernel"
-            || a == "--initrd"
-            || a == "--disk"
-            || a == "--cpus"
-            || a == "--memory-mib"
-            || a == "--balloon-min-mib"
-        {
-            if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
-                return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
-            }
-            let v = args[i + 1u64].clone()
-            if a == "--listen" {
-                opts.listen_sock = v
-            } else if a == "--data-dir" {
-                opts.data_dir = v
-            } else if a == "--vmm-bin" {
-                opts.vmm_bin = v
-            } else if a == "--kernel" {
-                opts.kernel_path = v
-            } else if a == "--initrd" {
-                opts.initrd_path = v
-            } else if a == "--disk" {
-                opts.disk_path = v
-            } else if a == "--cpus" {
-                let n = (try std.num.parse_u64(v)).ok() ?? 2u64
-                if n >= 1u64 && n <= 32u64 {
-                    opts.cpus = n.to_u32()
-                }
-            } else if a == "--memory-mib" {
-                let n = (try std.num.parse_u64(v)).ok() ?? 2048u64
-                if n >= 128u64 && n <= 65536u64 {
-                    opts.memory_mib = n
-                }
-            } else if a == "--balloon-min-mib" {
-                let n = (try std.num.parse_u64(v)).ok() ?? 256u64
-                if n >= 128u64 && n <= 65536u64 {
-                    opts.balloon_min_mib = n
-                }
-            }
-            i = i + 2u64
-        } else {
-            return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_unknown_arg", "arg", a))
-        }
-    }
-    Result<DaemonOpts, str>.Ok(move opts)
-}
-
 priv struct DaemonEnv {
     sup: VmmSupervisor,
     sock_path: str,
     daemon_pid_file: str,
+    daemon_pid: i32,
     symlink_docker_sock: bool,
 }
 
@@ -254,7 +167,8 @@ priv fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Res
             .Ok(()) => (),
             .Err(detail) => {
                 sup.release()
-                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", detail))
+                let localized = localize_vmm_start_err(locale, detail)
+                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", localized))
                 return Result<DaemonEnv, u8>.Err(1u8)
             },
         }
@@ -266,6 +180,7 @@ priv fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Res
         sup: move sup,
         sock_path: move sock_path,
         daemon_pid_file: paths.daemon_pid.clone(),
+        daemon_pid: dpid,
         symlink_docker_sock: opts.symlink_docker_sock,
     })
 }
@@ -289,9 +204,13 @@ pub fn main() -> u8 {
             .Ok(e) => move e,
             .Err(code) => return code,
         }
-        let DaemonEnv { sup, sock_path, daemon_pid_file, symlink_docker_sock } = move env
+        let DaemonEnv { sup, sock_path, daemon_pid_file, daemon_pid, symlink_docker_sock } = move env
         defer sup.release()
-        defer remove_path_quiet(daemon_pid_file)
+        defer {
+            if is_own_pid_file(daemon_pid_file, daemon_pid) {
+                remove_path_quiet(daemon_pid_file)
+            }
+        }
 
         let server_cfg = http.ServerConfig {
             config: http.Config {
@@ -309,7 +228,11 @@ pub fn main() -> u8 {
                 return 1u8
             }
         }
-        defer remove_path_quiet(sock_path)
+        defer {
+            if is_own_pid_file(daemon_pid_file, daemon_pid) {
+                remove_path_quiet(sock_path)
+            }
+        }
         let (server, handle) = move bound
         defer handle.release()
 
@@ -321,10 +244,10 @@ pub fn main() -> u8 {
         }
 
         let max_w = http.WorkerPool.max_workers()
-        let worker_n = if max_w > 4u64 { 4u64 } else { max_w }
+        let worker_n = if max_w > 16u64 { 16u64 } else { max_w }
         let wpool_res = try {
             Result<http.WorkerPool, str>.Ok(http.WorkerPool.new(http.WorkerConfig {
-                offload: http.OffloadOptions { max_in_flight: 64u64 },
+                offload: http.OffloadOptions { max_in_flight: 128u64 },
                 workers: worker_n,
                 max_response_bytes: 33554432u64,
             })?)
@@ -342,6 +265,22 @@ pub fn main() -> u8 {
         defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
         let mux_sink = mux_ch.sink()
         defer std.sync.Sink.release(move mux_sink)
+
+        let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
+        defer std.sync.Channel.close_drain(move sig_ch) { move w => close_signal_watcher_quiet(move w) }
+        let sig_open = try {
+            Option<std.sys.SignalWatcher>.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.SignalWatcher>.None,
+        }
+        match move sig_open {
+            .Some(w) => match sig_ch.try_send(move w) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => close_signal_watcher_quiet(move item),
+            },
+            .None => (),
+        }
+        std.sync.Channel.close(sig_ch)
 
         let pulls = PullStreamTable.new()
         defer pulls.release()
@@ -382,10 +321,17 @@ pub fn main() -> u8 {
                 }
                 let wake_task = fork {
                     let pulls_wake = pulls.share()
+                    let up_wake = upgrades.share()
                     let h_wake = handle.share()
                     defer pulls_wake.release()
+                    defer up_wake.release()
                     defer h_wake.release()
-                    run_pull_wake_poller(pulls_wake, h_wake, stop_bg)
+                    run_pull_wake_poller(pulls_wake, up_wake, h_wake, stop_bg)
+                }
+                let sig_task = fork {
+                    let h_sig = handle.share()
+                    defer h_sig.release()
+                    run_signal_watcher(sig_ch, h_sig, stop_bg, locale)
                 }
 
                 provide {
@@ -416,6 +362,7 @@ pub fn main() -> u8 {
                 std.tasks.Task.join_ok(move worker_task)
                 std.tasks.Task.join_ok(move mux_task)
                 std.tasks.Task.join_ok(move wake_task)
+                std.tasks.Task.join_ok(move sig_task)
                 std.tasks.Task.join_ok(move actor_task)
             }
         }
@@ -426,6 +373,7 @@ pub fn main() -> u8 {
         upgrades.close_all()
         pulls.close_all()
         let _ = sup.stop()
+        write_line(bloodcrate_l10n.t(locale, "daemon.stopped"))
         0u8
     }
 }

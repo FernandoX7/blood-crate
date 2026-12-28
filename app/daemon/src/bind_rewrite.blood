@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv fn rewrite_bind_entry(entry: str, home_dir: str, tmp_dir: str, tmpdir_dir: str) -> str {
+priv fn rewrite_bind_entry(entry: str, roots: bloodcrate_core.HostMountRoots) -> str {
     let colon = try { entry.find(":")? } catch { std.NotFound => return entry.clone() }
     if colon == 0u64 {
         return entry.clone()
     }
     let src = entry[0u64..colon].clone()
     let rest = entry[colon..entry.len()]
-    let translated = bloodcrate_core.translate_host_path_to_guest(src, home_dir, tmp_dir, tmpdir_dir)
+    let translated = bloodcrate_core.translate_host_path_to_guest(src, roots)
     "$translated$rest"
 }
 
@@ -16,9 +16,7 @@ priv fn copy_json_value(
     c: std.json.Cursor,
     mut w: std.json.Writer,
     in_host_config: bool,
-    home_dir: str,
-    tmp_dir: str,
-    tmpdir_dir: str,
+    roots: bloodcrate_core.HostMountRoots,
 ) fails { std.json.Bad } {
     let k = c.kind()?
     match k {
@@ -31,7 +29,7 @@ priv fn copy_json_value(
             let iter = c
             while true {
                 let .Some(el) = iter.next_elem()? else { break }
-                copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                copy_json_value(el, mut w, false, roots)?
             }
             w.end_array()
         },
@@ -43,16 +41,16 @@ priv fn copy_json_value(
                 let fname = f.key_str()?
                 w.key(fname)
                 if !in_host_config && fname == "HostConfig" && f.value.kind()? == std.json.Kind.Object {
-                    copy_json_value(f.value, mut w, true, home_dir, tmp_dir, tmpdir_dir)?
+                    copy_json_value(f.value, mut w, true, roots)?
                 } else if in_host_config && fname == "Binds" && f.value.kind()? == std.json.Kind.Array {
                     w.begin_array()
                     let b_it = f.value
                     while true {
                         let .Some(el) = b_it.next_elem()? else { break }
                         if el.kind()? == std.json.Kind.Str {
-                            w.str(rewrite_bind_entry(el.as_str()?, home_dir, tmp_dir, tmpdir_dir))
+                            w.str(rewrite_bind_entry(el.as_str()?, roots))
                         } else {
-                            copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                            copy_json_value(el, mut w, false, roots)?
                         }
                     }
                     w.end_array()
@@ -75,22 +73,22 @@ priv fn copy_json_value(
                                     w.key(mk)
                                     if mk == "Source" && mf.value.kind()? == std.json.Kind.Str {
                                         let src = mf.value.as_str()?
-                                        w.str(bloodcrate_core.translate_host_path_to_guest(src, home_dir, tmp_dir, tmpdir_dir))
+                                        w.str(bloodcrate_core.translate_host_path_to_guest(src, roots))
                                     } else {
-                                        copy_json_value(mf.value, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                                        copy_json_value(mf.value, mut w, false, roots)?
                                     }
                                 }
                                 w.end_object()
                             } else {
-                                copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                                copy_json_value(el, mut w, false, roots)?
                             }
                         } else {
-                            copy_json_value(el, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                            copy_json_value(el, mut w, false, roots)?
                         }
                     }
                     w.end_array()
                 } else {
-                    copy_json_value(f.value, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+                    copy_json_value(f.value, mut w, false, roots)?
                 }
             }
             w.end_object()
@@ -102,9 +100,7 @@ priv fn copy_json_value(
 /// into their VirtioFS guest mountpoints (`/mnt/hosthome`, `/mnt/hosttmp`, `/mnt/hosttmpdir`).
 pub fn rewrite_container_create_body(
     body: [u8],
-    home_dir: str,
-    tmp_dir: str,
-    tmpdir_dir: str,
+    roots: bloodcrate_core.HostMountRoots,
 ) -> Vec<u8> {
     if body.is_empty() {
         return []
@@ -112,7 +108,7 @@ pub fn rewrite_container_create_body(
     let cur = std.json.Cursor.new(body)
     let w = std.json.Writer.with_capacity(body.len() + 128u64)
     let ok = try {
-        copy_json_value(cur, mut w, false, home_dir, tmp_dir, tmpdir_dir)?
+        copy_json_value(cur, mut w, false, roots)?
         true
     } catch {
         std.json.Bad { .. } => false
