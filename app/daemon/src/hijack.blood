@@ -16,9 +16,14 @@ pub struct RelayStats {
     pub right_to_left: u64,
 }
 
-pub struct UpgradedPayload {
-    pub raw_fd: i32,
+pub linear struct UpgradedPayload {
+    pub fd: std.os.Fd,
     pub buffered: Vec<u8>,
+}
+
+pub fn close_upgraded_payload(move payload: UpgradedPayload) needs { std.sys.Net } {
+    let UpgradedPayload { fd, buffered: _ } = move payload
+    std.sys.Net.close_quiet(move fd)
 }
 
 priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool needs { std.sys.Poll } {
@@ -46,7 +51,7 @@ priv fn sync_fd_interest(
     mut current: Option<std.sys.Interest>,
     want_read: bool,
     want_write: bool,
-) needs { std.sys.Poll } {
+) needs { std.sys.Poll } fails { std.sys.IoError } {
     let desired = if want_read && want_write {
         Option<std.sys.Interest>.Some(std.sys.Interest.of(.Readable).with(.Writable))
     } else if want_read {
@@ -60,33 +65,28 @@ priv fn sync_fd_interest(
         return
     }
     match (current, desired) {
-        (.None, .Some(next)) => {
-            let _ = try {
-                std.sys.Poll.register_fd(mut poller, fd.borrow(), token, next)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        },
-        (.Some(_), .Some(next)) => {
-            let _ = try {
-                std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, next)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        },
-        (.Some(_), .None) => {
-            let _ = try {
-                std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        },
+        (.None, .Some(next)) => std.sys.Poll.register_fd(mut poller, fd.borrow(), token, next)?,
+        (.Some(_), .Some(next)) => std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, next)?,
+        (.Some(_), .None) => std.sys.Poll.deregister_fd(mut poller, fd.borrow())?,
         (.None, .None) => (),
     }
     current = desired
+}
+
+priv fn deregister_fd_quiet(
+    mut poller: std.sys.Poller,
+    fd: std.os.Fd,
+    mut current: Option<std.sys.Interest>,
+) needs { std.sys.Poll } {
+    if current is .Some(_) {
+        let _ = try {
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        current = Option<std.sys.Interest>.None
+    }
 }
 
 priv fn drain_nonblock(
@@ -205,8 +205,8 @@ pub fn relay_bidirectional(
             break
         }
 
-        sync_fd_interest(mut poller, left_fd, std.sys.Token { raw: TOKEN_LEFT }, mut left_reg, want_l_rd, want_l_wr)
-        sync_fd_interest(mut poller, right_fd, std.sys.Token { raw: TOKEN_RIGHT }, mut right_reg, want_r_rd, want_r_wr)
+        sync_fd_interest(mut poller, left_fd, std.sys.Token { raw: TOKEN_LEFT }, mut left_reg, want_l_rd, want_l_wr)?
+        sync_fd_interest(mut poller, right_fd, std.sys.Token { raw: TOKEN_RIGHT }, mut right_reg, want_r_rd, want_r_wr)?
 
         let n_ev = std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
         if n_ev == 0u64 {
@@ -266,8 +266,8 @@ pub fn relay_bidirectional(
         }
     }
 
-    sync_fd_interest(mut poller, left_fd, std.sys.Token { raw: TOKEN_LEFT }, mut left_reg, false, false)
-    sync_fd_interest(mut poller, right_fd, std.sys.Token { raw: TOKEN_RIGHT }, mut right_reg, false, false)
+    deregister_fd_quiet(mut poller, left_fd, mut left_reg)
+    deregister_fd_quiet(mut poller, right_fd, mut right_reg)
     RelayStats { left_to_right: l2r_total, right_to_left: r2l_total }
 }
 
@@ -313,18 +313,15 @@ pub layer HijackExchange(sink: std.sync.Sink<UpgradedPayload>): http.Exchange ne
 
     fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let (fd, buffered) = http.DetachedConn.into_fd(move detached)
-        let raw_fd = std.os.into_raw(move fd)
-        let payload = UpgradedPayload { raw_fd, buffered: std.bytes.Bytes.into_vec(move buffered) }
+        let payload = UpgradedPayload { fd: move fd, buffered: std.bytes.Bytes.into_vec(move buffered) }
         match sink.try_send(move payload) {
             .Ok(()) => Option<http.DetachedConn>.None,
             .Err(.Full { item }) => {
-                let UpgradedPayload { raw_fd: back_fd, buffered: _ } = move item
-                std.sys.Net.close_quiet(std.os.from_raw(back_fd))
+                close_upgraded_payload(move item)
                 Option<http.DetachedConn>.None
             },
             .Err(.Closed { item }) => {
-                let UpgradedPayload { raw_fd: back_fd, buffered: _ } = move item
-                std.sys.Net.close_quiet(std.os.from_raw(back_fd))
+                close_upgraded_payload(move item)
                 Option<http.DetachedConn>.None
             },
         }

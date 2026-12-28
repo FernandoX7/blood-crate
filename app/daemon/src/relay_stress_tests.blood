@@ -35,7 +35,15 @@ priv fn pump_fd_duplex(
     let deadline = std.perf.now_ns() + 10000000000u64
 
     while (!tx_done || !rx_done) && std.perf.now_ns() < deadline {
-        sync_fd_interest(mut poller, fd, std.sys.Token { raw: 7u64 }, mut reg, !rx_done, !tx_done)
+        let sync_ok = try {
+            sync_fd_interest(mut poller, fd, std.sys.Token { raw: 7u64 }, mut reg, !rx_done, !tx_done)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !sync_ok {
+            return false
+        }
         let n = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))? } catch {
             std.sys.IoError { .. } => return false
         }
@@ -79,7 +87,7 @@ priv fn pump_fd_duplex(
             }
         }
     }
-    sync_fd_interest(mut poller, fd, std.sys.Token { raw: 7u64 }, mut reg, false, false)
+    deregister_fd_quiet(mut poller, fd, mut reg)
     tx_done && rx_done && rx_count == total_bytes
 }
 
@@ -243,5 +251,23 @@ test "relay_bidirectional_epipe_and_half_close_do_not_spin" {
             assert hc_stats.left_to_right == 4u64
             assert hc_stats.right_to_left == 4u64
         }
+    }
+}
+
+test "relay_bidirectional_propagates_poll_register_error_immediately" {
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let bad_left = std.os.from_raw(-1i32)
+        let bad_right = std.os.from_raw(-1i32)
+        let empty = std.bytes.Bytes.new()
+        let t0 = std.perf.now_ns()
+        let failed = try {
+            let _ = relay_bidirectional(move bad_left, empty.view_of(), move bad_right, 5000u64)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
+        assert failed
+        assert elapsed_ms < 250u64
     }
 }

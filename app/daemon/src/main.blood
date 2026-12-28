@@ -13,7 +13,51 @@ priv fn write_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
+priv const S_IFMT: u16 = 0xF000u16
+priv const S_IFSOCK: u16 = 0xC000u16
+
+priv fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn prepare_unix_socket_path(sock_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let st_opt = try {
+        Option<std.sys.Stat>.Some(std.sys.Fs.lstat(sock_path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
+        std.sys.IoError { .. } => return Result<(), str>.Err("failed to stat socket path $sock_path"),
+    }
+    let .Some(st) = st_opt else {
+        return Result<(), str>.Ok(())
+    }
+    if (st.mode & S_IFMT) != S_IFSOCK {
+        return Result<(), str>.Err("refusing to overwrite non-socket path $sock_path")
+    }
+    let active = try {
+        let probe = std.sys.Unix.connect(sock_path)?
+        std.sys.Net.close_quiet(move probe)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if active {
+        return Result<(), str>.Err("socket already active at $sock_path")
+    }
+    try {
+        std.sys.Fs.remove(sock_path)?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("failed to remove stale socket $sock_path")
+    }
+}
+
 priv fn serve_unix_socket(sock_path: str) -> u8 needs {
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
@@ -22,8 +66,16 @@ priv fn serve_unix_socket(sock_path: str) -> u8 needs {
     std.tasks.Tasks,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    match prepare_unix_socket_path(sock_path) {
+        .Ok(()) => (),
+        .Err(msg) => {
+            write_line("daemon: $msg")
+            return 1u8
+        },
+    }
+
     let ch = std.sync.Channel.new<UpgradedPayload>(16u64)
-    defer std.sync.Channel.release(move ch)
+    defer std.sync.Channel.close_drain(move ch) { move p => close_upgraded_payload(move p) }
     let sink = ch.sink()
     defer std.sync.Sink.release(move sink)
 
@@ -33,6 +85,7 @@ priv fn serve_unix_socket(sock_path: str) -> u8 needs {
             return 1u8
         }
     }
+    defer remove_path_quiet(sock_path)
     let (server, handle) = move bound
     defer handle.release()
 
@@ -43,8 +96,7 @@ priv fn serve_unix_socket(sock_path: str) -> u8 needs {
                     std.sync.ChannelClosed => Option<UpgradedPayload>.None
                 }
                 let .Some(payload) = move got else { break }
-                let UpgradedPayload { raw_fd, buffered } = move payload
-                let client_fd = std.os.from_raw(raw_fd)
+                let UpgradedPayload { fd: client_fd, buffered } = move payload
                 let pair_res = try {
                     Option<(std.os.Fd, std.os.Fd)>.Some(std.sys.Unix.pair_nonblocking()?)
                 } catch {
@@ -94,16 +146,25 @@ priv fn serve_unix_socket(sock_path: str) -> u8 needs {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let args = std.os.args()
-        if args.len() > 0u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
+        if args.is_empty() {
+            let locale = bloodcrate_l10n.negotiate_locale(std.sys.Env.var("LANG") ?? "en")
+            let banner = bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady)
+            write_line(banner)
+            return 0u8
+        }
+        if args.len() == 1u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
             write_line("bloodcrate-daemon [--listen /path/to/bloodcrate.sock]")
             return 0u8
         }
-        if args.len() >= 2u64 && args[0u64] == "--listen" {
+        if args[0u64] == "--listen" {
+            if args.len() != 2u64 || args[1u64].is_empty() {
+                write_line("daemon: --listen requires a single socket path")
+                return 2u8
+            }
             return serve_unix_socket(args[1u64])
         }
-        let locale = bloodcrate_l10n.negotiate_locale(std.sys.Env.var("LANG") ?? "en")
-        let banner = bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady)
-        write_line(banner)
-        0u8
+        let bad = args[0u64]
+        write_line("daemon: unknown argument: $bad")
+        2u8
     }
 }
