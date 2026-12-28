@@ -4,6 +4,9 @@ namespace bloodcrate_guest_init
 priv const VSOCK_RPC_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_PORT
 priv const VSOCK_DOCKER_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT
 priv const VSOCK_SHELL_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT
+priv const VSOCK_FWD_PORT: u32 = bloodcrate_core.DEFAULT_VSOCK_FWD_PORT
+priv const VIRTIOFS_MOUNT_FLAGS: u64 = 3072u64
+priv const ROSETTA_BINFMT_REG: str = r#":rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/mnt/rosetta/rosetta:OCF"#
 priv const SIGTERM_NUM: i32 = 15i32
 priv const SIGKILL_NUM: i32 = 9i32
 priv const RESTART_BACKOFF_NS: u64 = 2000000000u64
@@ -54,6 +57,7 @@ priv fn load_boot_modules() needs { bloodcrate_sys_linux.LinuxNative } {
         "/lib/modules/net_failover.ko",
         "/lib/modules/virtio_net.ko",
         "/lib/modules/overlay.ko",
+        "/lib/modules/binfmt_misc.ko",
     ]
     for m in mods {
         if bloodcrate_sys_linux.path_exists(m) {
@@ -149,11 +153,21 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
     mount_or_log("tmpfs", "/tmp", "tmpfs")
     mount_or_log("cgroup2", "/sys/fs/cgroup", "cgroup2")
 
-    // Mount all optional VirtioFS host shares (quietly ignore unattached tags).
-    let vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", 0u64, "")
-    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_HOME_TAG, "/mnt/hosthome", "virtiofs", 0u64, "")
-    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMP_TAG, "/mnt/hosttmp", "virtiofs", 0u64, "")
-    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMPDIR_TAG, "/mnt/hosttmpdir", "virtiofs", 0u64, "")
+    // Mount all optional VirtioFS host shares with noatime+nodiratime to cut metadata write amplification.
+    let vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_HOME_TAG, "/mnt/hosthome", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMP_TAG, "/mnt/hosttmp", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
+    let _ = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TMPDIR_TAG, "/mnt/hosttmpdir", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
+
+    // Mount optional Apple Silicon Rosetta VirtioFS share and register x86_64 binfmt_misc (OCF).
+    let ros_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_ROSETTA_TAG, "/mnt/rosetta", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
+    if ros_rc == 0i32 && bloodcrate_sys_linux.path_exists("/mnt/rosetta/rosetta") {
+        let _ = bloodcrate_sys_linux.mount_fs("binfmt_misc", "/proc/sys/fs/binfmt_misc", "binfmt_misc", 0u64, "")
+        if !bloodcrate_sys_linux.path_exists("/proc/sys/fs/binfmt_misc/rosetta") {
+            let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/fs/binfmt_misc/register", ROSETTA_BINFMT_REG)
+        }
+        state.rosetta_ready = bloodcrate_sys_linux.path_exists("/proc/sys/fs/binfmt_misc/rosetta")
+    }
 
     let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/net/ipv4/ip_forward", "1\n")
     let _ = bloodcrate_sys_linux.write_file_bytes("/proc/sys/kernel/hostname", "bloodcrate\n")
@@ -173,7 +187,7 @@ priv fn setup_persistent_rootfs(mut state: RuntimeState) -> i32 needs { bloodcra
     state.dockerd_enabled = bloodcrate_sys_linux.path_exists("/usr/bin/dockerd")
     state.containerd_pid = start_containerd()
     state.dockerd_pid = start_dockerd()
-    log_line("rootfs=ok ip=${state.ip_addr} containerd_pid=${state.containerd_pid} dockerd_pid=${state.dockerd_pid}")
+    log_line("rootfs=ok ip=${state.ip_addr} rosetta=${state.rosetta_ready} containerd_pid=${state.containerd_pid} dockerd_pid=${state.dockerd_pid}")
     vfs_rc
 }
 
@@ -283,7 +297,7 @@ pub fn main() -> u8 {
         if bloodcrate_sys_linux.path_exists("/dev/vda") {
             vfs_rc = setup_persistent_rootfs(mut state)
         } else {
-            vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", 0u64, "")
+            vfs_rc = bloodcrate_sys_linux.mount_fs(bloodcrate_core.DEFAULT_VIRTIOFS_TAG, "/mnt/host", "virtiofs", VIRTIOFS_MOUNT_FLAGS, "")
         }
 
         let rpc_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_RPC_PORT, 32i32) {
@@ -316,13 +330,23 @@ pub fn main() -> u8 {
         }
         defer bloodcrate_sys_linux.close_owned_fd(move shell_listener)
 
+        let fwd_listener = match bloodcrate_sys_linux.vsock_listen(VSOCK_FWD_PORT, 64i32) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                log_line("vsock fwd listen failed errno=$code")
+                let _ = bloodcrate_sys_linux.poweroff()
+                return 1u8
+            },
+        }
+        defer bloodcrate_sys_linux.close_owned_fd(move fwd_listener)
+
         if vfs_rc == 0i32 {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=ok")
         } else {
             log_line("BLOODCRATE_GUEST_READY port=5000 virtiofs=err:$vfs_rc")
         }
 
-        let rc = run_guest_reactor(rpc_listener, docker_listener, shell_listener, mut state)
+        let rc = run_guest_reactor(rpc_listener, docker_listener, shell_listener, fwd_listener, mut state)
         log_line("BLOODCRATE_GUEST_SHUTDOWN")
         stop_supervised_daemons(mut state)
         let _ = bloodcrate_sys_linux.poweroff()

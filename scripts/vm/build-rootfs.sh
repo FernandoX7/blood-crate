@@ -137,7 +137,7 @@ mount -t ext4 /dev/vda /mnt/target
 mkdir -p /mnt/target/etc/apk /mnt/target/proc /mnt/target/sys /mnt/target/dev \
   /mnt/target/dev/pts /mnt/target/dev/shm /mnt/target/run /mnt/target/tmp \
   /mnt/target/var/log /mnt/target/var/lib/docker /mnt/target/var/lib/containerd \
-  /mnt/target/mnt/host /mnt/target/mnt/hosthome /mnt/target/mnt/hosttmp /mnt/target/mnt/hosttmpdir
+  /mnt/target/mnt/host /mnt/target/mnt/hosthome /mnt/target/mnt/hosttmp /mnt/target/mnt/hosttmpdir /mnt/target/mnt/rosetta
 
 echo "[bootstrap] installing pinned Alpine v3.22 packages offline..."
 /sbin/apk.static --root /mnt/target --initdb --no-network --allow-untrusted --no-cache add \

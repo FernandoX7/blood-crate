@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,7 +13,9 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <linux/reboot.h>
 #include <time.h>
 #include <unistd.h>
@@ -142,6 +147,66 @@ int32_t bc_linux_open_pty_shell(int32_t *child_pid_out) {
         *child_pid_out = (int32_t)pid;
     }
     return master;
+}
+
+int32_t bc_linux_pty_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols) {
+    if (master_fd < 0 || rows == 0 || cols == 0) {
+        return -EINVAL;
+    }
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_row = rows;
+    ws.ws_col = cols;
+    if (ioctl((int)master_fd, TIOCSWINSZ, &ws) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int32_t bc_linux_tcp_connect_nonblock(uint8_t family, uint32_t ipv4_be, uint16_t port) {
+    if (port == 0) {
+        return -EINVAL;
+    }
+    if (family == 6u) {
+        int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return -errno;
+        }
+        int one = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_addr = in6addr_loopback;
+        addr6.sin6_port = htons(port);
+        if (connect(fd, (const struct sockaddr *)&addr6, sizeof(addr6)) != 0) {
+            if (errno != EINPROGRESS && errno != EAGAIN) {
+                int saved = errno;
+                close(fd);
+                return -saved;
+            }
+        }
+        return fd;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_in addr4;
+    memset(&addr4, 0, sizeof(addr4));
+    addr4.sin_family = AF_INET;
+    addr4.sin_addr.s_addr = htonl(ipv4_be);
+    addr4.sin_port = htons(port);
+    if (connect(fd, (const struct sockaddr *)&addr4, sizeof(addr4)) != 0) {
+        if (errno != EINPROGRESS && errno != EAGAIN) {
+            int saved = errno;
+            close(fd);
+            return -saved;
+        }
+    }
+    return fd;
 }
 
 int32_t bc_linux_reap_one(int32_t *exit_code_out) {

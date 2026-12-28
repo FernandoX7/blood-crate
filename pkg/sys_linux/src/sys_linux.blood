@@ -9,6 +9,7 @@ pub extern service LinuxNative {
     fn vsock_listen(port: u32, backlog: i32) -> i32 = "bc_linux_vsock_listen"
     fn vsock_accept(listen_fd: i32) -> i32 = "bc_linux_vsock_accept"
     fn unix_connect_nonblock(path: std.ffi.CStr) -> i32 = "bc_linux_unix_connect_nonblock"
+    fn tcp_connect_nonblock(family: u8, ipv4_be: u32, port: u16) -> i32 = "bc_linux_tcp_connect_nonblock"
     fn shutdown_write(fd: i32) -> i32 = "bc_linux_shutdown_write"
     fn fd_read_nonblock(fd: i32, mut buf: [u8]) -> i64 = "bc_linux_fd_read_nonblock"
     fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_linux_fd_write_nonblock"
@@ -22,6 +23,7 @@ pub extern service LinuxNative {
     fn spawn_shell_bg(cmd: std.ffi.CStr, log_path: std.ffi.CStr) -> i32 = "bc_linux_spawn_shell_bg"
     fn run_shell_wait(cmd: std.ffi.CStr, timeout_ms: u32) -> i32 = "bc_linux_run_shell_wait"
     fn open_pty_shell(mut child_pid: i32) -> i32 = "bc_linux_open_pty_shell"
+    fn pty_set_winsize(master_fd: i32, rows: u16, cols: u16) -> i32 = "bc_linux_pty_set_winsize"
     fn reap_one(mut exit_code: i32) -> i32 = "bc_linux_reap_one"
     fn kill_pid(pid: i32, sig: i32) -> i32 = "bc_linux_kill_pid"
     fn write_console(buf: [u8]) -> i64 = "bc_linux_write_console"
@@ -103,6 +105,15 @@ pub fn unix_connect_nonblock(path: str) -> Result<std.os.Fd, i32> needs { LinuxN
         } else {
             Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
         }
+    }
+}
+
+pub fn tcp_connect_nonblock(family: u8, ipv4_be: u32, port: u16) -> Result<std.os.Fd, i32> needs { LinuxNative } {
+    let raw = LinuxNative.tcp_connect_nonblock(family, ipv4_be, port)
+    if raw < 0i32 {
+        Result<std.os.Fd, i32>.Err(-raw)
+    } else {
+        Result<std.os.Fd, i32>.Ok(std.os.from_raw(raw))
     }
 }
 
@@ -248,6 +259,10 @@ pub fn open_pty_shell() -> Result<(std.os.Fd, i32), i32> needs { LinuxNative } {
     } else {
         Result<(std.os.Fd, i32), i32>.Ok((std.os.from_raw(raw), pid))
     }
+}
+
+pub fn pty_set_winsize(master_raw_fd: i32, rows: u16, cols: u16) -> i32 needs { LinuxNative } {
+    LinuxNative.pty_set_winsize(master_raw_fd, rows, cols)
 }
 
 pub fn reap_one() -> i32 needs { LinuxNative } {

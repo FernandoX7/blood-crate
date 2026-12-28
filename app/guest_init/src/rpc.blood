@@ -30,15 +30,23 @@ pub fn close_rpc_slot(mut poller: std.sys.Poller, mut s: RpcSlot) needs { std.sy
     s.write_closed = false
 }
 
-priv fn read_meminfo() -> (u64, u64) needs { bloodcrate_sys_linux.LinuxNative } {
+priv fn read_meminfo() -> (u64, u64, u64) needs { bloodcrate_sys_linux.LinuxNative } {
     match bloodcrate_sys_linux.read_file_bounded("/proc/meminfo", 8192u64) {
         .Ok(raw) => {
             let text = std.text.from_utf8_lossy(raw.view_of())
             let avail = bloodcrate_core.parse_meminfo_kb(text, "MemAvailable:") ?? 0u64
             let total = bloodcrate_core.parse_meminfo_kb(text, "MemTotal:") ?? 0u64
-            (avail, total)
+            let cached = bloodcrate_core.parse_meminfo_kb(text, "Cached:") ?? 0u64
+            (avail, total, cached)
         },
-        .Err(_) => (0u64, 0u64),
+        .Err(_) => (0u64, 0u64, 0u64),
+    }
+}
+
+priv fn read_proc_text(path: str) -> str needs { bloodcrate_sys_linux.LinuxNative } {
+    match bloodcrate_sys_linux.read_file_bounded(path, 65536u64) {
+        .Ok(raw) => std.text.from_utf8_lossy(raw.view_of()),
+        .Err(_) => "",
     }
 }
 
@@ -69,29 +77,32 @@ priv fn handle_rpc_request(
             if rc < 0i64 {
                 bloodcrate_wire.GuestResponse.Error { code: (-rc).to_i32(), message: "alloc_pages failed" }
             } else {
-                let (avail, total) = read_meminfo()
+                let (avail, total, cached) = read_meminfo()
                 bloodcrate_wire.GuestResponse.MemResult {
                     allocated_mb: slot.alloc.megabytes,
                     mem_available_kb: avail,
                     mem_total_kb: total,
+                    mem_cached_kb: cached,
                 }
             }
         },
         .FreeMem => {
             let _ = bloodcrate_sys_linux.free_pages_slot(mut slot.alloc)
-            let (avail, total) = read_meminfo()
+            let (avail, total, cached) = read_meminfo()
             bloodcrate_wire.GuestResponse.MemResult {
                 allocated_mb: 0u32,
                 mem_available_kb: avail,
                 mem_total_kb: total,
+                mem_cached_kb: cached,
             }
         },
         .MemInfo => {
-            let (avail, total) = read_meminfo()
+            let (avail, total, cached) = read_meminfo()
             bloodcrate_wire.GuestResponse.MemResult {
                 allocated_mb: slot.alloc.megabytes,
                 mem_available_kb: avail,
                 mem_total_kb: total,
+                mem_cached_kb: cached,
             }
         },
         .RunTrim { path } => {
@@ -105,13 +116,24 @@ priv fn handle_rpc_request(
             let now = std.perf.now_ns()
             let up = if now >= state.boot_ns { (now - state.boot_ns) / 1000000u64 } else { 0u64 }
             let docker_ready = bloodcrate_sys_linux.path_exists(DOCKER_SOCK_PATH)
+            let (avail, total, cached) = read_meminfo()
             bloodcrate_wire.GuestResponse.RuntimeInfo {
                 disk_mounted: state.disk_mounted,
                 net_up: state.net_up,
                 docker_ready,
+                rosetta_ready: state.rosetta_ready,
                 ip_addr: state.ip_addr.clone(),
                 guest_uptime_ms: up,
+                mem_total_kb: total,
+                mem_available_kb: avail,
+                mem_cached_kb: cached,
             }
+        },
+        .ListPorts => {
+            let tcp4 = read_proc_text("/proc/net/tcp")
+            let tcp6 = read_proc_text("/proc/net/tcp6")
+            let (v4, v6_lo) = bloodcrate_core.merge_guest_listen_ports(tcp4, tcp6)
+            bloodcrate_wire.GuestResponse.PortList { tcp_ports: move v4, tcp6_loopback_ports: move v6_lo }
         },
         .Shutdown => {
             should_shutdown = true

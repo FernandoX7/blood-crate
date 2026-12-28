@@ -46,6 +46,13 @@ int32_t bc_linux_unix_connect_nonblock(const char *path) {
     return -ENOSYS;
 }
 
+int32_t bc_linux_tcp_connect_nonblock(uint8_t family, uint32_t ipv4_be, uint16_t port) {
+    (void)family;
+    (void)ipv4_be;
+    (void)port;
+    return -ENOSYS;
+}
+
 int32_t bc_linux_shutdown_write(int32_t fd) {
     (void)fd;
     return -ENOSYS;
@@ -131,6 +138,13 @@ int32_t bc_linux_open_pty_shell(int32_t *child_pid_out) {
     if (child_pid_out != NULL) {
         *child_pid_out = -1;
     }
+    return -ENOSYS;
+}
+
+int32_t bc_linux_pty_set_winsize(int32_t master_fd, uint16_t rows, uint16_t cols) {
+    (void)master_fd;
+    (void)rows;
+    (void)cols;
     return -ENOSYS;
 }
 

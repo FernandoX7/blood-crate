@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_guest_init
+
+pub const RELAY_DOCKER: u8 = 0u8
+pub const RELAY_PTY: u8 = 1u8
+pub const RELAY_FWD: u8 = 2u8
+
+pub const SHELL_MODE_RAW: u8 = 0u8
+pub const SHELL_MODE_DETECT: u8 = 1u8
+pub const SHELL_MODE_FRAMED: u8 = 2u8
+
+priv fn matches_shell_magic_prefix(buf: [u8]) -> bool {
+    let magic: [u8] = bloodcrate_wire.SHELL_FRAME_MAGIC
+    let n = if buf.len() < magic.len() { buf.len() } else { magic.len() }
+    for i in 0u64..n {
+        if buf[i] != magic[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Processes bytes received on `AF_VSOCK:5002` (PTY shell): auto-detects `"BSH1"` framed mode
+/// (delivering `TIOCSWINSZ` resize ioctls + data frames) while staying backwards-compatible with raw clients.
+pub fn ingest_pty_left_bytes(mut r: RelaySlot, chunk: [u8]) needs { bloodcrate_sys_linux.LinuxNative } {
+    if chunk.is_empty() {
+        return
+    }
+    if r.shell_mode == SHELL_MODE_RAW {
+        r.l2r.push_bytes(chunk)
+        return
+    }
+    r.ctrl_buf.push_bytes(chunk)
+    if r.shell_mode == SHELL_MODE_DETECT {
+        if !matches_shell_magic_prefix(r.ctrl_buf.view_of()) {
+            r.shell_mode = SHELL_MODE_RAW
+            r.l2r.push_bytes(r.ctrl_buf.view_of())
+            r.ctrl_buf.clear()
+            return
+        }
+        if r.ctrl_buf.len() < 4u64 {
+            return
+        }
+        r.ctrl_buf.consume(4u64)
+        r.shell_mode = SHELL_MODE_FRAMED
+    }
+    if r.shell_mode == SHELL_MODE_FRAMED {
+        while true {
+            let decoded = try {
+                bloodcrate_wire.try_decode_shell_frame(mut r.ctrl_buf)?
+            } catch {
+                bloodcrate_wire.WireError.Truncated
+                | bloodcrate_wire.WireError.BadMagic
+                | bloodcrate_wire.WireError.FrameTooLarge
+                | bloodcrate_wire.WireError.Malformed => {
+                    r.l_eof = true
+                    r.r_wclosed = true
+                    r.ctrl_buf.clear()
+                    Option<bloodcrate_wire.ShellFrame>.None
+                }
+            }
+            let .Some(frame) = decoded else { break }
+            match move frame {
+                .Data { payload } => {
+                    if !payload.is_empty() {
+                        r.l2r.push_bytes(payload.view_of())
+                    }
+                },
+                .Resize { rows, cols } => {
+                    let _ = bloodcrate_sys_linux.pty_set_winsize(r.right_fd, rows, cols)
+                },
+            }
+        }
+    }
+}
+
+/// Processes the 11-byte `"BFW1"` port-forward header on `AF_VSOCK:5003`, dials the guest TCP target,
+/// and preserves any pipelined client payload bytes into `r.l2r`.
+pub fn ingest_fwd_left_bytes(mut r: RelaySlot, chunk: [u8]) needs { bloodcrate_sys_linux.LinuxNative } {
+    if chunk.is_empty() {
+        return
+    }
+    if r.fwd_connected {
+        r.l2r.push_bytes(chunk)
+        return
+    }
+    r.ctrl_buf.push_bytes(chunk)
+    if r.ctrl_buf.len() < bloodcrate_wire.FWD_HEADER_BYTES {
+        return
+    }
+    let target_res = try {
+        Result<bloodcrate_wire.FwdTarget, u8>.Ok(
+            bloodcrate_wire.decode_fwd_target(r.ctrl_buf.view_range(0u64, bloodcrate_wire.FWD_HEADER_BYTES))?
+        )
+    } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => Result<bloodcrate_wire.FwdTarget, u8>.Err(1u8),
+    }
+    let .Ok(target) = target_res else {
+        r.l_eof = true
+        r.r_eof = true
+        r.l_wclosed = true
+        r.r_wclosed = true
+        r.ctrl_buf.clear()
+        return
+    }
+    r.ctrl_buf.consume(bloodcrate_wire.FWD_HEADER_BYTES)
+    match bloodcrate_sys_linux.tcp_connect_nonblock(target.family, target.ipv4_be, target.port) {
+        .Ok(tcp_fd) => {
+            r.right_fd = std.os.into_raw(move tcp_fd)
+            r.fwd_connected = true
+            if !r.ctrl_buf.is_empty() {
+                r.l2r.push_bytes(r.ctrl_buf.view_of())
+                r.ctrl_buf.clear()
+            }
+        },
+        .Err(_) => {
+            r.l_eof = true
+            r.r_eof = true
+            r.l_wclosed = true
+            r.r_wclosed = true
+            r.ctrl_buf.clear()
+        },
+    }
+}

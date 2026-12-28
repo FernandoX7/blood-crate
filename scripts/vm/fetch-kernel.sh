@@ -33,6 +33,7 @@ BOOT_MODS=(
   "kernel/drivers/net/net_failover.ko.gz"
   "kernel/drivers/net/virtio_net.ko.gz"
   "kernel/fs/overlayfs/overlay.ko.gz"
+  "kernel/fs/binfmt_misc.ko.gz"
 )
 
 mkdir -p "$DL_DIR" "$MOD_DIR"
