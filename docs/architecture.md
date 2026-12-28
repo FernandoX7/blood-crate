@@ -22,6 +22,11 @@ Blood runtime traps exit the process immediately (`exit 101`, skipping `defer`).
 4. **`app/cli` (`bcrate` / `bcr` Localized CLI):**
    - Built with `@derive(cli.Command)` (`start`, `stop`, `status`, `ps`, `images`, `shell`, `machine`, `run`, `ssh`, `df`, `compact`, `dns`, `doctor`, `version`).
    - All user-facing output routes through `pkg/l10n` (`blood-i18n` CLDR `en`/`es` catalogs with MessageFormat 2.0 plural rules), audited by `scripts/audit-l10n.py --check`.
+5. **`app/gui` (`bloodcrate-gui` Native Metal Desktop App & Menu Bar Quick Switcher):**
+   - Built with Blood `pkg/ui` (native Apple Silicon Metal renderer), `pkg/ui.app`, `pkg/vt` (VT100 terminal emulation), and `pkg/l10n` (`en`/`es` live switching).
+   - Visual tokens (dark/light colors, typography, spacing, radii, borders, elevation, motion) are generated directly from `DESIGN.md` via `scripts/sync-design-tokens.py` (`--write`/`--check`), eliminating hardcoded UI literals.
+   - All daemon Unix-socket HTTP/1.1 polling, container log streaming (`follow=1`), and `101 Switching Protocols` interactive terminal sessions run off the Metal render thread on dedicated background actors waking `ui.app.Shell.fd` via a non-blocking wake pipe.
+   - Native macOS `NSStatusItem` menu bar quick switcher runs through a quarantined C11/libobjc helper in `pkg/sys_darwin` without linking `AppKit` into `app/vmm`, `app/daemon`, or `app/cli`.
 
 ## Leaf FFI Quarantine
 

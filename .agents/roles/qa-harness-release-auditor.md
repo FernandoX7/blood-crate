@@ -17,6 +17,7 @@ owns:
   - scripts/verify-e2e.sh
   - scripts/verify-e2e-net.sh
   - scripts/verify-e2e-machines.sh
+  - scripts/verify-e2e-gui.sh
 reads:
   - workspace.blood
   - package.lock
@@ -35,6 +36,7 @@ forbidden:
   - app/guest_init/
   - app/daemon/
   - app/cli/
+  - app/gui/
 required_skills:
   - blood-ground-truth
   - verify-fuzz-gates
