@@ -78,7 +78,9 @@ def make_test_app(parent: Path) -> Path:
     os.symlink("bcrate", macos / "bcr")
     # Static Linux ARM64 ELF binary must NOT be classified as Mach-O.
     (guest / "guest_init").write_bytes(b"\x7fELF\x02\x01\x01\x00GUEST_INIT")
+    (app / "Contents" / "Resources" / "Assets.car").write_bytes(b"CTAR_ASSETS_CAR")
     (app / "Contents" / "Resources" / "AppIcon.icns").write_bytes(b"ICNS")
+    (app / "Contents" / "Resources" / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     (vm_scripts / "pack-initramfs.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     return app
 
@@ -431,6 +433,8 @@ class SignMacOSTests(unittest.TestCase):
         found = mc.discover_macho_binaries(self.app)
         self.assertEqual(found, mc.EXPECTED_MACHO_RELS)
         self.assertNotIn("Contents/Resources/guest/guest_init", found)
+        self.assertNotIn("Contents/Resources/Assets.car", found)
+        self.assertNotIn("Contents/Resources/MenuBarTemplate.pdf", found)
 
     def test_compare_app_trees_rejects_umask_077_mode_leak(self) -> None:
         copy_app = self.tmp / "copy" / "BloodCrate.app"

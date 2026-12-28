@@ -41,11 +41,13 @@ Every lane must pass with zero lint findings, zero dead symbols, zero raw design
 
 ## 3. Reproducible Icons, Retina Background & Local Ad-Hoc Verification
 
-Regenerate `packaging/macos/AppIcon.icns` and the combined 1x+2x Retina TIFF `packaging/macos/dmg-background.tiff` directly from [DESIGN.md](../DESIGN.md) tokens whenever visual tokens change:
+Regenerate the Apple Icon Composer source (`packaging/macos/AppIcon.icon`), compiled Liquid Glass `packaging/macos/Assets.car` (`actool`), backward-compatible `packaging/macos/AppIcon.icns` (`ictool` + `iconutil`), custom `packaging/macos/MenuBarTemplate.pdf`, and combined `660x400@72dpi` + `1320x800@144dpi` Retina TIFF `packaging/macos/dmg-background.tiff` directly from [DESIGN.md](../DESIGN.md) tokens whenever visual tokens change:
 
 ```sh
 python3 scripts/release/generate-assets.py
 ```
+
+`Assets.car`, `AppIcon.icns`, `MenuBarTemplate.pdf`, and `dmg-background.tiff` are committed alongside `AppIcon.icon` so `macos-15` CI runners can assemble and verify `BloodCrate.app` without requiring Xcode 26/27 Icon Composer tools at bundle time.
 
 Run [scripts/package-macos.sh](../scripts/package-macos.sh) for local ad-hoc Hardened Runtime verification builds (produces `BloodCrate.app`, branded **ULFO** `.dmg`, and `SHA256SUMS.txt` in `dist/release/`):
 
@@ -60,7 +62,7 @@ Run [scripts/package-macos.sh](../scripts/package-macos.sh) for local ad-hoc Har
 ```text
 BloodCrate.app/
   Contents/
-    Info.plist                                  (from packaging/macos/Info.plist.in + CFBundleIconFile=AppIcon)
+    Info.plist                                  (from packaging/macos/Info.plist.in + CFBundleIconName/CFBundleIconFile=AppIcon)
     PkgInfo                                     (APPL????)
     MacOS/
       bloodcrate-gui                            (CFBundleExecutable; Hardened Runtime, empty entitlements {})
@@ -69,7 +71,9 @@ BloodCrate.app/
       bcrate                                    (Hardened Runtime, empty entitlements {})
       bcr -> bcrate                             (CLI shorthand symlink)
     Resources/
-      AppIcon.icns                              (synced to DESIGN.md palette)
+      Assets.car                                (compiled Liquid Glass AppIcon from AppIcon.icon via actool)
+      AppIcon.icns                              (backward-compatible macOS 13-15 icon + DMG volume icon)
+      MenuBarTemplate.pdf                       (Retina vector template glyph for macOS NSStatusItem)
       LICENSE-MIT
       LICENSE-APACHE
       guest/

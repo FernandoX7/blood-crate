@@ -24,9 +24,10 @@ usage() {
   cat <<'EOF'
 Usage: scripts/package-macos.sh [options]
 
-Assembles BloodCrate.app (100% MIT OR Apache-2.0, including AppIcon.icns,
-static ARM64 guest_init, and toolchain-free VM bootstrap scripts) and a
-branded ULFO BloodCrate-<version>-arm64.dmg with SHA256SUMS.txt.
+Assembles BloodCrate.app (100% MIT OR Apache-2.0, including Liquid Glass
+Assets.car, AppIcon.icns, MenuBarTemplate.pdf, static ARM64 guest_init, and
+toolchain-free VM bootstrap scripts) and a branded ULFO
+BloodCrate-<version>-arm64.dmg with SHA256SUMS.txt.
 
 Options:
   --skip-build          Reuse existing binaries in dist/ instead of rebuilding
@@ -134,10 +135,12 @@ if [ ! -f "$ROOT/dist/guest_init" ]; then
   echo "package-macos: missing static ARM64 guest_init: $ROOT/dist/guest_init" >&2
   exit 1
 fi
-if [ ! -f "$ROOT/packaging/macos/AppIcon.icns" ] || [ ! -f "$ROOT/packaging/macos/dmg-background.tiff" ]; then
-  echo "package-macos: missing macOS icon or DMG background (run python3 scripts/release/generate-assets.py)" >&2
-  exit 1
-fi
+for asset in Assets.car AppIcon.icns MenuBarTemplate.pdf dmg-background.tiff; do
+  if [ ! -s "$ROOT/packaging/macos/$asset" ]; then
+    echo "package-macos: missing macOS asset packaging/macos/$asset (run python3 scripts/release/generate-assets.py)" >&2
+    exit 1
+  fi
+done
 
 echo "==> [Package 2/6] Verifying Mach-O isolation linkage & static ARM64 ELF guest_init"
 for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
@@ -192,7 +195,9 @@ install -m 755 "$ROOT/dist/bloodcrate-vmm" "$APP_DIR/Contents/MacOS/bloodcrate-v
 install -m 755 "$ROOT/dist/bcrate" "$APP_DIR/Contents/MacOS/bcrate"
 ln -sf bcrate "$APP_DIR/Contents/MacOS/bcr"
 
+install -m 644 "$ROOT/packaging/macos/Assets.car" "$APP_DIR/Contents/Resources/Assets.car"
 install -m 644 "$ROOT/packaging/macos/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+install -m 644 "$ROOT/packaging/macos/MenuBarTemplate.pdf" "$APP_DIR/Contents/Resources/MenuBarTemplate.pdf"
 install -m 644 "$ROOT/LICENSE-MIT" "$APP_DIR/Contents/Resources/LICENSE-MIT"
 install -m 644 "$ROOT/LICENSE-APACHE" "$APP_DIR/Contents/Resources/LICENSE-APACHE"
 install -m 755 "$ROOT/dist/guest_init" "$APP_DIR/Contents/Resources/guest/guest_init"
@@ -333,7 +338,11 @@ if [ "$RUN_SMOKE" = "1" ]; then
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-daemon"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate"
   test -L "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcr"
-  test -f "$DMG_MOUNT/BloodCrate.app/Contents/Resources/AppIcon.icns"
+  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/Assets.car"
+  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/AppIcon.icns"
+  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/MenuBarTemplate.pdf"
+  icon_name="$(plutil -extract CFBundleIconName raw "$DMG_MOUNT/BloodCrate.app/Contents/Info.plist")"
+  test "$icon_name" = "AppIcon"
   test -f "$DMG_MOUNT/BloodCrate.app/Contents/Resources/guest/guest_init"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-kernel.sh"
   test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/pack-initramfs.sh"

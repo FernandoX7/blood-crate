@@ -167,6 +167,9 @@ jobs:
           VERIFY_TMP="$(mktemp -d)"
           trap 'rm -rf "$VERIFY_TMP"' EXIT
           ditto -x -k "$ZIP" "$VERIFY_TMP"
+          test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/Assets.car"
+          test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/AppIcon.icns"
+          test -s "$VERIFY_TMP/BloodCrate.app/Contents/Resources/MenuBarTemplate.pdf"
           codesign --verify --deep --strict --verbose=2 "$VERIFY_TMP/BloodCrate.app"
           xcrun stapler validate "$VERIFY_TMP/BloodCrate.app"
           spctl --assess --type execute --verbose=4 "$VERIFY_TMP/BloodCrate.app"

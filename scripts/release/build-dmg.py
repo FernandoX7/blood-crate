@@ -33,10 +33,10 @@ FINDER_CUSTOM_ICON_HEX = (
     "0000000000000000"
 )
 
-WINDOW_BOUNDS = "{{200, 180}, {600, 428}}"
-APP_ICON_POS = (165, 198)
-APPS_LINK_POS = (435, 198)
-ICON_SIZE_PT = 112.0
+WINDOW_BOUNDS = "{{200, 180}, {660, 428}}"
+APP_ICON_POS = (180, 192)
+APPS_LINK_POS = (480, 192)
+ICON_SIZE_PT = 128.0
 
 
 class DmgBuildError(RuntimeError):
@@ -143,9 +143,9 @@ def write_ds_store(
         }
         d["."]["icvp"] = {
             "arrangeBy": "none",
-            "backgroundColorBlue": 0.094,
-            "backgroundColorGreen": 0.078,
-            "backgroundColorRed": 0.071,
+            "backgroundColorBlue": 0.969,
+            "backgroundColorGreen": 0.961,
+            "backgroundColorRed": 0.957,
             "backgroundImageAlias": alias_bytes,
             "backgroundType": 2,
             "gridOffsetX": 0.0,
@@ -173,9 +173,9 @@ def write_ds_store(
             pass
         d[app_name]["Iloc"] = APP_ICON_POS
         d["Applications"]["Iloc"] = APPS_LINK_POS
-        d[".background"]["Iloc"] = (165, 560)
-        d[".VolumeIcon.icns"]["Iloc"] = (300, 560)
-        d[".fseventsd"]["Iloc"] = (435, 560)
+        d[".background"]["Iloc"] = (180, 560)
+        d[".VolumeIcon.icns"]["Iloc"] = (330, 560)
+        d[".fseventsd"]["Iloc"] = (480, 560)
     os.chmod(ds_path, 0o644)
     return ds_path
 
@@ -289,6 +289,11 @@ def verify_mounted_dmg(
     bcr_link = app_dir / "Contents" / "MacOS" / "bcr"
     if not bcr_link.is_symlink() or os.readlink(bcr_link) != "bcrate":
         raise DmgBuildError("mounted DMG missing bcr -> bcrate symlink")
+
+    for rel_res in ("Contents/Resources/Assets.car", "Contents/Resources/AppIcon.icns"):
+        res_p = app_dir / rel_res
+        if not res_p.is_file() or res_p.stat().st_size == 0:
+            raise DmgBuildError(f"mounted DMG missing required icon resource {rel_res}")
 
     for check_root in (app_dir, mountpoint / ".background"):
         for dirpath, dirnames, filenames in os.walk(check_root, followlinks=False):

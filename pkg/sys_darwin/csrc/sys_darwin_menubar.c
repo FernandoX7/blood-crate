@@ -78,30 +78,23 @@ void bc_darwin_wake_pipe_close(int32_t read_fd, int32_t write_fd) {
 
 static id bc_nsstring(const char *utf8) {
     Class cls = objc_getClass("NSString");
-    if (cls == Nil) {
-        return nil;
-    }
-    SEL sel = sel_registerName("stringWithUTF8String:");
-    return ((id (*)(Class, SEL, const char *))objc_msgSend)(cls, sel, utf8 != NULL ? utf8 : "");
+    if (cls == Nil) return nil;
+    return ((id (*)(Class, SEL, const char *))objc_msgSend)(
+        cls, sel_registerName("stringWithUTF8String:"), utf8 != NULL ? utf8 : "");
 }
 
 static void bc_enqueue_action(const char *action_utf8) {
-    if (action_utf8 == NULL || action_utf8[0] == '\0') {
-        return;
-    }
+    if (action_utf8 == NULL || action_utf8[0] == '\0') return;
     pthread_mutex_lock(&g_mb_mu);
     if (g_mb_q_count < BC_MB_QUEUE_CAP) {
         size_t len = strlen(action_utf8);
-        if (len >= BC_MB_ACTION_MAX) {
-            len = BC_MB_ACTION_MAX - 1;
-        }
+        if (len >= BC_MB_ACTION_MAX) len = BC_MB_ACTION_MAX - 1;
         memcpy(g_mb_queue[g_mb_q_tail], action_utf8, len);
         g_mb_queue[g_mb_q_tail][len] = '\0';
         g_mb_q_tail = (g_mb_q_tail + 1) % BC_MB_QUEUE_CAP;
         g_mb_q_count++;
     }
     pthread_mutex_unlock(&g_mb_mu);
-
     int wfd = atomic_load_explicit(&g_mb_wake_wfd, memory_order_acquire);
     if (wfd >= 0) {
         uint8_t byte = 1u;
@@ -113,30 +106,20 @@ static void bc_enqueue_action(const char *action_utf8) {
 static void bc_menu_action_imp(id self, SEL _cmd, id sender) {
     (void)self;
     (void)_cmd;
-    if (sender == nil) {
-        return;
-    }
-    SEL sel_rep = sel_registerName("representedObject");
-    id rep = ((id (*)(id, SEL))objc_msgSend)(sender, sel_rep);
-    if (rep == nil) {
-        return;
-    }
-    SEL sel_utf8 = sel_registerName("UTF8String");
-    const char *utf8 = ((const char *(*)(id, SEL))objc_msgSend)(rep, sel_utf8);
+    if (sender == nil) return;
+    id rep = ((id (*)(id, SEL))objc_msgSend)(sender, sel_registerName("representedObject"));
+    if (rep == nil) return;
+    const char *utf8 = ((const char *(*)(id, SEL))objc_msgSend)(rep, sel_registerName("UTF8String"));
     bc_enqueue_action(utf8);
 }
 
 static void bc_menu_will_open_imp(id self, SEL _cmd, id menu) {
-    (void)self;
-    (void)_cmd;
-    (void)menu;
+    (void)self; (void)_cmd; (void)menu;
     g_menu_open = 1;
 }
 
 static void bc_menu_did_close_imp(id self, SEL _cmd, id menu) {
-    (void)self;
-    (void)_cmd;
-    (void)menu;
+    (void)self; (void)_cmd; (void)menu;
     g_menu_open = 0;
     if (g_pending_menu != NULL && g_pending_menu_len > 0) {
         uint8_t *buf = g_pending_menu;
@@ -149,19 +132,13 @@ static void bc_menu_did_close_imp(id self, SEL _cmd, id menu) {
 }
 
 static id bc_ensure_menu_target(void) {
-    if (g_menu_target != nil) {
-        return g_menu_target;
-    }
+    if (g_menu_target != nil) return g_menu_target;
     Class cls = objc_getClass("BloodCrateMenuTarget");
     if (cls == Nil) {
         Class super_cls = objc_getClass("NSObject");
-        if (super_cls == Nil) {
-            return nil;
-        }
+        if (super_cls == Nil) return nil;
         cls = objc_allocateClassPair(super_cls, "BloodCrateMenuTarget", 0);
-        if (cls == Nil) {
-            return nil;
-        }
+        if (cls == Nil) return nil;
         (void)class_addMethod(cls, sel_registerName("bcMenuAction:"), (IMP)bc_menu_action_imp, "v@:@");
         (void)class_addMethod(cls, sel_registerName("menuWillOpen:"), (IMP)bc_menu_will_open_imp, "v@:@");
         (void)class_addMethod(cls, sel_registerName("menuDidClose:"), (IMP)bc_menu_did_close_imp, "v@:@");
@@ -170,6 +147,44 @@ static id bc_ensure_menu_target(void) {
     id alloced = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("alloc"));
     g_menu_target = ((id (*)(id, SEL))objc_msgSend)(alloced, sel_registerName("init"));
     return g_menu_target;
+}
+
+typedef struct {
+    double width;
+    double height;
+} BcSize;
+
+static id bc_load_menubar_template_image(Class img_cls, const char *tooltip) {
+    Class bundle_cls = objc_getClass("NSBundle");
+    if (bundle_cls != Nil) {
+        id main_b = ((id (*)(Class, SEL))objc_msgSend)(bundle_cls, sel_registerName("mainBundle"));
+        if (main_b != nil) {
+            id res_path = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                main_b, sel_registerName("pathForResource:ofType:"),
+                bc_nsstring("MenuBarTemplate"), bc_nsstring("pdf"));
+            if (res_path != nil) {
+                id raw = ((id (*)(Class, SEL))objc_msgSend)(img_cls, sel_registerName("alloc"));
+                id img = ((id (*)(id, SEL, id))objc_msgSend)(raw, sel_registerName("initByReferencingFile:"), res_path);
+                if (img != nil) {
+                    BcSize sz = { 18.0, 18.0 };
+                    ((void (*)(id, SEL, BcSize))objc_msgSend)(img, sel_registerName("setSize:"), sz);
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
+                    return ((id (*)(id, SEL))objc_msgSend)(img, sel_registerName("autorelease"));
+                }
+            }
+        }
+    }
+    id sym = bc_nsstring("shippingbox.fill");
+    id desc = bc_nsstring(tooltip != NULL ? tooltip : "BloodCrate");
+    SEL img_sel = sel_registerName("imageWithSystemSymbolName:accessibilityDescription:");
+    if (((BOOL (*)(Class, SEL, SEL))objc_msgSend)(img_cls, sel_registerName("respondsToSelector:"), img_sel)) {
+        id img = ((id (*)(Class, SEL, id, id))objc_msgSend)(img_cls, img_sel, sym, desc);
+        if (img != nil) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
+            return img;
+        }
+    }
+    return nil;
 }
 
 static void bc_setup_status_item_main(const char *title, const char *tooltip) {
@@ -189,7 +204,6 @@ static void bc_setup_status_item_main(const char *title, const char *tooltip) {
         return;
     }
     if (g_status_item == nil) {
-        /* NSVariableStatusItemLength = -1.0 */
         id item = ((id (*)(id, SEL, double))objc_msgSend)(sb, sel_registerName("statusItemWithLength:"), -1.0);
         if (item != nil) {
             g_status_item = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("retain"));
@@ -201,29 +215,18 @@ static void bc_setup_status_item_main(const char *title, const char *tooltip) {
             int has_image = 0;
             Class img_cls = objc_getClass("NSImage");
             if (img_cls != Nil) {
-                id sym = bc_nsstring("shippingbox.fill");
-                id desc = bc_nsstring(tooltip != NULL ? tooltip : "BloodCrate");
-                SEL img_sel = sel_registerName("imageWithSystemSymbolName:accessibilityDescription:");
-                if (((BOOL (*)(Class, SEL, SEL))objc_msgSend)(img_cls, sel_registerName("respondsToSelector:"), img_sel)) {
-                    id img = ((id (*)(Class, SEL, id, id))objc_msgSend)(img_cls, img_sel, sym, desc);
-                    if (img != nil) {
-                        ((void (*)(id, SEL, BOOL))objc_msgSend)(img, sel_registerName("setTemplate:"), YES);
-                        ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setImage:"), img);
-                        has_image = 1;
-                    }
+                id img = bc_load_menubar_template_image(img_cls, tooltip);
+                if (img != nil) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setImage:"), img);
+                    has_image = 1;
                 }
             }
-            const char *eff_title = title;
-            if (!has_image && (eff_title == NULL || eff_title[0] == '\0')) {
-                eff_title = "BC";
-            }
+            const char *eff_title = (!has_image && (title == NULL || title[0] == '\0')) ? "BC" : title;
             if (eff_title != NULL) {
-                id ns_t = bc_nsstring(eff_title);
-                ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setTitle:"), ns_t);
+                ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setTitle:"), bc_nsstring(eff_title));
             }
             if (tooltip != NULL && tooltip[0] != '\0') {
-                id ns_tip = bc_nsstring(tooltip);
-                ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setToolTip:"), ns_tip);
+                ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setToolTip:"), bc_nsstring(tooltip));
             }
         }
     }

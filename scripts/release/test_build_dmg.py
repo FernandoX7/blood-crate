@@ -97,8 +97,12 @@ def make_fake_app(parent: Path) -> Path:
         p.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
         os.chmod(p, 0o700)  # Intentionally restrictive to prove normalization to 0755.
     os.symlink("bcrate", macos / "bcr")
+    (res / "Assets.car").write_bytes(b"CTAR_ASSETS_CAR")
+    os.chmod(res / "Assets.car", 0o600)
     (res / "AppIcon.icns").write_bytes(b"icnsDATA")
     os.chmod(res / "AppIcon.icns", 0o600)
+    (res / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    os.chmod(res / "MenuBarTemplate.pdf", 0o600)
     return app
 
 
@@ -227,14 +231,20 @@ class BuildDmgTests(unittest.TestCase):
         self.assertEqual(len(xattr_cmds), 1)
         self.assertIn(BD.FINDER_CUSTOM_ICON_HEX, xattr_cmds[0])
 
-        # Verify programmatic .DS_Store geometry records.
+        # Verify programmatic .DS_Store geometry records (660x400 Retina canvas + 128pt icons).
+        self.assertEqual(BD.WINDOW_BOUNDS, "{{200, 180}, {660, 428}}")
+        self.assertEqual(BD.ICON_SIZE_PT, 128.0)
         self.assertEqual(FakeDSStore.records[("BloodCrate.app", "Iloc")], BD.APP_ICON_POS)
         self.assertEqual(FakeDSStore.records[("Applications", "Iloc")], BD.APPS_LINK_POS)
         self.assertEqual(FakeDSStore.records[(".", "vSrn")], ("long", 1))
         self.assertEqual(FakeDSStore.records[(".", "vstl")], ("type", b"icnv"))
+        bwsp = FakeDSStore.records[(".", "bwsp")]
+        self.assertIsInstance(bwsp, dict)
+        self.assertEqual(bwsp["WindowBounds"], "{{200, 180}, {660, 428}}")  # type: ignore[index]
         icvp = FakeDSStore.records[(".", "icvp")]
         self.assertIsInstance(icvp, dict)
         self.assertEqual(icvp["backgroundType"], 2)  # type: ignore[index]
+        self.assertEqual(icvp["iconSize"], 128.0)  # type: ignore[index]
         self.assertEqual(self.sim.mounted, {})
 
     def test_fail_closed_when_ds_store_missing_by_default(self) -> None:
@@ -304,6 +314,21 @@ class BuildDmgTests(unittest.TestCase):
             BD.sha256_file(self.bg),
             require_ds_store=True,
         )
+
+        # Missing Assets.car must be rejected.
+        car_p = mnt / "BloodCrate.app" / "Contents" / "Resources" / "Assets.car"
+        car_bytes = car_p.read_bytes()
+        car_p.unlink()
+        with self.assertRaises(BD.DmgBuildError):
+            BD.verify_mounted_dmg(
+                mnt,
+                "BloodCrate.app",
+                BD.sha256_file(self.icon),
+                BD.sha256_file(self.bg),
+                require_ds_store=True,
+            )
+        car_p.write_bytes(car_bytes)
+        os.chmod(car_p, 0o644)
 
         # Restrictive 0700 mode from umask 077 must be rejected.
         os.chmod(mnt / "BloodCrate.app" / "Contents" / "Resources" / "AppIcon.icns", 0o600)
