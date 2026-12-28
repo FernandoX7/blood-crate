@@ -11,6 +11,7 @@ test "request_roundtrip_all_variants" {
         GuestRequest.RunTrim { path: "/" },
         GuestRequest.RuntimeStatus,
         GuestRequest.ListPorts,
+        GuestRequest.SyncClock { epoch_secs: 1735400000i64, tz_offset_secs: -21600i64, tz_name: "America/Mexico_City" },
         GuestRequest.Shutdown,
     ]
     for req in reqs {
@@ -46,6 +47,7 @@ test "response_roundtrip_all_variants" {
             tcp6_loopback_ports: [8090u16],
             container_ports: [ContainerPortEntry { ipv4_be: 0xAC110003u32, port: 18092u16 }],
         },
+        GuestResponse.ClockSynced { ok: true, drift_ms: -42i64, error_code: 0i32 },
         GuestResponse.Ack,
         GuestResponse.Error { code: 22i32, message: "invalid" },
     ]
@@ -202,4 +204,99 @@ test "shell_frames_and_fwd_target_roundtrip_and_boundaries" {
         WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false,
     }
     assert short_rej
+}
+
+test "exec_and_hostsvc_wire_roundtrip_and_boundaries" {
+    let req = ExecRequest {
+        argv: ["/bin/sh", "-c", "echo hi; exit 42"],
+        env: ["FOO=bar"],
+        cwd: "/root",
+        tty: true,
+        rows: 32u16,
+        cols: 120u16,
+    }
+    let encoded_req = encode_exec_request(req)?
+    let rx_req = std.bytes.Bytes.new()
+    let decoded_req = Option<ExecRequest>.None
+    for i in 0u64..encoded_req.len() {
+        rx_req.push_byte(encoded_req[i])
+        if try_decode_exec_request(mut rx_req)? is .Some(r) {
+            decoded_req = Option<ExecRequest>.Some(move r)
+        }
+    }
+    assert rx_req.is_empty()
+    assert decoded_req == Option<ExecRequest>.Some(req)
+
+    let bad_req = std.bytes.Bytes.from_vec(std.bytes.of_str("XXXX0000"))
+    let bad_req_err = try { let _ = try_decode_exec_request(mut bad_req)?; false } catch {
+        WireError.BadMagic => true,
+        WireError.Truncated | WireError.FrameTooLarge | WireError.Malformed => false,
+    }
+    assert bad_req_err
+
+    let cbuf = std.bytes.Bytes.new()
+    encode_exec_client_resize(40u16, 100u16, mut cbuf)
+    encode_exec_client_data("hello\n", mut cbuf)
+    encode_exec_client_eof(mut cbuf)
+    let crx = std.bytes.Bytes.new()
+    let cgot: Vec<ExecClientFrame> = []
+    for i in 0u64..cbuf.len() {
+        crx.push_byte(cbuf.view_of()[i])
+        if try_decode_exec_client_frame(mut crx)? is .Some(fr) {
+            cgot.push(move fr)
+        }
+    }
+    assert crx.is_empty()
+    assert cgot.len() == 3u64
+    assert cgot[0u64] == ExecClientFrame.Resize { rows: 40u16, cols: 100u16 }
+    assert cgot[1u64] == ExecClientFrame.Data { payload: std.bytes.of_str("hello\n") }
+    assert cgot[2u64] == ExecClientFrame.StdinEof
+
+    let sbuf = std.bytes.Bytes.new()
+    encode_exec_server_stream(EXEC_SRV_STDOUT, "out\n", mut sbuf)
+    encode_exec_server_stream(EXEC_SRV_STDERR, "err\n", mut sbuf)
+    encode_exec_server_error("boom", mut sbuf)
+    encode_exec_server_exit(42i32, mut sbuf)
+    let srx = std.bytes.Bytes.new()
+    let sgot: Vec<ExecServerFrame> = []
+    for i in 0u64..sbuf.len() {
+        srx.push_byte(sbuf.view_of()[i])
+        if try_decode_exec_server_frame(mut srx)? is .Some(fr) {
+            sgot.push(move fr)
+        }
+    }
+    assert srx.is_empty()
+    assert sgot.len() == 4u64
+    assert sgot[0u64] == ExecServerFrame.Stdout { payload: std.bytes.of_str("out\n") }
+    assert sgot[1u64] == ExecServerFrame.Stderr { payload: std.bytes.of_str("err\n") }
+    assert sgot[2u64] == ExecServerFrame.Error { message: "boom" }
+    assert sgot[3u64] == ExecServerFrame.Exit { code: 42i32 }
+
+    let hbuf = std.bytes.Bytes.new()
+    encode_hostsvc_open(7u32, HOSTSVC_KIND_SSH_AGENT, mut hbuf)
+    encode_hostsvc_data(7u32, [0u8, 0u8, 0u8, 1u8, 11u8], mut hbuf)
+    encode_hostsvc_close(7u32, mut hbuf)
+    let hrx = std.bytes.Bytes.new()
+    let hgot: Vec<HostSvcFrame> = []
+    for i in 0u64..hbuf.len() {
+        hrx.push_byte(hbuf.view_of()[i])
+        if try_decode_hostsvc_frame(mut hrx)? is .Some(fr) {
+            hgot.push(move fr)
+        }
+    }
+    assert hrx.is_empty()
+    assert hgot.len() == 3u64
+    assert hgot[0u64] == HostSvcFrame.Open { conn_id: 7u32, kind: HOSTSVC_KIND_SSH_AGENT }
+    assert hgot[1u64] == HostSvcFrame.Data { conn_id: 7u32, payload: [0u8, 0u8, 0u8, 1u8, 11u8] }
+    assert hgot[2u64] == HostSvcFrame.Close { conn_id: 7u32 }
+
+    let bad_hs = std.bytes.Bytes.new()
+    bad_hs.push_byte(HOSTSVC_OP_OPEN)
+    bad_hs.push_u32_be(1u32)
+    bad_hs.push_byte(99u8)
+    let bad_hs_err = try { let _ = try_decode_hostsvc_frame(mut bad_hs)?; false } catch {
+        WireError.Malformed => true,
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
+    }
+    assert bad_hs_err
 }

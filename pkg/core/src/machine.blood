@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const MAX_MACHINE_NAME_LEN: u64 = 32u64
+pub const MAX_SNAPSHOT_NAME_LEN: u64 = 32u64
+pub const DEFAULT_MACHINE_CPUS: u32 = 2u32
+pub const DEFAULT_MACHINE_MEMORY_MIB: u64 = 1024u64
+pub const DEFAULT_MACHINE_BALLOON_MIN_MIB: u64 = 256u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MachineError {
+    InvalidName,
+    ReservedName,
+    InvalidDistro,
+    InvalidSnapshotName,
+    InvalidResources,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MachineMeta {
+    pub name: str = "",
+    pub distro: str = "alpine",
+    pub cpus: u32 = DEFAULT_MACHINE_CPUS,
+    pub memory_mib: u64 = DEFAULT_MACHINE_MEMORY_MIB,
+    pub balloon_min_mib: u64 = DEFAULT_MACHINE_BALLOON_MIN_MIB,
+    pub created_epoch_s: u64 = 0u64,
+    pub ssh_user: str = "root",
+}
+
+pub struct MachinePaths {
+    pub dir: str,
+    pub meta_json: str,
+    pub disk_path: str,
+    pub snapshots_dir: str,
+    pub vmm_sock: str,
+    pub vmm_pid: str,
+    pub console_log: str,
+}
+
+priv fn is_reserved_machine_name(name: str) -> bool {
+    name == "bloodcrate"
+        || name == "vm"
+        || name == "guest"
+        || name == "host"
+        || name == "localhost"
+        || name == "linux"
+        || name == "docker"
+        || name == "default"
+        || name == "all"
+}
+
+priv fn is_lower_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Validates and normalizes a Linux machine name (`[a-z0-9]`, internal `-`, 1..=32 chars).
+pub fn validate_machine_name(raw: str) -> Result<str, MachineError> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low.len() > MAX_MACHINE_NAME_LEN {
+        return Result<str, MachineError>.Err(MachineError.InvalidName)
+    }
+    let first = low.byte(0u64)
+    let last = low.byte(low.len() - 1u64)
+    if !is_lower_alnum(first) || !is_lower_alnum(last) {
+        return Result<str, MachineError>.Err(MachineError.InvalidName)
+    }
+    for i in 0u64..low.len() {
+        let b = low.byte(i)
+        if !is_lower_alnum(b) && b != 45u8 {
+            return Result<str, MachineError>.Err(MachineError.InvalidName)
+        }
+    }
+    if is_reserved_machine_name(low) {
+        return Result<str, MachineError>.Err(MachineError.ReservedName)
+    }
+    Result<str, MachineError>.Ok(low)
+}
+
+/// Validates a snapshot name (`[a-zA-Z0-9._-]`, starts with alphanumeric, 1..=32 chars, no `..`).
+pub fn validate_snapshot_name(raw: str) -> Result<str, MachineError> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > MAX_SNAPSHOT_NAME_LEN || s.contains("..") {
+        return Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+    }
+    let first = s.byte(0u64)
+    if !is_ascii_alnum(first) {
+        return Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 && b != 46u8 {
+            return Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+        }
+    }
+    Result<str, MachineError>.Ok(s.clone())
+}
+
+/// Normalizes supported Linux machine distribution identifiers (`alpine`, `debian`, `ubuntu`).
+pub fn normalize_distro(raw: str) -> Result<str, MachineError> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "alpine" || low == "alpine-3.22" {
+        return Result<str, MachineError>.Ok("alpine")
+    }
+    if low == "debian" || low == "debian-12" || low == "bookworm" {
+        return Result<str, MachineError>.Ok("debian")
+    }
+    if low == "ubuntu" || low == "ubuntu-24.04" || low == "noble" {
+        return Result<str, MachineError>.Ok("ubuntu")
+    }
+    Result<str, MachineError>.Err(MachineError.InvalidDistro)
+}
+
+pub fn validate_machine_resources(cpus: u32, memory_mib: u64, balloon_min_mib: u64) -> Result<(), MachineError> {
+    if cpus < MIN_CPUS || cpus > MAX_CPUS {
+        return Result<(), MachineError>.Err(MachineError.InvalidResources)
+    }
+    if memory_mib < MIN_MEMORY_MIB || memory_mib > MAX_MEMORY_MIB {
+        return Result<(), MachineError>.Err(MachineError.InvalidResources)
+    }
+    if balloon_min_mib < MIN_MEMORY_MIB || balloon_min_mib > memory_mib {
+        return Result<(), MachineError>.Err(MachineError.InvalidResources)
+    }
+    Result<(), MachineError>.Ok(())
+}
+
+@overflow(wrap)
+priv fn fnv1a_32_hex(s: str) -> str {
+    let h: u32 = 2166136261u32
+    for i in 0u64..s.len() {
+        h = h ^ s.byte(i).to_u32()
+        h = h * 16777619u32
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for k in 0u64..8u64 {
+        let shift = ((7u64 - k) * 4u64).to_u32()
+        let nib = ((h >> shift) & 0xFu32).to_u64()
+        out.push_byte(hex.byte(nib))
+    }
+    (try out.to_str()).ok() ?? "00000000"
+}
+
+/// Computes canonical machine directory, disk, snapshot, log, and short (`<= 100` bytes) Unix control socket paths.
+pub fn machine_paths(root_dir: str, name: str) -> MachinePaths {
+    let machines_root = std.path.join(root_dir, "machines")
+    let dir = std.path.join(machines_root, name)
+    let run_dir = std.path.join(root_dir, "run")
+    let logs_dir = std.path.join(root_dir, "logs")
+    let cand_sock = std.path.join(run_dir, "m-$name.sock")
+    let vmm_sock = if cand_sock.len() <= MAX_UNIX_SOCK_PATH_LEN {
+        cand_sock
+    } else {
+        let h = fnv1a_32_hex("$root_dir:$name")
+        let short_run = std.path.join(run_dir, "m-$h.sock")
+        if short_run.len() <= MAX_UNIX_SOCK_PATH_LEN {
+            short_run
+        } else {
+            "/tmp/bcm-$h.sock"
+        }
+    }
+    MachinePaths {
+        dir: dir.clone(),
+        meta_json: std.path.join(dir, "meta.json"),
+        disk_path: std.path.join(dir, "disk.raw"),
+        snapshots_dir: std.path.join(dir, "snapshots"),
+        vmm_sock: move vmm_sock,
+        vmm_pid: std.path.join(run_dir, "m-$name.pid"),
+        console_log: std.path.join(logs_dir, "m-$name.log"),
+    }
+}
+
+pub fn machine_snapshot_path(paths: MachinePaths, snap_name: str) -> str {
+    std.path.join(paths.snapshots_dir, "$snap_name.raw")
+}
+
+pub fn encode_machine_meta_json(m: MachineMeta) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", m.name)
+    w.field_str("distro", m.distro)
+    w.field_u64("cpus", m.cpus.to_u64())
+    w.field_u64("memory_mib", m.memory_mib)
+    w.field_u64("balloon_min_mib", m.balloon_min_mib)
+    w.field_u64("created_epoch_s", m.created_epoch_s)
+    w.field_str("ssh_user", if m.ssh_user.is_empty() { "root" } else { m.ssh_user })
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn parse_machine_meta_json(raw: [u8]) -> Option<MachineMeta> {
+    if raw.is_empty() {
+        return Option<MachineMeta>.None
+    }
+    let cur = std.json.Cursor.new(raw)
+    try {
+        let name = cur.str_or("name", "")?
+        let distro = cur.str_or("distro", "alpine")?
+        let cpus_u64 = cur.u64_or("cpus", DEFAULT_MACHINE_CPUS.to_u64())?
+        let cpus = if cpus_u64 >= MIN_CPUS.to_u64() && cpus_u64 <= MAX_CPUS.to_u64() { cpus_u64.to_u32() } else { DEFAULT_MACHINE_CPUS }
+        let mem = cur.u64_or("memory_mib", DEFAULT_MACHINE_MEMORY_MIB)?
+        let bal_min = cur.u64_or("balloon_min_mib", DEFAULT_MACHINE_BALLOON_MIN_MIB)?
+        let created = cur.u64_or("created_epoch_s", 0u64)?
+        let ssh_user = cur.str_or("ssh_user", "root")?
+        if name.is_empty() {
+            return Option<MachineMeta>.None
+        }
+        Option<MachineMeta>.Some(MachineMeta {
+            name,
+            distro,
+            cpus,
+            memory_mib: mem,
+            balloon_min_mib: if bal_min <= mem && bal_min >= MIN_MEMORY_MIB { bal_min } else { MIN_MEMORY_MIB },
+            created_epoch_s: created,
+            ssh_user: if ssh_user.is_empty() { "root" } else { ssh_user },
+        })
+    } catch {
+        std.json.Bad { .. } => Option<MachineMeta>.None,
+    }
+}
+
+/// Validates and extracts a safe IANA timezone identifier (e.g. `America/Los_Angeles`) from a `/etc/localtime` link target.
+pub fn extract_iana_timezone_from_localtime_link(link_target: str) -> str {
+    let marker = "zoneinfo/"
+    let idx = try { link_target.find(marker)? } catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    if start >= link_target.len() {
+        return ""
+    }
+    let tz = link_target[start..link_target.len()].trim()
+    if tz.is_empty() || tz.len() > 64u64 || tz.contains("..") || tz.starts_with("/") {
+        return ""
+    }
+    for i in 0u64..tz.len() {
+        let b = tz.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 47u8 || b == 95u8 || b == 45u8 || b == 43u8
+        if !ok {
+            return ""
+        }
+    }
+    tz.clone()
+}
+
+/// Formats a POSIX `TZ` string from seconds east of UTC (note POSIX TZ reverses the sign of UTC offsets).
+pub fn format_posix_tz_from_offset(offset_secs: i64) -> str {
+    if offset_secs == 0i64 {
+        return "UTC0"
+    }
+    let sign = if offset_secs > 0i64 { "-" } else { "+" }
+    let abs_s: u64 = if offset_secs < 0i64 { (-offset_secs).to_u64() } else { offset_secs.to_u64() }
+    let hours = abs_s / 3600u64
+    let mins = (abs_s % 3600u64) / 60u64
+    if mins == 0u64 {
+        "UTC$sign$hours"
+    } else if mins < 10u64 {
+        "UTC$sign$hours:0$mins"
+    } else {
+        "UTC$sign$hours:$mins"
+    }
+}
+
+/// Formats managed OpenSSH client configuration entries for BloodCrate Linux machines using `ProxyCommand`.
+pub fn format_ssh_config_entries(machines: [str], bcrate_bin: str, data_dir: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Managed by BloodCrate - do not edit manually\n")
+    let bin = if bcrate_bin.is_empty() { "bcrate" } else { bcrate_bin }
+    for m in machines {
+        if m.is_empty() {
+            continue
+        }
+        out.push_str("\nHost $m.bloodcrate.local $m@bloodcrate\n")
+        out.push_str("    HostName $m.bloodcrate.local\n")
+        out.push_str("    User root\n")
+        out.push_str("    ForwardAgent yes\n")
+        out.push_str("    StrictHostKeyChecking no\n")
+        out.push_str("    UserKnownHostsFile /dev/null\n")
+        out.push_str("    LogLevel ERROR\n")
+        if data_dir.is_empty() {
+            out.push_str("    ProxyCommand \"$bin\" machine proxy $m\n")
+        } else {
+            out.push_str("    ProxyCommand \"$bin\" machine proxy $m --data-dir \"$data_dir\"\n")
+        }
+    }
+    (try out.to_str()).ok() ?? "# Managed by BloodCrate\n"
+}
+
+/// Builds the kernel cmdline for a BloodCrate Linux distro machine VM (preserving `init_on_alloc=0`).
+pub fn build_machine_cmdline(name: str) -> str {
+    "console=hvc0 rdinit=/init quiet init_on_alloc=0 bloodcrate_mode=machine bloodcrate_hostname=$name"
+}

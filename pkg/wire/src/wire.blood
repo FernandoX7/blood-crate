@@ -23,6 +23,7 @@ pub enum GuestRequest {
     RunTrim { path: str },
     RuntimeStatus,
     ListPorts,
+    SyncClock { epoch_secs: i64, tz_offset_secs: i64, tz_name: str },
     Shutdown,
 }
 
@@ -54,6 +55,7 @@ pub enum GuestResponse {
         tcp6_loopback_ports: Vec<u16>,
         container_ports: Vec<ContainerPortEntry>,
     },
+    ClockSynced { ok: bool, drift_ms: i64, error_code: i32 },
     Ack,
     Error { code: i32, message: str },
 }

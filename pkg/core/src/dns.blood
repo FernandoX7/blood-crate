@@ -27,6 +27,7 @@ pub struct DnsContainerRecord {
 pub struct DnsZoneSnapshot {
     pub guest_ipv4_be: u32 = IPV4_LOOPBACK_BE,
     pub containers: Vec<DnsContainerRecord> = [],
+    pub machines: Vec<DnsContainerRecord> = [],
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -198,11 +199,20 @@ pub fn resolve_bloodcrate_dns(q: DnsQuery, zone: DnsZoneSnapshot) -> DnsLookup {
     } else if q.qname.ends_with(suffix) && q.qname.len() > suffix.len() {
         let host_part = q.qname[0u64..(q.qname.len() - suffix.len())]
         let norm_part = if !host_part.contains(".") { sanitize_dns_label(host_part) } else { "" }
-        for rec in zone.containers {
+        for rec in zone.machines {
             if !rec.label.is_empty() && (rec.label == host_part || (!norm_part.is_empty() && rec.label == norm_part)) {
                 let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
                 target_ip = Option<u32>.Some(ip)
                 break
+            }
+        }
+        if target_ip is .None {
+            for rec in zone.containers {
+                if !rec.label.is_empty() && (rec.label == host_part || (!norm_part.is_empty() && rec.label == norm_part)) {
+                    let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
+                    target_ip = Option<u32>.Some(ip)
+                    break
+                }
             }
         }
         if target_ip is .None {

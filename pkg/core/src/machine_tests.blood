@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+test "machine_name_snapshot_and_distro_validation" {
+    assert validate_machine_name("dev-box1") == Result<str, MachineError>.Ok("dev-box1")
+    assert validate_machine_name("  MyVM ") == Result<str, MachineError>.Ok("myvm")
+    assert validate_machine_name("-bad") == Result<str, MachineError>.Err(MachineError.InvalidName)
+    assert validate_machine_name("bad-") == Result<str, MachineError>.Err(MachineError.InvalidName)
+    assert validate_machine_name("bad_name") == Result<str, MachineError>.Err(MachineError.InvalidName)
+    assert validate_machine_name("vm") == Result<str, MachineError>.Err(MachineError.ReservedName)
+    assert validate_machine_name("docker") == Result<str, MachineError>.Err(MachineError.ReservedName)
+    assert validate_machine_name("all") == Result<str, MachineError>.Err(MachineError.ReservedName)
+
+    assert validate_snapshot_name("base-v1.0_ok") == Result<str, MachineError>.Ok("base-v1.0_ok")
+    assert validate_snapshot_name("../escape") == Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+    assert validate_snapshot_name("a..b") == Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+    assert validate_snapshot_name("") == Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
+
+    assert normalize_distro("Alpine") == Result<str, MachineError>.Ok("alpine")
+    assert normalize_distro("debian-12") == Result<str, MachineError>.Ok("debian")
+    assert normalize_distro("ubuntu") == Result<str, MachineError>.Ok("ubuntu")
+    assert normalize_distro("noble") == Result<str, MachineError>.Ok("ubuntu")
+    assert normalize_distro("gentoo") == Result<str, MachineError>.Err(MachineError.InvalidDistro)
+}
+
+test "machine_paths_keep_control_sock_under_unix_limit" {
+    let normal = machine_paths("/var/tmp/bc", "dev")
+    assert normal.vmm_sock == "/var/tmp/bc/run/m-dev.sock"
+    assert normal.disk_path == "/var/tmp/bc/machines/dev/disk.raw"
+    assert machine_snapshot_path(normal, "s1") == "/var/tmp/bc/machines/dev/snapshots/s1.raw"
+
+    let deep_root = "/var/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let deep = machine_paths(deep_root, "very-long-machine-name-01")
+    assert deep.vmm_sock.len() <= MAX_UNIX_SOCK_PATH_LEN
+    assert deep.vmm_sock.starts_with("/tmp/bcm-")
+}
+
+test "machine_meta_json_roundtrip" {
+    let meta = MachineMeta {
+        name: "devbox",
+        distro: "ubuntu",
+        cpus: 4u32,
+        memory_mib: 2048u64,
+        balloon_min_mib: 256u64,
+        created_epoch_s: 1735400123u64,
+        ssh_user: "root",
+    }
+    let raw = encode_machine_meta_json(meta)
+    let .Some(parsed) = parse_machine_meta_json(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert parsed == meta
+}
+
+test "timezone_and_ssh_config_and_machine_dns" {
+    assert extract_iana_timezone_from_localtime_link("/var/db/timezone/zoneinfo/America/Mexico_City") == "America/Mexico_City"
+    assert extract_iana_timezone_from_localtime_link("/usr/share/zoneinfo/UTC") == "UTC"
+    assert extract_iana_timezone_from_localtime_link("/var/db/timezone/zoneinfo/../etc/passwd") == ""
+
+    assert format_posix_tz_from_offset(0i64) == "UTC0"
+    assert format_posix_tz_from_offset(-21600i64) == "UTC+6"
+    assert format_posix_tz_from_offset(3600i64) == "UTC-1"
+    assert format_posix_tz_from_offset(19800i64) == "UTC-5:30"
+
+    let cfg = format_ssh_config_entries(["dev", "web"], "/usr/local/bin/bcrate", "")
+    assert cfg.contains("Host dev.bloodcrate.local dev@bloodcrate")
+    assert cfg.contains("ForwardAgent yes")
+    assert cfg.contains("ProxyCommand \"/usr/local/bin/bcrate\" machine proxy dev")
+
+    let cmdline = build_machine_cmdline("dev")
+    assert cmdline.contains("init_on_alloc=0")
+    assert cmdline.contains("bloodcrate_mode=machine")
+    assert cmdline.contains("bloodcrate_hostname=dev")
+
+    let zone = DnsZoneSnapshot {
+        guest_ipv4_be: 0xC0A8404Bu32,
+        containers: [DnsContainerRecord { label: "api", ipv4_be: IPV4_LOOPBACK_BE }],
+        machines: [DnsContainerRecord { label: "devbox", ipv4_be: 0xC0A84050u32 }],
+    }
+    let q_dev = DnsQuery {
+        id: 1u16,
+        rd: true,
+        qname: "devbox.bloodcrate.local",
+        qtype: DNS_QTYPE_A,
+        qclass: DNS_QCLASS_IN,
+        question_wire: [],
+    }
+    assert resolve_bloodcrate_dns(q_dev, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84050u32 }
+}

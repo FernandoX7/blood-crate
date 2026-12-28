@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+pub const EXEC_FRAME_MAGIC: str = "BEX1"
+pub const MAX_EXEC_REQ_BYTES: u64 = 65536u64
+pub const MAX_EXEC_DATA_CHUNK: u64 = 16384u64
+
+pub const EXEC_CLI_DATA: u8 = 0u8
+pub const EXEC_CLI_RESIZE: u8 = 1u8
+pub const EXEC_CLI_STDIN_EOF: u8 = 2u8
+
+pub const EXEC_SRV_STDOUT: u8 = 1u8
+pub const EXEC_SRV_STDERR: u8 = 2u8
+pub const EXEC_SRV_EXIT: u8 = 3u8
+pub const EXEC_SRV_ERROR: u8 = 4u8
+
+pub const HOSTSVC_OP_OPEN: u8 = 1u8
+pub const HOSTSVC_OP_DATA: u8 = 2u8
+pub const HOSTSVC_OP_CLOSE: u8 = 3u8
+pub const HOSTSVC_KIND_SSH_AGENT: u8 = 1u8
+pub const HOSTSVC_KIND_CLIP_GET: u8 = 2u8
+pub const HOSTSVC_KIND_CLIP_SET: u8 = 3u8
+pub const MAX_HOSTSVC_DATA_CHUNK: u64 = 32768u64
+pub const MAX_CLIPBOARD_BYTES: u64 = 262144u64
+
+@derive(bind.Pack, std.Eq, std.Show)
+pub struct ExecRequest {
+    pub argv: Vec<str>,
+    pub env: Vec<str>,
+    pub cwd: str,
+    pub tty: bool,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ExecClientFrame {
+    Data { payload: Vec<u8> },
+    Resize { rows: u16, cols: u16 },
+    StdinEof,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ExecServerFrame {
+    Stdout { payload: Vec<u8> },
+    Stderr { payload: Vec<u8> },
+    Exit { code: i32 },
+    Error { message: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum HostSvcFrame {
+    Open { conn_id: u32, kind: u8 },
+    Data { conn_id: u32, payload: Vec<u8> },
+    Close { conn_id: u32 },
+}
+
+pub fn encode_exec_request(req: ExecRequest) -> Vec<u8> fails { WireError } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    req.pack(mut raw)
+    let payload = raw.view_of()
+    if payload.len() > MAX_EXEC_REQ_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    out.push_str(EXEC_FRAME_MAGIC)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes one `"BEX1"` length-prefixed `ExecRequest` from `rx`, returning `None` until complete.
+pub fn try_decode_exec_request(mut rx: std.bytes.Bytes) -> Option<ExecRequest> fails { WireError } {
+    if rx.len() < 8u64 {
+        return Option<ExecRequest>.None
+    }
+    let view = rx.view_of()
+    if view[0u64] != 66u8 || view[1u64] != 69u8 || view[2u64] != 88u8 || view[3u64] != 49u8 {
+        fail WireError.BadMagic
+    }
+    let plen = read_u32_be(view, 4u64).to_u64()
+    if plen == 0u64 || plen > MAX_EXEC_REQ_BYTES {
+        fail WireError.FrameTooLarge
+    }
+    let total = 8u64 + plen
+    if rx.len() < total {
+        return Option<ExecRequest>.None
+    }
+    let slice = view[8u64..total]
+    let r = try { bind.reader(slice)? } catch { bind.TooLarge => fail WireError.FrameTooLarge }
+    let req: ExecRequest = try {
+        let parsed: ExecRequest = bind.Pack.unpack(slice, mut r)?
+        bind.finished(slice, r)?
+        parsed
+    } catch {
+        std.Malformed { .. } => fail WireError.Malformed
+    }
+    rx.consume(total)
+    Option<ExecRequest>.Some(move req)
+}
+
+pub fn encode_exec_client_data(data: [u8], mut out: std.bytes.Bytes) {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem = data.len() - off
+        let chunk = if rem > MAX_EXEC_DATA_CHUNK { MAX_EXEC_DATA_CHUNK } else { rem }
+        out.push_byte(EXEC_CLI_DATA)
+        push_u16_be(mut out, chunk.to_u16())
+        out.push_bytes(data[off..(off + chunk)])
+        off = off + chunk
+    }
+}
+
+pub fn encode_exec_client_resize(rows: u16, cols: u16, mut out: std.bytes.Bytes) {
+    out.push_byte(EXEC_CLI_RESIZE)
+    push_u16_be(mut out, rows)
+    push_u16_be(mut out, cols)
+}
+
+pub fn encode_exec_client_eof(mut out: std.bytes.Bytes) {
+    out.push_byte(EXEC_CLI_STDIN_EOF)
+}
+
+pub fn try_decode_exec_client_frame(mut rx: std.bytes.Bytes) -> Option<ExecClientFrame> fails { WireError } {
+    if rx.is_empty() {
+        return Option<ExecClientFrame>.None
+    }
+    let view = rx.view_of()
+    let tag = view[0u64]
+    if tag == EXEC_CLI_DATA {
+        if rx.len() < 3u64 {
+            return Option<ExecClientFrame>.None
+        }
+        let plen = read_u16_be(view, 1u64).to_u64()
+        if plen > MAX_EXEC_DATA_CHUNK {
+            fail WireError.FrameTooLarge
+        }
+        let total = 3u64 + plen
+        if rx.len() < total {
+            return Option<ExecClientFrame>.None
+        }
+        let payload = std.bytes.Bytes.with_capacity(plen)
+        if plen > 0u64 {
+            payload.push_bytes(view[3u64..total])
+        }
+        rx.consume(total)
+        return Option<ExecClientFrame>.Some(ExecClientFrame.Data { payload: std.bytes.Bytes.into_vec(move payload) })
+    }
+    if tag == EXEC_CLI_RESIZE {
+        if rx.len() < 5u64 {
+            return Option<ExecClientFrame>.None
+        }
+        let rows = read_u16_be(view, 1u64)
+        let cols = read_u16_be(view, 3u64)
+        rx.consume(5u64)
+        return Option<ExecClientFrame>.Some(ExecClientFrame.Resize { rows, cols })
+    }
+    if tag == EXEC_CLI_STDIN_EOF {
+        rx.consume(1u64)
+        return Option<ExecClientFrame>.Some(ExecClientFrame.StdinEof)
+    }
+    fail WireError.Malformed
+}
+
+pub fn encode_exec_server_stream(tag: u8, data: [u8], mut out: std.bytes.Bytes) {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem = data.len() - off
+        let chunk = if rem > MAX_EXEC_DATA_CHUNK { MAX_EXEC_DATA_CHUNK } else { rem }
+        out.push_byte(tag)
+        push_u16_be(mut out, chunk.to_u16())
+        out.push_bytes(data[off..(off + chunk)])
+        off = off + chunk
+    }
+}
+
+pub fn encode_exec_server_exit(code: i32, mut out: std.bytes.Bytes) {
+    out.push_byte(EXEC_SRV_EXIT)
+    out.push_u32_be(code.to_u32())
+}
+
+pub fn encode_exec_server_error(msg: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = msg
+    let n = if raw.len() > 4096u64 { 4096u64 } else { raw.len() }
+    out.push_byte(EXEC_SRV_ERROR)
+    push_u16_be(mut out, n.to_u16())
+    if n > 0u64 {
+        out.push_bytes(raw[0u64..n])
+    }
+}
+
+pub fn try_decode_exec_server_frame(mut rx: std.bytes.Bytes) -> Option<ExecServerFrame> fails { WireError } {
+    if rx.is_empty() {
+        return Option<ExecServerFrame>.None
+    }
+    let view = rx.view_of()
+    let tag = view[0u64]
+    if tag == EXEC_SRV_STDOUT || tag == EXEC_SRV_STDERR {
+        if rx.len() < 3u64 {
+            return Option<ExecServerFrame>.None
+        }
+        let plen = read_u16_be(view, 1u64).to_u64()
+        if plen > MAX_EXEC_DATA_CHUNK {
+            fail WireError.FrameTooLarge
+        }
+        let total = 3u64 + plen
+        if rx.len() < total {
+            return Option<ExecServerFrame>.None
+        }
+        let payload = std.bytes.Bytes.with_capacity(plen)
+        if plen > 0u64 {
+            payload.push_bytes(view[3u64..total])
+        }
+        rx.consume(total)
+        let vec = std.bytes.Bytes.into_vec(move payload)
+        if tag == EXEC_SRV_STDOUT {
+            return Option<ExecServerFrame>.Some(ExecServerFrame.Stdout { payload: move vec })
+        }
+        return Option<ExecServerFrame>.Some(ExecServerFrame.Stderr { payload: move vec })
+    }
+    if tag == EXEC_SRV_EXIT {
+        if rx.len() < 5u64 {
+            return Option<ExecServerFrame>.None
+        }
+        let code = read_u32_be(view, 1u64).to_i32()
+        rx.consume(5u64)
+        return Option<ExecServerFrame>.Some(ExecServerFrame.Exit { code })
+    }
+    if tag == EXEC_SRV_ERROR {
+        if rx.len() < 3u64 {
+            return Option<ExecServerFrame>.None
+        }
+        let plen = read_u16_be(view, 1u64).to_u64()
+        if plen > 4096u64 {
+            fail WireError.FrameTooLarge
+        }
+        let total = 3u64 + plen
+        if rx.len() < total {
+            return Option<ExecServerFrame>.None
+        }
+        let msg = std.text.from_utf8_lossy(view[3u64..total])
+        rx.consume(total)
+        return Option<ExecServerFrame>.Some(ExecServerFrame.Error { message: msg })
+    }
+    fail WireError.Malformed
+}
+
+pub fn encode_hostsvc_open(conn_id: u32, kind: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(HOSTSVC_OP_OPEN)
+    out.push_u32_be(conn_id)
+    out.push_byte(kind)
+}
+
+pub fn encode_hostsvc_data(conn_id: u32, data: [u8], mut out: std.bytes.Bytes) {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem = data.len() - off
+        let chunk = if rem > MAX_HOSTSVC_DATA_CHUNK { MAX_HOSTSVC_DATA_CHUNK } else { rem }
+        out.push_byte(HOSTSVC_OP_DATA)
+        out.push_u32_be(conn_id)
+        out.push_u32_be(chunk.to_u32())
+        out.push_bytes(data[off..(off + chunk)])
+        off = off + chunk
+    }
+}
+
+pub fn encode_hostsvc_close(conn_id: u32, mut out: std.bytes.Bytes) {
+    out.push_byte(HOSTSVC_OP_CLOSE)
+    out.push_u32_be(conn_id)
+}
+
+pub fn try_decode_hostsvc_frame(mut rx: std.bytes.Bytes) -> Option<HostSvcFrame> fails { WireError } {
+    if rx.is_empty() {
+        return Option<HostSvcFrame>.None
+    }
+    let view = rx.view_of()
+    let op = view[0u64]
+    if op == HOSTSVC_OP_OPEN {
+        if rx.len() < 6u64 {
+            return Option<HostSvcFrame>.None
+        }
+        let conn_id = read_u32_be(view, 1u64)
+        let kind = view[5u64]
+        if kind != HOSTSVC_KIND_SSH_AGENT && kind != HOSTSVC_KIND_CLIP_GET && kind != HOSTSVC_KIND_CLIP_SET {
+            fail WireError.Malformed
+        }
+        rx.consume(6u64)
+        return Option<HostSvcFrame>.Some(HostSvcFrame.Open { conn_id, kind })
+    }
+    if op == HOSTSVC_OP_DATA {
+        if rx.len() < 9u64 {
+            return Option<HostSvcFrame>.None
+        }
+        let conn_id = read_u32_be(view, 1u64)
+        let plen = read_u32_be(view, 5u64).to_u64()
+        if plen > MAX_HOSTSVC_DATA_CHUNK {
+            fail WireError.FrameTooLarge
+        }
+        let total = 9u64 + plen
+        if rx.len() < total {
+            return Option<HostSvcFrame>.None
+        }
+        let payload = std.bytes.Bytes.with_capacity(plen)
+        if plen > 0u64 {
+            payload.push_bytes(view[9u64..total])
+        }
+        rx.consume(total)
+        return Option<HostSvcFrame>.Some(HostSvcFrame.Data { conn_id, payload: std.bytes.Bytes.into_vec(move payload) })
+    }
+    if op == HOSTSVC_OP_CLOSE {
+        if rx.len() < 5u64 {
+            return Option<HostSvcFrame>.None
+        }
+        let conn_id = read_u32_be(view, 1u64)
+        rx.consume(5u64)
+        return Option<HostSvcFrame>.Some(HostSvcFrame.Close { conn_id })
+    }
+    fail WireError.Malformed
+}

@@ -6,6 +6,11 @@ pub const DEFAULT_VSOCK_PORT: u32 = 5000u32
 pub const DEFAULT_VSOCK_DOCKER_PORT: u32 = 5001u32
 pub const DEFAULT_VSOCK_SHELL_PORT: u32 = 5002u32
 pub const DEFAULT_VSOCK_FWD_PORT: u32 = 5003u32
+pub const DEFAULT_VSOCK_EXEC_PORT: u32 = 5004u32
+pub const DEFAULT_VSOCK_HOSTSVC_PORT: u32 = 5005u32
+pub const GUEST_SSH_AGENT_SOCK: str = "/run/bloodcrate-ssh-agent.sock"
+pub const GUEST_CLIP_SOCK: str = "/run/bloodcrate-clip.sock"
+pub const HOST_SERVICES_SSH_SOCK: str = "/run/host-services/ssh-auth.sock"
 pub const DEFAULT_VIRTIOFS_TAG: str = "bloodcrate"
 pub const DEFAULT_VIRTIOFS_HOME_TAG: str = "hosthome"
 pub const DEFAULT_VIRTIOFS_TMP_TAG: str = "hosttmp"
@@ -257,6 +262,7 @@ pub struct HostMountRoots {
     pub home_dir: str = "",
     pub tmp_dir: str = "",
     pub tmpdir_dir: str = "",
+    pub ssh_auth_sock: str = "",
 }
 
 /// Translates a macOS host filesystem path into its VirtioFS mountpoint inside the Linux guest.
