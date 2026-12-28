@@ -59,16 +59,28 @@ def parse_design_colors(path: Path) -> tuple[dict[str, tuple[int, int, int]], di
     return rgb_dark, hex_tokens
 
 
-def build_retina_dmg_tiff(hex_pal: dict[str, str], out_tiff: Path, preview_dir: Path | None = None) -> None:
+def build_retina_dmg_tiff(
+    hex_pal: dict[str, str],
+    icns_path: Path,
+    out_tiff: Path,
+    preview_dir: Path | None = None,
+) -> None:
     out_tiff.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bloodcrate-dmg-bg-") as tmp:
         tmp_dir = Path(tmp)
         pal_json = tmp_dir / "palette.json"
         pal_json.write_text(json.dumps(hex_pal, indent=2), encoding="utf-8")
+        # Extract high-res icon PNG from AppIcon.icns so the DMG top badge matches the Liquid Glass icon exactly.
+        icon_png = tmp_dir / "icon_256.png"
+        subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", "-Z", "256", str(icns_path), "--out", str(icon_png)],
+            check=True,
+            capture_output=True,
+        )
         # Standard @2x suffix ensures tiffutil -cathidpicheck records 72 DPI (1x) + 144 DPI (2x).
         bg1 = tmp_dir / "dmg_bg.png"
         bg2 = tmp_dir / "dmg_bg@2x.png"
-        subprocess.run(["/usr/bin/swift", str(DMG_SWIFT), str(pal_json), str(bg1), str(bg2)], check=True)
+        subprocess.run(["/usr/bin/swift", str(DMG_SWIFT), str(pal_json), str(icon_png), str(bg1), str(bg2)], check=True)
         subprocess.run(
             ["/usr/bin/tiffutil", "-cathidpicheck", str(bg1), str(bg2), "-out", str(out_tiff)],
             check=True,
@@ -114,7 +126,7 @@ def main() -> int:
         if args.verify_all_modes is not None:
             ig.export_all_rendition_previews(args.icon_bundle, args.verify_all_modes)
 
-    build_retina_dmg_tiff(hex_pal, args.tiff, preview_dir=args.preview_dir)
+    build_retina_dmg_tiff(hex_pal, args.icns, args.tiff, preview_dir=args.preview_dir)
 
     print(
         f"[generate-assets] ok: Assets.car={args.assets_car.stat().st_size}B "
