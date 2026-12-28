@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_wire
+
+pub const SHELL_FRAME_MAGIC: str = "BSH1"
+pub const SHELL_FRAME_DATA: u8 = 0u8
+pub const SHELL_FRAME_RESIZE: u8 = 1u8
+pub const MAX_SHELL_DATA_CHUNK: u64 = 16384u64
+
+pub const FWD_FRAME_MAGIC: str = "BFW1"
+pub const FWD_HEADER_BYTES: u64 = 11u64
+pub const FWD_FAMILY_IPV4: u8 = 4u8
+pub const FWD_FAMILY_IPV6_LOOPBACK: u8 = 6u8
+
+@derive(std.Eq, std.Show)
+pub enum ShellFrame {
+    Data { payload: Vec<u8> },
+    Resize { rows: u16, cols: u16 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct FwdTarget {
+    pub family: u8,
+    pub ipv4_be: u32,
+    pub port: u16,
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn read_u16_be(data: [u8], at: u64) -> u16 {
+    let hi = data[at].to_u16()
+    let lo = data[at + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+pub fn encode_shell_data(data: [u8], mut out: std.bytes.Bytes) {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem = data.len() - off
+        let chunk = if rem > MAX_SHELL_DATA_CHUNK { MAX_SHELL_DATA_CHUNK } else { rem }
+        out.push_byte(SHELL_FRAME_DATA)
+        push_u16_be(mut out, chunk.to_u16())
+        out.push_bytes(data[off..(off + chunk)])
+        off = off + chunk
+    }
+}
+
+pub fn encode_shell_resize(rows: u16, cols: u16, mut out: std.bytes.Bytes) {
+    out.push_byte(SHELL_FRAME_RESIZE)
+    push_u16_be(mut out, rows)
+    push_u16_be(mut out, cols)
+}
+
+/// Extracts one framed PTY shell message (`Data` or `Resize`) from `rx`.
+/// Returns `Option.None` when fewer than a complete frame are buffered.
+pub fn try_decode_shell_frame(mut rx: std.bytes.Bytes) -> Option<ShellFrame> fails { WireError } {
+    if rx.is_empty() {
+        return Option<ShellFrame>.None
+    }
+    let view = rx.view_of()
+    let tag = view[0u64]
+    if tag == SHELL_FRAME_DATA {
+        if rx.len() < 3u64 {
+            return Option<ShellFrame>.None
+        }
+        let payload_len = read_u16_be(view, 1u64).to_u64()
+        if payload_len > MAX_SHELL_DATA_CHUNK {
+            fail WireError.FrameTooLarge
+        }
+        let total = 3u64 + payload_len
+        if rx.len() < total {
+            return Option<ShellFrame>.None
+        }
+        let payload = std.bytes.Bytes.with_capacity(payload_len)
+        if payload_len > 0u64 {
+            payload.push_bytes(view[3u64..total])
+        }
+        rx.consume(total)
+        return Option<ShellFrame>.Some(ShellFrame.Data { payload: std.bytes.Bytes.into_vec(move payload) })
+    }
+    if tag == SHELL_FRAME_RESIZE {
+        if rx.len() < 5u64 {
+            return Option<ShellFrame>.None
+        }
+        let rows = read_u16_be(view, 1u64)
+        let cols = read_u16_be(view, 3u64)
+        rx.consume(5u64)
+        return Option<ShellFrame>.Some(ShellFrame.Resize { rows, cols })
+    }
+    fail WireError.Malformed
+}
+
+pub fn encode_fwd_target(target: FwdTarget) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FWD_HEADER_BYTES)
+    out.push_str(FWD_FRAME_MAGIC)
+    out.push_byte(target.family)
+    out.push_u32_be(target.ipv4_be)
+    push_u16_be(mut out, target.port)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_fwd_target(header: [u8]) -> FwdTarget fails { WireError } {
+    if header.len() < FWD_HEADER_BYTES {
+        fail WireError.Truncated
+    }
+    if header[0u64] != 66u8 || header[1u64] != 70u8 || header[2u64] != 87u8 || header[3u64] != 49u8 {
+        fail WireError.BadMagic
+    }
+    let family = header[4u64]
+    if family != FWD_FAMILY_IPV4 && family != FWD_FAMILY_IPV6_LOOPBACK {
+        fail WireError.Malformed
+    }
+    let ipv4_be = read_u32_be(header, 5u64)
+    let port = read_u16_be(header, 9u64)
+    if port == 0u16 {
+        fail WireError.Malformed
+    }
+    FwdTarget { family, ipv4_be, port }
+}

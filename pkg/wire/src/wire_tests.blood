@@ -10,6 +10,7 @@ test "request_roundtrip_all_variants" {
         GuestRequest.MemInfo,
         GuestRequest.RunTrim { path: "/" },
         GuestRequest.RuntimeStatus,
+        GuestRequest.ListPorts,
         GuestRequest.Shutdown,
     ]
     for req in reqs {
@@ -27,9 +28,20 @@ test "response_roundtrip_all_variants" {
     let resps: Vec<GuestResponse> = [
         GuestResponse.Pong { seq: 7u64, echo: "ok", guest_uptime_ms: 1234u64 },
         GuestResponse.VirtioFsResult { ok: true, content: "host-token", error_code: 0i32 },
-        GuestResponse.MemResult { allocated_mb: 256u32, mem_available_kb: 400000u64, mem_total_kb: 1024000u64 },
+        GuestResponse.MemResult { allocated_mb: 256u32, mem_available_kb: 400000u64, mem_total_kb: 1024000u64, mem_cached_kb: 64000u64 },
         GuestResponse.TrimResult { ok: true, trimmed_bytes: 1048576u64, error_code: 0i32 },
-        GuestResponse.RuntimeInfo { disk_mounted: true, net_up: true, docker_ready: true, ip_addr: "192.168.64.2", guest_uptime_ms: 512u64 },
+        GuestResponse.RuntimeInfo {
+            disk_mounted: true,
+            net_up: true,
+            docker_ready: true,
+            rosetta_ready: true,
+            ip_addr: "192.168.64.2",
+            guest_uptime_ms: 512u64,
+            mem_total_kb: 2048000u64,
+            mem_available_kb: 1600000u64,
+            mem_cached_kb: 128000u64,
+        },
+        GuestResponse.PortList { tcp_ports: [80u16, 18080u16], tcp6_loopback_ports: [8090u16] },
         GuestResponse.Ack,
         GuestResponse.Error { code: 22i32, message: "invalid" },
     ]
@@ -65,6 +77,7 @@ test "vmm_control_protocol_roundtrip" {
             cpus: 4u32,
             memory_mib: 2048u64,
             balloon_target_mib: 512u64,
+            rosetta_enabled: true,
         },
         VmmReply.VsockReady { port: 5001u32 },
         VmmReply.Ack,
@@ -132,4 +145,57 @@ test "rejects_trailing_garbage_in_payload" {
         WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
     }
     assert rejected
+}
+
+test "shell_frames_and_fwd_target_roundtrip_and_boundaries" {
+    let buf = std.bytes.Bytes.new()
+    encode_shell_resize(42u16, 132u16, mut buf)
+    encode_shell_data("ls -la\n", mut buf)
+    let raw = buf.view_of()
+
+    // Feed byte-by-byte to prove incremental decoding works on arbitrary splits.
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<ShellFrame> = []
+    for i in 0u64..raw.len() {
+        rx.push_byte(raw[i])
+        if try_decode_shell_frame(mut rx)? is .Some(fr) {
+            got.push(move fr)
+        }
+    }
+    assert rx.is_empty()
+    assert got.len() == 2u64
+    assert got[0u64] == ShellFrame.Resize { rows: 42u16, cols: 132u16 }
+    assert got[1u64] == ShellFrame.Data { payload: std.bytes.of_str("ls -la\n") }
+
+    // Reject unknown shell frame tag.
+    let bad_shell = std.bytes.Bytes.new()
+    bad_shell.push_byte(99u8)
+    let shell_err = try { let _ = try_decode_shell_frame(mut bad_shell)?; false } catch {
+        WireError.Malformed => true,
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
+    }
+    assert shell_err
+
+    // Forward target roundtrip (IPv4 and IPv6 loopback) + rejections.
+    let t4 = FwdTarget { family: FWD_FAMILY_IPV4, ipv4_be: 0x7F000001u32, port: 18080u16 }
+    let w4 = encode_fwd_target(t4)
+    assert w4.len() == FWD_HEADER_BYTES
+    assert decode_fwd_target(w4.view_of())? == t4
+
+    let t6 = FwdTarget { family: FWD_FAMILY_IPV6_LOOPBACK, ipv4_be: 0u32, port: 8090u16 }
+    let w6 = encode_fwd_target(t6)
+    assert decode_fwd_target(w6.view_of())? == t6
+
+    let zero_port = encode_fwd_target(FwdTarget { family: FWD_FAMILY_IPV4, ipv4_be: 0x7F000001u32, port: 0u16 })
+    let zero_rej = try { let _ = decode_fwd_target(zero_port.view_of())?; false } catch {
+        WireError.Malformed => true,
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
+    }
+    assert zero_rej
+
+    let short_rej = try { let _ = decode_fwd_target("BFW1")?; false } catch {
+        WireError.Truncated => true,
+        WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => false,
+    }
+    assert short_rej
 }

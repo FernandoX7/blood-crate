@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const BALLOON_STEP_MIB: u64 = 64u64
+pub const BALLOON_HYSTERESIS_MIB: u64 = 64u64
+pub const BALLOON_CONTRACT_TICKS_REQUIRED: u32 = 2u32
+pub const BALLOON_MAX_CONTRACT_STEP_MIB: u64 = 256u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HostMemPressure {
+    Normal,
+    Warn,
+    Critical,
+}
+
+pub fn host_mem_pressure_from_code(code: i32) -> HostMemPressure {
+    if code >= 2i32 {
+        HostMemPressure.Critical
+    } else if code == 1i32 {
+        HostMemPressure.Warn
+    } else {
+        HostMemPressure.Normal
+    }
+}
+
+pub fn host_mem_pressure_str(p: HostMemPressure) -> str {
+    match p {
+        .Normal => "normal",
+        .Warn => "warn",
+        .Critical => "critical",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BalloonPolicyConfig {
+    pub memory_mib: u64 = 2048u64,
+    pub balloon_min_mib: u64 = 256u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BalloonPolicyState {
+    pub current_target_mib: u64 = 2048u64,
+    pub idle_shrink_ticks: u32 = 0u32,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BalloonSample {
+    pub mem_total_kb: u64,
+    pub mem_available_kb: u64,
+    pub mem_cached_kb: u64,
+    pub host_pressure: HostMemPressure,
+}
+
+priv fn round_up_step(mib: u64, step: u64) -> u64 {
+    if step == 0u64 {
+        return mib
+    }
+    let rem = mib % step
+    if rem == 0u64 { mib } else { mib + (step - rem) }
+}
+
+priv fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Evaluates one adaptive memory balloon control tick using guest `/proc/meminfo` and macOS
+/// host memory pressure. Returns `Some(new_target_mib)` when `SetBalloon` should be issued,
+/// or `None` when the current target sits cleanly inside the hysteresis band.
+pub fn step_balloon_policy(
+    config: BalloonPolicyConfig,
+    mut st: BalloonPolicyState,
+    sample: BalloonSample,
+) -> Option<u64> {
+    if config.memory_mib < MIN_MEMORY_MIB || config.balloon_min_mib < MIN_MEMORY_MIB || config.balloon_min_mib > config.memory_mib {
+        return Option<u64>.None
+    }
+    if sample.mem_total_kb == 0u64 {
+        return Option<u64>.None
+    }
+
+    let cur = clamp_u64(st.current_target_mib, config.balloon_min_mib, config.memory_mib)
+    st.current_target_mib = cur
+
+    let total_mib = sample.mem_total_kb / 1024u64
+    let avail_mib = sample.mem_available_kb / 1024u64
+    let cached_mib = sample.mem_cached_kb / 1024u64
+    // On Linux 6.12 virtio_balloon, inflated balloon pages remain in MemTotal but are
+    // subtracted from MemAvailable. Subtract inflated_mib so balloon pages are never
+    // double-counted as active workload memory.
+    let inflated_mib = if config.memory_mib > cur { config.memory_mib - cur } else { 0u64 }
+    let effective_total_mib = if total_mib > inflated_mib { total_mib - inflated_mib } else { 0u64 }
+    let used_mib = if effective_total_mib > avail_mib { effective_total_mib - avail_mib } else { 0u64 }
+
+    let (headroom_mib, expand_floor_mib, max_shrink_step, required_ticks): (u64, u64, u64, u32) = match sample.host_pressure {
+        .Normal => {
+            // Keep warm page-cache headroom (bounded to 128 MiB bonus) when host has no pressure.
+            let cache_bonus = if cached_mib > 256u64 { 128u64 } else { cached_mib / 2u64 }
+            (256u64 + cache_bonus, 192u64, BALLOON_MAX_CONTRACT_STEP_MIB, BALLOON_CONTRACT_TICKS_REQUIRED)
+        },
+        .Warn => (128u64, 128u64, 384u64, 1u32),
+        .Critical => (64u64, 64u64, 512u64, 1u32),
+    }
+
+    // Fast safety expansion: never let guest MemAvailable starve.
+    if avail_mib < expand_floor_mib && cur < config.memory_mib {
+        st.idle_shrink_ticks = 0u32
+        let deficit = expand_floor_mib - avail_mib
+        let grow_by = round_up_step(if deficit + headroom_mib > 256u64 { deficit + headroom_mib } else { 256u64 }, BALLOON_STEP_MIB)
+        let next = clamp_u64(cur + grow_by, config.balloon_min_mib, config.memory_mib)
+        if next > cur {
+            st.current_target_mib = next
+            return Option<u64>.Some(next)
+        }
+        return Option<u64>.None
+    }
+
+    let desired_raw = used_mib + headroom_mib
+    let desired = clamp_u64(round_up_step(desired_raw, BALLOON_STEP_MIB), config.balloon_min_mib, config.memory_mib)
+
+    // Expansion when active workload grew above current target minus headroom.
+    if desired > cur && (desired - cur) >= BALLOON_HYSTERESIS_MIB {
+        st.idle_shrink_ticks = 0u32
+        st.current_target_mib = desired
+        return Option<u64>.Some(desired)
+    }
+
+    // Smooth contraction with hysteresis & consecutive idle tick confirmation.
+    if cur > desired && (cur - desired) >= BALLOON_HYSTERESIS_MIB {
+        st.idle_shrink_ticks = st.idle_shrink_ticks + 1u32
+        if st.idle_shrink_ticks < required_ticks {
+            return Option<u64>.None
+        }
+        let excess = cur - desired
+        let step = if excess > max_shrink_step { max_shrink_step } else { excess }
+        let next = clamp_u64(cur - step, config.balloon_min_mib, config.memory_mib)
+        if next < cur {
+            st.current_target_mib = next
+            return Option<u64>.Some(next)
+        }
+        return Option<u64>.None
+    }
+
+    st.idle_shrink_ticks = 0u32
+    Option<u64>.None
+}

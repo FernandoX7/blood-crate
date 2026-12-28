@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const IPV4_LOOPBACK_BE: u32 = 0x7F000001u32
+priv const IPV6_LOOPBACK_HEX: str = "00000000000000000000000001000000"
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PortTarget {
+    pub host_port: u16,
+    pub guest_ipv4_be: u32,
+    pub guest_port: u16,
+    pub ipv6_loopback: bool,
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        Option<u32>.Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        Option<u32>.Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        Option<u32>.Some((b - 87u8).to_u32())
+    } else {
+        Option<u32>.None
+    }
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return Option<u16>.None
+    }
+    let val: u32 = 0u32
+    for i in 0u64..s.len() {
+        let .Some(d) = hex_val(s.byte(i)) else { return Option<u16>.None }
+        val = (val << 4u32) | d
+    }
+    Option<u16>.Some(val.to_u16())
+}
+
+priv fn split_ws_fields(line: str, max_fields: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && out.len() < max_fields {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn contains_u16(list: [u16], v: u16) -> bool {
+    for item in list {
+        if item == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_sorted_unique_u16(mut list: Vec<u16>, v: u16) {
+    if v == 0u16 || contains_u16(list.view_of(), v) {
+        return
+    }
+    list.push(v)
+    let idx = list.len() - 1u64
+    while idx > 0u64 && list[idx - 1u64] > list[idx] {
+        let prev = list[idx - 1u64]
+        list[idx - 1u64] = list[idx]
+        list[idx] = prev
+        idx = idx - 1u64
+    }
+}
+
+/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` and extracts all sorted, unique `TCP_LISTEN` (`0A`) ports.
+/// Also returns any port bound specifically to IPv6 loopback (`::1`) in `v6_loopback_out` when `is_v6` is true.
+pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<u16>) {
+    let all_ports: Vec<u16> = []
+    let v6_lo_ports: Vec<u16> = []
+    let first = true
+    for raw_line in proc_text.lines() {
+        let line = raw_line.trim()
+        if first {
+            first = false
+            if line.starts_with("sl") {
+                continue
+            }
+        }
+        if line.is_empty() {
+            continue
+        }
+        let fields = split_ws_fields(line, 5u64)
+        if fields.len() < 4u64 {
+            continue
+        }
+        // Field 3 (`st`) == "0A" is Linux TCP_LISTEN.
+        if !fields[3u64].eq_ignore_ascii_case("0A") {
+            continue
+        }
+        let local = fields[1u64]
+        let colon = try { local.find(":")? } catch { std.NotFound => continue }
+        if colon == 0u64 || colon + 1u64 >= local.len() {
+            continue
+        }
+        let addr_hex = local[0u64..colon]
+        let port_hex = local[(colon + 1u64)..local.len()].clone()
+        let .Some(port) = parse_hex_u16(port_hex) else { continue }
+        if port == 0u16 {
+            continue
+        }
+        if is_v6 && addr_hex.eq_ignore_ascii_case(IPV6_LOOPBACK_HEX) {
+            insert_sorted_unique_u16(mut v6_lo_ports, port)
+        } else {
+            insert_sorted_unique_u16(mut all_ports, port)
+        }
+    }
+    (move all_ports, move v6_lo_ports)
+}
+
+/// Merges `/proc/net/tcp` and `/proc/net/tcp6` listen scans into `(ipv4_or_dual_ports, ipv6_loopback_only_ports)`.
+pub fn merge_guest_listen_ports(tcp_text: str, tcp6_text: str) -> (Vec<u16>, Vec<u16>) {
+    let (v4, _) = parse_proc_net_tcp_listen(tcp_text, false)
+    let (v6_any, v6_lo) = parse_proc_net_tcp_listen(tcp6_text, true)
+    let merged_v4: Vec<u16> = []
+    for p in v4 {
+        insert_sorted_unique_u16(mut merged_v4, p)
+    }
+    for p in v6_any {
+        insert_sorted_unique_u16(mut merged_v4, p)
+    }
+    let only_v6_lo: Vec<u16> = []
+    for p in v6_lo {
+        if !contains_u16(merged_v4.view_of(), p) {
+            insert_sorted_unique_u16(mut only_v6_lo, p)
+        }
+    }
+    (move merged_v4, move only_v6_lo)
+}
+
+priv fn has_host_port(targets: [PortTarget], host_port: u16) -> bool {
+    for t in targets {
+        if t.host_port == host_port {
+            return true
+        }
+    }
+    false
+}
+
+/// Reconciles explicit Docker container port mappings + auto-detected guest listeners into
+/// a deterministic, deduplicated target list, excluding port `0` and `reserved_host_port`.
+pub fn reconcile_port_targets(
+    explicit_targets: [PortTarget],
+    guest_v4_ports: [u16],
+    guest_v6_lo_ports: [u16],
+    auto_container_targets: [PortTarget],
+    reserved_host_port: u16,
+) -> Vec<PortTarget> {
+    let out: Vec<PortTarget> = []
+    for t in explicit_targets {
+        if t.host_port == 0u16 || t.guest_port == 0u16 || t.host_port == reserved_host_port {
+            continue
+        }
+        if !has_host_port(out.view_of(), t.host_port) {
+            out.push(t)
+        }
+    }
+    for p in guest_v4_ports {
+        if p == 0u16 || p == reserved_host_port || has_host_port(out.view_of(), p) {
+            continue
+        }
+        out.push(PortTarget {
+            host_port: p,
+            guest_ipv4_be: IPV4_LOOPBACK_BE,
+            guest_port: p,
+            ipv6_loopback: false,
+        })
+    }
+    for p in guest_v6_lo_ports {
+        if p == 0u16 || p == reserved_host_port || has_host_port(out.view_of(), p) {
+            continue
+        }
+        out.push(PortTarget {
+            host_port: p,
+            guest_ipv4_be: 0u32,
+            guest_port: p,
+            ipv6_loopback: true,
+        })
+    }
+    for t in auto_container_targets {
+        if t.host_port == 0u16 || t.guest_port == 0u16 || t.host_port == reserved_host_port {
+            continue
+        }
+        if !has_host_port(out.view_of(), t.host_port) {
+            out.push(t)
+        }
+    }
+    out
+}

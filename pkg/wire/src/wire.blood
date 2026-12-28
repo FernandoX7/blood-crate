@@ -22,6 +22,7 @@ pub enum GuestRequest {
     MemInfo,
     RunTrim { path: str },
     RuntimeStatus,
+    ListPorts,
     Shutdown,
 }
 
@@ -29,9 +30,20 @@ pub enum GuestRequest {
 pub enum GuestResponse {
     Pong { seq: u64, echo: str, guest_uptime_ms: u64 },
     VirtioFsResult { ok: bool, content: str, error_code: i32 },
-    MemResult { allocated_mb: u32, mem_available_kb: u64, mem_total_kb: u64 },
+    MemResult { allocated_mb: u32, mem_available_kb: u64, mem_total_kb: u64, mem_cached_kb: u64 },
     TrimResult { ok: bool, trimmed_bytes: u64, error_code: i32 },
-    RuntimeInfo { disk_mounted: bool, net_up: bool, docker_ready: bool, ip_addr: str, guest_uptime_ms: u64 },
+    RuntimeInfo {
+        disk_mounted: bool,
+        net_up: bool,
+        docker_ready: bool,
+        rosetta_ready: bool,
+        ip_addr: str,
+        guest_uptime_ms: u64,
+        mem_total_kb: u64,
+        mem_available_kb: u64,
+        mem_cached_kb: u64,
+    },
+    PortList { tcp_ports: Vec<u16>, tcp6_loopback_ports: Vec<u16> },
     Ack,
     Error { code: i32, message: str },
 }
@@ -53,6 +65,7 @@ pub enum VmmReply {
         cpus: u32,
         memory_mib: u64,
         balloon_target_mib: u64,
+        rosetta_enabled: bool,
     },
     VsockReady { port: u32 },
     Ack,

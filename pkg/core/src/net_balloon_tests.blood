@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+priv fn build_test_dns_query(id: u16, name: str, qtype: u16, qclass: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(((id >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((id & 0xFFu16).to_u8())
+    // Standard query with RD=1
+    out.push_byte(0x01u8)
+    out.push_byte(0x00u8)
+    // QDCOUNT = 1, ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
+    out.push_byte(0x00u8)
+    out.push_byte(0x01u8)
+    for _i in 0u64..6u64 {
+        out.push_byte(0x00u8)
+    }
+    let i: u64 = 0u64
+    let n = name.len()
+    while i < n {
+        let start = i
+        while i < n && name.byte(i) != 46u8 {
+            i = i + 1u64
+        }
+        let seg_len = i - start
+        out.push_byte(seg_len.to_u8())
+        for k in start..i {
+            out.push_byte(name.byte(k))
+        }
+        if i < n {
+            i = i + 1u64
+        }
+    }
+    out.push_byte(0x00u8)
+    out.push_byte(((qtype >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((qtype & 0xFFu16).to_u8())
+    out.push_byte(((qclass >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((qclass & 0xFFu16).to_u8())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "proc_net_tcp_listen_parser_and_reconcile" {
+    let tcp4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:46A0 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345\n   1: 0100007F:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12346\n   2: 0100007F:9999 0100007F:1234 01 00000000:00000000 00:00000000 00000000     0        0 12347\n"
+    let tcp6 = "  sl  local_address                         remote_address                        st\n   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A\n   1: 00000000000000000000000001000000:1F9A 00000000000000000000000000000000:0000 0A\n   2: 00000000000000000000000001000000:46A0 00000000000000000000000000000000:0000 0A\n"
+
+    let (v4, v6_lo) = merge_guest_listen_ports(tcp4, tcp6)
+    // 0x0050 = 80, 0x1F90 = 8080, 0x46A0 = 18080; 0x9999 is state 01 (ESTABLISHED, ignored).
+    assert v4.len() == 3u64
+    assert v4[0u64] == 80u16
+    assert v4[1u64] == 8080u16
+    assert v4[2u64] == 18080u16
+    // 0x1F9A = 8090 is IPv6-loopback-only; 0x46A0 already present in v4 so not duplicated.
+    assert v6_lo.len() == 1u64
+    assert v6_lo[0u64] == 8090u16
+
+    // Empty and malformed inputs return empty without trapping.
+    let (e4, e6) = merge_guest_listen_ports("", "garbage line without colons\n0: bad:ZZZZ 0:0 0A\n")
+    assert e4.is_empty()
+    assert e6.is_empty()
+
+    let explicit: Vec<PortTarget> = [
+        PortTarget { host_port: 18080u16, guest_ipv4_be: IPV4_LOOPBACK_BE, guest_port: 18080u16, ipv6_loopback: false },
+    ]
+    let auto_c: Vec<PortTarget> = [
+        PortTarget { host_port: 3000u16, guest_ipv4_be: 0xAC110002u32, guest_port: 3000u16, ipv6_loopback: false },
+        PortTarget { host_port: 10053u16, guest_ipv4_be: 0xAC110002u32, guest_port: 10053u16, ipv6_loopback: false },
+    ]
+    let merged = reconcile_port_targets(explicit.view_of(), v4.view_of(), v6_lo.view_of(), auto_c.view_of(), 10053u16)
+    // Expect 18080 (explicit), 80, 8080, 8090 (v6 lo), 3000 (auto container); 10053 excluded!
+    assert merged.len() == 5u64
+    assert merged[0u64].host_port == 18080u16
+    assert merged[3u64].host_port == 8090u16
+    assert merged[3u64].ipv6_loopback
+    assert merged[4u64].host_port == 3000u16
+    assert merged[4u64].guest_ipv4_be == 0xAC110002u32
+}
+
+test "dns_parse_resolve_and_encode_bloodcrate_local" {
+    assert parse_ipv4_be("192.168.64.5") == Option<u32>.Some(0xC0A84005u32)
+    assert parse_ipv4_be("127.0.0.1") == Option<u32>.Some(IPV4_LOOPBACK_BE)
+    assert parse_ipv4_be("999.1.1.1") is .None
+    assert parse_ipv4_be("1.2.3") is .None
+
+    assert sanitize_dns_label("/My_App.01") == "my-app-01"
+    assert sanitize_dns_label("---web---") == "web"
+
+    let zone = DnsZoneSnapshot {
+        guest_ipv4_be: 0xC0A84005u32,
+        containers: [
+            DnsContainerRecord { label: "api-web", ipv4_be: IPV4_LOOPBACK_BE },
+        ],
+    }
+
+    // Case-insensitive container lookup -> 127.0.0.1
+    let raw_api = build_test_dns_query(0x1234u16, "API-WEB.BloodCrate.Local", DNS_QTYPE_A, DNS_QCLASS_IN)
+    let .Some(q_api) = parse_dns_query(raw_api.view_of()) else { assert false; return }
+    assert q_api.qname == "api-web.bloodcrate.local"
+    let lu_api = resolve_bloodcrate_dns(q_api, zone)
+    assert lu_api == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
+    let resp_api = build_dns_response(q_api, lu_api)
+    assert resp_api.len() >= 12u64 + q_api.question_wire.len() + 16u64
+    // Transaction ID echoed, ANCOUNT == 1, last 4 bytes == 127.0.0.1
+    assert resp_api[0u64] == 0x12u8
+    assert resp_api[1u64] == 0x34u8
+    assert resp_api[7u64] == 1u8
+    let n = resp_api.len()
+    assert resp_api[n - 4u64] == 127u8
+    assert resp_api[n - 1u64] == 1u8
+
+    // vm.bloodcrate.local -> guest IP (192.168.64.5)
+    let raw_vm = build_test_dns_query(0x2222u16, "vm.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
+    let .Some(q_vm) = parse_dns_query(raw_vm.view_of()) else { assert false; return }
+    assert resolve_bloodcrate_dns(q_vm, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84005u32 }
+
+    // AAAA for known name -> NOERROR/NODATA (0 answers, not NXDOMAIN)
+    let raw_aaaa = build_test_dns_query(0x3333u16, "bloodcrate.local", DNS_QTYPE_AAAA, DNS_QCLASS_IN)
+    let .Some(q_aaaa) = parse_dns_query(raw_aaaa.view_of()) else { assert false; return }
+    let lu_aaaa = resolve_bloodcrate_dns(q_aaaa, zone)
+    assert lu_aaaa == DnsLookup.NoData
+    let resp_aaaa = build_dns_response(q_aaaa, lu_aaaa)
+    assert (resp_aaaa[3u64] & 0x0Fu8) == DNS_RCODE_NOERROR
+    assert resp_aaaa[7u64] == 0u8
+
+    // Unknown *.bloodcrate.local -> NXDOMAIN
+    let raw_nx = build_test_dns_query(0x4444u16, "missing.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
+    let .Some(q_nx) = parse_dns_query(raw_nx.view_of()) else { assert false; return }
+    assert resolve_bloodcrate_dns(q_nx, zone) == DnsLookup.NxDomain
+
+    // External domain -> REFUSED (isolated responder never acts as open resolver)
+    let raw_ext = build_test_dns_query(0x5555u16, "example.com", DNS_QTYPE_A, DNS_QCLASS_IN)
+    let .Some(q_ext) = parse_dns_query(raw_ext.view_of()) else { assert false; return }
+    assert resolve_bloodcrate_dns(q_ext, zone) == DnsLookup.Refused
+
+    // Truncated / malformed DNS packets return None safely.
+    assert parse_dns_query(b"") is .None
+    assert parse_dns_query(b"short") is .None
+    assert format_macos_resolver_file(10053u16).contains("port 10053")
+}
+
+test "adaptive_balloon_policy_hysteresis_expansion_and_pressure" {
+    let cfg = BalloonPolicyConfig { memory_mib: 2048u64, balloon_min_mib: 256u64 }
+    let st = BalloonPolicyState { current_target_mib: 2048u64, idle_shrink_ticks: 0u32 }
+
+    // Idle guest (160 MiB active workload out of 2048 MiB): first tick waits for hysteresis.
+    let idle = BalloonSample {
+        mem_total_kb: 2048u64 * 1024u64,
+        mem_available_kb: 1888u64 * 1024u64,
+        mem_cached_kb: 64u64 * 1024u64,
+        host_pressure: HostMemPressure.Normal,
+    }
+    assert step_balloon_policy(cfg, mut st, idle) is .None
+    assert st.idle_shrink_ticks == 1u32
+    // Second consecutive idle tick contracts smoothly by max 256 MiB step (2048 -> 1792).
+    let d1 = step_balloon_policy(cfg, mut st, idle)
+    assert d1 == Option<u64>.Some(1792u64)
+
+    // Simulate realistic Linux 6.12 virtio_balloon behavior where MemTotal stays at 2048 MiB
+    // while MemAvailable drops by (memory_mib - current_target_mib). Must contract smoothly
+    // to idle floor and NEVER oscillate back up!
+    for _i in 0u64..12u64 {
+        let inflated = cfg.memory_mib - st.current_target_mib
+        let avail_mib = if 1888u64 > inflated { 1888u64 - inflated } else { 0u64 }
+        let s = BalloonSample {
+            mem_total_kb: 2048u64 * 1024u64,
+            mem_available_kb: avail_mib * 1024u64,
+            mem_cached_kb: 64u64 * 1024u64,
+            host_pressure: HostMemPressure.Normal,
+        }
+        let _ = step_balloon_policy(cfg, mut st, s)
+    }
+    assert st.current_target_mib >= cfg.balloon_min_mib
+    assert st.current_target_mib <= 576u64
+    let settled = st.current_target_mib
+
+    // Verify settled state is oscillation-free on subsequent idle samples.
+    let inf_settled = cfg.memory_mib - settled
+    let steady_sample = BalloonSample {
+        mem_total_kb: 2048u64 * 1024u64,
+        mem_available_kb: (1888u64 - inf_settled) * 1024u64,
+        mem_cached_kb: 64u64 * 1024u64,
+        host_pressure: HostMemPressure.Normal,
+    }
+    assert step_balloon_policy(cfg, mut st, steady_sample) is .None
+
+    // Sudden memory spike drops MemAvailable to 64 MiB -> immediate expansion with ZERO cooldown!
+    let spike = BalloonSample {
+        mem_total_kb: 2048u64 * 1024u64,
+        mem_available_kb: 64u64 * 1024u64,
+        mem_cached_kb: 32u64 * 1024u64,
+        host_pressure: HostMemPressure.Normal,
+    }
+    let exp = step_balloon_policy(cfg, mut st, spike)
+    assert exp is .Some(_)
+    assert st.current_target_mib > settled
+    assert st.current_target_mib <= cfg.memory_mib
+
+    // Critical macOS memory pressure contracts aggressively on first tick while staying >= balloon_min_mib.
+    st.current_target_mib = 1536u64
+    let crit = BalloonSample {
+        mem_total_kb: 2048u64 * 1024u64,
+        mem_available_kb: 1350u64 * 1024u64,
+        mem_cached_kb: 64u64 * 1024u64,
+        host_pressure: HostMemPressure.Critical,
+    }
+    let crit_step = step_balloon_policy(cfg, mut st, crit)
+    assert crit_step == Option<u64>.Some(1024u64)
+    assert host_mem_pressure_from_code(2i32) == HostMemPressure.Critical
+    assert host_mem_pressure_str(HostMemPressure.Warn) == "warn"
+}
+
+test "normalize_posix_path_and_spaces_bind_translation" {
+    assert normalize_posix_path("/tmp//a/./b/../c/") == "/tmp/a/c"
+    assert normalize_posix_path("/") == "/"
+    let roots = HostMountRoots {
+        home_dir: "/var/fakehome/dev/",
+        tmp_dir: "/private/tmp/",
+        tmpdir_dir: "/var/folders/xx/yy/T/",
+    }
+    assert translate_host_path_to_guest("/var/fakehome/dev/My Dir/sub/../file", roots) == "/mnt/hosthome/My Dir/file"
+    assert translate_host_path_to_guest("/private/var/folders/xx/yy/T/a b/", roots) == "/mnt/hosttmpdir/a b"
+}

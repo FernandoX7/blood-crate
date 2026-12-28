@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_core
+
+pub const DNS_QTYPE_A: u16 = 1u16
+pub const DNS_QTYPE_AAAA: u16 = 28u16
+pub const DNS_QTYPE_ANY: u16 = 255u16
+pub const DNS_QCLASS_IN: u16 = 1u16
+pub const DNS_RCODE_NOERROR: u8 = 0u8
+pub const DNS_RCODE_NXDOMAIN: u8 = 3u8
+pub const DNS_RCODE_REFUSED: u8 = 5u8
+pub const DNS_DEFAULT_TTL_SEC: u32 = 5u32
+
+pub struct DnsQuery {
+    pub id: u16,
+    pub rd: bool,
+    pub qname: str,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub question_wire: Vec<u8>,
+}
+
+pub struct DnsContainerRecord {
+    pub label: str,
+    pub ipv4_be: u32,
+}
+
+pub struct DnsZoneSnapshot {
+    pub guest_ipv4_be: u32 = IPV4_LOOPBACK_BE,
+    pub containers: Vec<DnsContainerRecord> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DnsLookup {
+    AnswerA { ipv4_be: u32 },
+    NoData,
+    NxDomain,
+    Refused,
+}
+
+priv fn read_u16_be(data: [u8], at: u64) -> u16 {
+    let hi = data[at].to_u16()
+    let lo = data[at + 1u64].to_u16()
+    (hi << 8u16) | lo
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+/// Parses dotted IPv4 text (e.g. `"192.168.64.5"`) into big-endian `u32`.
+pub fn parse_ipv4_be(text: str) -> Option<u32> {
+    let clean = text.trim()
+    if clean.is_empty() {
+        return Option<u32>.None
+    }
+    let acc: u32 = 0u32
+    let octets: u64 = 0u64
+    let i: u64 = 0u64
+    let n = clean.len()
+    while i <= n {
+        let start = i
+        while i < n && clean.byte(i) != 46u8 {
+            i = i + 1u64
+        }
+        if i == start || i - start > 3u64 || octets >= 4u64 {
+            return Option<u32>.None
+        }
+        let val: u32 = 0u32
+        for k in start..i {
+            let b = clean.byte(k)
+            if b < 48u8 || b > 57u8 {
+                return Option<u32>.None
+            }
+            val = val * 10u32 + (b - 48u8).to_u32()
+        }
+        if val > 255u32 {
+            return Option<u32>.None
+        }
+        acc = (acc << 8u32) | val
+        octets = octets + 1u64
+        if i == n {
+            break
+        }
+        i = i + 1u64
+    }
+    if octets == 4u64 { Option<u32>.Some(acc) } else { Option<u32>.None }
+}
+
+/// Sanitizes a Docker container name into a lowercase RFC 1123 DNS label (`a-z`, `0-9`, `-`, max 63 chars).
+pub fn sanitize_dns_label(raw: str) -> str {
+    let trimmed = if raw.starts_with("/") { raw[1u64..raw.len()] } else { raw }
+    let out = std.bytes.Bytes.with_capacity(63u64)
+    for i in 0u64..trimmed.len() {
+        if out.len() >= 63u64 {
+            break
+        }
+        let b = trimmed.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 {
+            out.push_byte(b)
+        } else if b == 95u8 || b == 46u8 {
+            out.push_byte(45u8)
+        }
+    }
+    let s = (try out.to_str()).ok() ?? ""
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && s.byte(start) == 45u8 {
+        start = start + 1u64
+    }
+    while end > start && s.byte(end - 1u64) == 45u8 {
+        end = end - 1u64
+    }
+    s[start..end].clone()
+}
+
+/// Parses one RFC 1035 standard UDP DNS query packet with strict bounds checks (never traps on malformed input).
+pub fn parse_dns_query(packet: [u8]) -> Option<DnsQuery> {
+    if packet.len() < 17u64 || packet.len() > 512u64 {
+        return Option<DnsQuery>.None
+    }
+    let id = read_u16_be(packet, 0u64)
+    let flags = read_u16_be(packet, 2u64)
+    let qr = (flags >> 15u16) & 1u16
+    let opcode = (flags >> 11u16) & 0xFu16
+    let rd = ((flags >> 8u16) & 1u16) != 0u16
+    let qdcount = read_u16_be(packet, 4u64)
+    if qr != 0u16 || opcode != 0u16 || qdcount == 0u16 {
+        return Option<DnsQuery>.None
+    }
+
+    let pos: u64 = 12u64
+    let name_buf = std.bytes.Bytes.with_capacity(64u64)
+    let total_labels: u64 = 0u64
+    while true {
+        if pos >= packet.len() {
+            return Option<DnsQuery>.None
+        }
+        let llen = packet[pos].to_u64()
+        pos = pos + 1u64
+        if llen == 0u64 {
+            break
+        }
+        // Reject compression pointers in question or oversized labels (> 63 bytes).
+        if llen > 63u64 || llen > packet.len() - pos {
+            return Option<DnsQuery>.None
+        }
+        if total_labels > 0u64 {
+            name_buf.push_byte(46u8)
+        }
+        if name_buf.len() + llen > 253u64 {
+            return Option<DnsQuery>.None
+        }
+        for k in 0u64..llen {
+            let ch = packet[pos + k]
+            let low = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+            if low < 33u8 || low > 126u8 {
+                return Option<DnsQuery>.None
+            }
+            name_buf.push_byte(low)
+        }
+        pos = pos + llen
+        total_labels = total_labels + 1u64
+    }
+    if packet.len() - pos < 4u64 {
+        return Option<DnsQuery>.None
+    }
+    let qtype = read_u16_be(packet, pos)
+    let qclass = read_u16_be(packet, pos + 2u64)
+    let qend = pos + 4u64
+    let qname = (try name_buf.to_str()).ok() ?? ""
+    let qwire = std.bytes.Bytes.with_capacity(qend - 12u64)
+    qwire.push_bytes(packet[12u64..qend])
+    Option<DnsQuery>.Some(DnsQuery {
+        id,
+        rd,
+        qname,
+        qtype,
+        qclass,
+        question_wire: std.bytes.Bytes.into_vec(move qwire),
+    })
+}
+
+/// Resolves a parsed DNS query strictly within the isolated `.bloodcrate.local` zone.
+pub fn resolve_bloodcrate_dns(q: DnsQuery, zone: DnsZoneSnapshot) -> DnsLookup {
+    if q.qclass != DNS_QCLASS_IN && q.qclass != 255u16 {
+        return DnsLookup.Refused
+    }
+    let suffix = ".bloodcrate.local"
+    let target_ip = Option<u32>.None
+    if q.qname == DEFAULT_DNS_DOMAIN || q.qname == "host.bloodcrate.local" || q.qname == "localhost.bloodcrate.local" {
+        target_ip = Option<u32>.Some(IPV4_LOOPBACK_BE)
+    } else if q.qname == "vm.bloodcrate.local" || q.qname == "guest.bloodcrate.local" || q.qname == "linux.bloodcrate.local" {
+        let ip = if zone.guest_ipv4_be != 0u32 { zone.guest_ipv4_be } else { IPV4_LOOPBACK_BE }
+        target_ip = Option<u32>.Some(ip)
+    } else if q.qname.ends_with(suffix) && q.qname.len() > suffix.len() {
+        let host_part = q.qname[0u64..(q.qname.len() - suffix.len())]
+        for rec in zone.containers {
+            if !rec.label.is_empty() && rec.label == host_part {
+                let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
+                target_ip = Option<u32>.Some(ip)
+                break
+            }
+        }
+        if target_ip is .None {
+            return DnsLookup.NxDomain
+        }
+    } else {
+        return DnsLookup.Refused
+    }
+
+    let .Some(ipv4_be) = target_ip else {
+        return DnsLookup.NxDomain
+    }
+    if q.qtype == DNS_QTYPE_A || q.qtype == DNS_QTYPE_ANY {
+        DnsLookup.AnswerA { ipv4_be }
+    } else if q.qtype == DNS_QTYPE_AAAA {
+        // Explicit NOERROR/NODATA for AAAA so macOS mDNSResponder keeps using the A record.
+        DnsLookup.NoData
+    } else {
+        DnsLookup.NoData
+    }
+}
+
+/// Builds a wire-format RFC 1035 DNS UDP response packet for `q` and `lookup`.
+pub fn build_dns_response(q: DnsQuery, lookup: DnsLookup) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + q.question_wire.len())
+    let (rcode, ancount): (u8, u16) = match lookup {
+        .AnswerA { .. } => (DNS_RCODE_NOERROR, 1u16),
+        .NoData => (DNS_RCODE_NOERROR, 0u16),
+        .NxDomain => (DNS_RCODE_NXDOMAIN, 0u16),
+        .Refused => (DNS_RCODE_REFUSED, 0u16),
+    }
+    // QR=1 (0x8000), AA=1 (0x0400), RD copied (0x0100), RA=0, RCODE in low 4 bits.
+    let flags: u16 = 0x8400u16 | (if q.rd { 0x0100u16 } else { 0u16 }) | rcode.to_u16()
+    push_u16_be(mut out, q.id)
+    push_u16_be(mut out, flags)
+    push_u16_be(mut out, 1u16)
+    push_u16_be(mut out, ancount)
+    push_u16_be(mut out, 0u16)
+    push_u16_be(mut out, 0u16)
+    out.push_bytes(q.question_wire.view_of())
+
+    if lookup is .AnswerA { ipv4_be } {
+        // Compression pointer to question QNAME at offset 12 (0xC00C).
+        push_u16_be(mut out, 0xC00Cu16)
+        push_u16_be(mut out, DNS_QTYPE_A)
+        push_u16_be(mut out, DNS_QCLASS_IN)
+        out.push_u32_be(DNS_DEFAULT_TTL_SEC)
+        push_u16_be(mut out, 4u16)
+        out.push_u32_be(ipv4_be)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Formats the macOS `/etc/resolver/bloodcrate.local` file content pointing to `127.0.0.1:<port>`.
+pub fn format_macos_resolver_file(port: u16) -> str {
+    let p = if port == 0u16 { DEFAULT_DNS_PORT } else { port }
+    "# Managed by BloodCrate\nnameserver 127.0.0.1\nport $p\n"
+}
