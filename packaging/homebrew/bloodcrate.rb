@@ -13,7 +13,7 @@ cask "bloodcrate" do
   homepage "https://bloodcrate.com/"
 
   depends_on arch: :arm64
-  depends_on macos: :ventura
+  depends_on macos: :sequoia
 
   app "BloodCrate.app"
   binary "#{appdir}/BloodCrate.app/Contents/MacOS/bcrate"

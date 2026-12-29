@@ -187,6 +187,21 @@ sed \
   -e "s/__BUILD_VERSION__/${BUILD_VERSION}/g" \
   "$ROOT/packaging/macos/Info.plist.in" > "$APP_DIR/Contents/Info.plist"
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
+PLIST_MINOS="$(plutil -extract LSMinimumSystemVersion raw "$APP_DIR/Contents/Info.plist")"
+python3 - "$PLIST_MINOS" "$ROOT/dist/bloodcrate-gui" "$ROOT/dist/bloodcrate-daemon" "$ROOT/dist/bloodcrate-vmm" "$ROOT/dist/bcrate" <<'PY'
+import re, subprocess, sys
+def parse_ver(s: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in s.strip().split("."))
+plist_minos = parse_ver(sys.argv[1])
+for bpath in sys.argv[2:]:
+    out = subprocess.check_output(["otool", "-l", bpath], text=True)
+    m = re.search(r"cmd LC_BUILD_VERSION[\s\S]*?\bminos\s+([0-9]+(?:\.[0-9]+)*)", out)
+    if not m:
+        sys.exit(f"package-macos: missing LC_BUILD_VERSION minos on {bpath}")
+    bin_minos = parse_ver(m.group(1))
+    if bin_minos > plist_minos:
+        sys.exit(f"package-macos: {bpath} minos {m.group(1)} exceeds Info.plist LSMinimumSystemVersion {sys.argv[1]}")
+PY
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
 install -m 755 "$ROOT/dist/bloodcrate-gui" "$APP_DIR/Contents/MacOS/bloodcrate-gui"

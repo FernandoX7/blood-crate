@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.25"
+  BLOOD_VERSION: "0.0.26"
 
 jobs:
   verify:
@@ -21,15 +21,38 @@ jobs:
         run: |
           python3 -c "import yaml" 2>/dev/null || command -v ruby >/dev/null
 
-      - name: Install Blood toolchain
-        env:
-          BLOOD_TOOLCHAIN_AUTO: "1"
+      - name: Install SHA-256-verified Blood toolchain and ld.lld
         run: |
-          if ! command -v blood >/dev/null 2>&1; then
-            echo "Install Blood ${BLOOD_VERSION} before running manual macOS CI."
-            exit 1
+          set -euo pipefail
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            brew install lld
+            LLD_BIN="$(brew --prefix lld)/bin"
+            test -x "${LLD_BIN}/ld.lld"
+            echo "${LLD_BIN}" >> "$GITHUB_PATH"
+          fi
+          if ! command -v blood >/dev/null 2>&1 || ! blood --version | grep -Eq "^blood ${BLOOD_VERSION}([[:space:]]|$)"; then
+            ARCHIVE="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            INSTALL_DIR="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            curl -fsSL --retry 3 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+            curl -fsSL --retry 3 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+            (
+              cd "$TMP_DIR"
+              grep "  ${ARCHIVE}\$" SHA256SUMS.txt > archive.sha256
+              shasum -a 256 -c archive.sha256
+            )
+            rm -rf "$INSTALL_DIR"
+            mkdir -p "$INSTALL_DIR"
+            tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR"
+            test -x "${INSTALL_DIR}/blood"
+            test -s "${INSTALL_DIR}/std-store/sysroot.k2"
+            echo "${INSTALL_DIR}" >> "$GITHUB_PATH"
+            export PATH="${INSTALL_DIR}:${PATH}"
           fi
           blood --version
+          blood --version | grep -Eq "^blood ${BLOOD_VERSION}([[:space:]]|$)"
 
       - name: Run harness and workspace gate
         run: |

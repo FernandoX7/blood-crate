@@ -1,6 +1,6 @@
 # BloodCrate
 
-Lightweight, ultra-fast Linux VM runtime and Docker-compatible container engine for Apple Silicon macOS, built in **Blood 0.0.25** and Apple's `Virtualization.framework`.
+Lightweight, ultra-fast Linux VM runtime and Docker-compatible container engine for Apple Silicon macOS (macOS 15 Sequoia or newer), built in **Blood 0.0.26** and Apple's `Virtualization.framework`.
 
 ## Architecture Overview
 

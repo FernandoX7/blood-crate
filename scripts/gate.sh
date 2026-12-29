@@ -5,8 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "==> [1/7] AI harness, package isolation, CI quota, shell syntax & hygiene check"
+echo "==> [1/7] AI harness, toolchain parity, package isolation, CI quota, shell syntax & hygiene check"
 python3 scripts/check-harness.py
+python3 scripts/check-toolchain.py --offline
+python3 -m unittest scripts/test_check_toolchain.py
 for s in scripts/*.sh scripts/vm/*.sh; do
   if [ -f "$s" ]; then
     bash -n "$s"
@@ -47,8 +49,8 @@ blood lint --dead \
 echo "==> [4/7] blood test (dev)"
 blood test
 
-echo "==> [5/7] blood test --release --guard + VM fuzz regression lane"
-blood test --release --guard --skip-tag fuzz
+echo "==> [5/7] blood test --release --guard (all tests incl. fuzz) + VM fuzz regression lane"
+blood test --release --guard
 blood test --tag fuzz --fuzz 100
 
 echo "==> [6/7] macOS build + entitlements codesign + C stub -Werror check"

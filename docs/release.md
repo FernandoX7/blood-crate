@@ -4,8 +4,8 @@ This runbook documents reproducible Apple Silicon macOS packaging, zero-toolchai
 
 ## 1. Prerequisites
 
-- Apple Silicon Mac (`arm64`) running macOS 13 (Ventura) or newer (`codesign`, `security`, `xcrun notarytool`, `xcrun stapler`, `hdiutil`, `ditto`, `plutil`, `otool`, `spctl`, and `syspolicy_check` on macOS 14+).
-- Blood `0.0.25` toolchain matching [workspace.blood](../workspace.blood) (build machines only; end-user Macs installing `BloodCrate.app` require zero Blood compiler or musl sysroot).
+- Apple Silicon Mac (`arm64`) running macOS 15 (Sequoia) or newer (`codesign`, `security`, `xcrun notarytool`, `xcrun stapler`, `hdiutil`, `ditto`, `plutil`, `otool`, `spctl`, and `syspolicy_check`).
+- Blood `0.0.26` toolchain matching [workspace.blood](../workspace.blood) (build machines only; end-user Macs installing `BloodCrate.app` require zero Blood compiler or musl sysroot).
 - Hash-pinned Python venv for headless `.DS_Store` DMG layout:
 
 ```sh
@@ -29,8 +29,8 @@ Run the complete local verification suite on a clean `main` working tree before 
 
 ```sh
 ./scripts/gate.sh
-blood test --asan --skip-tag fuzz
-blood test --ubsan --skip-tag fuzz
+blood test --asan
+blood test --ubsan
 blood test --tag fuzz --fuzz 5s
 ./scripts/run-spike-proofs.sh
 ./scripts/verify-e2e.sh
@@ -72,7 +72,7 @@ BloodCrate.app/
       bcr -> bcrate                             (CLI shorthand symlink)
     Resources/
       Assets.car                                (compiled Liquid Glass AppIcon from AppIcon.icon via actool)
-      AppIcon.icns                              (backward-compatible macOS 13-15 icon + DMG volume icon)
+      AppIcon.icns                              (backward-compatible macOS 15 icon + DMG volume icon)
       MenuBarTemplate.pdf                       (Retina vector template glyph for macOS NSStatusItem)
       LICENSE-MIT
       LICENSE-APACHE
