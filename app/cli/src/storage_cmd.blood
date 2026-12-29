@@ -67,10 +67,12 @@ pub fn format_machines_lines(rows: [MachineRow], locale: bloodcrate_l10n.Locale)
         } else {
             bloodcrate_l10n.t(locale, "cli.machine_state_stopped")
         }
-        let ip = if r.guest_ip.is_empty() { "-" } else { r.guest_ip }
+        let ip = if r.guest_ip.is_empty() { "-" } else { std.text.escape_term_hazards(r.guest_ip) }
         let mem = "${r.memory_mib} MiB"
         let disk = bloodcrate_l10n.format_bytes(locale, r.disk_allocated_bytes)
-        let line = "${pad_col(r.name, 16u64)} ${pad_col(r.distro, 10u64)} ${pad_col(st, 10u64)} ${pad_col("${r.cpus}", 5u64)} ${pad_col(mem, 11u64)} ${pad_col(ip, 16u64)} $disk"
+        let s_name = std.text.escape_term_hazards(r.name)
+        let s_distro = std.text.escape_term_hazards(r.distro)
+        let line = "${pad_col(s_name, 16u64)} ${pad_col(s_distro, 10u64)} ${pad_col(st, 10u64)} ${pad_col("${r.cpus}", 5u64)} ${pad_col(mem, 11u64)} ${pad_col(ip, 16u64)} $disk"
         out.push(line)
     }
     out.push(bloodcrate_l10n.format_count(locale, "cli.machine_list_summary", rows.len()))
@@ -104,12 +106,12 @@ pub fn parse_snapshots_json(body: [u8]) -> Option<Vec<SnapshotRow>> {
 
 pub fn format_snapshots_lines(name: str, rows: [SnapshotRow], locale: bloodcrate_l10n.Locale) -> Vec<str> {
     if rows.is_empty() {
-        return [bloodcrate_l10n.t1(locale, "cli.machine_snapshot_empty", "name", name)]
+        return [bloodcrate_l10n.t1(locale, "cli.machine_snapshot_empty", "name", std.text.escape_term_hazards(name))]
     }
     let out: Vec<str> = [bloodcrate_l10n.t(locale, "cli.machine_snapshot_header")]
     for r in rows {
         let sz = bloodcrate_l10n.format_bytes(locale, r.allocated_bytes)
-        out.push("${pad_col(r.name, 24u64)} $sz")
+        out.push("${pad_col(std.text.escape_term_hazards(r.name), 24u64)} $sz")
     }
     out
 }
@@ -260,7 +262,7 @@ pub fn format_df_lines(rep: DfReportRow, locale: bloodcrate_l10n.Locale) -> Vec<
         } else {
             "0"
         }
-        out.push("${pad_col(m.name, 24u64)} ${pad_col(mst, 10u64)} ${pad_col(mlog, 14u64)} ${pad_col(malloc, 14u64)} $sn")
+        out.push("${pad_col(std.text.escape_term_hazards(m.name), 24u64)} ${pad_col(mst, 10u64)} ${pad_col(mlog, 14u64)} ${pad_col(malloc, 14u64)} $sn")
     }
 
     let targs: Vec<bloodcrate_l10n.L10nArg> = [
@@ -309,7 +311,7 @@ pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Local
     }
     for it in rep.items {
         let args: Vec<bloodcrate_l10n.L10nArg> = [
-            bloodcrate_l10n.arg("name", it.name),
+            bloodcrate_l10n.arg("name", std.text.escape_term_hazards(it.name)),
             bloodcrate_l10n.arg("before", bloodcrate_l10n.format_bytes(locale, it.before_bytes)),
             bloodcrate_l10n.arg("after", bloodcrate_l10n.format_bytes(locale, it.after_bytes)),
             bloodcrate_l10n.arg("reclaimed", bloodcrate_l10n.format_bytes(locale, it.reclaimed_bytes)),

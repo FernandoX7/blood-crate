@@ -103,6 +103,7 @@ priv fn draw_selected_machine_inspector(
                                 pal,
                                 GuiMsg.SnapRestore { name: m.name.clone(), snapshot: sn.name.clone() },
                             )
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_snapshot_restore", "name", sn.name))
                             draw_action_btn(
                                 mut v,
                                 "del",
@@ -111,6 +112,7 @@ priv fn draw_selected_machine_inspector(
                                 pal,
                                 GuiMsg.SnapDelete { name: m.name.clone(), snapshot: sn.name.clone() },
                             )
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_snapshot_delete", "name", sn.name))
                         }
                     }
                 }
@@ -139,6 +141,7 @@ pub fn draw_machines_pane(
             draw_status_badge(mut v, "cnt", cnt_lbl, StatusTone.Info, pal)
         }
         draw_action_btn(mut v, "ref", bloodcrate_l10n.t(loc, "gui.action_refresh"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.RefreshNow)
+        v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"))
     }
 
     let distros: Vec<str> = [
@@ -217,10 +220,14 @@ pub fn draw_machines_pane(
                     v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                         if m.running {
                             draw_action_btn(mut v, "sh", bloodcrate_l10n.t(loc, "gui.action_shell"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.OpenMachineTerm(m.name.clone()))
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_shell", "name", m.name))
                             draw_action_btn(mut v, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Stop })
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_stop", "name", m.name))
                         } else {
                             draw_action_btn(mut v, "strt", bloodcrate_l10n.t(loc, "gui.action_start"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Start })
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_start", "name", m.name))
                             draw_action_btn(mut v, "del", bloodcrate_l10n.t(loc, "gui.action_delete"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Delete })
+                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_delete", "name", m.name))
                         }
                     }
                 }

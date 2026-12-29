@@ -35,6 +35,8 @@ priv struct PipeSlot {
     minor: u8,
     vsock_fd: i32,
     phase: u8,
+    head_sent: bool,
+    body_sent_bytes: u64,
     tx: std.bytes.Bytes,
     rx: std.bytes.Bytes,
     body: std.bytes.Bytes,
@@ -54,6 +56,8 @@ priv fn new_pipe_slot() -> PipeSlot {
         minor: 1u8,
         vsock_fd: -1i32,
         phase: 0u8,
+        head_sent: false,
+        body_sent_bytes: 0u64,
         tx: std.bytes.Bytes.new(),
         rx: std.bytes.Bytes.new(),
         body: std.bytes.Bytes.new(),
@@ -64,9 +68,12 @@ priv fn new_pipe_slot() -> PipeSlot {
     }
 }
 
-priv fn close_pipe_slot(mut poller: std.sys.Poller, mut s: PipeSlot) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_pipe_slot(mut poller: std.sys.Poller, mut s: PipeSlot, pipe_tbl: DockerPipeTable) needs { std.sys.Net, std.sys.Poll } {
     if !s.active {
         return
+    }
+    if s.conn is .Some(cid) {
+        pipe_tbl.clear_cancelled(cid)
     }
     let _ = sync_raw_fd_interest(mut poller, s.vsock_fd, 0u64, mut s.reg, false, false)
     if s.vsock_fd >= 0i32 {
@@ -77,6 +84,8 @@ priv fn close_pipe_slot(mut poller: std.sys.Poller, mut s: PipeSlot) needs { std
     s.meta = Option<http.RequestMeta>.None
     s.vsock_fd = -1i32
     s.phase = 0u8
+    s.head_sent = false
+    s.body_sent_bytes = 0u64
     s.tx.clear()
     s.rx.clear()
     s.body.clear()
@@ -94,7 +103,10 @@ priv fn fail_pipe_slot(
 ) needs { std.sys.Net, std.sys.Poll } {
     if s.conn is .Some(cid) {
         if !pipe_tbl.is_cancelled(cid) {
-            if s.meta is .Some(m) {
+            if s.head_sent {
+                pipe_tbl.push_action(http.PipeAction.Abort { conn: cid })
+                handle.wake()
+            } else if s.meta is .Some(m) {
                 pipe_tbl.push_action(http.PipeAction.OpenFailed {
                     conn: cid,
                     meta: m,
@@ -105,16 +117,10 @@ priv fn fail_pipe_slot(
             }
         }
     }
-    close_pipe_slot(mut poller, mut s)
+    close_pipe_slot(mut poller, mut s, pipe_tbl)
 }
 
-priv fn finish_pipe_ok(
-    mut poller: std.sys.Poller,
-    mut s: PipeSlot,
-    has_body: bool,
-    pipe_tbl: DockerPipeTable,
-    handle: http.ServerHandle,
-) needs { std.sys.Net, std.sys.Poll } {
+priv fn open_pipe_head(mut s: PipeSlot, has_body: bool, pipe_tbl: DockerPipeTable, handle: http.ServerHandle) {
     if s.conn is .Some(cid) {
         if !pipe_tbl.is_cancelled(cid) {
             if s.meta is .Some(m) {
@@ -128,22 +134,30 @@ priv fn finish_pipe_ok(
                     minor: s.minor,
                     has_body,
                 })
-                if has_body {
-                    let b = std.mem.replace<std.bytes.Bytes>(mut s.body, std.bytes.Bytes.new())
-                    pipe_tbl.push_action(http.PipeAction.Chunk {
-                        conn: cid,
-                        meta: m,
-                        flight: s.flight,
-                        chunk: std.bytes.Bytes.into_vec(move b),
-                        done: true,
-                        minor: s.minor,
-                    })
-                }
+                s.head_sent = true
                 handle.wake()
             }
         }
     }
-    close_pipe_slot(mut poller, mut s)
+}
+
+priv fn emit_pipe_chunk(mut s: PipeSlot, done: bool, pipe_tbl: DockerPipeTable, handle: http.ServerHandle) {
+    if s.conn is .Some(cid) {
+        if !pipe_tbl.is_cancelled(cid) {
+            if s.meta is .Some(m) {
+                let b = std.mem.replace<std.bytes.Bytes>(mut s.body, std.bytes.Bytes.new())
+                pipe_tbl.push_action(http.PipeAction.Chunk {
+                    conn: cid,
+                    meta: m,
+                    flight: s.flight,
+                    chunk: std.bytes.Bytes.into_vec(move b),
+                    done,
+                    minor: s.minor,
+                })
+                handle.wake()
+            }
+        }
+    }
 }
 
 priv fn feed_pipe_body_chunk(
@@ -158,44 +172,48 @@ priv fn feed_pipe_body_chunk(
         if !chunk.is_empty() {
             s.dec.feed(chunk, mut s.body)
         }
-        if s.dec.failed || s.body.len() > MAX_UPSTREAM_BODY_BYTES {
+        if s.dec.failed {
             fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
             return
         }
         if s.dec.done {
-            finish_pipe_ok(mut poller, mut s, true, pipe_tbl, handle)
+            emit_pipe_chunk(mut s, true, pipe_tbl, handle)
+            close_pipe_slot(mut poller, mut s, pipe_tbl)
             return
+        }
+        if !s.body.is_empty() {
+            emit_pipe_chunk(mut s, false, pipe_tbl, handle)
         }
         if eof {
             fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
         }
     } else if s.head.content_length is .Some(cl) {
-        if cl > MAX_UPSTREAM_BODY_BYTES {
-            fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
-            return
-        }
-        if !chunk.is_empty() && s.body.len() < cl {
-            let rem = cl - s.body.len()
+        if !chunk.is_empty() && s.body_sent_bytes < cl {
+            let rem = cl - s.body_sent_bytes
             let take = if chunk.len() < rem { chunk.len() } else { rem }
             s.body.push_bytes(chunk[0u64..take])
+            s.body_sent_bytes = s.body_sent_bytes + take
         }
-        if s.body.len() >= cl {
-            finish_pipe_ok(mut poller, mut s, true, pipe_tbl, handle)
+        if s.body_sent_bytes >= cl {
+            emit_pipe_chunk(mut s, true, pipe_tbl, handle)
+            close_pipe_slot(mut poller, mut s, pipe_tbl)
             return
+        }
+        if !s.body.is_empty() {
+            emit_pipe_chunk(mut s, false, pipe_tbl, handle)
         }
         if eof {
             fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
         }
     } else {
         if !chunk.is_empty() {
-            if s.body.len() + chunk.len() > MAX_UPSTREAM_BODY_BYTES {
-                fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
-                return
-            }
             s.body.push_bytes(chunk)
         }
         if eof {
-            finish_pipe_ok(mut poller, mut s, true, pipe_tbl, handle)
+            emit_pipe_chunk(mut s, true, pipe_tbl, handle)
+            close_pipe_slot(mut poller, mut s, pipe_tbl)
+        } else if !s.body.is_empty() {
+            emit_pipe_chunk(mut s, false, pipe_tbl, handle)
         }
     }
 }
@@ -212,7 +230,7 @@ priv fn step_pipe_slot(
     }
     if s.conn is .Some(cid) {
         if pipe_tbl.is_cancelled(cid) {
-            close_pipe_slot(mut poller, mut s)
+            close_pipe_slot(mut poller, mut s, pipe_tbl)
             return
         }
     }
@@ -282,8 +300,10 @@ priv fn step_pipe_slot(
                     && s.head.status != 204u16
                     && s.head.status != 304u16
                     && !(s.head.status >= 100u16 && s.head.status < 200u16)
+                    && !(s.head.content_length is .Some(0u64))
+                open_pipe_head(mut s, has_body, pipe_tbl, handle)
                 if !has_body {
-                    finish_pipe_ok(mut poller, mut s, false, pipe_tbl, handle)
+                    close_pipe_slot(mut poller, mut s, pipe_tbl)
                     return
                 }
                 s.phase = 1u8
@@ -354,6 +374,8 @@ priv fn admit_pipe_job(
     slots[free_idx].minor = job.minor
     slots[free_idx].vsock_fd = std.os.into_raw(move vsock_fd)
     slots[free_idx].phase = 0u8
+    slots[free_idx].head_sent = false
+    slots[free_idx].body_sent_bytes = 0u64
     slots[free_idx].tx.clear()
     slots[free_idx].tx.push_bytes(job.req_wire.view_of())
     slots[free_idx].rx.clear()
@@ -402,11 +424,11 @@ pub fn run_pipe_reactor(
             }
             if slots[i].conn is .Some(cid) {
                 if pipe_tbl.is_cancelled(cid) {
-                    close_pipe_slot(mut poller, mut slots[i])
+                    close_pipe_slot(mut poller, mut slots[i], pipe_tbl)
                     continue
                 }
             }
-            if now >= slots[i].deadline_ns {
+            if !slots[i].head_sent && now >= slots[i].deadline_ns {
                 fail_pipe_slot(mut poller, mut slots[i], 502u16, pipe_tbl, handle)
                 continue
             }
@@ -444,6 +466,6 @@ pub fn run_pipe_reactor(
         }
     }
     for i in 0u64..slots.len() {
-        close_pipe_slot(mut poller, mut slots[i])
+        close_pipe_slot(mut poller, mut slots[i], pipe_tbl)
     }
 }

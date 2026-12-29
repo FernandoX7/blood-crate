@@ -32,7 +32,7 @@ pub fn extract_daemon_err(resp: UnixHttpResp, locale: bloodcrate_l10n.Locale) ->
     let cur = std.json.Cursor.new(resp.body.view_of())
     let msg = (try cur.str_or("message", "")).ok() ?? ""
     if !msg.is_empty() {
-        msg
+        std.text.escape_term_hazards(msg)
     } else {
         bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", "${resp.status}")
     }
@@ -81,8 +81,8 @@ pub fn cmd_machine_create(
                 let cdist = try { cur.str_or("distro", distro)? } catch { std.json.Bad { .. } => distro.clone() }
                 let ms = try { cur.u64_or("elapsed_ms", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("name", cname),
-                    bloodcrate_l10n.arg("distro", cdist),
+                    bloodcrate_l10n.arg("name", std.text.escape_term_hazards(cname)),
+                    bloodcrate_l10n.arg("distro", std.text.escape_term_hazards(cdist)),
                     bloodcrate_l10n.arg("ms", "$ms"),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.machine_created", args.view_of()))
@@ -133,7 +133,7 @@ pub fn cmd_machine_start(name: str, data_dir: Option<str>, locale: bloodcrate_l1
             if resp.status == 200u16 {
                 let cur = std.json.Cursor.new(resp.body.view_of())
                 let gip = (try cur.str_or("guest_ip", "")).ok() ?? ""
-                let ip_disp = if gip.is_empty() { "-" } else { gip }
+                let ip_disp = if gip.is_empty() { "-" } else { std.text.escape_term_hazards(gip) }
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
                     bloodcrate_l10n.arg("name", norm),
                     bloodcrate_l10n.arg("ip", ip_disp),
@@ -334,7 +334,7 @@ pub fn cmd_machine_export(name: str, output: str, data_dir: Option<str>, locale:
                 let sz = try { cur.u64_or("bytes", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
                     bloodcrate_l10n.arg("name", norm),
-                    bloodcrate_l10n.arg("path", abs_out),
+                    bloodcrate_l10n.arg("path", std.text.escape_term_hazards(abs_out)),
                     bloodcrate_l10n.arg("size", bloodcrate_l10n.format_bytes(locale, sz)),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.machine_exported", args.view_of()))
@@ -366,8 +366,8 @@ pub fn cmd_machine_import(name: str, input: str, data_dir: Option<str>, locale: 
         .Ok(resp) => {
             if resp.status == 200u16 {
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("name", name),
-                    bloodcrate_l10n.arg("path", abs_in),
+                    bloodcrate_l10n.arg("name", std.text.escape_term_hazards(name)),
+                    bloodcrate_l10n.arg("path", std.text.escape_term_hazards(abs_in)),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.machine_imported", args.view_of()))
                 0u8

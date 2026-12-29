@@ -267,11 +267,12 @@ pub fn draw_terminal_pane(
                 draw_status_badge(mut v, "st", status_lbl, status_tone, pal)
             }
             draw_action_btn(mut v, "close", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.CloseDetail)
+            v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_terminal"))
         }
         v.text("hint", bloodcrate_l10n.t(locale, "gui.term_hint"), muted_st)
         let lines = ts.visible_lines()
         let cur = ts.term.cursor()
-        // Wrap `scroll` in a `col` and attach `on_input` after it closes (`View.on_input` is a no-op on Scroll or before close).
+        // Wrap `scroll` in a `col` and attach `on_input_masked` after it closes so Move/Hover/Wheel probes skip scratch redraws.
         v.col("screen_wrap", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
             v.scroll("screen", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
                 for i in 0u64..lines.len() {
@@ -287,7 +288,11 @@ pub fn draw_terminal_pane(
                 }
             }
         }
-        v.on_input(|move ev| {
+        let term_mask = ui.InputMask.of(ui.InputMask.Flag.Down)
+            .with(ui.InputMask.Flag.Up)
+            .with(ui.InputMask.Flag.Key)
+            .with(ui.InputMask.Flag.Text)
+        v.on_input_masked(term_mask, |move ev| {
             match ev.kind {
                 .Down { .. } | .Up { .. } => ui.Reply<GuiMsg>.Take,
                 .Key { .. } | .Text { .. } => {
@@ -321,6 +326,7 @@ pub fn draw_terminal_pane(
                 pal,
                 GuiMsg.TermCmdSubmit,
             )
+            v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_send_command"))
         }
     }
 }
@@ -351,7 +357,9 @@ pub fn draw_log_viewer_pane(
             v.text("ttl", heading, title_st)
             v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                 draw_action_btn(mut v, "clr", bloodcrate_l10n.t(locale, "gui.action_clear"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.ClearLogs)
+                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_clear_logs"))
                 draw_action_btn(mut v, "cls", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.CloseDetail)
+                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_logs"))
             }
         }
         v.scroll("lines", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>

@@ -169,12 +169,23 @@ priv fn method_to_str(m: http.Method) -> str {
     }
 }
 
-priv fn should_forward_req_header(name: str, keep_upgrade: bool) -> bool {
-    if name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("expect")
-    {
+priv fn trim_http_ows(raw: [u8]) -> str {
+    let lo: u64 = 0u64
+    let hi = raw.len()
+    while lo < hi && (raw[lo] == 32u8 || raw[lo] == 9u8) {
+        lo = lo + 1u64
+    }
+    while hi > lo && (raw[hi - 1u64] == 32u8 || raw[hi - 1u64] == 9u8) {
+        hi = hi - 1u64
+    }
+    std.text.from_utf8_lossy(raw[lo..hi])
+}
+
+priv fn should_forward_req_header(name: str, val: str, keep_upgrade: bool) -> bool {
+    if !http.is_valid_request_header(name, val) {
+        return false
+    }
+    if name.eq_ignore_ascii_case("expect") {
         return false
     }
     if !keep_upgrade && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade")) {
@@ -213,9 +224,9 @@ pub fn build_upstream_http_request(
         if eol > pos {
             let colon = std.bytes.find_byte(raw_headers, pos, eol, 58u8)
             if colon > pos && colon < eol {
-                let hname = std.text.from_utf8_lossy(raw_headers[pos..colon]).trim()
-                let hval = std.text.from_utf8_lossy(raw_headers[(colon + 1u64)..eol]).trim()
-                if should_forward_req_header(hname, keep_upgrade) {
+                let hname = std.text.from_utf8_lossy(raw_headers[pos..colon])
+                let hval = trim_http_ows(raw_headers[(colon + 1u64)..eol])
+                if should_forward_req_header(hname, hval, keep_upgrade) {
                     if hname.eq_ignore_ascii_case("connection") {
                         saw_conn = true
                     }

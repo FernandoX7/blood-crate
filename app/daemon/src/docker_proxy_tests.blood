@@ -232,3 +232,75 @@ test "pull_stream_cancel_on_close_reclaims_slot_and_closes_fd" {
         pulls.close_all()
     }
 }
+
+test "build_upstream_http_request_validates_headers_and_preserves_upgrade" {
+    let raw_hdrs = std.bytes.Bytes.new()
+    raw_hdrs.push_str("Host: evil.invalid\r\n")
+    raw_hdrs.push_str("Content-Length: 999\r\n")
+    raw_hdrs.push_str("Transfer-Encoding: chunked\r\n")
+    raw_hdrs.push_str("Expect: 100-continue\r\n")
+    raw_hdrs.push_str("Bad Name: dropped\r\n")
+    raw_hdrs.push_str("X-Space : dropped\r\n")
+    raw_hdrs.push_str("X-Control: bad")
+    raw_hdrs.push_byte(0u8)
+    raw_hdrs.push_str("val\r\n")
+    raw_hdrs.push_str("X-Bare-Cr: bad\rval\r\n")
+    raw_hdrs.push_str("Connection: keep-alive, Content-Length\r\n")
+    raw_hdrs.push_str("Content-Type: application/json\r\n")
+    raw_hdrs.push_str("X-Registry-Auth: dGVzdA==\r\n")
+    raw_hdrs.push_str("Connection: Upgrade\r\n")
+    raw_hdrs.push_str("Upgrade: tcp\r\n")
+    let upg_bytes = build_upstream_http_request(
+        http.Method.Post,
+        std.bytes.of_str("/v1.45/containers/abc/attach").view_of(),
+        std.bytes.of_str("stream=1&stdin=1").view_of(),
+        raw_hdrs.view_of(),
+        b"",
+        true,
+    )
+    let upg_txt = upg_bytes.to_str()?
+    assert upg_txt.starts_with("POST /v1.45/containers/abc/attach?stream=1&stdin=1 HTTP/1.1\r\nHost: localhost\r\n")
+    assert upg_txt.contains("Content-Type: application/json\r\n")
+    assert upg_txt.contains("X-Registry-Auth: dGVzdA==\r\n")
+    assert upg_txt.contains("Connection: Upgrade\r\n")
+    assert upg_txt.contains("Upgrade: tcp\r\n")
+    assert !upg_txt.contains("evil.invalid")
+    assert !upg_txt.contains("999")
+    assert !upg_txt.contains("Transfer-Encoding")
+    assert !upg_txt.contains("Expect:")
+    assert !upg_txt.contains("Bad Name")
+    assert !upg_txt.contains("X-Space")
+    assert !upg_txt.contains("X-Control")
+    assert !upg_txt.contains("X-Bare-Cr")
+    assert !upg_txt.contains("keep-alive, Content-Length")
+
+    let std_bytes = build_upstream_http_request(
+        http.Method.Get,
+        std.bytes.of_str("/_ping").view_of(),
+        b"",
+        raw_hdrs.view_of(),
+        b"",
+        false,
+    )
+    let std_txt = std_bytes.to_str()?
+    assert std_txt.contains("Content-Type: application/json\r\n")
+    assert std_txt.contains("Connection: close\r\n")
+    assert !std_txt.contains("Connection: Upgrade")
+    assert !std_txt.contains("Upgrade: tcp")
+}
+
+test "pipe_table_cancel_and_clear_semantics_stay_bounded" {
+    let tbl = DockerPipeTable.new()
+    defer tbl.release()
+    let cid = http.ConnId { slot: 7u32, gen: 3u32 }
+    assert !tbl.is_cancelled(cid)
+    tbl.mark_cancelled(cid)
+    assert tbl.is_cancelled(cid)
+    tbl.mark_cancelled(cid)
+    tbl.clear_cancelled(cid)
+    assert !tbl.is_cancelled(cid)
+    for g in 1u32..=300u32 {
+        tbl.mark_cancelled(http.ConnId { slot: 1u32, gen: g })
+    }
+    assert tbl.is_cancelled(http.ConnId { slot: 1u32, gen: 300u32 })
+}

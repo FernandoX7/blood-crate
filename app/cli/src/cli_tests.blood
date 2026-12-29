@@ -380,3 +380,74 @@ test "cli_bootstrap_error_extraction_and_utf8_truncation" {
     assert cut == "abc"
     assert truncate_utf8_detail("short", 10u64) == "short"
 }
+
+test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
+    let evil_ansi = "web\x1b[31mred\x1b]0;spoof\x07"
+    let evil_bidi = "safe\u{202E}txt\r\ninjected"
+
+    let ps_lines = format_ps_lines([ContainerRow {
+        id: "abc\x1b[2J",
+        image: evil_ansi.clone(),
+        status: "Up\r\nFake",
+        name: evil_bidi.clone(),
+    }], bloodcrate_l10n.Locale.En)
+    let ps_row = ps_lines[1u64]
+    assert !ps_row.contains("\x1b") && !ps_row.contains("\x07") && !ps_row.contains("\u{202E}")
+    assert !ps_row.contains("\r") && !ps_row.contains("\n")
+    assert ps_row.contains("\\x1b") && ps_row.contains("\\u{202e}") && ps_row.contains("\\r\\n")
+
+    let img_lines = format_images_lines([ImageRow {
+        repo: evil_ansi.clone(),
+        tag: evil_bidi.clone(),
+        id: "deadbeef\x07",
+        size: 1024u64,
+    }], bloodcrate_l10n.Locale.En)
+    let img_row = img_lines[1u64]
+    assert !img_row.contains("\x1b") && !img_row.contains("\u{202E}") && !img_row.contains("\x07")
+    assert img_row.contains("\\x1b") && img_row.contains("\\u{202e}")
+
+    let st_lines = format_status_lines(StatusInfo {
+        vm_running: true,
+        guest_ip: "192.168.64.2\x1b[0m",
+        dns_port: 10053u64,
+        dns_domain: "bad\u{202E}.local",
+        docker_sock: "/tmp/a\nb.sock",
+        disk_path: "/tmp/d\x07.raw",
+    }, Option<u64>.None, bloodcrate_l10n.Locale.En)
+    let st_joined = std.text.join(st_lines, " | ")
+    assert !st_joined.contains("\x1b") && !st_joined.contains("\u{202E}") && !st_joined.contains("\x07")
+    assert !st_joined.contains("\n")
+    assert st_joined.contains("\\x1b") && st_joined.contains("\\u{202e}") && st_joined.contains("\\n")
+
+    let m_lines = format_machines_lines([MachineRow {
+        name: evil_bidi.clone(),
+        distro: "alpine\x1b[1m",
+        running: true,
+        cpus: 2u64,
+        memory_mib: 512u64,
+        guest_ip: "10.0.0.2\r\n",
+    }], bloodcrate_l10n.Locale.En)
+    let m_row = m_lines[1u64]
+    assert !m_row.contains("\x1b") && !m_row.contains("\u{202E}") && !m_row.contains("\r") && !m_row.contains("\n")
+
+    let snap_lines = format_snapshots_lines("m\x1b[31m", [SnapshotRow { name: evil_ansi.clone(), allocated_bytes: 4096u64 }], bloodcrate_l10n.Locale.En)
+    assert !snap_lines[1u64].contains("\x1b") && snap_lines[1u64].contains("\\x1b")
+    let snap_empty = format_snapshots_lines("m\u{202E}x", [], bloodcrate_l10n.Locale.En)
+    assert !snap_empty[0u64].contains("\u{202E}") && snap_empty[0u64].contains("\\u{202e}")
+
+    let df_lines = format_df_lines(DfReportRow {
+        machines: [MachineRow { name: evil_ansi.clone(), running: false }],
+    }, bloodcrate_l10n.Locale.En)
+    let df_joined = std.text.join(df_lines, " | ")
+    assert !df_joined.contains("\x1b") && df_joined.contains("\\x1b")
+
+    let cmp_lines = format_compact_lines(CompactReportRow {
+        items: [CompactItemRow { name: evil_bidi.clone() }],
+    }, bloodcrate_l10n.Locale.En)
+    assert !cmp_lines[1u64].contains("\u{202E}") && cmp_lines[1u64].contains("\\u{202e}")
+
+    let resp_body = std.bytes.of_str("{\"message\":\"err\\u001b[31m\\u202eboom\\nnext\"}")
+    let daemon_err = extract_daemon_err(UnixHttpResp { status: 500u16, body: move resp_body }, bloodcrate_l10n.Locale.En)
+    assert !daemon_err.contains("\x1b") && !daemon_err.contains("\u{202E}") && !daemon_err.contains("\n")
+    assert daemon_err.contains("\\x1b") && daemon_err.contains("\\u{202e}") && daemon_err.contains("\\n")
+}

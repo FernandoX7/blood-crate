@@ -150,7 +150,7 @@ pub fn main() -> u8 {
             config: http.Config {
                 max_body: MAX_DOCKER_REQ_BODY,
                 idle_ms: 300000u64,
-                write_ms: 120000u64,
+                write_ms: 30000u64,
             },
             max_conns: 128u64,
             drain_ms: 3000u64,

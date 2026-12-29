@@ -282,7 +282,7 @@ pub fn format_status_lines(
     let up_s = info.vm_uptime_ms
     lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_uptime", "ms", "$up_s"))
     if !info.guest_ip.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_guest_ip", "ip", info.guest_ip))
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_guest_ip", "ip", std.text.escape_term_hazards(info.guest_ip)))
     }
     if info.rosetta_enabled {
         lines.push(bloodcrate_l10n.t(locale, "cli.status_rosetta_on"))
@@ -296,7 +296,11 @@ pub fn format_status_lines(
     }
     if info.dns_port > 0u64 {
         let dp_s = info.dns_port
-        let dom = if info.dns_domain.is_empty() { bloodcrate_core.DEFAULT_DNS_DOMAIN } else { info.dns_domain.clone() }
+        let dom = if info.dns_domain.is_empty() {
+            bloodcrate_core.DEFAULT_DNS_DOMAIN
+        } else {
+            std.text.escape_term_hazards(info.dns_domain)
+        }
         let dns_args: Vec<bloodcrate_l10n.L10nArg> = [
             bloodcrate_l10n.arg("port", "$dp_s"),
             bloodcrate_l10n.arg("domain", dom),
@@ -316,10 +320,10 @@ pub fn format_status_lines(
         lines.push(bloodcrate_l10n.format_count(locale, "cli.containers_running", n))
     }
     if !info.docker_sock.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", info.docker_sock))
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", std.text.escape_term_hazards(info.docker_sock)))
     }
     if !info.disk_path.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_disk", "disk", info.disk_path))
+        lines.push(bloodcrate_l10n.t1(locale, "cli.status_disk", "disk", std.text.escape_term_hazards(info.disk_path)))
     }
     lines
 }
@@ -332,10 +336,10 @@ pub fn format_ps_lines(rows: Vec<ContainerRow>, locale: bloodcrate_l10n.Locale) 
     }
     lines.push(bloodcrate_l10n.t(locale, "cli.ps_header"))
     for r in rows {
-        let c0 = pad_col(r.id, 14u64)
-        let c1 = pad_col(r.image, 22u64)
-        let c2 = pad_col(r.status, 22u64)
-        let c3 = r.name
+        let c0 = pad_col(std.text.escape_term_hazards(r.id), 14u64)
+        let c1 = pad_col(std.text.escape_term_hazards(r.image), 22u64)
+        let c2 = pad_col(std.text.escape_term_hazards(r.status), 22u64)
+        let c3 = std.text.escape_term_hazards(r.name)
         lines.push("$c0 $c1 $c2 $c3")
     }
     lines.push(bloodcrate_l10n.format_count(locale, "cli.ps_summary", rows.len()))
@@ -350,9 +354,9 @@ pub fn format_images_lines(rows: Vec<ImageRow>, locale: bloodcrate_l10n.Locale) 
     }
     lines.push(bloodcrate_l10n.t(locale, "cli.images_header"))
     for r in rows {
-        let c0 = pad_col(r.repo, 24u64)
-        let c1 = pad_col(r.tag, 12u64)
-        let c2 = pad_col(r.id, 14u64)
+        let c0 = pad_col(std.text.escape_term_hazards(r.repo), 24u64)
+        let c1 = pad_col(std.text.escape_term_hazards(r.tag), 12u64)
+        let c2 = pad_col(std.text.escape_term_hazards(r.id), 14u64)
         let c3 = bloodcrate_l10n.format_bytes(locale, r.size)
         lines.push("$c0 $c1 $c2 $c3")
     }

@@ -415,3 +415,71 @@ test "scene_click_start_runtime_enters_bootstrap_progress_banner" {
     apply_backend_event(mut h.state, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
     assert !h.state.bootstrapping
 }
+
+priv struct A11yCaptureShell {
+    pub names: str = "",
+    pub updates: u64 = 0u64,
+}
+
+impl ui.engine.Backend for A11yCaptureShell {
+    fn present(mut sh: A11yCaptureShell, _d: ui.engine.Decl, _s: ui.engine.Shown, _o: ui.engine.Projected, _k: ui.engine.FrameKind) { let _ = sh.updates }
+    fn access(mut sh: A11yCaptureShell, a: ui.engine.Access) {
+        sh.updates = sh.updates + 1u64
+        sh.names = std.text.from_utf8_lossy(a.curr.name_bytes())
+    }
+    fn fullscreen(mut sh: A11yCaptureShell) { let _ = sh.updates }
+    fn projects_paint() -> bool { false }
+}
+
+test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels_localize" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = A11yCaptureShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connecting = false
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    assert sh.updates > 0u64
+    assert sh.names.contains("Switch to light appearance") && sh.names.contains("Switch interface language to Spanish")
+    assert sh.names.contains("Stop container web") && sh.names.contains("Close terminal drawer")
+
+    // Move and Wheel over screen_wrap must NOT trigger scratch draw probes under on_input_masked.
+    let wrap_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("screen_wrap")
+    let .Some(wr) = sc.rect_of(wrap_id) else { assert false; return }
+    let cx = wr.x + wr.w / 2.0
+    let cy = wr.y + wr.h / 2.0
+    let probe_draws = std.sync.Atomic.new<u64>(0u64)
+    for ev in [ui.Input.Move { x: cx, y: cy }, ui.Input.Wheel { x: cx, y: cy, dx: 0.0, dy: -24.0 }] {
+        sc.input_with(
+            mut h,
+            ev,
+            |hh, mut v| { let _ = probe_draws.fetch_add(1u64, std.sync.Ordering.Relaxed); draw_app(hh.state, mut v) },
+            |mut hh, move msg, move cmds| { update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds); move cmds },
+        )
+    }
+    assert probe_draws.load(std.sync.Ordering.Relaxed) == 0u64
+
+    // Click the topbar language switcher to switch to Spanish and confirm a11y labels localize.
+    let lg_id = ui.Id.root().child("root").child("main").child("topbar").child("tb_r").child("lg_btn")
+    let .Some(lr) = sc.rect_of(lg_id) else { assert false; return }
+    let lx = lr.x + lr.w / 2.0
+    let ly = lr.y + lr.h / 2.0
+    for ev in [ui.Input.Down { x: lx, y: ly }, ui.Input.Up { x: lx, y: ly }] {
+        sc.input_with(
+            mut h,
+            ev,
+            |hh, mut v| draw_app(hh.state, mut v),
+            |mut hh, move msg, move cmds| { update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds); move cmds },
+        )
+    }
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    assert h.state.locale == bloodcrate_l10n.Locale.Es
+    assert sh.names.contains("Cambiar a apariencia clara") && sh.names.contains("Cambiar idioma de interfaz a ingles")
+    assert sh.names.contains("Detener contenedor web") && sh.names.contains("Cerrar panel de terminal")
+}

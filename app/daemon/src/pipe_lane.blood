@@ -75,6 +75,13 @@ pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
                 return
             }
         }
+        if st.cancelled.len() >= 256u64 {
+            let trimmed: Vec<http.ConnId> = []
+            for i in 128u64..st.cancelled.len() {
+                trimmed.push(st.cancelled[i])
+            }
+            st.cancelled = move trimmed
+        }
         st.cancelled.push(conn)
     })
 }
@@ -170,7 +177,11 @@ pub layer DockerPipeLane(
     ) -> bool {
         false
     }
-    fn finish_conn(_reactor_id: u64, mut _poll: std.sys.Poller, conn: http.ConnId, _abort: bool, _now_ns: u64) {
-        pipe_tbl.clear_cancelled(conn)
+    fn finish_conn(_reactor_id: u64, mut _poll: std.sys.Poller, conn: http.ConnId, abort: bool, _now_ns: u64) {
+        if abort {
+            pipe_tbl.mark_cancelled(conn)
+        } else {
+            pipe_tbl.clear_cancelled(conn)
+        }
     }
 }

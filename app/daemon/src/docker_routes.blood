@@ -27,6 +27,8 @@ priv const RT_CONTAINERS_JSON: u32 = 38u32
 priv const RT_V_CONTAINERS_JSON: u32 = 39u32
 priv const RT_CONTAINERS_LOGS: u32 = 40u32
 priv const RT_V_CONTAINERS_LOGS: u32 = 41u32
+priv const RT_EVENTS: u32 = 48u32
+priv const RT_V_EVENTS: u32 = 49u32
 priv const RT_BUILD: u32 = 42u32
 priv const RT_V_BUILD: u32 = 43u32
 priv const RT_CONTAINERS_INSPECT: u32 = 44u32
@@ -64,9 +66,22 @@ priv fn is_streaming_route(route_id: u32, head: UpstreamHead, is_head: bool) -> 
         || route_id == RT_V_IMAGES_CREATE
         || route_id == RT_BUILD
         || route_id == RT_V_BUILD
-        || route_id == RT_CONTAINERS_LOGS
-        || route_id == RT_V_CONTAINERS_LOGS
         || head.is_chunked
+}
+
+priv fn make_pipe_outcome(req: http.Request, pipe_tbl: DockerPipeTable, locale: bloodcrate_l10n.Locale) -> http.Outcome {
+    let req_wire = build_upstream_http_request(
+        req.method(),
+        req.path(),
+        req.query(),
+        raw_req_headers_slice(req),
+        req.body_bytes(),
+        false,
+    )
+    let .Some(flight) = pipe_tbl.register_req(std.bytes.Bytes.into_vec(move req_wire)) else {
+        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
+    }
+    http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight }
 }
 
 priv fn is_create_container_route(route_id: u32) -> bool {
@@ -238,23 +253,7 @@ priv fn handle_upgrade_request(
 
     let req_proto_opt = req.header("Upgrade")
     let .Some(req_proto) = req_proto_opt else {
-        // Non-upgrade call on an Upgrade route (e.g. `POST /exec/{id}/start` `Detach: true`):
-        // offload completely off the Exchange loop through `DockerPipeLane`.
-        let req_wire = build_upstream_http_request(
-            req.method(),
-            req.path(),
-            req.query(),
-            raw_req_headers_slice(req),
-            req.body_bytes(),
-            false,
-        )
-        let .Some(flight) = pipe_tbl.register_req(std.bytes.Bytes.into_vec(move req_wire)) else {
-            return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
-        }
-        return http.Outcome.Pipe {
-            upstream: http.ClientRequest.get("http://localhost/"),
-            flight,
-        }
+        return make_pipe_outcome(req, pipe_tbl, locale)
     }
 
     let attach_cid = ""
@@ -306,6 +305,10 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         route_kind: http.RouteKind.Reply,
         body_plan: http.BodyPlan.Worker { max_bytes: Option<u64>.Some(MAX_DOCKER_REQ_BODY) },
     }
+    let sp = http.RoutePolicy {
+        route_kind: http.RouteKind.Reply,
+        body_plan: http.BodyPlan.Buffer { max_bytes: Option<u64>.Some(65536u64) },
+    }
     let up = http.RoutePolicy {
         route_kind: http.RouteKind.Upgrade,
         body_plan: http.BodyPlan.Buffer { max_bytes: Option<u64>.Some(1048576u64) },
@@ -324,7 +327,8 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     add_pair(mut b, http.Method.Delete, "/containers/{id}", RT_CONTAINERS_DELETE, RT_V_CONTAINERS_DELETE, wp)?
     add_pair(mut b, http.Method.Get, "/containers/json", RT_CONTAINERS_JSON, RT_V_CONTAINERS_JSON, wp)?
     add_pair(mut b, http.Method.Get, "/containers/{id}/json", RT_CONTAINERS_INSPECT, RT_V_CONTAINERS_INSPECT, wp)?
-    add_pair(mut b, http.Method.Get, "/containers/{id}/logs", RT_CONTAINERS_LOGS, RT_V_CONTAINERS_LOGS, wp)?
+    add_pair(mut b, http.Method.Get, "/containers/{id}/logs", RT_CONTAINERS_LOGS, RT_V_CONTAINERS_LOGS, sp)?
+    add_pair(mut b, http.Method.Get, "/events", RT_EVENTS, RT_V_EVENTS, sp)?
     add_pair(mut b, http.Method.Post, "/build", RT_BUILD, RT_V_BUILD, wp)?
 
     add_pair(mut b, http.Method.Post, "/containers/{id}/attach", RT_CONTAINERS_ATTACH, RT_V_CONTAINERS_ATTACH, up)?
@@ -417,6 +421,11 @@ pub layer DockerExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == RT_CONTAINERS_LOGS || meta.route_id == RT_V_CONTAINERS_LOGS
+            || meta.route_id == RT_EVENTS || meta.route_id == RT_V_EVENTS
+        {
+            return make_pipe_outcome(req, pipe_tbl, locale)
+        }
         if meta.route_id == RT_CONTAINERS_ATTACH
             || meta.route_id == RT_V_CONTAINERS_ATTACH
             || meta.route_id == RT_EXEC_START
