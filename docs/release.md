@@ -114,7 +114,7 @@ Production releases MUST use [scripts/release/sign-macos.py](../scripts/release/
 After Developer ID signing and notarization, install `BloodCrate.app` to `/Applications` (by dragging from `dist/signed/BloodCrate-0.1.0-arm64.dmg` or extracting `dist/signed/BloodCrate-0.1.0-arm64.zip` via `ditto -x -k`) and verify all three release-day acceptance checks on Apple Silicon macOS:
 
 ```sh
-# 1. macOS 14+ distribution policy & Gatekeeper verification
+# 1. macOS 15+ distribution policy & Gatekeeper verification
 /usr/bin/syspolicy_check distribution /Applications/BloodCrate.app
 spctl --assess --type execute --verbose=4 /Applications/BloodCrate.app
 xcrun stapler validate /Applications/BloodCrate.app
