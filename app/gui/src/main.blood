@@ -90,6 +90,8 @@ priv fn detect_system_gui_locale() -> bloodcrate_l10n.Locale needs {
 pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
     if state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {
         ui.PointerCursor.ResizeNS
+    } else if state.pointer_hot.load(std.sync.Ordering.Acquire) {
+        ui.PointerCursor.Pointer
     } else {
         ui.PointerCursor.Default
     }
@@ -110,7 +112,7 @@ pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
         kind: ui.app.WindowKind.Standard {
             initial_size: ui.Size.new(state.window_w, state.window_h),
             min: Option<ui.Size>.Some(ui.Size.new(TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)),
-            toolbar: ui.app.Toolbar.None,
+            toolbar: ui.app.Toolbar.Unified { sidebar_w: TOK_SIDEBAR_WIDTH },
             close: ui.app.ClosePolicy.Ask,
             visible: state.window_visible,
             tabbed: false,

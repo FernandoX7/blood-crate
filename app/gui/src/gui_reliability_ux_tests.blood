@@ -290,13 +290,13 @@ test "appearance_3way_live_sync_macos_locale_and_select_dropdown_ux" {
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
     // Topbar must have no Light/Spanish toggle buttons.
-    assert sc.rect_of(ui.Id.root().child("root").child("main").child("topbar").child("tb_r")) is .None
+    assert sc.rect_of(app_root_id().child("main").child("topbar").child("tb_r")) is .None
 
     // Live OS appearance change updates effective theme when on ThemePref.System, ignored when overridden to Light.
     assert h.state.theme_pref == ThemePref.System && h.state.theme == ThemeMode.Dark
     apply_backend_event(mut h.state, BackendEvent.SystemAppearanceChanged { dark: false })
     assert h.state.theme == ThemeMode.Light
-    let ctrl = ui.Id.root().child("root").child("main").child("body").child("set_scroll").child("ctrl_card")
+    let ctrl = app_root_id().child("main").child("body").child("set_scroll").child("ctrl_card")
     let .Some(sr) = sc.rect_of(ctrl.child("th_r").child("th_seg")) else { assert false; return }
     let third = sr.w / 3.0
     click_ux_rect(mut sc, mut sh, mut h, ui.Rect { x: sr.x + third + third, y: sr.y, w: third, h: sr.h })
@@ -329,7 +329,7 @@ test "appearance_3way_live_sync_macos_locale_and_select_dropdown_ux" {
     // Reopen and close via tab switch.
     click_ux_rect(mut sc, mut sh, mut h, tr2)
     assert h.state.lang_menu_open
-    let .Some(nav_c) = sc.rect_of(ui.Id.root().child("root").child("sidebar").child("nav_c")) else { assert false; return }
+    let .Some(nav_c) = sc.rect_of(app_root_id().child("sidebar").child("nav_c")) else { assert false; return }
     click_ux_rect(mut sc, mut sh, mut h, nav_c)
     assert h.state.tab == GuiTab.Containers && !h.state.lang_menu_open
 }
@@ -343,7 +343,7 @@ test "drawer_drag_resize_cursor_expand_restore_autofocus_and_vm_shell_ergonomics
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
     // 1. Click container row Terminal button -> opens terminal, auto-focuses screen_wrap, no cmdbar/hint.
-    let body = ui.Id.root().child("root").child("main").child("body")
+    let body = app_root_id().child("main").child("body")
     let .Some(sh_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("sh")) else { assert false; return }
     click_ux_rect(mut sc, mut sh, mut h, sh_r)
     assert h.state.detail_mode == ContainerDetailMode.Terminal

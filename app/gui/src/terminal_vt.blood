@@ -6,9 +6,12 @@ priv const MAX_TERM_ROWS: u64 = 120u64
 priv const MIN_TERM_COLS: u64 = 40u64
 priv const MAX_TERM_COLS: u64 = 240u64
 
+pub fn app_root_id() -> ui.Id {
+    ui.Id.root().child("stage").child("root")
+}
+
 pub fn term_screen_id() -> ui.Id {
-    ui.Id.root()
-        .child("root")
+    app_root_id()
         .child("main")
         .child("body")
         .child("term_drawer")
@@ -71,9 +74,9 @@ pub fn effective_detail_panel_h(state: AppState) -> f32 {
 
 pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
     let h_chrome = TOK_SIDEBAR_WIDTH
-        + TOK_SPACE_LG + TOK_SPACE_LG
+        + TOK_SPACE_WORKSPACE_X + TOK_SPACE_WORKSPACE_X
         + TOK_SPACE_MD + TOK_SPACE_MD
-        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
     let eff_w = if std.f32.is_finite(win_w) && win_w > h_chrome {
         win_w - h_chrome
     } else {

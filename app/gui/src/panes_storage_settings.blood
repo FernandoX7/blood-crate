@@ -21,16 +21,19 @@ pub fn draw_storage_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
     pal: ThemePalette,
+    mut tip: HoverTipSink,
 ) {
     let loc = state.locale
-    let th = ui_theme_for(state.theme)
+    let mode = state.theme
+    let th = ui_theme_for(mode)
     let st = state.snap.storage
-    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
-    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
-    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let scroll_st = scroll_list_style(mut v)
 
-    v.row("s_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+    v.row("s_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.text("t", bloodcrate_l10n.t(loc, "gui.storage_title"), title_st)
         v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
             let cmp_lbl = if state.compacting {
@@ -38,21 +41,37 @@ pub fn draw_storage_pane(
             } else {
                 bloodcrate_l10n.t(loc, "gui.storage_compact_btn")
             }
-            draw_action_btn(
+            draw_icon_action_btn(
                 mut v,
                 "compact",
+                "sparkles",
                 cmp_lbl,
                 BtnSpec { variant: ActionVariant.Primary, compact: false, disabled: state.compacting || !state.snap.telemetry.connected },
                 pal,
+                mode,
                 GuiMsg.CompactStorage,
+                bloodcrate_l10n.t(loc, "gui.tip_compact_storage"),
+                mut tip,
             )
-            draw_action_btn(mut v, "ref", bloodcrate_l10n.t(loc, "gui.action_refresh"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.RefreshNow)
-            v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"))
+            draw_square_icon_btn(
+                mut v,
+                "ref",
+                IconBtnSpec {
+                    symbol: "arrow.clockwise",
+                    a11y: bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"),
+                    tooltip: bloodcrate_l10n.t(loc, "gui.tip_refresh"),
+                    btn: BtnSpec { variant: ActionVariant.Glass, compact: true },
+                },
+                pal,
+                mode,
+                GuiMsg.RefreshNow,
+                mut tip,
+            )
         }
     }
 
     let cards_rev = storage_cards_rev(state)
-    v.row_rev("cards", cards_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+    v.row_rev("cards", cards_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_LG }) { mut v =>
         let d_args: Vec<bloodcrate_l10n.L10nArg> = [
             bloodcrate_l10n.arg("imgs", "${st.images_count}"),
             bloodcrate_l10n.arg("ctrs", "${st.containers_count}"),
@@ -101,7 +120,7 @@ pub fn draw_storage_pane(
     ]
     ui.kit.tabs(mut v, "st_tabs", tabs.view_of(), state.storage_sub_tab, ui.kit.TabVariant.Pill, th, |ix| GuiMsg.SelectStorageSub(ix))
 
-    v.scroll("st_body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
+    v.scroll("st_body", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
         if state.storage_sub_tab == 0u64 {
             let rst = list_row_style(mut v, pal, false)
             let d_lbl = bloodcrate_l10n.t(loc, "gui.storage_docker_disk")
@@ -109,10 +128,13 @@ pub fn draw_storage_pane(
                 bloodcrate_l10n.arg("logical", bloodcrate_l10n.format_bytes(loc, st.docker_disk_logical)),
                 bloodcrate_l10n.arg("allocated", bloodcrate_l10n.format_bytes(loc, st.docker_disk_allocated)),
             ])
-            v.row("dkr_disk", ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                    v.text("n", d_lbl, name_st)
-                    v.text("d", d_det, meta_st)
+            v.row("dkr_disk", ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                    draw_leading_status_badge(mut v, "badge", "internaldrive.fill", if st.docker_vm_running { StatusTone.Running } else { StatusTone.Stopped }, pal)
+                    v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                        v.text("n", d_lbl, name_st)
+                        v.text("d", d_det, meta_st)
+                    }
                 }
                 v.text("sz", bloodcrate_l10n.format_bytes(loc, st.docker_disk_allocated), mono_st)
             }
@@ -122,10 +144,13 @@ pub fn draw_storage_pane(
                     bloodcrate_l10n.arg("logical", bloodcrate_l10n.format_bytes(loc, m.disk_logical_bytes)),
                     bloodcrate_l10n.arg("allocated", bloodcrate_l10n.format_bytes(loc, m.disk_allocated_bytes)),
                 ])
-                v.row_at("mdisk", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                    v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                        v.text("n", m.name, name_st)
-                        v.text("d", md, meta_st)
+                v.row_at("mdisk", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                        draw_leading_status_badge(mut v, "badge", "desktopcomputer", if m.running { StatusTone.Running } else { StatusTone.Stopped }, pal)
+                        v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                            v.text("n", m.name, name_st)
+                            v.text("d", md, meta_st)
+                        }
                     }
                     v.text("sz", bloodcrate_l10n.format_bytes(loc, m.disk_allocated_bytes), mono_st)
                 }
@@ -138,15 +163,30 @@ pub fn draw_storage_pane(
                 for i in 0u64..state.snap.images.len() {
                     let img = state.snap.images[i]
                     let repo_tag = "${img.repo}:${img.tag}"
-                    v.row_at("irow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                        v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                            v.text("n", repo_tag, name_st)
-                            v.text("id", img.short_id, mono_st)
+                    v.row_at("irow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                            draw_leading_status_badge(mut v, "badge", "square.stack.3d.up", StatusTone.Neutral, pal)
+                            v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                                v.text("n", repo_tag, name_st)
+                                v.text("id", img.short_id, mono_st)
+                            }
                         }
                         v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                             v.text_box("sz", bloodcrate_l10n.format_bytes(loc, img.size), ui.Sizing.Fixed { pt: TOK_COL_W_SIZE }, ui.Sizing.Hug, mono_st)
-                            draw_action_btn(mut v, "del", bloodcrate_l10n.t(loc, "gui.action_delete"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.DeleteImage(img.id.clone()))
-                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_image_delete", "name", repo_tag))
+                            draw_square_icon_btn(
+                                mut v,
+                                "del",
+                                IconBtnSpec {
+                                    symbol: "trash",
+                                    a11y: bloodcrate_l10n.t1(loc, "gui.a11y_image_delete", "name", repo_tag),
+                                    tooltip: bloodcrate_l10n.t(loc, "gui.tip_image_delete"),
+                                    btn: BtnSpec { variant: ActionVariant.Danger },
+                                },
+                                pal,
+                                mode,
+                                GuiMsg.DeleteImage(img.id.clone()),
+                                mut tip,
+                            )
                         }
                     }
                 }
@@ -158,13 +198,28 @@ pub fn draw_storage_pane(
                 let rst = list_row_style(mut v, pal, false)
                 for i in 0u64..state.snap.volumes.len() {
                     let vol = state.snap.volumes[i]
-                    v.row_at("vrow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                        v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                            v.text("n", vol.name, name_st)
-                            v.text("d", vol.driver, meta_st)
+                    v.row_at("vrow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                            draw_leading_status_badge(mut v, "badge", "externaldrive", StatusTone.Neutral, pal)
+                            v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                                v.text("n", vol.name, name_st)
+                                v.text("d", vol.driver, meta_st)
+                            }
                         }
-                        draw_action_btn(mut v, "del", bloodcrate_l10n.t(loc, "gui.action_delete"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.DeleteVolume(vol.name.clone()))
-                        v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_volume_delete", "name", vol.name))
+                        draw_square_icon_btn(
+                            mut v,
+                            "del",
+                            IconBtnSpec {
+                                symbol: "trash",
+                                a11y: bloodcrate_l10n.t1(loc, "gui.a11y_volume_delete", "name", vol.name),
+                                tooltip: bloodcrate_l10n.t(loc, "gui.tip_volume_delete"),
+                                btn: BtnSpec { variant: ActionVariant.Danger },
+                            },
+                            pal,
+                            mode,
+                            GuiMsg.DeleteVolume(vol.name.clone()),
+                            mut tip,
+                        )
                     }
                 }
             }
@@ -176,45 +231,85 @@ pub fn draw_settings_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
     pal: ThemePalette,
+    mut tip: HoverTipSink,
 ) {
     let loc = state.locale
-    let th = ui_theme_for(state.theme)
+    let mode = state.theme
+    let th = ui_theme_for(mode)
     let tel = state.snap.telemetry
-    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
-    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let body_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_body() })
     let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_mono() })
-    let cst = card_style(mut v, pal, false)
+    let cst = card_style(mut v, pal, true)
+    let scroll_st = scroll_list_style(mut v)
 
-    v.row("set_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+    v.row("set_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.text("t", bloodcrate_l10n.t(loc, "gui.settings_title"), title_st)
         v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
             if tel.vm_running {
-                draw_action_btn(mut v, "rst", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.RestartVm)
-                draw_action_btn(mut v, "stp", bloodcrate_l10n.t(loc, "gui.action_stop_runtime"), BtnSpec { variant: ActionVariant.Danger }, pal, GuiMsg.StopRuntime)
+                draw_icon_action_btn(
+                    mut v,
+                    "rst",
+                    "arrow.clockwise",
+                    bloodcrate_l10n.t(loc, "gui.action_restart"),
+                    BtnSpec { variant: ActionVariant.Secondary, compact: true },
+                    pal,
+                    mode,
+                    GuiMsg.RestartVm,
+                    bloodcrate_l10n.t(loc, "gui.tip_restart_vm"),
+                    mut tip,
+                )
+                draw_icon_action_btn(
+                    mut v,
+                    "stp",
+                    "stop.circle",
+                    bloodcrate_l10n.t(loc, "gui.action_stop_runtime"),
+                    BtnSpec { variant: ActionVariant.Danger, compact: true },
+                    pal,
+                    mode,
+                    GuiMsg.StopRuntime,
+                    bloodcrate_l10n.t(loc, "gui.tip_stop_runtime"),
+                    mut tip,
+                )
             } else {
-                draw_action_btn(
+                draw_icon_action_btn(
                     mut v,
                     "srt",
+                    "play.fill",
                     bloodcrate_l10n.t(loc, "gui.action_start_runtime"),
-                    BtnSpec { variant: ActionVariant.Primary, disabled: state.bootstrapping },
+                    BtnSpec { variant: ActionVariant.Primary, compact: true, disabled: state.bootstrapping },
                     pal,
+                    mode,
                     GuiMsg.StartRuntime,
+                    bloodcrate_l10n.t(loc, "gui.tip_start_runtime"),
+                    mut tip,
                 )
             }
         }
     }
 
-    v.scroll("set_scroll", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_MD }) { mut v =>
-        // Live VM Telemetry Card
-        v.col("tel_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+    v.scroll("set_scroll", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_MD }) { mut v =>
+        // Live VM Telemetry Grouped Card
+        v.col("tel_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_LG) }) { mut v =>
             v.text("h", bloodcrate_l10n.t(loc, "gui.settings_telemetry_heading"), head_st)
             let cpu_line = bloodcrate_l10n.t_args(loc, "gui.settings_cpu_ram", [
                 bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
                 bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
                 bloodcrate_l10n.arg("pid", "${tel.vm_pid}"),
             ])
-            v.text("cpu", cpu_line, body_st)
+            let p_key = if tel.host_mem_pressure == "critical" {
+                "cli.pressure_critical"
+            } else if tel.host_mem_pressure == "warn" {
+                "cli.pressure_warn"
+            } else {
+                "cli.pressure_normal"
+            }
+            v.row("cpu_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("cpu", cpu_line, body_st)
+                v.text("pr", bloodcrate_l10n.t1(loc, "gui.settings_pressure", "pressure", bloodcrate_l10n.t(loc, p_key)), body_st)
+            }
             let bal_line = bloodcrate_l10n.t_args(loc, "gui.settings_balloon", [
                 bloodcrate_l10n.arg("target", "${tel.balloon_target_mib}"),
                 bloodcrate_l10n.arg("max", "${tel.memory_mib}"),
@@ -235,54 +330,54 @@ pub fn draw_settings_pane(
                 bloodcrate_l10n.arg("cached", "${tel.guest_mem_cached_mib}"),
             ])
             v.text("gm", gm_line, body_st)
-            let p_key = if tel.host_mem_pressure == "critical" {
-                "cli.pressure_critical"
-            } else if tel.host_mem_pressure == "warn" {
-                "cli.pressure_warn"
-            } else {
-                "cli.pressure_normal"
-            }
-            v.text("pr", bloodcrate_l10n.t1(loc, "gui.settings_pressure", "pressure", bloodcrate_l10n.t(loc, p_key)), body_st)
             v.text("sk", bloodcrate_l10n.t1(loc, "gui.settings_socket_line", "socket", tel.docker_sock), mono_st)
         }
 
-        // Integrations & Toggles Card
-        v.col("ctrl_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
-            v.text("h", bloodcrate_l10n.t(loc, "gui.settings_controls_heading"), head_st)
+        // Integrations & Preferences Grouped Card (macOS System Settings rhythm, 20 pt aligned across switches & rows)
+        let row_inset = ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_NONE)
+        v.col("ctrl_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_LG) }) { mut v =>
+            v.row("chdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
+                v.text("h", bloodcrate_l10n.t(loc, "gui.settings_controls_heading"), head_st)
+            }
             ui.kit.switch(mut v, "sw_rosetta", bloodcrate_l10n.t(loc, "gui.settings_rosetta_label"), tel.rosetta_configured, GuiMsg.ToggleRosetta, th)
             if tel.rosetta_restart_required {
-                v.row("ros_rst", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                v.row("ros_rst", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, pad: row_inset }) { mut v =>
                     draw_info_banner(mut v, "rb", "", bloodcrate_l10n.t(loc, "gui.settings_rosetta_restart_hint"), StatusTone.Warning, pal)
-                    draw_action_btn(mut v, "rbtn", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.RestartVm)
+                    draw_action_btn(mut v, "rbtn", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Primary }, pal, mode, GuiMsg.RestartVm, bloodcrate_l10n.t(loc, "gui.tip_restart_vm"), mut tip)
                 }
             }
             ui.kit.switch(mut v, "sw_clip", bloodcrate_l10n.t(loc, "gui.settings_clipboard_label"), tel.clipboard_enabled, GuiMsg.ToggleClipboard, th)
-            draw_divider(mut v, "d1", pal)
+            v.row("dw1", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
+                draw_divider(mut v, "d1", pal)
+            }
 
-            // Local DNS status
-            v.row("dns_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                    v.text("h", bloodcrate_l10n.t(loc, "gui.settings_dns_heading"), head_st)
+            // Local DNS status (SF Symbol + typography, zero dot pill)
+            v.row("dns_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
+                v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                    v.text("h", bloodcrate_l10n.t(loc, "gui.settings_dns_heading"), sub_st)
                     let dd = bloodcrate_l10n.t_args(loc, "gui.settings_dns_detail", [
                         bloodcrate_l10n.arg("port", "${tel.dns_port}"),
                         bloodcrate_l10n.arg("ports", "${tel.forwarded_ports_count}"),
                     ])
                     v.text("d", dd, body_st)
                 }
+                let dns_sym = if tel.dns_resolver_installed { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }
                 let dns_lbl = if tel.dns_resolver_installed {
                     bloodcrate_l10n.t(loc, "gui.settings_dns_installed")
                 } else {
                     bloodcrate_l10n.t(loc, "gui.settings_dns_missing")
                 }
                 let dns_tone = if tel.dns_resolver_installed { StatusTone.Running } else { StatusTone.Warning }
-                draw_status_badge(mut v, "dns_b", dns_lbl, dns_tone, pal)
+                draw_status_indicator(mut v, "dns_b", dns_sym, dns_lbl, dns_tone, pal, false)
             }
-            draw_divider(mut v, "d2", pal)
+            v.row("dw2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
+                draw_divider(mut v, "d2", pal)
+            }
 
             // SSH Config & Agent Integration
-            v.row("ssh_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-                    v.text("h", bloodcrate_l10n.t(loc, "gui.settings_ssh_heading"), head_st)
+            v.row("ssh_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
+                v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                    v.text("h", bloodcrate_l10n.t(loc, "gui.settings_ssh_heading"), sub_st)
                     let ag_lbl = if tel.ssh_agent_configured {
                         bloodcrate_l10n.t(loc, "gui.settings_ssh_agent_on")
                     } else {
@@ -290,18 +385,21 @@ pub fn draw_settings_pane(
                     }
                     v.text("ag", ag_lbl, body_st)
                 }
-                v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                    let ssh_sym = if tel.ssh_config_installed { "checkmark.circle.fill" } else { "minus.circle" }
                     let ssh_lbl = if tel.ssh_config_installed {
                         bloodcrate_l10n.t(loc, "gui.settings_ssh_installed")
                     } else {
                         bloodcrate_l10n.t(loc, "gui.settings_ssh_missing")
                     }
                     let ssh_tone = if tel.ssh_config_installed { StatusTone.Running } else { StatusTone.Neutral }
-                    draw_status_badge(mut v, "ssh_b", ssh_lbl, ssh_tone, pal)
-                    draw_action_btn(mut v, "ssh_btn", bloodcrate_l10n.t(loc, "gui.settings_ssh_setup_btn"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.SetupSshConfig)
+                    draw_status_indicator(mut v, "ssh_b", ssh_sym, ssh_lbl, ssh_tone, pal, !tel.ssh_config_installed)
+                    draw_action_btn(mut v, "ssh_btn", bloodcrate_l10n.t(loc, "gui.settings_ssh_setup_btn"), BtnSpec { variant: ActionVariant.Secondary }, pal, mode, GuiMsg.SetupSshConfig, "", mut tip)
                 }
             }
-            draw_divider(mut v, "d3", pal)
+            v.row("dw3", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
+                draw_divider(mut v, "d3", pal)
+            }
 
             // Appearance (3-way System | Light | Dark) & Native Language Dropdown
             let th_labels: Vec<str> = [
@@ -314,7 +412,7 @@ pub fn draw_settings_pane(
                 .Light => 1u64,
                 .Dark => 2u64,
             }
-            v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
                 v.text("l", bloodcrate_l10n.t(loc, "gui.settings_appearance_label"), body_st)
                 ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_SEGMENT_WIDTH_3WAY, th, |ix| {
                     if ix == 0u64 {
@@ -347,7 +445,7 @@ pub fn draw_settings_pane(
                 color: Option<ui.Color>.Some(pal.text_secondary),
                 font: font_body(),
             })
-            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Start, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
                 v.text("l", bloodcrate_l10n.t(loc, "gui.settings_language_label"), lg_lbl_st)
                 v.col("lg_wrap", ui.Box { w: ui.Sizing.Fixed { pt: TOK_SEGMENT_WIDTH_3WAY }, h: ui.Sizing.Hug }) { mut v =>
                     ui.kit.select(

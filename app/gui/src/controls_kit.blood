@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+@derive(Copy, std.Eq)
+pub enum ActionVariant {
+    Primary,
+    Secondary,
+    Glass,
+    Danger,
+    Ghost,
+    TerminalGhost,
+}
+
+@derive(Copy, std.Eq)
+pub struct BtnSpec {
+    pub variant: ActionVariant = ActionVariant.Secondary,
+    pub compact: bool = true,
+    pub disabled: bool = false,
+}
+
+pub struct IconBtnSpec {
+    pub symbol: str,
+    pub a11y: str,
+    pub tooltip: str,
+    pub btn: BtnSpec = BtnSpec {},
+}
+
+pub struct HoverTipSink {
+    pub text: str = "",
+    pub pointer_hot: bool = false,
+}
+
+priv struct BtnPalette {
+    pub bg: ui.Color,
+    pub hbg: ui.Color,
+    pub pbg: ui.Color,
+    pub bdr: ui.Color,
+    pub hbdr: ui.Color,
+    pub pbdr: ui.Color,
+    pub fg: ui.Color,
+    pub hfg: ui.Color,
+    pub pfg: ui.Color,
+    pub use_glass: bool,
+}
+
+priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPalette {
+    match variant {
+        .Primary => BtnPalette {
+            bg: pal.accent_primary,
+            hbg: pal.accent_hover,
+            pbg: pal.accent_pressed,
+            bdr: pal.accent_primary,
+            hbdr: pal.accent_hover,
+            pbdr: pal.accent_pressed,
+            fg: pal.text_on_accent,
+            hfg: pal.text_on_accent,
+            pfg: pal.text_on_accent,
+            use_glass: false,
+        },
+        .Secondary => BtnPalette {
+            bg: pal.bg_surface_elevated,
+            hbg: pal.bg_surface_hover,
+            pbg: pal.bg_surface_pressed,
+            bdr: pal.border_default,
+            hbdr: pal.border_strong,
+            pbdr: pal.border_strong,
+            fg: pal.text_primary,
+            hfg: pal.text_primary,
+            pfg: pal.text_primary,
+            use_glass: false,
+        },
+        .Glass => BtnPalette {
+            bg: pal.bg_glass_control,
+            hbg: pal.bg_glass_control_hover,
+            pbg: pal.bg_glass_control_pressed,
+            bdr: pal.glass_rim_overlay,
+            hbdr: pal.border_strong,
+            pbdr: pal.border_default,
+            fg: pal.text_primary,
+            hfg: pal.text_primary,
+            pfg: pal.text_primary,
+            use_glass: true,
+        },
+        .Danger => BtnPalette {
+            bg: pal.danger_rest_bg,
+            hbg: pal.danger_hover_bg,
+            pbg: pal.danger_pressed_bg,
+            bdr: pal.danger_rest_border,
+            hbdr: pal.danger_hover_border,
+            pbdr: pal.danger_hover_border,
+            fg: pal.danger_rest_ink,
+            hfg: pal.danger_hover_ink,
+            pfg: pal.danger_pressed_ink,
+            use_glass: false,
+        },
+        .Ghost => BtnPalette {
+            bg: pal.icon_btn_bg,
+            hbg: pal.icon_btn_hover_bg,
+            pbg: pal.icon_btn_pressed_bg,
+            bdr: pal.danger_rest_border,
+            hbdr: pal.icon_btn_border_hover,
+            pbdr: pal.icon_btn_border_hover,
+            fg: pal.icon_btn_ink,
+            hfg: pal.icon_btn_hover_ink,
+            pfg: pal.icon_btn_hover_ink,
+            use_glass: false,
+        },
+        .TerminalGhost => BtnPalette {
+            bg: pal.bg_term_btn,
+            hbg: pal.bg_term_btn_hover,
+            pbg: pal.bg_term_btn_pressed,
+            bdr: pal.border_term_subtle,
+            hbdr: pal.border_strong,
+            pbdr: pal.border_strong,
+            fg: pal.text_terminal,
+            hfg: pal.text_terminal,
+            pfg: pal.text_terminal,
+            use_glass: false,
+        },
+    }
+}
+
+priv fn record_hover_tip(
+    mut v: ui.View<GuiMsg>,
+    btn_id: ui.Id,
+    tip_text: str,
+    mut tip: HoverTipSink,
+) -> bool {
+    let hov = v.is_hovered(btn_id) || v.hover_within(btn_id)
+    if hov {
+        tip.pointer_hot = true
+        if !tip_text.is_empty() && tip.text.is_empty() {
+            tip.text = tip_text.clone()
+        }
+    }
+    hov
+}
+
+pub fn draw_action_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    spec: BtnSpec,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    move msg: GuiMsg,
+    tip_text: str,
+    mut tip: HoverTipSink,
+) {
+    let bp = resolve_btn_palette(pal, spec.variant)
+    let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
+    let fnt = if spec.compact { font_caption() } else { font_callout() }
+    let pad_x = if spec.compact { TOK_SPACE_MD } else { TOK_SPACE_LG }
+    if spec.disabled {
+        let _ = move msg
+        let box_st = v.style(ui.Style {
+            pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
+            border: Option<ui.Color>.Some(pal.border_subtle),
+            opacity: TOK_OPACITY_DISABLED,
+        })
+        let txt_st = v.style(ui.Style {
+            color: Option<ui.Color>.Some(pal.text_secondary),
+            font: fnt,
+            text_trim: ui.TextTrim.Cap,
+        })
+        v.row(key, ui.Box { style: box_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.text("lbl", label, txt_st)
+        }
+        return
+    }
+    let btn_id = v.scope_id().child(key)
+    let _ = record_hover_tip(mut v, btn_id, tip_text, mut tip)
+    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
+    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(bp.bg),
+        hover_bg: Option<ui.Color>.Some(bp.hbg),
+        pressed_bg: Option<ui.Color>.Some(bp.pbg),
+        border: Option<ui.Color>.Some(bp.bdr),
+        hover_border: Option<ui.Color>.Some(bp.hbdr),
+        pressed_border: Option<ui.Color>.Some(bp.pbdr),
+        color: Option<ui.Color>.Some(bp.fg),
+        hover_color: Option<ui.Color>.Some(bp.hfg),
+        pressed_color: Option<ui.Color>.Some(bp.pfg),
+        font: fnt,
+        text_trim: ui.TextTrim.Cap,
+        glass: glass_mode,
+        glass_rim: rim_opt,
+        opacity: TOK_OPACITY_FULL,
+        hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    v.button_box(key, label, ui.Sizing.Hug, ui.Sizing.Fixed { pt: h }, st, move msg)
+}
+
+pub fn draw_icon_action_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    symbol: str,
+    label: str,
+    spec: BtnSpec,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    move msg: GuiMsg,
+    tip_text: str,
+    mut tip: HoverTipSink,
+) {
+    let bp = resolve_btn_palette(pal, spec.variant)
+    let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
+    let fnt = if spec.compact { font_caption() } else { font_callout() }
+    let pad_x = if spec.compact { TOK_SPACE_MD } else { TOK_SPACE_LG }
+    if spec.disabled {
+        let _ = move msg
+        let box_st = v.style(ui.Style {
+            pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
+            border: Option<ui.Color>.Some(pal.border_subtle),
+            opacity: TOK_OPACITY_DISABLED,
+        })
+        let txt_st = v.style(ui.Style {
+            color: Option<ui.Color>.Some(pal.text_secondary),
+            font: fnt,
+            text_trim: ui.TextTrim.Cap,
+        })
+        v.row(key, ui.Box { style: box_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.system_symbol("ic", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            v.decorative()
+            v.text("lbl", label, txt_st)
+        }
+        return
+    }
+    let btn_id = v.scope_id().child(key)
+    let hov = record_hover_tip(mut v, btn_id, tip_text, mut tip)
+    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
+    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(bp.bg),
+        hover_bg: Option<ui.Color>.Some(bp.hbg),
+        pressed_bg: Option<ui.Color>.Some(bp.pbg),
+        border: Option<ui.Color>.Some(bp.bdr),
+        hover_border: Option<ui.Color>.Some(bp.hbdr),
+        pressed_border: Option<ui.Color>.Some(bp.pbdr),
+        glass: glass_mode,
+        glass_rim: rim_opt,
+        opacity: TOK_OPACITY_FULL,
+        hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let txt_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(bp.fg),
+        hover_color: Option<ui.Color>.Some(bp.hfg),
+        pressed_color: Option<ui.Color>.Some(bp.pfg),
+        inherit_hover: true,
+        font: fnt,
+        text_trim: ui.TextTrim.Cap,
+    })
+    let ic_col = if hov { bp.hfg } else { bp.fg }
+    v.row(key, ui.Box { style: st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("ic", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_col })
+        v.decorative()
+        v.text("lbl", label, txt_st)
+    }
+}
+
+pub fn draw_square_icon_btn(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    cfg: IconBtnSpec,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    move msg: GuiMsg,
+    mut tip: HoverTipSink,
+) {
+    let bp = resolve_btn_palette(pal, cfg.btn.variant)
+    let side = if cfg.btn.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
+    if cfg.btn.disabled {
+        let _ = move msg
+        let box_st = v.style(ui.Style {
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
+            border: Option<ui.Color>.Some(pal.border_subtle),
+            opacity: TOK_OPACITY_DISABLED,
+        })
+        let box_cfg = ui.Box {
+            style: box_st,
+            w: ui.Sizing.Fixed { pt: side },
+            h: ui.Sizing.Fixed { pt: side },
+            align: ui.Align.Center,
+            justify: ui.Justify.Center,
+        }
+        v.row(key, box_cfg) { mut v =>
+            v.describe_label(cfg.a11y)
+            v.describe(ui.DISABLED, "")
+            v.system_symbol("ic", cfg.symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            v.decorative()
+        }
+        return
+    }
+    let btn_id = v.scope_id().child(key)
+    let hov = record_hover_tip(mut v, btn_id, cfg.tooltip, mut tip)
+    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
+    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let st = v.style(ui.Style {
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(bp.bg),
+        hover_bg: Option<ui.Color>.Some(bp.hbg),
+        pressed_bg: Option<ui.Color>.Some(bp.pbg),
+        border: Option<ui.Color>.Some(bp.bdr),
+        hover_border: Option<ui.Color>.Some(bp.hbdr),
+        pressed_border: Option<ui.Color>.Some(bp.pbdr),
+        glass: glass_mode,
+        glass_rim: rim_opt,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let ic_col = if hov { bp.hfg } else { bp.fg }
+    let box_cfg = ui.Box {
+        style: st,
+        w: ui.Sizing.Fixed { pt: side },
+        h: ui.Sizing.Fixed { pt: side },
+        align: ui.Align.Center,
+        justify: ui.Justify.Center,
+    }
+    v.row(key, box_cfg) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(cfg.a11y)
+        v.system_symbol("ic", cfg.symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_col })
+        v.decorative()
+    }
+}
+
+pub fn draw_hud_overlays(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    tip_text: str,
+    pal: ThemePalette,
+) {
+    let show_tip = !tip_text.is_empty()
+    let show_toast = state.toast.visible
+    if !show_tip && !show_toast {
+        return
+    }
+    let hud_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let rim = glass_rim_for(state.theme)
+    v.col("hud_overlay", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+        if show_tip {
+            let tip_bar_pad = ui.Insets {
+                left: TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X,
+                top: TOK_SPACE_NONE,
+                right: TOK_SPACE_WORKSPACE_X,
+                bottom: TOK_SPACE_NONE,
+            }
+            v.row("tip_band", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_TOPBAR_HEIGHT }, align: ui.Align.Center, justify: ui.Justify.End, pad: tip_bar_pad }) { mut v =>
+                let pill_st = v.style(ui.Style {
+                    overlay: true,
+                    blocks_input: false,
+                    pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+                    radius: TOK_RADIUS_PILL,
+                    corners: ui.CornerShape.Capsule,
+                    border_w: TOK_BORDER_HAIRLINE,
+                    bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+                    border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+                    glass: ui.Glass.Pill,
+                    glass_rim: Option<ui.GlassRim>.Some(rim),
+                    frost: TOK_GLASS_FROST_OVERLAY,
+                    fade_enter: true,
+                    enter_dy: TOK_TOOLTIP_ENTER_DY,
+                    transition: motion_transition(TOK_MOTION_FAST_MS),
+                })
+                let txt_st = v.style(ui.Style {
+                    color: Option<ui.Color>.Some(pal.text_primary),
+                    font: font_caption(),
+                    text_trim: ui.TextTrim.Cap,
+                })
+                v.row("hover_tip", ui.Box { style: pill_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOOLTIP_MAX_W, align: ui.Align.Center }) { mut v =>
+                    v.describe(0u8, tip_text)
+                    v.text("lbl", tip_text, txt_st)
+                    v.decorative()
+                }
+            }
+        }
+        v.spacer("hud_sp", ui.Sizing.Fill, ui.Sizing.Fill)
+        if show_toast {
+            let toast_pad = ui.Insets {
+                left: TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X,
+                top: TOK_SPACE_NONE,
+                right: TOK_SPACE_WORKSPACE_X,
+                bottom: TOK_SPACE_WORKSPACE_X,
+            }
+            let tone = if state.toast.is_err { StatusTone.Danger } else { StatusTone.Running }
+            let (fg, _bg) = tone_colors(pal, tone)
+            let sym = if state.toast.is_err { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }
+            let toast_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: false,
+                pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_MD),
+                radius: TOK_RADIUS_XL,
+                corners: ui.CornerShape.Squircle,
+                border_w: TOK_BORDER_HAIRLINE,
+                bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+                border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+                glass: ui.Glass.Surface,
+                glass_rim: Option<ui.GlassRim>.Some(rim),
+                frost: TOK_GLASS_FROST_OVERLAY,
+                fade_enter: true,
+                enter_dy: TOK_TOOLTIP_ENTER_DY,
+                transition: motion_transition(TOK_MOTION_NORMAL_MS),
+            })
+            let txt_st = v.style(ui.Style {
+                color: Option<ui.Color>.Some(pal.text_primary),
+                font: font_callout(),
+            })
+            let dismiss_st = v.style(ui.Style {
+                radius: TOK_RADIUS_SM,
+                corners: ui.CornerShape.Squircle,
+                bg: Option<ui.Color>.Some(pal.icon_btn_bg),
+                hover_bg: Option<ui.Color>.Some(pal.icon_btn_hover_bg),
+                pressed_bg: Option<ui.Color>.Some(pal.icon_btn_pressed_bg),
+                transition: motion_transition(TOK_MOTION_FAST_MS),
+            })
+            v.row("toast_band", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: ui.Justify.End, pad: toast_pad }) { mut v =>
+                v.row("toast", ui.Box { style: toast_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOAST_MAX_W, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                    v.system_symbol("ic", sym, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
+                    v.decorative()
+                    v.text("msg", state.toast.text, txt_st)
+                    let d_cfg = ui.Box {
+                        style: dismiss_st,
+                        w: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM },
+                        h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM },
+                        align: ui.Align.Center,
+                        justify: ui.Justify.Center,
+                    }
+                    v.row("td", d_cfg) { mut v =>
+                        v.on_click(GuiMsg.DismissToast)
+                        v.describe_label(bloodcrate_l10n.t(state.locale, "gui.a11y_dismiss_toast"))
+                        v.system_symbol("x", "xmark", TOK_ICON_SIZE_XS, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}

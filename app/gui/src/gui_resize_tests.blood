@@ -283,7 +283,7 @@ impl ui.engine.Backend for SelectedA11yShell {
         let _ = sh.nav_c_sel
     }
     fn access(mut sh: SelectedA11yShell, a: ui.engine.Access) {
-        let root = ui.Id.root().child("root")
+        let root = app_root_id()
         let side = root.child("sidebar")
         let body = root.child("main").child("body")
         let (c0, c1) = (body.child("c_list").child("crow").index(0u64), body.child("c_list").child("crow").index(1u64))
@@ -327,7 +327,7 @@ test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preed
     assert sh.nav_c_sel && !sh.nav_m_sel && !sh.row_is_btn
 
     // Click inside outer left/top/bottom padding of container rows ("batch", then "web"): must select row.
-    let body = ui.Id.root().child("root").child("main").child("body")
+    let body = app_root_id().child("main").child("body")
     let .Some(cr1) = sc.rect_of(body.child("c_list").child("crow").index(1u64)) else { assert false; return }
     click_pt(mut sc, mut sh, mut h, cr1.x + 4.0, cr1.y + 3.0)
     assert h.state.selected_container_id == "9999888877776666" && sh.crow1_sel && !sh.crow0_sel && !sh.row_is_btn
@@ -369,7 +369,7 @@ test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preed
     assert h.state.container_search == "caf\u{00E9}\u{00F1}"
 
     // Switch to Machines tab and click top/left padding of machine row 1 ("dev-deb"): must select it with SELECTED flag.
-    let .Some(nm) = sc.rect_of(ui.Id.root().child("root").child("sidebar").child("nav_m")) else { assert false; return }
+    let .Some(nm) = sc.rect_of(app_root_id().child("sidebar").child("nav_m")) else { assert false; return }
     click_pt(mut sc, mut sh, mut h, nm.x + nm.w / 2.0, nm.y + nm.h / 2.0)
     assert h.state.tab == GuiTab.Machines && sh.nav_m_sel && !sh.nav_c_sel && !sh.row_is_btn
     let .Some(mr1) = sc.rect_of(body.child("m_list").child("mrow").index(1u64)) else { assert false; return }

@@ -98,6 +98,20 @@ pub fn TerminalSurfaceState.encode_paste_bytes(s: TerminalSurfaceState, text: st
     std.bytes.Bytes.into_vec(s.term.encode_paste(text))
 }
 
+priv fn font_terminal_styled(bold: bool, italic: bool) -> ui.Font {
+    let face = if bold && italic {
+        FACE_TERM_BOLD_ITALIC
+    } else if bold {
+        FACE_TERM_BOLD
+    } else if italic {
+        FACE_TERM_ITALIC
+    } else {
+        FACE_TERM_REGULAR
+    }
+    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, face)
+    ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
+}
+
 priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState, pal: ThemePalette) {
     let snap = ts.snap
     let measured_w = v.measure_text("MMMMMMMMMM", font_terminal()) / 10.0
@@ -224,7 +238,9 @@ pub fn draw_terminal_pane(
     ts: TerminalSurfaceState,
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
+    mode: ThemeMode,
     locale: bloodcrate_l10n.Locale,
+    mut tip: HoverTipSink,
 ) {
     let shell_pad = if layout.expanded {
         ui.Insets.all(TOK_SPACE_MD)
@@ -244,7 +260,8 @@ pub fn draw_terminal_pane(
         bg: Option<ui.Color>.Some(pal.bg_terminal),
         clip_children: true,
     })
-    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let div_st = v.style(ui.Style { radius: TOK_RADIUS_NONE, bg: Option<ui.Color>.Some(pal.border_term_subtle) })
 
     let disp_label = if ts.label == "vm" || ts.label.is_empty() {
         bloodcrate_l10n.t(locale, "gui.vm_shell_name")
@@ -252,21 +269,20 @@ pub fn draw_terminal_pane(
         ts.label.clone()
     }
     let heading = bloodcrate_l10n.t1(locale, "gui.term_title", "name", disp_label)
-    let status_lbl = if ts.connected {
-        bloodcrate_l10n.t(locale, "gui.status_running")
+    let (status_sym, status_lbl, status_tone): (str, str, StatusTone) = if ts.connected {
+        ("bolt.fill", bloodcrate_l10n.t(locale, "gui.status_running"), StatusTone.Running)
     } else if ts.connecting {
-        bloodcrate_l10n.t(locale, "gui.term_connecting")
+        ("clock.fill", bloodcrate_l10n.t(locale, "gui.term_connecting"), StatusTone.Starting)
     } else {
-        bloodcrate_l10n.t(locale, "gui.term_disconnected")
+        ("xmark.circle", bloodcrate_l10n.t(locale, "gui.term_disconnected"), StatusTone.Stopped)
     }
-    let status_tone = if ts.connected { StatusTone.Running } else if ts.connecting { StatusTone.Starting } else { StatusTone.Stopped }
     let scroll_off = ts.snap.scroll.viewport_offset
     let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
     let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
-    let exp_lbl = if layout.expanded {
-        bloodcrate_l10n.t(locale, "gui.action_restore_split")
+    let exp_tip = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.tip_restore_split")
     } else {
-        bloodcrate_l10n.t(locale, "gui.action_expand")
+        bloodcrate_l10n.t(locale, "gui.tip_expand_drawer")
     }
     let exp_a11y = if layout.expanded {
         bloodcrate_l10n.t(locale, "gui.a11y_restore_drawer")
@@ -274,31 +290,78 @@ pub fn draw_terminal_pane(
         bloodcrate_l10n.t(locale, "gui.a11y_expand_drawer")
     }
 
-    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_XS }) { mut v =>
+    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_SM }) { mut v =>
         if !layout.expanded {
             draw_drawer_splitter(mut v, layout, pal, locale)
         }
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-            v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
                 v.text("ttl", heading, title_st)
-                draw_status_badge(mut v, "st", status_lbl, status_tone, pal)
+                draw_status_indicator(mut v, "st", status_sym, status_lbl, status_tone, pal, false)
                 if scroll_off > 0u64 {
                     draw_chip(mut v, "sb_pos", bloodcrate_l10n.t1(locale, "gui.term_scrollback_pos", "lines", "$scroll_off"), pal)
                 }
             }
             v.row("rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                 if scroll_off > 0u64 {
-                    draw_action_btn(mut v, "btm", bloodcrate_l10n.t(locale, "gui.action_jump_bottom"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.TermJumpBottom)
+                    draw_action_btn(
+                        mut v,
+                        "btm",
+                        bloodcrate_l10n.t(locale, "gui.action_jump_bottom"),
+                        BtnSpec { variant: ActionVariant.TerminalGhost },
+                        pal,
+                        mode,
+                        GuiMsg.TermJumpBottom,
+                        bloodcrate_l10n.t(locale, "gui.tip_jump_bottom"),
+                        mut tip,
+                    )
                     v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_jump_bottom"))
                 }
-                draw_action_btn(mut v, "cpy", bloodcrate_l10n.t(locale, "gui.action_copy_output"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.TermCopyOutput)
-                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_copy_terminal"))
-                draw_icon_action_btn(mut v, "exp", exp_sym, exp_lbl, BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ToggleDetailExpand)
-                v.describe_label(exp_a11y)
-                draw_action_btn(mut v, "close", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.CloseDetail)
-                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_terminal"))
+                draw_square_icon_btn(
+                    mut v,
+                    "cpy",
+                    IconBtnSpec {
+                        symbol: "doc.on.doc",
+                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_copy_terminal"),
+                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_copy_output"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.TermCopyOutput,
+                    mut tip,
+                )
+                draw_square_icon_btn(
+                    mut v,
+                    "exp",
+                    IconBtnSpec {
+                        symbol: exp_sym,
+                        a11y: exp_a11y,
+                        tooltip: exp_tip,
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.ToggleDetailExpand,
+                    mut tip,
+                )
+                draw_square_icon_btn(
+                    mut v,
+                    "close",
+                    IconBtnSpec {
+                        symbol: "xmark",
+                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_close_terminal"),
+                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_close_drawer"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.CloseDetail,
+                    mut tip,
+                )
             }
         }
+        v.rect("hdiv", ui.Box { style: div_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE } })
         v.col("screen_wrap", ui.Box { style: grid_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
             paint_terminal_snapshot(mut v, ts, pal)
         }

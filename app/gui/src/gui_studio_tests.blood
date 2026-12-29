@@ -149,7 +149,7 @@ test "scene_container_search_filter_shortcuts_terminal_wheel_paste_and_reduced_m
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
     // Filter containers by clicking & typing into c_search ("nginx"), then "zzz", then Escape clears search.
-    let body = ui.Id.root().child("root").child("main").child("body")
+    let body = app_root_id().child("main").child("body")
     let .Some(srch_r) = sc.rect_of(body.child("c_filter").child("c_search")) else { assert false; return }
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: srch_r.x + srch_r.w / 2.0, y: srch_r.y + srch_r.h / 2.0 })
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Up { x: srch_r.x + srch_r.w / 2.0, y: srch_r.y + srch_r.h / 2.0 })
@@ -319,6 +319,116 @@ test "headless_metal_renders_ansi_truecolor_terminal_and_container_filter" {
             let hl = r_light.window_handle(ui.app.MAIN)
             let p2 = "$out_dir/ansi-light-es.png"
             let _ = ui.WindowHost.screenshot(hl, std.bytes.of_str(p2).view_of())
+        }
+    }
+}
+
+priv fn capture_headless_tab_png(
+    out_dir: str,
+    file_name: str,
+    tab: GuiTab,
+    mode: ThemeMode,
+    open_term: bool,
+) needs { ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+    defer runner.close()
+    runner.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+    runner.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+    runner.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+    runner.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
+
+    let state = AppState.new(bloodcrate_l10n.Locale.En, mode)
+    state.theme_pref = if mode == ThemeMode.Dark { ThemePref.Dark } else { ThemePref.Light }
+    state.snap = sample_snapshot()
+    state.tab = tab
+    state.selected_container_id = "abcdef1234567890"
+    state.selected_machine_name = "dev-alp"
+    if open_term {
+        state.detail_mode = ContainerDetailMode.Terminal
+        state.term_session_id = 1u64
+        state.term_state.open = true
+        state.term_state.connecting = false
+        state.term_state.connected = true
+        state.term_state.label = "web"
+        state.term_state.feed_bytes(b"\x1b[1;32mbloodcrate@web\x1b[0m:\x1b[1;34m~\x1b[0m$ docker ps\r\nCONTAINER ID   IMAGE          STATUS\r\nabcdef123456   nginx:alpine   Up 2 minutes\r\n")
+    }
+    let _ = runner.next(
+        mut state,
+        |s, mut sh| shell_app(s, mut sh),
+        |_id, s, mut v| draw_app(s, mut v),
+        |mut s, move msg, mut cmds| {
+            let out: Vec<BackendCmd> = []
+            update_app(mut s, move msg, mut cmds, mut out)
+        },
+    )
+    let h = runner.window_handle(ui.app.MAIN)
+    let p = "$out_dir/$file_name"
+    let _ = ui.WindowHost.screenshot(h, std.bytes.of_str(p).view_of())
+}
+
+test "liquid_glass_toolbar_hover_tooltips_pointer_cursor_and_floating_toast_zero_jump" {
+    // 1. WindowSpec uses Toolbar.Unified matching TOK_SIDEBAR_WIDTH.
+    let st_spec = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    let spec = build_window_spec(st_spec)
+    let has_unified = match spec.kind {
+        .Standard { toolbar: ui.app.Toolbar.Unified { sidebar_w }, .. } => sidebar_w == TOK_SIDEBAR_WIDTH,
+        _ => false,
+    }
+    assert has_unified
+
+    // 2. Idle HUD emits 0 nodes; hovering icon buttons shows floating Liquid Glass tooltip & sets Pointer cursor.
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = StudioSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let stage = ui.Id.root().child("stage")
+    let body = app_root_id().child("main").child("body")
+    let hud_id = stage.child("hud_overlay")
+    let tip_id = hud_id.child("tip_band").child("hover_tip")
+    assert sc.rect_of(hud_id) is .None
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    let .Some(hdr_before) = sc.rect_of(body.child("c_hdr")) else { assert false; return }
+    let .Some(del_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("del")) else { assert false; return }
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Move { x: del_r.x + del_r.w / 2.0, y: del_r.y + del_r.h / 2.0 })
+    assert sc.rect_of(tip_id) is .Some(_)
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    // Moving pointer away to neutral space removes tooltip & restores Default cursor.
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Move { x: 10.0, y: 10.0 })
+    assert sc.rect_of(tip_id) is .None
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    // 3. Floating Liquid Glass Toast renders without shifting page header (zero content jump) & dismisses cleanly.
+    set_toast(mut h.state, false, bloodcrate_l10n.t(h.state.locale, "gui.toast_ok"))
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let toast_id = hud_id.child("toast_band").child("toast")
+    assert sc.rect_of(toast_id) is .Some(_)
+    let .Some(hdr_after) = sc.rect_of(body.child("c_hdr")) else { assert false; return }
+    assert hdr_after.y == hdr_before.y
+
+    let .Some(td_r) = sc.rect_of(toast_id.child("td")) else { assert false; return }
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: td_r.x + td_r.w / 2.0, y: td_r.y + td_r.h / 2.0 })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Up { x: td_r.x + td_r.w / 2.0, y: td_r.y + td_r.h / 2.0 })
+    assert !h.state.toast.visible
+    assert sc.rect_of(hud_id) is .None
+
+    // 4. Optional headless Metal screenshots across all 4 tabs in Dark & Light modes when env var is set.
+    provide { std.sys.Env.Snapshot, ui.WindowHost } {
+        let out_dir = std.sys.Env.var("BLOODCRATE_GUI_SCREENSHOT_DIR") ?? ""
+        if !out_dir.is_empty() {
+            capture_headless_tab_png(out_dir, "tab1-containers-dark.png", GuiTab.Containers, ThemeMode.Dark, true)
+            capture_headless_tab_png(out_dir, "tab1-containers-light.png", GuiTab.Containers, ThemeMode.Light, true)
+            capture_headless_tab_png(out_dir, "tab2-machines-dark.png", GuiTab.Machines, ThemeMode.Dark, false)
+            capture_headless_tab_png(out_dir, "tab2-machines-light.png", GuiTab.Machines, ThemeMode.Light, false)
+            capture_headless_tab_png(out_dir, "tab3-storage-dark.png", GuiTab.Storage, ThemeMode.Dark, false)
+            capture_headless_tab_png(out_dir, "tab3-storage-light.png", GuiTab.Storage, ThemeMode.Light, false)
+            capture_headless_tab_png(out_dir, "tab4-settings-dark.png", GuiTab.Settings, ThemeMode.Dark, false)
+            capture_headless_tab_png(out_dir, "tab4-settings-light.png", GuiTab.Settings, ThemeMode.Light, false)
         }
     }
 }

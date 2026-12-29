@@ -58,7 +58,9 @@ pub fn draw_log_viewer_pane(
     lv: LogViewerState,
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
+    mode: ThemeMode,
     locale: bloodcrate_l10n.Locale,
+    mut tip: HoverTipSink,
 ) {
     let shell_pad = if layout.expanded {
         ui.Insets.all(TOK_SPACE_MD)
@@ -74,16 +76,18 @@ pub fn draw_log_viewer_pane(
         border: Option<ui.Color>.Some(pal.border_strong),
         clip_children: true,
     })
-    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
     let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
+    let div_st = v.style(ui.Style { radius: TOK_RADIUS_NONE, bg: Option<ui.Color>.Some(pal.border_term_subtle) })
+    let scroll_st = scroll_list_style(mut v)
     let heading = bloodcrate_l10n.t1(locale, "gui.logs_title", "name", lv.container_name)
     let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
     let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
-    let exp_lbl = if layout.expanded {
-        bloodcrate_l10n.t(locale, "gui.action_restore_split")
+    let exp_tip = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.tip_restore_split")
     } else {
-        bloodcrate_l10n.t(locale, "gui.action_expand")
+        bloodcrate_l10n.t(locale, "gui.tip_expand_logs")
     }
     let exp_a11y = if layout.expanded {
         bloodcrate_l10n.t(locale, "gui.a11y_restore_drawer")
@@ -91,22 +95,59 @@ pub fn draw_log_viewer_pane(
         bloodcrate_l10n.t(locale, "gui.a11y_expand_drawer")
     }
 
-    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_XS }) { mut v =>
+    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_SM }) { mut v =>
         if !layout.expanded {
             draw_drawer_splitter(mut v, layout, pal, locale)
         }
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.text("ttl", heading, title_st)
             v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
-                draw_action_btn(mut v, "clr", bloodcrate_l10n.t(locale, "gui.action_clear"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ClearLogs)
-                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_clear_logs"))
-                draw_icon_action_btn(mut v, "exp", exp_sym, exp_lbl, BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ToggleDetailExpand)
-                v.describe_label(exp_a11y)
-                draw_action_btn(mut v, "cls", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.CloseDetail)
-                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_logs"))
+                draw_square_icon_btn(
+                    mut v,
+                    "clr",
+                    IconBtnSpec {
+                        symbol: "trash",
+                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_clear_logs"),
+                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_clear_logs"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.ClearLogs,
+                    mut tip,
+                )
+                draw_square_icon_btn(
+                    mut v,
+                    "exp",
+                    IconBtnSpec {
+                        symbol: exp_sym,
+                        a11y: exp_a11y,
+                        tooltip: exp_tip,
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.ToggleDetailExpand,
+                    mut tip,
+                )
+                draw_square_icon_btn(
+                    mut v,
+                    "cls",
+                    IconBtnSpec {
+                        symbol: "xmark",
+                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_close_logs"),
+                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_close_drawer"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    mode,
+                    GuiMsg.CloseDetail,
+                    mut tip,
+                )
             }
         }
-        v.scroll("lines", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+        v.rect("hdiv", ui.Box { style: div_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE } })
+        v.scroll("lines", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
             if lv.lines.is_empty() && lv.partial.is_empty() {
                 v.text("empty", bloodcrate_l10n.t(locale, "gui.logs_empty"), muted_st)
             } else {

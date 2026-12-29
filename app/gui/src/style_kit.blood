@@ -12,22 +12,6 @@ pub enum StatusTone {
     Neutral,
 }
 
-@derive(Copy, std.Eq)
-pub enum ActionVariant {
-    Primary,
-    Secondary,
-    Danger,
-    Ghost,
-    TerminalGhost,
-}
-
-@derive(Copy, std.Eq)
-pub struct BtnSpec {
-    pub variant: ActionVariant = ActionVariant.Secondary,
-    pub compact: bool = true,
-    pub disabled: bool = false,
-}
-
 pub struct MetricCardSpec {
     pub title: str,
     pub value: str,
@@ -38,6 +22,14 @@ pub struct EmptyCardSpec {
     pub symbol: str,
     pub title: str,
     pub detail: str,
+}
+
+@derive(Copy, std.Eq)
+pub struct DrawerLayoutSpec {
+    pub panel_h: f32 = TOK_DETAIL_PANEL_H,
+    pub expanded: bool = false,
+    pub splitter_hovered: bool = false,
+    pub dragging: bool = false,
 }
 
 pub fn sat_add_u64(a: u64, b: u64) -> u64 {
@@ -54,6 +46,20 @@ pub fn motion_transition(duration_ms: u64) -> ui.Transition {
     }
     let sec = duration_ms.to_f64().to_f32() / 1000.0
     ui.Transition.Curve(motion.Spring { duration: sec, bounce: TOK_SPACE_NONE })
+}
+
+pub fn glass_rim_for(mode: ThemeMode) -> ui.GlassRim {
+    let glow = if mode == ThemeMode.Dark { TOK_GLASS_GLOW_DARK } else { TOK_GLASS_GLOW_LIGHT }
+    let wash = if mode == ThemeMode.Dark { TOK_GLASS_WASH_DARK } else { TOK_GLASS_WASH_LIGHT }
+    ui.GlassRim {
+        width: TOK_GLASS_RIM_W,
+        glow_spread: TOK_GLASS_GLOW_SPREAD,
+        glow,
+        prism: TOK_SPACE_NONE,
+        sheen: TOK_GLASS_SHEEN,
+        corner: TOK_GLASS_CORNER,
+        wash,
+    }
 }
 
 pub fn font_display() -> ui.Font {
@@ -98,20 +104,6 @@ pub fn font_terminal() -> ui.Font {
     ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
 }
 
-priv fn font_terminal_styled(bold: bool, italic: bool) -> ui.Font {
-    let face = if bold && italic {
-        FACE_TERM_BOLD_ITALIC
-    } else if bold {
-        FACE_TERM_BOLD
-    } else if italic {
-        FACE_TERM_ITALIC
-    } else {
-        FACE_TERM_REGULAR
-    }
-    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, face)
-    ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
-}
-
 pub fn tone_colors(pal: ThemePalette, tone: StatusTone) -> (ui.Color, ui.Color) {
     match tone {
         .Running => (pal.status_running, pal.status_running_bg),
@@ -124,150 +116,150 @@ pub fn tone_colors(pal: ThemePalette, tone: StatusTone) -> (ui.Color, ui.Color) 
     }
 }
 
+pub fn scroll_list_style(mut v: ui.View<GuiMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        scroll_fade_top: TOK_SCROLL_FADE_TOP_PT.to_u8(),
+    })
+}
+
 pub fn card_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, elevated: bool) -> ui.StyleId {
     let fill = if elevated { pal.bg_surface_elevated } else { pal.bg_surface }
     let blur = if elevated { TOK_SHADOW_POPOVER_BLUR } else { TOK_SHADOW_CARD_BLUR }
     let dy = if elevated { TOK_SHADOW_POPOVER_DY } else { TOK_SHADOW_CARD_DY }
     let alpha = if elevated { TOK_SHADOW_POPOVER_ALPHA } else { TOK_SHADOW_CARD_ALPHA }
     let rad = if elevated { TOK_RADIUS_XL } else { TOK_RADIUS_MD }
-    let tr = motion_transition(if elevated { TOK_MOTION_SLOW_MS } else { TOK_MOTION_NORMAL_MS })
+    let pad_pt = if elevated { TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_LG }
+    let bdr = if elevated { pal.border_default } else { pal.border_subtle }
     v.style(ui.Style {
-        pad: ui.Insets.all(TOK_SPACE_MD),
+        pad: ui.Insets.all(pad_pt),
         radius: rad,
         corners: ui.CornerShape.Squircle,
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(fill),
-        border: Option<ui.Color>.Some(pal.border_default),
+        border: Option<ui.Color>.Some(bdr),
         shadow_blur: blur,
         shadow_dy: dy,
         shadow_alpha: alpha,
-        transition: tr,
+        transition: ui.Transition.Snap,
     })
 }
 
 pub fn list_row_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, selected: bool) -> ui.StyleId {
     let bg = if selected { pal.bg_surface_selected } else { pal.bg_surface }
-    let border = if selected { pal.border_focus } else { pal.border_subtle }
-    let bw = if selected { TOK_BORDER_FOCUS_W } else { TOK_BORDER_HAIRLINE }
+    let hbg = if selected { pal.bg_surface_selected } else { pal.bg_surface_hover }
+    let bdr = if selected { pal.border_selected } else { pal.border_subtle }
+    let hbdr = if selected { pal.border_selected } else { pal.border_default }
     v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+        pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_MD),
         radius: TOK_RADIUS_MD,
         corners: ui.CornerShape.Squircle,
-        border_w: bw,
+        border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(bg),
-        hover_bg: Option<ui.Color>.Some(if selected { pal.bg_surface_selected } else { pal.bg_surface_hover }),
-        border: Option<ui.Color>.Some(border),
+        hover_bg: Option<ui.Color>.Some(hbg),
+        border: Option<ui.Color>.Some(bdr),
+        hover_border: Option<ui.Color>.Some(hbdr),
         transition: motion_transition(TOK_MOTION_FAST_MS),
     })
 }
 
 pub fn input_style(mut v: ui.View<GuiMsg>, pal: ThemePalette) -> ui.StyleId {
     v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
         radius: TOK_RADIUS_SM,
         corners: ui.CornerShape.Squircle,
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(pal.bg_input),
-        border: Option<ui.Color>.Some(pal.border_strong),
+        hover_bg: Option<ui.Color>.Some(pal.bg_input_hover),
+        border: Option<ui.Color>.Some(pal.border_default),
+        hover_border: Option<ui.Color>.Some(pal.border_strong),
         color: Option<ui.Color>.Some(pal.text_primary),
         font: font_body(),
+        text_trim: ui.TextTrim.Cap,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
     })
 }
 
-pub fn draw_status_badge(
+pub fn search_well_style(mut v: ui.View<GuiMsg>, pal: ThemePalette) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_NONE),
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        hover_bg: Option<ui.Color>.Some(pal.bg_input_hover),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+        hover_border: Option<ui.Color>.Some(pal.border_default),
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+}
+
+pub fn search_inner_field_style(mut v: ui.View<GuiMsg>, pal: ThemePalette) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_SM),
+        border_w: TOK_SPACE_NONE,
+        bg: Option<ui.Color>.Some(ui.Color.clear()),
+        color: Option<ui.Color>.Some(pal.text_primary),
+        font: font_body(),
+        text_trim: ui.TextTrim.Cap,
+    })
+}
+
+pub fn draw_section_count(mut v: ui.View<GuiMsg>, key: str, label: str, pal: ThemePalette) {
+    let st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_muted),
+        font: font_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    v.text(key, label, st)
+}
+
+pub fn draw_leading_status_badge(
     mut v: ui.View<GuiMsg>,
     key: str,
-    label: str,
+    symbol: str,
     tone: StatusTone,
     pal: ThemePalette,
 ) {
     let (fg, bg) = tone_colors(pal, tone)
-    let pill_st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XXS),
-        radius: TOK_RADIUS_PILL,
-        corners: ui.CornerShape.Capsule,
+    let box_st = v.style(ui.Style {
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
         bg: Option<ui.Color>.Some(bg),
     })
-    let dot_st = v.style(ui.Style {
-        radius: TOK_RADIUS_PILL,
-        corners: ui.CornerShape.Circle,
-        bg: Option<ui.Color>.Some(fg),
-    })
-    let txt_st = v.style(ui.Style {
-        color: Option<ui.Color>.Some(fg),
-        font: font_caption(),
-    })
-    let b = ui.Box {
-        style: pill_st,
-        w: ui.Sizing.Hug,
-        h: ui.Sizing.Hug,
-        gap: TOK_SPACE_XS,
+    let cfg = ui.Box {
+        style: box_st,
+        w: ui.Sizing.Fixed { pt: TOK_ROW_BADGE_SIZE },
+        h: ui.Sizing.Fixed { pt: TOK_ROW_BADGE_SIZE },
         align: ui.Align.Center,
+        justify: ui.Justify.Center,
     }
-    v.row(key, b) { mut v =>
-        v.rect("dot", ui.Box {
-            style: dot_st,
-            w: ui.Sizing.Fixed { pt: TOK_STATUS_DOT_SIZE },
-            h: ui.Sizing.Fixed { pt: TOK_STATUS_DOT_SIZE },
-        })
-        v.text("lbl", label, txt_st)
+    v.row(key, cfg) { mut v =>
+        v.decorative()
+        v.system_symbol("sym", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
     }
 }
 
-pub fn draw_action_btn(
+pub fn draw_status_indicator(
     mut v: ui.View<GuiMsg>,
     key: str,
+    symbol: str,
     label: str,
-    spec: BtnSpec,
+    tone: StatusTone,
     pal: ThemePalette,
-    move msg: GuiMsg,
+    quiet_text: bool = false,
 ) {
-    let (bg, hbg, pbg, fg, bdr): (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color) = match spec.variant {
-        .Primary => (pal.accent_primary, pal.accent_hover, pal.accent_pressed, pal.text_on_accent, pal.accent_primary),
-        .Secondary => (pal.bg_surface_elevated, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_primary, pal.border_default),
-        .Danger => (pal.status_danger_bg, pal.accent_subtle, pal.accent_pressed, pal.status_danger, pal.status_danger),
-        .Ghost => (pal.bg_badge_neutral, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_secondary, pal.border_subtle),
-        .TerminalGhost => (pal.term_ansi_0, pal.term_ansi_8, pal.accent_primary, pal.text_terminal, pal.term_ansi_8),
-    }
-    let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
-    let fnt = if spec.compact { font_caption() } else { font_callout() }
-    if spec.disabled {
-        let _ = move msg
-        let box_st = v.style(ui.Style {
-            pad: ui.Insets.xy(if spec.compact { TOK_SPACE_SM } else { TOK_SPACE_MD }, TOK_SPACE_XS),
-            radius: TOK_RADIUS_SM,
-            corners: ui.CornerShape.Squircle,
-            border_w: TOK_BORDER_HAIRLINE,
-            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
-            border: Option<ui.Color>.Some(pal.border_default),
-            opacity: TOK_OPACITY_DISABLED,
-        })
-        let txt_st = v.style(ui.Style {
-            color: Option<ui.Color>.Some(pal.text_primary),
-            font: fnt,
-        })
-        v.row(key, ui.Box { style: box_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, align: ui.Align.Center }) { mut v =>
-            v.describe(ui.DISABLED, "")
-            v.text("lbl", label, txt_st)
-        }
-        return
-    }
-    let st = v.style(ui.Style {
-        pad: ui.Insets.xy(if spec.compact { TOK_SPACE_SM } else { TOK_SPACE_MD }, TOK_SPACE_XS),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
-        border_w: TOK_BORDER_HAIRLINE,
-        bg: Option<ui.Color>.Some(bg),
-        hover_bg: Option<ui.Color>.Some(hbg),
-        pressed_bg: Option<ui.Color>.Some(pbg),
-        border: Option<ui.Color>.Some(bdr),
-        color: Option<ui.Color>.Some(fg),
-        font: fnt,
-        opacity: TOK_OPACITY_FULL,
-        hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
-        transition: motion_transition(TOK_MOTION_FAST_MS),
+    let (fg, _bg) = tone_colors(pal, tone)
+    let txt_c = if quiet_text { pal.text_secondary } else { fg }
+    let txt_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(txt_c),
+        font: font_callout(),
+        text_trim: ui.TextTrim.Cap,
     })
-    v.button_box(key, label, ui.Sizing.Hug, ui.Sizing.Fixed { pt: h }, st, move msg)
+    v.row(key, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+        v.system_symbol("ic", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
+        v.decorative()
+        v.text("lbl", label, txt_st)
+    }
 }
 
 pub fn draw_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette) {
@@ -282,6 +274,18 @@ pub fn draw_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette) {
     })
 }
 
+pub fn draw_vertical_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette) {
+    let st = v.style(ui.Style {
+        radius: TOK_RADIUS_NONE,
+        bg: Option<ui.Color>.Some(pal.border_subtle),
+    })
+    v.rect(key, ui.Box {
+        style: st,
+        w: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE },
+        h: ui.Sizing.Fill,
+    })
+}
+
 pub fn draw_metric_card(
     mut v: ui.View<GuiMsg>,
     key: str,
@@ -289,10 +293,10 @@ pub fn draw_metric_card(
     pal: ThemePalette,
 ) {
     let cst = card_style(mut v, pal, false)
-    let cap_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro() })
-    let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_display() })
+    let cap_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro(), text_trim: ui.TextTrim.Cap })
+    let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_display(), text_trim: ui.TextTrim.Cap })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
-    v.col(key, ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_METRIC_CARD_MIN_H, gap: TOK_SPACE_XS }) { mut v =>
+    v.col(key, ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_METRIC_CARD_MIN_H, gap: TOK_SPACE_SM }) { mut v =>
         v.text("cap", spec.title, cap_st)
         v.text("val", spec.value, val_st)
         if !spec.subtitle.is_empty() {
@@ -320,8 +324,11 @@ pub fn draw_empty_card(
     }
     v.col(key, box_cfg) { mut v =>
         v.system_symbol("sym", spec.symbol, TOK_SPACE_XL, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+        v.decorative()
         v.text("t", spec.title, h_st)
-        v.text("d", spec.detail, d_st)
+        if !spec.detail.is_empty() {
+            v.text("d", spec.detail, d_st)
+        }
     }
 }
 
@@ -335,7 +342,7 @@ pub fn draw_info_banner(
 ) {
     let (fg, bg) = tone_colors(pal, tone)
     let bst = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+        pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_MD),
         radius: TOK_RADIUS_MD,
         corners: ui.CornerShape.Squircle,
         border_w: TOK_BORDER_HAIRLINE,
@@ -349,73 +356,6 @@ pub fn draw_info_banner(
             v.text("t", title, t_st)
         }
         v.text("d", detail, d_st)
-    }
-}
-
-@derive(Copy, std.Eq)
-pub struct DrawerLayoutSpec {
-    pub panel_h: f32 = TOK_DETAIL_PANEL_H,
-    pub expanded: bool = false,
-    pub splitter_hovered: bool = false,
-    pub dragging: bool = false,
-}
-
-pub fn draw_icon_action_btn(
-    mut v: ui.View<GuiMsg>,
-    key: str,
-    symbol: str,
-    label: str,
-    spec: BtnSpec,
-    pal: ThemePalette,
-    move msg: GuiMsg,
-) {
-    let (bg, hbg, pbg, fg, bdr): (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color) = match spec.variant {
-        .Primary => (pal.accent_primary, pal.accent_hover, pal.accent_pressed, pal.text_on_accent, pal.accent_primary),
-        .Secondary => (pal.bg_surface_elevated, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_primary, pal.border_default),
-        .Danger => (pal.status_danger_bg, pal.accent_subtle, pal.accent_pressed, pal.status_danger, pal.status_danger),
-        .Ghost => (pal.bg_badge_neutral, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_secondary, pal.border_subtle),
-        .TerminalGhost => (pal.term_ansi_0, pal.term_ansi_8, pal.accent_primary, pal.text_terminal, pal.term_ansi_8),
-    }
-    let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
-    let fnt = if spec.compact { font_caption() } else { font_callout() }
-    let pad_x = if spec.compact { TOK_SPACE_SM } else { TOK_SPACE_MD }
-    if spec.disabled {
-        let _ = move msg
-        let box_st = v.style(ui.Style {
-            pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-            radius: TOK_RADIUS_SM,
-            corners: ui.CornerShape.Squircle,
-            border_w: TOK_BORDER_HAIRLINE,
-            bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
-            border: Option<ui.Color>.Some(pal.border_default),
-            opacity: TOK_OPACITY_DISABLED,
-        })
-        let txt_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: fnt })
-        v.row(key, ui.Box { style: box_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
-            v.describe(ui.DISABLED, "")
-            v.system_symbol("ic", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_primary })
-            v.text("lbl", label, txt_st)
-        }
-        return
-    }
-    let st = v.style(ui.Style {
-        pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
-        border_w: TOK_BORDER_HAIRLINE,
-        bg: Option<ui.Color>.Some(bg),
-        hover_bg: Option<ui.Color>.Some(hbg),
-        pressed_bg: Option<ui.Color>.Some(pbg),
-        border: Option<ui.Color>.Some(bdr),
-        opacity: TOK_OPACITY_FULL,
-        hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
-        transition: motion_transition(TOK_MOTION_FAST_MS),
-    })
-    let txt_st = v.style(ui.Style { color: Option<ui.Color>.Some(fg), font: fnt })
-    v.row(key, ui.Box { style: st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: h }, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
-        v.on_click(move msg)
-        v.system_symbol("ic", symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
-        v.text("lbl", label, txt_st)
     }
 }
 
@@ -479,12 +419,13 @@ pub fn draw_drawer_splitter(
 
 pub fn draw_chip(mut v: ui.View<GuiMsg>, key: str, label: str, pal: ThemePalette) {
     let st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XXS),
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XXS),
         radius: TOK_RADIUS_XS,
         corners: ui.CornerShape.Rounded,
         bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
         color: Option<ui.Color>.Some(pal.text_secondary),
         font: font_mono(),
+        text_trim: ui.TextTrim.Cap,
     })
     v.text(key, label, st)
 }

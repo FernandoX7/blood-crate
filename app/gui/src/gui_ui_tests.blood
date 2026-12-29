@@ -110,7 +110,7 @@ test "scene_synthetic_terminal_click_focus_keystrokes_and_enter_submit" {
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
     // 1. Click inside the terminal screen_wrap to focus it, then send text + Enter + Ctrl-C.
-    let wrap_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("screen_wrap")
+    let wrap_id = term_screen_id()
     let wrap_rect_opt = sc.rect_of(wrap_id)
     assert wrap_rect_opt is .Some(_)
     let .Some(wr) = wrap_rect_opt else { return }
@@ -140,7 +140,7 @@ test "scene_synthetic_terminal_click_focus_keystrokes_and_enter_submit" {
     }
     assert got_ls && got_cr && got_etx
     // 2. Redundant cmdbar / term_cmd field and hint line must be absent.
-    let drawer_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer")
+    let drawer_id = app_root_id().child("main").child("body").child("term_drawer")
     assert sc.rect_of(drawer_id.child("cmdbar")) is .None
     assert sc.rect_of(drawer_id.child("hint")) is .None
 }
@@ -155,7 +155,7 @@ test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
     // 1. Clicking disabled VM Shell button must emit zero commands and keep detail_mode == None.
-    let vm_btn_id = ui.Id.root().child("root").child("main").child("body").child("c_hdr").child("c_rhs").child("vm_sh")
+    let vm_btn_id = app_root_id().child("main").child("body").child("c_hdr").child("c_rhs").child("vm_sh")
     let btn_rect_opt = sc.rect_of(vm_btn_id)
     assert btn_rect_opt is .Some(_)
     let .Some(br) = btn_rect_opt else { return }
@@ -164,8 +164,7 @@ test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active
     assert h.state.detail_mode == ContainerDetailMode.None
 
     // 1b. Clicking the Logs button inside a clickable container row must trigger OpenContainerLogs (not swallowed by row on_click).
-    let logs_btn_id = ui.Id.root()
-        .child("root")
+    let logs_btn_id = app_root_id()
         .child("main")
         .child("body")
         .child("c_list")
@@ -182,13 +181,13 @@ test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active
     assert !h.out_cmds.is_empty()
 
     // 2. Click Settings in sidebar, then exercise 3-way System | Light | Dark segments.
-    let nav_p_id = ui.Id.root().child("root").child("sidebar").child("nav_p")
+    let nav_p_id = app_root_id().child("sidebar").child("nav_p")
     let nav_rect_opt = sc.rect_of(nav_p_id)
     assert nav_rect_opt is .Some(_)
     let .Some(nr) = nav_rect_opt else { return }
     click_rect_center(mut sc, mut sh, mut h, nr)
     assert h.state.tab == GuiTab.Settings
-    let seg_id = ui.Id.root().child("root").child("main").child("body").child("set_scroll").child("ctrl_card").child("th_r").child("th_seg")
+    let seg_id = app_root_id().child("main").child("body").child("set_scroll").child("ctrl_card").child("th_r").child("th_seg")
     let seg_rect_opt = sc.rect_of(seg_id)
     assert seg_rect_opt is .Some(_)
     let .Some(sr) = seg_rect_opt else { return }
@@ -309,8 +308,8 @@ test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
     let txt = ui.OutlineText {}
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
-    let srow_id = ui.Id.root()
-        .child("root").child("main").child("body").child("m_insp")
+    let srow_id = app_root_id()
+        .child("main").child("body").child("m_insp")
         .child("slist").child("srow").index(0u64).child("sacts")
     let rst_rect = sc.rect_of(srow_id.child("rst"))
     let del_rect = sc.rect_of(srow_id.child("del"))
@@ -374,7 +373,7 @@ test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
     hm.state.snap.machines[1u64].snapshots = move many
     let _ = sc_min.step_outline_with(hm, mut sh_min, txt, |hh, mut v| draw_app(hh.state, mut v))
     let slist_rect = sc_min.rect_of(
-        ui.Id.root().child("root").child("main").child("body").child("m_insp").child("slist")
+        app_root_id().child("main").child("body").child("m_insp").child("slist")
     )
     assert slist_rect is .Some(_)
     if slist_rect is .Some(sr) {
@@ -389,7 +388,7 @@ test "scene_click_start_runtime_enters_bootstrap_progress_banner" {
     let txt = ui.OutlineText {}
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
 
-    let start_id = ui.Id.root().child("root").child("main").child("body").child("offline").child("ost")
+    let start_id = app_root_id().child("main").child("body").child("offline").child("ost")
     let start_rect = sc.rect_of(start_id)
     assert start_rect is .Some(_)
     let .Some(sr) = start_rect else { return }
@@ -402,7 +401,7 @@ test "scene_click_start_runtime_enters_bootstrap_progress_banner" {
     for stage in ["gui.bootstrap_stage_kernel", "gui.bootstrap_stage_initrd", "gui.bootstrap_stage_rootfs", "gui.bootstrap_stage_starting"] {
         apply_backend_event(mut h.state, BackendEvent.BootstrapProgress { active: true, stage_key: stage.clone() })
         let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
-        assert sc.rect_of(ui.Id.root().child("root").child("main").child("body").child("boot_b")) is .Some(_)
+        assert sc.rect_of(app_root_id().child("main").child("body").child("boot_b")) is .Some(_)
     }
     apply_backend_event(mut h.state, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
     assert !h.state.bootstrapping
@@ -422,7 +421,7 @@ impl ui.engine.Backend for A11yCaptureShell {
     fn access(mut sh: A11yCaptureShell, a: ui.engine.Access) {
         sh.updates = sh.updates + 1u64
         sh.names = std.text.from_utf8_lossy(a.curr.name_bytes())
-        let body = ui.Id.root().child("root").child("main").child("body")
+        let body = app_root_id().child("main").child("body")
         let (crow, mrow) = (body.child("c_list").child("crow").index(0u64), body.child("m_list").child("mrow").index(0u64))
         let (stop_id, sh_id) = (crow.child("acts").child("stop"), mrow.child("acts").child("sh"))
         for n in a.update.nodes {
@@ -451,10 +450,10 @@ test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
     assert sh.updates > 0u64 && !sh.crow_is_btn && sh.crow_stop_ok
     // Topbar must not contain theme/language buttons anymore.
-    assert sc.rect_of(ui.Id.root().child("root").child("main").child("topbar").child("tb_r")) is .None
+    assert sc.rect_of(app_root_id().child("main").child("topbar").child("tb_r")) is .None
     assert sh.names.contains("Open shared Linux VM shell for the container engine")
     assert sh.names.contains("Stop container web") && sh.names.contains("Close terminal drawer")
-    let wrap_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("screen_wrap")
+    let wrap_id = term_screen_id()
     let .Some(wr) = sc.rect_of(wrap_id) else { assert false; return }
     let (cx, cy) = (wr.x + wr.w / 2.0, wr.y + wr.h / 2.0)
     let probe_draws = std.sync.Atomic.new<u64>(0u64)
@@ -468,14 +467,14 @@ test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels
     assert probe_draws.load(std.sync.Ordering.Relaxed) == 0u64
 
     // Switch to Spanish via Settings -> Language select dropdown, then return to Containers & Machines to verify localized a11y.
-    let set_body = ui.Id.root().child("root").child("main").child("body")
+    let set_body = app_root_id().child("main").child("body")
     let lg_sel = set_body.child("set_scroll").child("ctrl_card").child("lg_r").child("lg_wrap").child("lg_sel")
     for target_id in [
-        ui.Id.root().child("root").child("sidebar").child("nav_p"),
+        app_root_id().child("sidebar").child("nav_p"),
         lg_sel.child("trigger").child("action"),
         lg_sel.child("menu").index(2u64).child("item"),
-        ui.Id.root().child("root").child("sidebar").child("nav_c"),
-        ui.Id.root().child("root").child("sidebar").child("nav_m"),
+        app_root_id().child("sidebar").child("nav_c"),
+        app_root_id().child("sidebar").child("nav_m"),
     ] {
         let .Some(r) = sc.rect_of(target_id) else { assert false; return }
         let (tx, ty) = (r.x + r.w / 2.0, r.y + r.h / 2.0)

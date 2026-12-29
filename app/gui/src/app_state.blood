@@ -37,6 +37,7 @@ pub struct AppState {
     pub detail_drag_start_h: f32 = TOK_SPACE_NONE,
     pub detail_dragging: bool = false,
     pub splitter_hovered: bool = false,
+    pub pointer_hot: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false),
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},

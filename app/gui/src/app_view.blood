@@ -8,22 +8,49 @@ priv fn draw_nav_item(
     label: str,
     active: bool,
     pal: ThemePalette,
+    mode: ThemeMode,
     move msg: GuiMsg,
 ) {
-    let st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
-        bg: Option<ui.Color>.Some(if active { pal.bg_surface_selected } else { pal.bg_sidebar }),
-        hover_bg: Option<ui.Color>.Some(if active { pal.bg_surface_selected } else { pal.bg_surface_hover }),
-        color: Option<ui.Color>.Some(if active { pal.accent_primary } else { pal.text_primary }),
-        font: font_callout(),
-    })
+    let rim = glass_rim_for(mode)
+    let st = if active {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_glass_nav_active),
+            hover_bg: Option<ui.Color>.Some(pal.bg_glass_nav_active),
+            border: Option<ui.Color>.Some(pal.glass_rim_nav),
+            glass: ui.Glass.Surface,
+            glass_rim: Option<ui.GlassRim>.Some(rim),
+            transition: motion_transition(TOK_MOTION_FAST_MS),
+        })
+    } else {
+        v.style(ui.Style {
+            pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            bg: Option<ui.Color>.None,
+            hover_bg: Option<ui.Color>.Some(pal.bg_nav_hover),
+            pressed_bg: Option<ui.Color>.Some(pal.bg_nav_pressed),
+            transition: motion_transition(TOK_MOTION_FAST_MS),
+        })
+    }
     let txt_st = v.style(ui.Style {
         color: Option<ui.Color>.Some(if active { pal.text_primary } else { pal.text_secondary }),
+        hover_color: Option<ui.Color>.Some(pal.text_primary),
+        inherit_hover: true,
         font: font_callout(),
+        text_trim: ui.TextTrim.Cap,
     })
-    v.row(key, ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+    let row_cfg = ui.Box {
+        style: st,
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Fixed { pt: TOK_NAV_ITEM_HEIGHT },
+        gap: TOK_SPACE_SM,
+        align: ui.Align.Center,
+    }
+    v.row(key, row_cfg) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
         if active {
@@ -32,6 +59,7 @@ priv fn draw_nav_item(
         v.system_symbol("ic", symbol, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color {
             color: if active { pal.accent_primary } else { pal.text_muted },
         })
+        v.decorative()
         v.text("lbl", label, txt_st)
     }
 }
@@ -76,23 +104,24 @@ priv fn topbar_rev_for(state: AppState) -> u64 {
 pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     let pal = palette_for(state.theme)
     let loc = state.locale
-    let root_st = v.style(ui.Style { bg: Option<ui.Color>.Some(pal.bg_window) })
+    let mode = state.theme
+    let tip = HoverTipSink {}
+
     let side_st = v.style(ui.Style {
         pad: ui.Insets {
             left: TOK_SPACE_MD,
             top: TOK_SIDEBAR_TOP_INSET,
             right: TOK_SPACE_MD,
-            bottom: TOK_SPACE_MD,
+            bottom: TOK_SPACE_LG,
         },
-        bg: Option<ui.Color>.Some(pal.bg_sidebar),
-        border_w: TOK_BORDER_HAIRLINE,
-        border: Option<ui.Color>.Some(pal.border_subtle),
+        vibrancy: true,
+    })
+    let main_st = v.style(ui.Style {
+        bg: Option<ui.Color>.Some(pal.bg_window),
     })
     let top_st = v.style(ui.Style {
-        pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_SM),
-        bg: Option<ui.Color>.Some(pal.bg_surface),
-        border_w: TOK_BORDER_HAIRLINE,
-        border: Option<ui.Color>.Some(pal.border_subtle),
+        pad: ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_SM),
+        bg: Option<ui.Color>.Some(pal.bg_window),
     })
 
     v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, GuiMsg.QuitApp)
@@ -108,110 +137,123 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     let side_rev = sidebar_rev_for(state)
     let top_rev = topbar_rev_for(state)
 
-    v.row("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-        // Left Navigation Sidebar (memoized via col_rev)
-        v.col_rev("sidebar", side_rev, ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
-            let brand_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
-            let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
-            v.col("brand", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS, pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XS) }) { mut v =>
-                v.text("t", bloodcrate_l10n.t(loc, "gui.app_title"), brand_st)
-                v.text("s", bloodcrate_l10n.t(loc, "gui.app_subtitle"), sub_st)
-            }
-            draw_divider(mut v, "sdiv", pal)
-            draw_nav_item(mut v, "nav_c", "shippingbox.fill", bloodcrate_l10n.t(loc, "gui.nav_containers"), state.tab == GuiTab.Containers, pal, GuiMsg.SelectTab(GuiTab.Containers))
-            draw_nav_item(mut v, "nav_m", "desktopcomputer", bloodcrate_l10n.t(loc, "gui.nav_machines"), state.tab == GuiTab.Machines, pal, GuiMsg.SelectTab(GuiTab.Machines))
-            draw_nav_item(mut v, "nav_s", "internaldrive.fill", bloodcrate_l10n.t(loc, "gui.nav_storage"), state.tab == GuiTab.Storage, pal, GuiMsg.SelectTab(GuiTab.Storage))
-            draw_nav_item(mut v, "nav_p", "slider.horizontal.3", bloodcrate_l10n.t(loc, "gui.nav_settings"), state.tab == GuiTab.Settings, pal, GuiMsg.SelectTab(GuiTab.Settings))
-            v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Fill)
-            let conn_lbl = if state.snap.telemetry.connected {
-                bloodcrate_l10n.t(loc, "gui.status_connected")
-            } else {
-                bloodcrate_l10n.t(loc, "gui.status_offline")
-            }
-            let conn_tone = if state.snap.telemetry.connected { StatusTone.Running } else { StatusTone.Stopped }
-            draw_status_badge(mut v, "conn", conn_lbl, conn_tone, pal)
-        }
-
-        // Right Workspace Pane
-        v.col("main", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-            // Topbar (memoized via row_rev)
-            v.row_rev("topbar", top_rev, ui.Box { style: top_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_TOPBAR_HEIGHT }, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                let tel = state.snap.telemetry
-                let rt_lbl = if !tel.connected {
+    v.stack("stage", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        v.row("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            // Left Navigation Sidebar (real behind-window vibrancy + Liquid Glass active pill, memoized via col_rev)
+            v.col_rev("sidebar", side_rev, ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
+                let brand_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+                let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+                v.col("brand", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM) }) { mut v =>
+                    v.text("t", bloodcrate_l10n.t(loc, "gui.app_title"), brand_st)
+                    v.text("s", bloodcrate_l10n.t(loc, "gui.app_subtitle"), sub_st)
+                }
+                v.spacer("nav_gap", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_XS })
+                draw_nav_item(mut v, "nav_c", "shippingbox.fill", bloodcrate_l10n.t(loc, "gui.nav_containers"), state.tab == GuiTab.Containers, pal, mode, GuiMsg.SelectTab(GuiTab.Containers))
+                draw_nav_item(mut v, "nav_m", "desktopcomputer", bloodcrate_l10n.t(loc, "gui.nav_machines"), state.tab == GuiTab.Machines, pal, mode, GuiMsg.SelectTab(GuiTab.Machines))
+                draw_nav_item(mut v, "nav_s", "internaldrive.fill", bloodcrate_l10n.t(loc, "gui.nav_storage"), state.tab == GuiTab.Storage, pal, mode, GuiMsg.SelectTab(GuiTab.Storage))
+                draw_nav_item(mut v, "nav_p", "slider.horizontal.3", bloodcrate_l10n.t(loc, "gui.nav_settings"), state.tab == GuiTab.Settings, pal, mode, GuiMsg.SelectTab(GuiTab.Settings))
+                v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Fill)
+                draw_divider(mut v, "fdiv", pal)
+                let conn_sym = if state.snap.telemetry.connected { "checkmark.circle.fill" } else { "bolt.slash.circle" }
+                let conn_lbl = if state.snap.telemetry.connected {
+                    bloodcrate_l10n.t(loc, "gui.status_connected")
+                } else {
                     bloodcrate_l10n.t(loc, "gui.status_offline")
-                } else if tel.vm_running && tel.docker_ready {
-                    bloodcrate_l10n.t(loc, "gui.status_running")
-                } else if tel.vm_running {
-                    bloodcrate_l10n.t(loc, "gui.status_starting")
-                } else {
-                    bloodcrate_l10n.t(loc, "gui.status_stopped")
                 }
-                let rt_tone = if !tel.connected {
-                    StatusTone.Stopped
-                } else if tel.vm_running && tel.docker_ready {
-                    StatusTone.Running
-                } else if tel.vm_running {
-                    StatusTone.Starting
-                } else {
-                    StatusTone.Stopped
-                }
-                v.row("tb_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                    draw_status_badge(mut v, "rt_st", rt_lbl, rt_tone, pal)
-                    if tel.connected && tel.memory_mib > 0u64 {
-                        let mem_lbl = bloodcrate_l10n.t_args(loc, "gui.topbar_telemetry", [
-                            bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
-                            bloodcrate_l10n.arg("balloon", "${tel.balloon_target_mib}"),
-                            bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
-                        ])
-                        draw_chip(mut v, "mem_ch", mem_lbl, pal)
-                    }
+                let conn_tone = if state.snap.telemetry.connected { StatusTone.Running } else { StatusTone.Stopped }
+                v.row("footer", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM), align: ui.Align.Center }) { mut v =>
+                    draw_status_indicator(mut v, "conn", conn_sym, conn_lbl, conn_tone, pal, true)
                 }
             }
 
-            // Content Body
-            v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_MD, pad: ui.Insets.all(TOK_SPACE_LG) }) { mut v =>
-                if state.toast.visible {
-                    let t_tone = if state.toast.is_err { StatusTone.Danger } else { StatusTone.Running }
-                    v.row("toast", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                        draw_info_banner(mut v, "tb", "", state.toast.text, t_tone, pal)
-                        draw_action_btn(mut v, "td", bloodcrate_l10n.t(loc, "gui.action_dismiss"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.DismissToast)
-                        v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_dismiss_toast"))
+            draw_vertical_divider(mut v, "s_sep", pal)
+
+            // Right Content Workspace Pane
+            v.col("main", ui.Box { style: main_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+                // Unified Topbar (SF Symbol + typographic status + compact tabular telemetry, memoized via row_rev)
+                v.row_rev("topbar", top_rev, ui.Box { style: top_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_TOPBAR_HEIGHT }, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    let tel = state.snap.telemetry
+                    let (rt_sym, rt_lbl, rt_tone): (str, str, StatusTone) = if !tel.connected {
+                        ("bolt.slash.circle", bloodcrate_l10n.t(loc, "gui.status_offline"), StatusTone.Stopped)
+                    } else if tel.vm_running && tel.docker_ready {
+                        ("bolt.fill", bloodcrate_l10n.t(loc, "gui.status_running"), StatusTone.Running)
+                    } else if tel.vm_running {
+                        ("clock.fill", bloodcrate_l10n.t(loc, "gui.status_starting"), StatusTone.Starting)
+                    } else {
+                        ("pause.circle", bloodcrate_l10n.t(loc, "gui.status_stopped"), StatusTone.Stopped)
+                    }
+                    let tel_st = v.style(ui.Style {
+                        color: Option<ui.Color>.Some(pal.text_muted),
+                        font: font_mono(),
+                        text_trim: ui.TextTrim.Cap,
+                    })
+                    v.row("tb_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                        draw_status_indicator(mut v, "rt_st", rt_sym, rt_lbl, rt_tone, pal, false)
+                        if tel.connected && tel.memory_mib > 0u64 {
+                            let mem_lbl = bloodcrate_l10n.t_args(loc, "gui.topbar_telemetry", [
+                                bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
+                                bloodcrate_l10n.arg("balloon", "${tel.balloon_target_mib}"),
+                                bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
+                            ])
+                            v.text("mem_ch", mem_lbl, tel_st)
+                        }
                     }
                 }
-                if state.bootstrapping {
-                    let st_key = if state.bootstrap_stage_key.is_empty() {
-                        "gui.bootstrap_stage_starting"
-                    } else {
-                        state.bootstrap_stage_key
-                    }
-                    draw_info_banner(
-                        mut v,
-                        "boot_b",
-                        bloodcrate_l10n.t(loc, "gui.bootstrap_banner_title"),
-                        bloodcrate_l10n.t(loc, st_key),
-                        StatusTone.Info,
-                        pal,
-                    )
-                } else if !state.snap.telemetry.connected {
-                    v.row("offline", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                draw_divider(mut v, "tb_div", pal)
+
+                // Content Body (airy 20 pt horizontal / 16 pt vertical margins)
+                let body_pad = ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_LG)
+                v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_MD, pad: body_pad }) { mut v =>
+                    if state.bootstrapping {
+                        let st_key = if state.bootstrap_stage_key.is_empty() {
+                            "gui.bootstrap_stage_starting"
+                        } else {
+                            state.bootstrap_stage_key
+                        }
                         draw_info_banner(
                             mut v,
-                            "ob",
-                            bloodcrate_l10n.t(loc, "gui.offline_banner_title"),
-                            bloodcrate_l10n.t(loc, "gui.offline_banner_detail"),
-                            StatusTone.Warning,
+                            "boot_b",
+                            bloodcrate_l10n.t(loc, "gui.bootstrap_banner_title"),
+                            bloodcrate_l10n.t(loc, st_key),
+                            StatusTone.Info,
                             pal,
                         )
-                        draw_action_btn(mut v, "ost", bloodcrate_l10n.t(loc, "gui.action_start_runtime"), BtnSpec { variant: ActionVariant.Primary, compact: false }, pal, GuiMsg.StartRuntime)
+                    } else if !state.snap.telemetry.connected {
+                        v.row("offline", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                            draw_info_banner(
+                                mut v,
+                                "ob",
+                                bloodcrate_l10n.t(loc, "gui.offline_banner_title"),
+                                bloodcrate_l10n.t(loc, "gui.offline_banner_detail"),
+                                StatusTone.Warning,
+                                pal,
+                            )
+                            draw_icon_action_btn(
+                                mut v,
+                                "ost",
+                                "play.fill",
+                                bloodcrate_l10n.t(loc, "gui.action_start_runtime"),
+                                BtnSpec { variant: ActionVariant.Primary, compact: false },
+                                pal,
+                                mode,
+                                GuiMsg.StartRuntime,
+                                bloodcrate_l10n.t(loc, "gui.tip_start_runtime"),
+                                mut tip,
+                            )
+                        }
                     }
-                }
-                match state.tab {
-                    .Containers => draw_containers_pane(mut v, state, pal),
-                    .Machines => draw_machines_pane(mut v, state, pal),
-                    .Storage => draw_storage_pane(mut v, state, pal),
-                    .Settings => draw_settings_pane(mut v, state, pal),
+                    match state.tab {
+                        .Containers => draw_containers_pane(mut v, state, pal, mut tip),
+                        .Machines => draw_machines_pane(mut v, state, pal, mut tip),
+                        .Storage => draw_storage_pane(mut v, state, pal, mut tip),
+                        .Settings => draw_settings_pane(mut v, state, pal, mut tip),
+                    }
                 }
             }
         }
+
+        // Floating Liquid Glass Hover Tooltip & Toast Overlay Layer (0 nodes when idle)
+        draw_hud_overlays(mut v, state, tip.text, pal)
     }
+    state.pointer_hot.store(tip.pointer_hot, std.sync.Ordering.Release)
 }
