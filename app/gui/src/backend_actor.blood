@@ -94,6 +94,7 @@ priv fn exec_backend_mutation(
     cfg: BackendConfig,
     cmd: BackendCmd,
     ev_sink: std.sync.Sink<BackendEvent>,
+    mut last_snap: DashboardSnapshot,
     stop_flag: std.sync.Atomic<bool>,
 ) -> bool needs {
     std.sys.Clock,
@@ -105,10 +106,11 @@ priv fn exec_backend_mutation(
     bloodcrate_sys_darwin.DarwinNative,
 } {
     match cmd {
-        .StartRuntime => match handle_start_runtime(cfg, ev_sink, stop_flag) {
+        .StartRuntime => match handle_start_runtime(cfg, ev_sink, mut last_snap, stop_flag) {
             .Ok(ran_boot) => {
                 let k = if ran_boot { "gui.toast_bootstrap_ready" } else { "gui.toast_ok" }
                 emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Toast { is_err: false, key: k, detail: "" })
+                return false
             },
             .Err(d) => {
                 if d.starts_with("bootstrap:") && d.len() > 10u64 {
@@ -403,9 +405,15 @@ pub fn run_daemon_worker(
                 },
                 .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
                 other => {
-                    let _ = exec_backend_mutation(cfg, other, ev_sink, stop_flag)
-                    pending_refresh = true
-                    force_assets = true
+                    if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
+                        pending_refresh = true
+                        force_assets = true
+                    } else {
+                        let synced = std.perf.now_ns()
+                        last_poll_ns = synced
+                        last_assets_ns = synced
+                        last_status_emit_ns = synced
+                    }
                 },
             },
             .Err(.Timeout) => {
@@ -432,9 +440,15 @@ pub fn run_daemon_worker(
                     },
                     .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
                     other => {
-                        let _ = exec_backend_mutation(cfg, other, ev_sink, stop_flag)
-                        pending_refresh = true
-                        force_assets = true
+                        if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
+                            pending_refresh = true
+                            force_assets = true
+                        } else {
+                            let synced = std.perf.now_ns()
+                            last_poll_ns = synced
+                            last_assets_ns = synced
+                            last_status_emit_ns = synced
+                        }
                     },
                 },
                 .Err(.Empty) => break,

@@ -26,6 +26,9 @@ priv fn draw_nav_item(
     v.row(key, ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
+        if active {
+            v.describe(ui.SELECTED, "")
+        }
         v.system_symbol("ic", symbol, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color {
             color: if active { pal.accent_primary } else { pal.text_muted },
         })

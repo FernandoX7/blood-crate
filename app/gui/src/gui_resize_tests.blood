@@ -246,3 +246,237 @@ test "gui_bootstrap_progress_state_and_window_arg_parsing" {
     update_app(mut st, GuiMsg.StartRuntime, mut cmds, mut out_cmds)
     assert out_cmds.len() == 1u64
 }
+
+priv fn a11y_is_sel(a: ui.engine.Access, id: ui.Id) -> bool {
+    if a.node(id) is .Some(n) { (n.flags & ui.SELECTED) != 0u8 } else { false }
+}
+
+priv fn a11y_is_btn(a: ui.engine.Access, id: ui.Id) -> bool {
+    if a.node(id) is .Some(n) { n.role == ui.engine.Role.Button } else { false }
+}
+
+@derive(Copy)
+priv struct SelectedA11yShell {
+    pub nav_c_sel: bool = false,
+    pub nav_m_sel: bool = false,
+    pub crow0_sel: bool = false,
+    pub crow1_sel: bool = false,
+    pub mrow0_sel: bool = false,
+    pub mrow1_sel: bool = false,
+    pub row_is_btn: bool = false,
+}
+
+impl ui.engine.Backend for SelectedA11yShell {
+    fn present(mut sh: SelectedA11yShell, _d: ui.engine.Decl, _s: ui.engine.Shown, _o: ui.engine.Projected, _k: ui.engine.FrameKind) {
+        let _ = sh.nav_c_sel
+    }
+    fn access(mut sh: SelectedA11yShell, a: ui.engine.Access) {
+        let root = ui.Id.root().child("root")
+        let side = root.child("sidebar")
+        let body = root.child("main").child("body")
+        let (c0, c1) = (body.child("c_list").child("crow").index(0u64), body.child("c_list").child("crow").index(1u64))
+        let (m0, m1) = (body.child("m_list").child("mrow").index(0u64), body.child("m_list").child("mrow").index(1u64))
+        sh.nav_c_sel = a11y_is_sel(a, side.child("nav_c"))
+        sh.nav_m_sel = a11y_is_sel(a, side.child("nav_m"))
+        sh.crow0_sel = a11y_is_sel(a, c0.child("info"))
+        sh.crow1_sel = a11y_is_sel(a, c1.child("info"))
+        sh.mrow0_sel = a11y_is_sel(a, m0.child("info"))
+        sh.mrow1_sel = a11y_is_sel(a, m1.child("info"))
+        sh.row_is_btn = a11y_is_btn(a, c0) || a11y_is_btn(a, c1) || a11y_is_btn(a, m0) || a11y_is_btn(a, m1)
+    }
+    fn fullscreen(mut sh: SelectedA11yShell) { let _ = sh.nav_c_sel }
+    fn projects_paint() -> bool { false }
+}
+
+priv fn click_pt(mut sc: ui.Scene<GuiMsg>, mut sh: SelectedA11yShell, mut h: SceneHarness, x: f32, y: f32) {
+    let txt = ui.OutlineText {}
+    for ev in [ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        sc.input_with(
+            mut h, ev, |hh, mut v| draw_app(hh.state, mut v),
+            |mut hh, move msg, move cmds| { update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds); move cmds },
+        )
+    }
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preedit" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = SelectedA11yShell {}
+    let h = SceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connecting = false
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    assert sh.nav_c_sel && !sh.nav_m_sel && !sh.row_is_btn
+
+    // Click inside outer left/top/bottom padding of container rows ("batch", then "web"): must select row.
+    let body = ui.Id.root().child("root").child("main").child("body")
+    let .Some(cr1) = sc.rect_of(body.child("c_list").child("crow").index(1u64)) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, cr1.x + 4.0, cr1.y + 3.0)
+    assert h.state.selected_container_id == "9999888877776666" && sh.crow1_sel && !sh.crow0_sel && !sh.row_is_btn
+    let .Some(cr0) = sc.rect_of(body.child("c_list").child("crow").index(0u64)) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, cr0.x + 4.0, cr0.y + cr0.h - 3.0)
+    assert h.state.selected_container_id == "abcdef1234567890" && sh.crow0_sel && !sh.crow1_sel
+
+    // Verify composed UTF-8 on screen_wrap + IME preedit/commit (dead-key accented é/ñ) on term_cmd field.
+    let .Some(wr) = sc.rect_of(body.child("term_drawer").child("screen_wrap")) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, wr.x + wr.w / 2.0, wr.y + wr.h / 2.0)
+    h.out_cmds.clear()
+    sc.input_with(
+        mut h, ui.Input.Commit { text: "hola-\u{00E1}-\u{00F1}", composed: true },
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| { update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds); move cmds },
+    )
+    assert h.out_cmds.len() == 1u64
+    let got_utf8 = match h.out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "hola-\u{00E1}-\u{00F1}",
+        _ => false,
+    }
+    assert got_utf8
+
+    let .Some(fr) = sc.rect_of(body.child("term_drawer").child("cmdbar").child("term_cmd")) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, fr.x + fr.w / 2.0, fr.y + fr.h / 2.0)
+    h.out_cmds.clear()
+    for ev in [
+        ui.Input.Commit { text: "caf", composed: false },
+        ui.Input.Preedit { text: "\u{00B4}", cursor_start: 0u32, cursor_end: 2u32 },
+        ui.Input.Commit { text: "\u{00E9}", composed: true },
+        ui.Input.Preedit { text: "\u{02DC}", cursor_start: 0u32, cursor_end: 2u32 },
+        ui.Input.Commit { text: "\u{00F1}", composed: true },
+        ui.Input.Key { key: ui.KeyIn.Enter },
+    ] {
+        sc.input_with(
+            mut h, ev, |hh, mut v| draw_app(hh.state, mut v),
+            |mut hh, move msg, move cmds| { update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds); move cmds },
+        )
+        let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    }
+    assert h.out_cmds.len() == 1u64
+    let got_ime_cmd = match h.out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "caf\u{00E9}\u{00F1}\r",
+        _ => false,
+    }
+    assert got_ime_cmd && h.state.term_state.cmd_input.is_empty()
+
+    // Switch to Machines tab and click top/left padding of machine row 1 ("dev-deb"): must select it with SELECTED flag.
+    let .Some(nm) = sc.rect_of(ui.Id.root().child("root").child("sidebar").child("nav_m")) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, nm.x + nm.w / 2.0, nm.y + nm.h / 2.0)
+    assert h.state.tab == GuiTab.Machines && sh.nav_m_sel && !sh.nav_c_sel && !sh.row_is_btn
+    let .Some(mr1) = sc.rect_of(body.child("m_list").child("mrow").index(1u64)) else { assert false; return }
+    click_pt(mut sc, mut sh, mut h, mr1.x + 4.0, mr1.y + 3.0)
+    assert h.state.selected_machine_name == "dev-deb" && sh.mrow1_sel && !sh.mrow0_sel && !sh.row_is_btn
+}
+
+priv fn send_json_ok(cli: std.os.Fd, body: str) needs { std.sys.Net, std.sys.Poll } {
+    send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+priv fn run_start_runtime_mock_server(
+    sock_path: str,
+    ready_sink: std.sync.Sink<bool>,
+    stop_srv: std.sync.Atomic<bool>,
+    vm_started: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let listener = try { std.sys.Unix.listen(sock_path, 16i32)? } catch {
+        std.sys.IoError { .. } => { let _ = ready_sink.try_send(false); return }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ready_sink.try_send(true)
+    while !stop_srv.load(std.sync.Ordering.Acquire) {
+        let _ = poll_fd_wait_ns(listener, PollDir.Read, 40000000u64)
+        let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+        let .Some(cli) = move cli_opt else { continue }
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let req = std.bytes.Bytes.new()
+        for _i in 0u64..40u64 {
+            let _ = try { let _ = std.sys.Net.recv_upto(cli, mut req, 4096u64)?; true } catch { std.sys.IoError { .. } => false }
+            if find_header_end(req.view_of()) is .Some(_) { break }
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 20000000u64)
+        }
+        let txt = std.text.from_utf8_lossy(req.view_of())
+        if txt.starts_with("GET /_bloodcrate/status ") {
+            let up = if vm_started.load(std.sync.Ordering.Acquire) { "true" } else { "false" }
+            send_json_ok(cli, "{\"version\":\"0.1.0\",\"daemon_pid\":42,\"vm_running\":$up,\"vm_pid\":43,\"cpus\":2,\"memory_mib\":2048,\"docker_ready\":$up,\"dns_port\":10053,\"dns_domain\":\"bloodcrate.local\",\"forwarded_ports\":[]}")
+        } else if txt.starts_with("POST /_bloodcrate/vm/start ") {
+            vm_started.store(true, std.sync.Ordering.Release)
+            send_json_ok(cli, r#"{"ok":true}"#)
+        } else if txt.starts_with("GET /_bloodcrate/machines ") {
+            send_json_ok(cli, r#"{"machines":[{"name":"m1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":1048576,"disk_allocated_bytes":65536,"snapshot_count":0}]}"#)
+        } else if txt.starts_with("GET /_bloodcrate/df ") {
+            send_json_ok(cli, r#"{"docker":{"available":true,"images_count":1,"images_size":4096,"containers_count":1,"volumes_count":0},"docker_vm_running":true,"docker_disk_logical":1048576,"docker_disk_allocated":65536,"machines":[],"total_logical_bytes":2097152,"total_allocated_bytes":131072}"#)
+        } else if txt.starts_with("GET /containers/json") {
+            send_json_ok(cli, r#"[{"Id":"c10000000000","Image":"alpine:latest","State":"running","Status":"Up 10s","Names":["/demo"],"Ports":[]}]"#)
+        } else if txt.starts_with("GET /images/json") {
+            send_json_ok(cli, "[]")
+        } else if txt.starts_with("GET /volumes") {
+            send_json_ok(cli, r#"{"Volumes":[]}"#)
+        } else {
+            send_raw_resp(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        }
+        std.sys.Net.close_quiet(move cli)
+    }
+}
+
+priv fn drain_and_assert_atomic_ready(ev_ch: std.sync.Channel<BackendEvent>) {
+    let st = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    st.bootstrapping = true
+    let (saw_snap, saw_clear) = (false, false)
+    while ev_ch.try_recv() is .Ok(ev) {
+        apply_backend_event(mut st, ev)
+        if !st.bootstrapping {
+            saw_clear = true
+            assert st.snap.telemetry.connected && st.snap.telemetry.vm_running && st.snap.telemetry.docker_ready
+            assert st.snap.containers.len() == 1u64 && st.snap.containers[0u64].name == "demo"
+            assert st.snap.machines.len() == 1u64 && st.snap.machines[0u64].name == "m1" && st.snap.storage.docker_available
+        } else if st.snap.telemetry.vm_running && st.snap.containers.len() == 1u64 {
+            saw_snap = true
+        }
+    }
+    assert saw_snap && saw_clear
+}
+
+test "start_runtime_emits_full_snapshot_before_clearing_bootstrap_without_wiping_items" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let sock_path = "/tmp/bc-gui-boot-full-${bloodcrate_sys_darwin.current_pid()}-${(std.perf.now_ns() + 911u64) % 1000000u64}.sock"
+        let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock_path)?; true } catch { std.sys.IoError { .. } => false } }
+        let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let cfg = BackendConfig {
+            root_dir: "/tmp", docker_sock: sock_path.clone(), daemon_log: "/tmp/bc-gui-boot-full.log",
+            home_dir: "/tmp", ssh_auth_sock: "", is_default_root: false, wake_write_fd: wp.write_fd,
+        }
+        let ev_ch = std.sync.Channel.new<BackendEvent>(32u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let srv_ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move srv_ready)
+        let (stop_srv, vm_started, stop_bg) = (std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false), std.sync.Atomic.new<bool>(false))
+        scope {
+            let srv = fork {
+                let rs = srv_ready.sink()
+                defer std.sync.Sink.release(move rs)
+                run_start_runtime_mock_server(sock_path, rs, stop_srv, vm_started)
+            }
+            assert (match srv_ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
+            let ev_sink = ev_ch.sink()
+            defer std.sync.Sink.release(move ev_sink)
+            let last_snap = DashboardSnapshot {}
+            // Path B: daemon running with stopped VM -> POST /_bloodcrate/vm/start -> full Snapshot before BootstrapProgress(false).
+            assert handle_start_runtime(cfg.clone(), ev_sink, mut last_snap, stop_bg) == Result<bool, str>.Ok(false)
+            assert last_snap.containers.len() == 1u64 && last_snap.machines.len() == 1u64
+            drain_and_assert_atomic_ready(ev_ch)
+            // Path A: daemon + VM already running -> full Snapshot before BootstrapProgress(false).
+            assert handle_start_runtime(cfg.clone(), ev_sink, mut last_snap, stop_bg) == Result<bool, str>.Ok(false)
+            drain_and_assert_atomic_ready(ev_ch)
+            stop_srv.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
