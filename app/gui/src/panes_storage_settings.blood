@@ -479,5 +479,8 @@ pub fn draw_settings_pane(
                 }
             }
         }
+
+        // Software Updates Grouped Card (Sparkle 2.10.1 runtime bridge)
+        draw_updates_card(mut v, state, pal, mut cursor)
     }
 }

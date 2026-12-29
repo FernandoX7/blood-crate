@@ -58,6 +58,15 @@ def _load_build_dmg_module() -> object:
     return mod
 
 
+def _load_appcast_module() -> object:
+    spec = importlib.util.spec_from_file_location("bloodcrate_generate_appcast", RELEASE_DIR / "generate-appcast.py")
+    if spec is None or spec.loader is None:
+        raise SigningError("ERR_INTERNAL", "load_generate_appcast")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 @dataclass
 class SignConfig:
     app_path: Path
@@ -71,6 +80,13 @@ class SignConfig:
     g2_ca_cert: Path | None = None
     result_json: Path | None = None
     syspolicy_bin: Path = Path("/usr/bin/syspolicy_check")
+    generate_appcast: bool = False
+    updater_config: Path = RELEASE_DIR / "updater-config.json"
+    sign_update_bin: Path | None = None
+    sparkle_key_env: str = "BLOODCRATE_SPARKLE_PRIVATE_KEY"
+    sparkle_keychain_account: str | None = None
+    release_summary: str = "BloodCrate Apple Silicon macOS release."
+    existing_appcast: Path | None = None
 
 
 def _zip_app(app_path: Path, zip_path: Path, runner: RunnerFn, stage: str) -> None:
@@ -260,9 +276,33 @@ def run_signing_pipeline(
 
         dmg_sha = sha256_file(final_dmg)
         zip_sha = sha256_file(final_zip)
+        sums_lines = [f"{dmg_sha}  {dmg_name}\n", f"{zip_sha}  {zip_name}\n"]
+        appcast_meta: dict[str, object] | None = None
+        if cfg.generate_appcast:
+            appcast_mod = _load_appcast_module()
+            upd_cfg = appcast_mod.read_updater_config(cfg.updater_config)  # type: ignore[attr-defined]
+            sign_upd = cfg.sign_update_bin
+            if sign_upd is None:
+                cache_root = Path(env_map.get("BLOODCRATE_CACHE_DIR", str(Path.home() / ".cache" / "bloodcrate")))
+                sign_upd = cache_root / "sparkle" / "2.10.1" / "extracted" / "bin" / "sign_update"
+            seed = None if cfg.sparkle_keychain_account else env_map.get(cfg.sparkle_key_env, "")
+            appcast_meta = appcast_mod.generate_signed_appcast(  # type: ignore[attr-defined]
+                version=cfg.version,
+                build=int(upd_cfg["build_number"]),
+                zip_path=final_zip,
+                output_dir=cfg.output_dir,
+                sign_update_bin=sign_upd,
+                public_key_b64=str(upd_cfg["macos"]["sparkle_public_ed_key"]),
+                summary=cfg.release_summary,
+                private_key_seed=seed,
+                keychain_account=cfg.sparkle_keychain_account,
+                existing_appcast=cfg.existing_appcast,
+                require_stapled_ticket=True,
+            )
+            sums_lines.append(f"{appcast_meta['appcast_sha256']}  appcast.xml\n")
         sums_path = cfg.output_dir / "SHA256SUMS.txt"
         tmp_sums = sums_path.parent / f".SHA256SUMS.tmp.{os.getpid()}"
-        tmp_sums.write_text(f"{dmg_sha}  {dmg_name}\n{zip_sha}  {zip_name}\n", encoding="utf-8")
+        tmp_sums.write_text("".join(sums_lines), encoding="utf-8")
         os.chmod(tmp_sums, 0o644)
         os.replace(tmp_sums, sums_path)
 
@@ -280,6 +320,12 @@ def run_signing_pipeline(
             syspolicy_checked=syspolicy_ok,
             byte_equality_verified=True,
         )
+        if appcast_meta is not None:
+            result["artifacts"]["appcast"] = {  # type: ignore[index]
+                "filename": "appcast.xml",
+                "sha256": str(appcast_meta["appcast_sha256"]),
+                "build": int(appcast_meta["build"]),
+            }
         write_sanitized_result(result_path, result)
         return result
     except SigningError as exc:
@@ -323,6 +369,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--background", type=Path, default=ROOT / "packaging" / "macos" / "dmg-background.tiff")
     parser.add_argument("--g2-ca-cert", type=Path, default=None, help="Optional local DeveloperIDG2CA.cer path")
     parser.add_argument("--result-json", type=Path, default=None, help="Sanitized diagnostic JSON output path")
+    parser.add_argument("--generate-appcast", action="store_true", help="Also emit EdDSA-signed appcast.xml and release notes")
+    parser.add_argument("--updater-config", type=Path, default=RELEASE_DIR / "updater-config.json")
+    parser.add_argument("--sign-update", type=Path, default=None, help="Path to Sparkle 2.10.1 bin/sign_update")
+    parser.add_argument("--sparkle-key-env", default="BLOODCRATE_SPARKLE_PRIVATE_KEY")
+    parser.add_argument("--sparkle-keychain-account", default=None)
+    parser.add_argument("--release-summary", default="BloodCrate Apple Silicon macOS release.")
+    parser.add_argument("--existing-appcast", type=Path, default=None)
     args = parser.parse_args(argv)
 
     cfg = SignConfig(
@@ -336,6 +389,13 @@ def main(argv: list[str] | None = None) -> int:
         bg_path=args.background.resolve(),
         g2_ca_cert=args.g2_ca_cert.resolve() if args.g2_ca_cert else None,
         result_json=args.result_json.resolve() if args.result_json else None,
+        generate_appcast=args.generate_appcast,
+        updater_config=args.updater_config.resolve(),
+        sign_update_bin=args.sign_update.resolve() if args.sign_update else None,
+        sparkle_key_env=args.sparkle_key_env,
+        sparkle_keychain_account=args.sparkle_keychain_account,
+        release_summary=args.release_summary,
+        existing_appcast=args.existing_appcast.resolve() if args.existing_appcast else None,
     )
     try:
         res = run_signing_pipeline(cfg)

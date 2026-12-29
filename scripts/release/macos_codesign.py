@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Inside-out Developer ID codesigning, XML entitlement verification, and byte-equality checks."""
+"""Inside-out Developer ID codesigning, Sparkle 2.10.1 checks, entitlements, and byte-equality."""
 
 from __future__ import annotations
 
@@ -14,6 +14,18 @@ import sys
 sys.dont_write_bytecode = True
 
 from macos_security import RunnerFn, SHA1_RE, SigningError, sha256_file  # noqa: E402
+from macos_sparkle import (  # noqa: E402
+    APP_ID,
+    EXPECTED_MACHO_RELS,
+    SPARKLE_AUTOUPDATE,
+    SPARKLE_BIN,
+    SPARKLE_ROOT,
+    SPARKLE_SIGN_STEPS,
+    SPARKLE_UPDATER_APP,
+    SPARKLE_UPDATER_BIN,
+    validate_info_plist,
+    verify_sparkle_bundle_layout,
+)
 
 MACHO_MAGICS = frozenset(
     {
@@ -26,23 +38,20 @@ MACHO_MAGICS = frozenset(
     }
 )
 
-EXPECTED_MACHO_RELS = frozenset(
-    {
-        "Contents/MacOS/bloodcrate-vmm",
-        "Contents/MacOS/bloodcrate-daemon",
-        "Contents/MacOS/bcrate",
-        "Contents/MacOS/bloodcrate-gui",
-    }
-)
-
 VMM_REL = "Contents/MacOS/bloodcrate-vmm"
-UNPRIV_MACHO_RELS = (
-    "Contents/MacOS/bloodcrate-daemon",
-    "Contents/MacOS/bcrate",
-    "Contents/MacOS/bloodcrate-gui",
-)
 VMM_REQUIRED_ENTITLEMENTS: dict[str, object] = {
     "com.apple.security.virtualization": True,
+}
+
+# Expected codesign Identifiers on nested bundles and main Mach-O targets.
+EXPECTED_SIGN_IDENTIFIERS: dict[str, str] = {
+    SPARKLE_AUTOUPDATE: "org.sparkle-project.Sparkle.Autoupdate",
+    SPARKLE_UPDATER_BIN: "org.sparkle-project.Sparkle.Updater",
+    SPARKLE_UPDATER_APP: "org.sparkle-project.Sparkle.Updater",
+    SPARKLE_BIN: "org.sparkle-project.Sparkle",
+    SPARKLE_ROOT: "org.sparkle-project.Sparkle",
+    "Contents/MacOS/bloodcrate-gui": APP_ID,
+    ".": APP_ID,
 }
 
 RUNTIME_FLAG_RE = re.compile(r"flags=.*runtime")
@@ -71,10 +80,16 @@ def discover_macho_binaries(app_path: Path) -> set[str]:
     return found
 
 
-def verify_macho_inventory(app_path: Path) -> None:
+def verify_macho_inventory(app_path: Path, *, allow_loopback_feed: bool = False) -> None:
     found = discover_macho_binaries(app_path)
     if found != EXPECTED_MACHO_RELS:
         raise SigningError("ERR_UNEXPECTED_MACHO", "macho_inventory")
+    try:
+        verify_sparkle_bundle_layout(app_path)
+        info = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
+        validate_info_plist(info, allow_loopback_feed=allow_loopback_feed)
+    except (OSError, ValueError, plistlib.InvalidFileException) as exc:
+        raise SigningError("ERR_UNEXPECTED_MACHO", "sparkle_layout_or_plist") from exc
 
 
 def sign_app_inside_out(
@@ -101,12 +116,22 @@ def sign_app_inside_out(
         "runtime",
         "--timestamp",
     ]
-    targets: list[tuple[str, list[str]]] = [
-        ("sign_vmm", [*base, "--entitlements", str(vmm_entitlements), str(app_path / VMM_REL)]),
-        ("sign_daemon", [*base, str(app_path / "Contents/MacOS/bloodcrate-daemon")]),
-        ("sign_bcrate", [*base, str(app_path / "Contents/MacOS/bcrate")]),
-        ("sign_bundle", [*base, str(app_path)]),
-    ]
+    targets: list[tuple[str, list[str]]] = []
+    for stage, rel, expected_id, explicit_id in SPARKLE_SIGN_STEPS:
+        cmd = [*base]
+        if explicit_id:
+            cmd.extend(["--identifier", expected_id])
+        cmd.append(str(app_path / rel))
+        targets.append((stage, cmd))
+
+    targets.extend(
+        [
+            ("sign_vmm", [*base, "--entitlements", str(vmm_entitlements), str(app_path / VMM_REL)]),
+            ("sign_daemon", [*base, str(app_path / "Contents/MacOS/bloodcrate-daemon")]),
+            ("sign_bcrate", [*base, str(app_path / "Contents/MacOS/bcrate")]),
+            ("sign_bundle", [*base, str(app_path)]),
+        ]
+    )
     for stage, cmd in targets:
         proc = runner(cmd)
         if proc.returncode != 0:
@@ -138,6 +163,7 @@ def _verify_codesign_metadata(
     require_runtime: bool,
     runner: RunnerFn,
     stage: str,
+    expected_identifier: str | None = None,
 ) -> None:
     disp = runner(["/usr/bin/codesign", "--display", "--verbose=4", str(target)])
     if disp.returncode != 0:
@@ -153,6 +179,8 @@ def _verify_codesign_metadata(
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_timestamp")
     if require_runtime and not RUNTIME_FLAG_RE.search(info):
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_hardened_runtime")
+    if expected_identifier is not None and f"Identifier={expected_identifier}" not in info:
+        raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_identifier")
 
 
 def verify_app_signatures_and_entitlements(
@@ -165,13 +193,35 @@ def verify_app_signatures_and_entitlements(
     if deep.returncode != 0:
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", "verify_deep_bundle")
 
+    for bundle_rel in (SPARKLE_UPDATER_APP, SPARKLE_ROOT, "."):
+        target = app_path if bundle_rel == "." else (app_path / bundle_rel)
+        label = "app_bundle" if bundle_rel == "." else Path(bundle_rel).name
+        strict = runner(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(target)])
+        if strict.returncode != 0:
+            raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"verify_{label}")
+        _verify_codesign_metadata(
+            target,
+            expected_team_id,
+            require_runtime=True,
+            runner=runner,
+            stage=label,
+            expected_identifier=EXPECTED_SIGN_IDENTIFIERS.get(bundle_rel),
+        )
+
     for rel in sorted(EXPECTED_MACHO_RELS):
         target = app_path / rel
         label = Path(rel).name
         strict = runner(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", str(target)])
         if strict.returncode != 0:
             raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"verify_{label}")
-        _verify_codesign_metadata(target, expected_team_id, require_runtime=True, runner=runner, stage=label)
+        _verify_codesign_metadata(
+            target,
+            expected_team_id,
+            require_runtime=True,
+            runner=runner,
+            stage=label,
+            expected_identifier=EXPECTED_SIGN_IDENTIFIERS.get(rel),
+        )
 
         ent_proc = runner(["/usr/bin/codesign", "--display", "--entitlements", "-", "--xml", str(target)])
         if ent_proc.returncode != 0:

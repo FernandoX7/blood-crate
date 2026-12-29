@@ -51,5 +51,16 @@ void bc_darwin_menubar_shutdown(void);
 int32_t bc_darwin_system_is_dark(void);
 int32_t bc_darwin_prefers_reduced_motion(void);
 int32_t bc_darwin_preferred_language(uint8_t *out_buf, size_t out_cap);
+int32_t bc_darwin_updater_prepare(const char *data_dir_utf8, uint8_t *build_out, size_t build_cap);
+int32_t bc_darwin_updater_start(int32_t auto_schedule);
+int32_t bc_darwin_updater_wake_fd(void);
+int32_t bc_darwin_updater_attach_app_menu(const char *check_title_utf8);
+int32_t bc_darwin_updater_status(void);
+int32_t bc_darwin_updater_get_auto_checks(void);
+int32_t bc_darwin_updater_set_auto_checks(int32_t enabled);
+int32_t bc_darwin_updater_can_check(void);
+int32_t bc_darwin_updater_check_for_updates(void);
+int32_t bc_darwin_updater_poll_event(uint8_t *out_buf, size_t out_cap);
+void bc_darwin_updater_shutdown(void);
 
 #endif

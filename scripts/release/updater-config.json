@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "application": "com.bloodcrate.BloodCrate",
+  "channel": "stable",
+  "build_number": 1,
+  "macos": {
+    "minimum_system_version": "15.0",
+    "feed_url": "https://bloodcrate.com/updates/macos/appcast.xml",
+    "release_notes_base_url": "https://bloodcrate.com/updates/macos/notes/",
+    "download_base_url": "https://github.com/FernandoX7/blood-crate/releases/download/",
+    "sparkle_public_ed_key": "VEQpGs/ubvnkiShAx3XGBngcLjrVEoR1W3pCIa1psCA=",
+    "sparkle_version": "2.10.1",
+    "sparkle_bundle_version": "2065",
+    "sparkle_archive_url": "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz",
+    "sparkle_archive_bytes": 16346336,
+    "sparkle_archive_sha256": "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27",
+    "sparkle_license_sha256": "389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c45127cfe",
+    "sparkle_thin_arch": "arm64",
+    "sparkle_arm64_sizes": {
+      "Sparkle": 468336,
+      "Autoupdate": 331456,
+      "Updater": 159504
+    }
+  }
+}

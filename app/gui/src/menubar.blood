@@ -79,6 +79,7 @@ pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Lo
         }
     }
     push_mb_sep(mut out)
+    push_mb_record(mut out, "I", "check_updates", bloodcrate_l10n.t(locale, "gui.action_check_updates_menu"))
     push_mb_record(mut out, "I", "quit", bloodcrate_l10n.t(locale, "gui.mb_quit"))
     std.bytes.Bytes.into_vec(move out)
 }
@@ -91,6 +92,7 @@ pub enum MenuBarAction {
     ContainerStop { id: str },
     MachineStart { name: str },
     MachineStop { name: str },
+    CheckUpdates,
     Quit,
     Unknown,
 }
@@ -104,6 +106,9 @@ pub fn parse_menubar_action(raw: str) -> MenuBarAction {
     }
     if raw == "vm_stop" {
         return MenuBarAction.StopVm
+    }
+    if raw == "check_updates" {
+        return MenuBarAction.CheckUpdates
     }
     if raw == "quit" {
         return MenuBarAction.Quit
@@ -121,4 +126,25 @@ pub fn parse_menubar_action(raw: str) -> MenuBarAction {
         return MenuBarAction.MachineStop { name: raw[10u64..raw.len()].clone() }
     }
     MenuBarAction.Unknown
+}
+
+pub fn sync_menubar_if_needed(mut state: AppState) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if !state.menubar_enabled || !state.menubar_dirty {
+        return
+    }
+    let payload = build_menubar_payload(state.snap, state.locale)
+    let same = payload.len() == state.last_menubar_bytes.len()
+    if same {
+        for i in 0u64..payload.len() {
+            if payload[i] != state.last_menubar_bytes[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        let _ = bloodcrate_sys_darwin.menubar_set_menu(payload.view_of())
+        state.last_menubar_bytes = move payload
+    }
+    state.menubar_dirty = false
 }

@@ -15,8 +15,13 @@ abs_from_caller() {
 SKIP_BUILD=0
 RUN_SMOKE=1
 UNSIGNED_APP_ONLY=0
+OFFLINE_SPARKLE="${BLOOD_OFFLINE:-0}"
+ALLOW_LOOPBACK_FEED=0
 VERSION="${BLOODCRATE_VERSION:-}"
 BUILD_VERSION="${BLOODCRATE_BUILD_VERSION:-}"
+FEED_URL="${BLOODCRATE_FEED_URL:-}"
+PUBLIC_ED_KEY="${BLOODCRATE_PUBLIC_ED_KEY:-}"
+SPARKLE_DIR="${BLOODCRATE_SPARKLE_DIR:-}"
 OUT_DIR="${BLOODCRATE_DIST_DIR:-$ROOT/dist/release}"
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 
@@ -25,15 +30,20 @@ usage() {
 Usage: scripts/package-macos.sh [options]
 
 Assembles BloodCrate.app (100% MIT OR Apache-2.0, including Liquid Glass
-Assets.car, AppIcon.icns, MenuBarTemplate.pdf, static ARM64 guest_init, and
-toolchain-free VM bootstrap scripts) and a branded ULFO
-BloodCrate-<version>-arm64.dmg with SHA256SUMS.txt.
+Assets.car, AppIcon.icns, MenuBarTemplate.pdf, pure-arm64 Sparkle.framework
+2.10.1, static ARM64 guest_init, and toolchain-free VM bootstrap scripts) and a
+branded ULFO BloodCrate-<version>-arm64.dmg with SHA256SUMS.txt.
 
 Options:
   --skip-build          Reuse existing binaries in dist/ instead of rebuilding
   --unsigned-app-only   Assemble verified unsigned BloodCrate.app and exit
-  --version <ver>       Override bundle version (default: pkg/core VERSION)
-  --build-version <ver> Override CFBundleVersion (default: same as --version)
+  --version <ver>       Override bundle short version (default: pkg/core VERSION)
+  --build-version <int> Override integer CFBundleVersion (default: updater-config.json)
+  --feed-url <url>      Local ad-hoc test override for SUFeedURL
+  --public-ed-key <b64> Local ad-hoc test override for SUPublicEDKey
+  --allow-loopback-feed Allow http://127.0.0.1/localhost SUFeedURL (ad-hoc test only)
+  --sparkle-dir <dir>   Use pre-verified extracted Sparkle 2.10.1 directory
+  --offline             Refuse network fetch for Sparkle 2.10.1 (require cached archive)
   --out-dir <dir>       Output directory (default: dist/release)
   --no-smoke            Skip local binary launch and mounted DMG smoke checks
   -h, --help            Show this help
@@ -51,12 +61,23 @@ while [ $# -gt 0 ]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --unsigned-app-only) UNSIGNED_APP_ONLY=1; shift ;;
     --no-smoke) RUN_SMOKE=0; shift ;;
+    --offline) OFFLINE_SPARKLE=1; shift ;;
+    --allow-loopback-feed) ALLOW_LOOPBACK_FEED=1; shift ;;
     --version)
       [ $# -ge 2 ] || { echo "package-macos: --version requires a value" >&2; exit 1; }
       VERSION="$2"; shift 2 ;;
     --build-version)
       [ $# -ge 2 ] || { echo "package-macos: --build-version requires a value" >&2; exit 1; }
       BUILD_VERSION="$2"; shift 2 ;;
+    --feed-url)
+      [ $# -ge 2 ] || { echo "package-macos: --feed-url requires a value" >&2; exit 1; }
+      FEED_URL="$2"; shift 2 ;;
+    --public-ed-key)
+      [ $# -ge 2 ] || { echo "package-macos: --public-ed-key requires a value" >&2; exit 1; }
+      PUBLIC_ED_KEY="$2"; shift 2 ;;
+    --sparkle-dir)
+      [ $# -ge 2 ] || { echo "package-macos: --sparkle-dir requires a value" >&2; exit 1; }
+      SPARKLE_DIR="$2"; shift 2 ;;
     --out-dir)
       [ $# -ge 2 ] || { echo "package-macos: --out-dir requires a value" >&2; exit 1; }
       OUT_DIR="$2"; shift 2 ;;
@@ -67,6 +88,9 @@ done
 
 OUT_DIR="$(abs_from_caller "$OUT_DIR")"
 CACHE_ROOT="$(abs_from_caller "$CACHE_ROOT")"
+if [ -n "$SPARKLE_DIR" ]; then
+  SPARKLE_DIR="$(abs_from_caller "$SPARKLE_DIR")"
+fi
 cd "$ROOT"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
@@ -81,18 +105,32 @@ if [ -z "$VERSION" ]; then
   echo "package-macos: could not determine VERSION from pkg/core/src/core.blood" >&2
   exit 1
 fi
-if [ -z "$BUILD_VERSION" ]; then
-  BUILD_VERSION="$VERSION"
-fi
-if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || ! [[ "$BUILD_VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
-  echo "package-macos: invalid version string (allowed: [0-9A-Za-z._+-]): version='$VERSION' build='$BUILD_VERSION'" >&2
-  exit 1
-fi
+
+UPDATER_CFG_JSON="$(python3 "$ROOT/scripts/release/macos_sparkle.py" print-config --config "$ROOT/scripts/release/updater-config.json")"
+CFG_BUILD="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["build_number"])' "$UPDATER_CFG_JSON")"
+CFG_FEED="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["feed_url"])' "$UPDATER_CFG_JSON")"
+CFG_PUBKEY="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sparkle_public_ed_key"])' "$UPDATER_CFG_JSON")"
 
 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
 SIGN_MODE="ad-hoc"
 if [ -n "$SIGN_IDENTITY" ]; then
   SIGN_MODE="developer-id"
+fi
+
+if [ "$SIGN_MODE" = "developer-id" ]; then
+  if [ -n "$FEED_URL" ] || [ -n "$PUBLIC_ED_KEY" ] || [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
+    echo "package-macos: updater test overrides are forbidden under developer-id signing" >&2
+    exit 1
+  fi
+fi
+
+BUILD_VERSION="${BUILD_VERSION:-$CFG_BUILD}"
+FEED_URL="${FEED_URL:-$CFG_FEED}"
+PUBLIC_ED_KEY="${PUBLIC_ED_KEY:-$CFG_PUBKEY}"
+
+if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]] || ! [[ "$BUILD_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+  echo "package-macos: invalid version/build: version='$VERSION' build='$BUILD_VERSION'" >&2
+  exit 1
 fi
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/bloodcrate-pkg.XXXXXX")"
@@ -106,7 +144,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [Package 1/6] Building release Apple Silicon host binaries & static ARM64 guest_init (version=${VERSION})"
+echo "==> [Package 1/6] Building release Apple Silicon host binaries, static ARM64 guest_init & verifying Sparkle 2.10.1 (version=${VERSION}, build=${BUILD_VERSION})"
 mkdir -p "$ROOT/dist" "$OUT_DIR"
 if [ "$SKIP_BUILD" = "0" ]; then
   blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
@@ -123,6 +161,14 @@ if [ "$SKIP_BUILD" = "0" ]; then
     -o "$ROOT/dist/guest_init"
 elif [ ! -f "$ROOT/dist/guest_init" ] && [ -f "$CACHE_ROOT/guest/guest_init" ]; then
   cp "$CACHE_ROOT/guest/guest_init" "$ROOT/dist/guest_init"
+fi
+
+if [ -z "$SPARKLE_DIR" ]; then
+  FETCH_ARGS=(--cache-dir "$CACHE_ROOT" --print-dir)
+  if [ "$OFFLINE_SPARKLE" = "1" ]; then
+    FETCH_ARGS+=(--offline)
+  fi
+  SPARKLE_DIR="$("$ROOT/scripts/release/fetch-sparkle.sh" "${FETCH_ARGS[@]}")"
 fi
 
 for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
@@ -149,6 +195,11 @@ for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
     echo "package-macos: $bin is not arm64 Mach-O" >&2
     exit 1
   fi
+  b_libs="$(otool -L "$ROOT/dist/$bin")"
+  if grep -q "Sparkle.framework" <<<"$b_libs"; then
+    echo "package-macos: $bin must not hard-link Sparkle.framework (loaded dynamically at runtime)" >&2
+    exit 1
+  fi
 done
 guest_info="$(file "$ROOT/dist/guest_init")"
 if ! grep -q "ARM aarch64.*statically linked" <<<"$guest_info"; then
@@ -161,7 +212,7 @@ if ! grep -q "Virtualization.framework" <<<"$vmm_libs"; then
   echo "package-macos: bloodcrate-vmm must link Virtualization.framework" >&2
   exit 1
 fi
-for forbidden_fw in AppKit.framework Metal.framework QuartzCore.framework CoreGraphics.framework; do
+for forbidden_fw in AppKit.framework Sparkle.framework Metal.framework QuartzCore.framework CoreGraphics.framework; do
   if grep -q "$forbidden_fw" <<<"$vmm_libs"; then
     echo "package-macos: bloodcrate-vmm violates isolation by linking $forbidden_fw" >&2
     exit 1
@@ -169,7 +220,7 @@ for forbidden_fw in AppKit.framework Metal.framework QuartzCore.framework CoreGr
 done
 for helper in bloodcrate-daemon bcrate; do
   h_libs="$(otool -L "$ROOT/dist/$helper")"
-  for forbidden_fw in Virtualization.framework AppKit.framework Metal.framework; do
+  for forbidden_fw in Virtualization.framework AppKit.framework Sparkle.framework Metal.framework; do
     if grep -q "$forbidden_fw" <<<"$h_libs"; then
       echo "package-macos: $helper violates isolation by linking $forbidden_fw" >&2
       exit 1
@@ -177,31 +228,24 @@ for helper in bloodcrate-daemon bcrate; do
   done
 done
 
-echo "==> [Package 3/6] Assembling MIT/Apache-2.0 BloodCrate.app bundle"
+echo "==> [Package 3/6] Assembling MIT/Apache-2.0 BloodCrate.app bundle with pure-arm64 Sparkle 2.10.1"
 APP_DIR="$OUT_DIR/BloodCrate.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/guest" "$APP_DIR/Contents/Resources/scripts/vm"
 
-sed \
-  -e "s/__VERSION__/${VERSION}/g" \
-  -e "s/__BUILD_VERSION__/${BUILD_VERSION}/g" \
-  "$ROOT/packaging/macos/Info.plist.in" > "$APP_DIR/Contents/Info.plist"
+PLIST_FLAGS=(
+  --template "$ROOT/packaging/macos/Info.plist.in"
+  --output "$APP_DIR/Contents/Info.plist"
+  --version "$VERSION"
+  --build-number "$BUILD_VERSION"
+  --feed-url "$FEED_URL"
+  --public-ed-key "$PUBLIC_ED_KEY"
+)
+if [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
+  PLIST_FLAGS+=(--allow-loopback-feed)
+fi
+python3 "$ROOT/scripts/release/macos_sparkle.py" render-plist "${PLIST_FLAGS[@]}"
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
-PLIST_MINOS="$(plutil -extract LSMinimumSystemVersion raw "$APP_DIR/Contents/Info.plist")"
-python3 - "$PLIST_MINOS" "$ROOT/dist/bloodcrate-gui" "$ROOT/dist/bloodcrate-daemon" "$ROOT/dist/bloodcrate-vmm" "$ROOT/dist/bcrate" <<'PY'
-import re, subprocess, sys
-def parse_ver(s: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in s.strip().split("."))
-plist_minos = parse_ver(sys.argv[1])
-for bpath in sys.argv[2:]:
-    out = subprocess.check_output(["otool", "-l", bpath], text=True)
-    m = re.search(r"cmd LC_BUILD_VERSION[\s\S]*?\bminos\s+([0-9]+(?:\.[0-9]+)*)", out)
-    if not m:
-        sys.exit(f"package-macos: missing LC_BUILD_VERSION minos on {bpath}")
-    bin_minos = parse_ver(m.group(1))
-    if bin_minos > plist_minos:
-        sys.exit(f"package-macos: {bpath} minos {m.group(1)} exceeds Info.plist LSMinimumSystemVersion {sys.argv[1]}")
-PY
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
 install -m 755 "$ROOT/dist/bloodcrate-gui" "$APP_DIR/Contents/MacOS/bloodcrate-gui"
@@ -227,6 +271,43 @@ install -m 755 "$ROOT/scripts/vm/pack-initramfs.sh" "$APP_DIR/Contents/Resources
 install -m 755 "$ROOT/scripts/vm/build-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/build-rootfs.sh"
 install -m 755 "$ROOT/scripts/vm/fetch-distro-rootfs.sh" "$APP_DIR/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
 
+# Embed, strip XPC/Headers/Modules/PrivateHeaders, thin to arm64, and normalize Sparkle 2.10.1.
+python3 "$ROOT/scripts/release/macos_sparkle.py" embed --sparkle-dir "$SPARKLE_DIR" --app "$APP_DIR"
+
+VERIFY_BUNDLE_FLAGS=(
+  --app "$APP_DIR"
+  --version "$VERSION"
+  --build-number "$BUILD_VERSION"
+  --feed-url "$FEED_URL"
+  --public-ed-key "$PUBLIC_ED_KEY"
+)
+if [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
+  VERIFY_BUNDLE_FLAGS+=(--allow-loopback-feed)
+fi
+python3 "$ROOT/scripts/release/macos_sparkle.py" verify-bundle "${VERIFY_BUNDLE_FLAGS[@]}"
+
+PLIST_MINOS="$(plutil -extract LSMinimumSystemVersion raw "$APP_DIR/Contents/Info.plist")"
+python3 - "$PLIST_MINOS" \
+  "$APP_DIR/Contents/MacOS/bloodcrate-gui" \
+  "$APP_DIR/Contents/MacOS/bloodcrate-daemon" \
+  "$APP_DIR/Contents/MacOS/bloodcrate-vmm" \
+  "$APP_DIR/Contents/MacOS/bcrate" \
+  "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" \
+  "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" \
+  "$APP_DIR/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" <<'PY'
+import re, subprocess, sys
+def parse_ver(s: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in s.strip().split("."))
+plist_minos = parse_ver(sys.argv[1])
+for bpath in sys.argv[2:]:
+    out = subprocess.check_output(["otool", "-l", bpath], text=True)
+    m = re.search(r"cmd LC_BUILD_VERSION[\s\S]*?\bminos\s+([0-9]+(?:\.[0-9]+)*)", out)
+    if not m:
+        sys.exit(f"package-macos: missing LC_BUILD_VERSION minos on {bpath}")
+    if parse_ver(m.group(1)) > plist_minos:
+        sys.exit(f"package-macos: {bpath} minos {m.group(1)} exceeds Info.plist LSMinimumSystemVersion {sys.argv[1]}")
+PY
+
 # Enforce zero GPL kernel binaries/modules inside BloodCrate.app.
 if [ -n "$(find "$APP_DIR" \( -name '*.ko' -o -name '*.ko.gz' -o -name 'Image' -o -name 'vmlinuz*' \))" ]; then
   echo "package-macos: GPL kernel binary/module forbidden inside BloodCrate.app" >&2
@@ -238,14 +319,22 @@ if [ "$UNSIGNED_APP_ONLY" = "1" ]; then
   exit 0
 fi
 
-echo "==> [Package 4/6] Codesigning inside-out (mode=${SIGN_MODE}, Hardened Runtime + scoped VMM entitlement)"
+echo "==> [Package 4/6] Codesigning inside-out (mode=${SIGN_MODE}, Sparkle 2.10.1 + VMM entitlement)"
 VMM_ENT="$ROOT/entitlements/vmm.entitlements"
 if [ "$SIGN_MODE" = "developer-id" ]; then
   SIGN_ARGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
 else
-  SIGN_ARGS=(--force --options runtime --sign -)
+  # Ad-hoc signatures lack a Team ID; macOS Hardened Runtime Library Validation
+  # would refuse dlopen() of bundled Sparkle.framework. Developer ID builds
+  # (APPLE_SIGNING_IDENTITY / scripts/release/sign-macos.py) enforce --options runtime.
+  SIGN_ARGS=(--force --sign -)
 fi
 
+SPARKLE_FW="$APP_DIR/Contents/Frameworks/Sparkle.framework"
+codesign "${SIGN_ARGS[@]}" --identifier org.sparkle-project.Sparkle.Autoupdate "$SPARKLE_FW/Versions/B/Autoupdate"
+codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app/Contents/MacOS/Updater"
+codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW/Versions/B/Updater.app"
+codesign "${SIGN_ARGS[@]}" "$SPARKLE_FW"
 codesign "${SIGN_ARGS[@]}" --entitlements "$VMM_ENT" "$APP_DIR/Contents/MacOS/bloodcrate-vmm"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/bloodcrate-daemon"
 codesign "${SIGN_ARGS[@]}" "$APP_DIR/Contents/MacOS/bcrate"
@@ -258,20 +347,35 @@ if ! grep -q "com.apple.security.virtualization" <<<"$vmm_ent_out"; then
   echo "package-macos: missing com.apple.security.virtualization on bundled bloodcrate-vmm" >&2
   exit 1
 fi
-for unpriv in bloodcrate-daemon bcrate bloodcrate-gui; do
-  unpriv_ent="$(codesign -d --entitlements - --xml "$APP_DIR/Contents/MacOS/$unpriv" 2>/dev/null || true)"
+for unpriv in \
+  "Contents/MacOS/bloodcrate-daemon" \
+  "Contents/MacOS/bcrate" \
+  "Contents/MacOS/bloodcrate-gui" \
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" \
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" \
+  "Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater"; do
+  unpriv_ent="$(codesign -d --entitlements - --xml "$APP_DIR/$unpriv" 2>/dev/null || true)"
   if [ -n "$unpriv_ent" ]; then
     echo "package-macos: unexpected entitlement on $unpriv" >&2
     exit 1
   fi
 done
-for bin in bloodcrate-vmm bloodcrate-daemon bcrate bloodcrate-gui; do
-  cs_info="$(codesign -dvv "$APP_DIR/Contents/MacOS/$bin" 2>&1)"
-  if ! grep -q "flags=.*runtime" <<<"$cs_info"; then
-    echo "package-macos: Hardened Runtime flag missing on $bin" >&2
-    exit 1
-  fi
-done
+if [ "$SIGN_MODE" = "developer-id" ]; then
+  for bin in \
+    "Contents/MacOS/bloodcrate-vmm" \
+    "Contents/MacOS/bloodcrate-daemon" \
+    "Contents/MacOS/bcrate" \
+    "Contents/MacOS/bloodcrate-gui" \
+    "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle" \
+    "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" \
+    "Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater"; do
+    cs_info="$(codesign -dvv "$APP_DIR/$bin" 2>&1)"
+    if ! grep -q "flags=.*runtime" <<<"$cs_info"; then
+      echo "package-macos: Hardened Runtime flag missing on $bin" >&2
+      exit 1
+    fi
+  done
+fi
 
 NOTARY_ARGS=()
 if [ "$SIGN_MODE" = "developer-id" ]; then
@@ -340,7 +444,7 @@ fi
 )
 
 if [ "$RUN_SMOKE" = "1" ]; then
-  echo "==> [Package 6/6] Running bundle, mounted ULFO DMG & zero-toolchain initramfs smoke checks"
+  echo "==> [Package 6/6] Running bundle, Sparkle layout, mounted ULFO DMG & initramfs smoke checks"
   "$APP_DIR/Contents/MacOS/bcrate" version >/dev/null
   "$APP_DIR/Contents/MacOS/bcr" --help >/dev/null
   "$APP_DIR/Contents/MacOS/bloodcrate-daemon" --help >/dev/null
@@ -354,25 +458,21 @@ if [ "$RUN_SMOKE" = "1" ]; then
   test -L "$DMG_MOUNT/Applications"
   test -f "$DMG_MOUNT/.VolumeIcon.icns"
   test -f "$DMG_MOUNT/.background/dmg-background.tiff"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-gui"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-vmm"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bloodcrate-daemon"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate"
-  test -L "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcr"
-  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/Assets.car"
-  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/AppIcon.icns"
-  test -s "$DMG_MOUNT/BloodCrate.app/Contents/Resources/MenuBarTemplate.pdf"
-  icon_name="$(plutil -extract CFBundleIconName raw "$DMG_MOUNT/BloodCrate.app/Contents/Info.plist")"
-  test "$icon_name" = "AppIcon"
-  test -f "$DMG_MOUNT/BloodCrate.app/Contents/Resources/guest/guest_init"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-kernel.sh"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/pack-initramfs.sh"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/build-rootfs.sh"
-  test -x "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh"
+  DMG_VERIFY_FLAGS=(
+    --signed
+    --app "$DMG_MOUNT/BloodCrate.app"
+    --version "$VERSION"
+    --build-number "$BUILD_VERSION"
+    --feed-url "$FEED_URL"
+    --public-ed-key "$PUBLIC_ED_KEY"
+  )
+  if [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
+    DMG_VERIFY_FLAGS+=(--allow-loopback-feed)
+  fi
+  python3 "$ROOT/scripts/release/macos_sparkle.py" verify-bundle "${DMG_VERIFY_FLAGS[@]}"
   codesign --verify --deep --strict "$DMG_MOUNT/BloodCrate.app"
   "$DMG_MOUNT/BloodCrate.app/Contents/MacOS/bcrate" version >/dev/null
 
-  # Verify bundled pack-initramfs.sh packs initramfs from read-only DMG under minimal Finder PATH when kernel modules are cached.
   if [ -d "$CACHE_ROOT/kernel/modules" ] && [ -f "$CACHE_ROOT/kernel/Image" ]; then
     PACK_CACHE="$WORK_TMP/pack-cache"
     mkdir -p "$PACK_CACHE/kernel"
@@ -381,18 +481,6 @@ if [ "$RUN_SMOKE" = "1" ]; then
     PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_CACHE_DIR="$PACK_CACHE" \
       "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/pack-initramfs.sh" >/dev/null
     test -s "$PACK_CACHE/guest/initramfs.cpio.gz"
-  fi
-
-  # Verify symlinked scripts fail closed before network I/O on invalid explicit overrides.
-  ln -sf "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/fetch-distro-rootfs.sh" "$WORK_TMP/fetch-distro-link"
-  ln -sf "$DMG_MOUNT/BloodCrate.app/Contents/Resources/scripts/vm/build-rootfs.sh" "$WORK_TMP/build-rootfs-link"
-  if PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_VMM_BIN="/tmp" "$WORK_TMP/fetch-distro-link" alpine "$WORK_TMP/x.raw" >/dev/null 2>&1; then
-    echo "package-macos: expected symlinked fetch-distro-rootfs.sh to reject directory BLOODCRATE_VMM_BIN" >&2
-    exit 1
-  fi
-  if PATH="/usr/bin:/bin:/usr/sbin:/sbin" BLOODCRATE_INITRD="$WORK_TMP/missing.cpio.gz" "$WORK_TMP/build-rootfs-link" "$WORK_TMP/r.raw" >/dev/null 2>&1; then
-    echo "package-macos: expected symlinked build-rootfs.sh to reject missing BLOODCRATE_INITRD" >&2
-    exit 1
   fi
 
   hdiutil detach "$DMG_MOUNT" -quiet

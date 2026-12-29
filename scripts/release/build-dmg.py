@@ -21,6 +21,18 @@ from urllib.parse import quote as url_quote
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+RELEASE_DIR = Path(__file__).resolve().parent
+if str(RELEASE_DIR) not in sys.path:
+    sys.path.insert(0, str(RELEASE_DIR))
+
+from macos_sparkle import (  # noqa: E402
+    SPARKLE_AUTOUPDATE,
+    SPARKLE_BIN,
+    SPARKLE_UPDATER_BIN,
+    normalize_symlink_mode,
+    verify_sparkle_bundle_layout,
+)
+
 DEFAULT_ICON = ROOT / "packaging" / "macos" / "AppIcon.icns"
 DEFAULT_BG = ROOT / "packaging" / "macos" / "dmg-background.tiff"
 REQUIREMENTS_TXT = ROOT / "scripts" / "release" / "requirements-dmg.txt"
@@ -68,9 +80,10 @@ def sha256_file(path: Path) -> str:
 
 
 def normalize_permissions(root_path: Path) -> None:
-    """Normalizes directory/file modes to 0755/0644 (never following symlinks) under umask 077."""
+    """Normalizes directory/file modes to 0755/0644 and symlink inode modes to 0755 without following targets."""
     st_root = os.lstat(root_path)
     if stat.S_ISLNK(st_root.st_mode):
+        normalize_symlink_mode(root_path, 0o755)
         return
     if stat.S_ISDIR(st_root.st_mode):
         os.chmod(root_path, 0o755)
@@ -79,12 +92,15 @@ def normalize_permissions(root_path: Path) -> None:
             for dname in dirnames:
                 cand = dp / dname
                 st = os.lstat(cand)
-                if not stat.S_ISLNK(st.st_mode):
+                if stat.S_ISLNK(st.st_mode):
+                    normalize_symlink_mode(cand, 0o755)
+                else:
                     os.chmod(cand, 0o755)
             for fname in filenames:
                 cand = dp / fname
                 st = os.lstat(cand)
                 if stat.S_ISLNK(st.st_mode):
+                    normalize_symlink_mode(cand, 0o755)
                     continue
                 target_mode = 0o755 if (st.st_mode & 0o111) else 0o644
                 os.chmod(cand, target_mode)
@@ -278,6 +294,9 @@ def verify_mounted_dmg(
         "Contents/MacOS/bloodcrate-daemon",
         "Contents/MacOS/bloodcrate-vmm",
         "Contents/MacOS/bcrate",
+        SPARKLE_BIN,
+        SPARKLE_AUTOUPDATE,
+        SPARKLE_UPDATER_BIN,
         "Contents/Resources/guest/guest_init",
         "Contents/Resources/scripts/vm/fetch-kernel.sh",
         "Contents/Resources/scripts/vm/pack-initramfs.sh",
@@ -291,9 +310,10 @@ def verify_mounted_dmg(
         if (mode & 0o555) != 0o555:
             raise DmgBuildError(f"mounted DMG executable {rel_exec} not world-executable ({oct(mode)})")
 
-    bcr_link = app_dir / "Contents" / "MacOS" / "bcr"
-    if not bcr_link.is_symlink() or os.readlink(bcr_link) != "bcrate":
-        raise DmgBuildError("mounted DMG missing bcr -> bcrate symlink")
+    try:
+        verify_sparkle_bundle_layout(app_dir)
+    except ValueError as exc:
+        raise DmgBuildError(f"mounted DMG Sparkle layout check failed: {exc}") from exc
 
     for rel_res in (
         "Contents/Resources/Assets.car",
@@ -360,20 +380,7 @@ def build_dmg(
 
         run_checked(
             runner,
-            [
-                "/usr/bin/hdiutil",
-                "create",
-                "-fs",
-                "HFS+",
-                "-volname",
-                volname,
-                "-size",
-                f"{size_mb}m",
-                "-type",
-                "UDIF",
-                "-ov",
-                str(rw_dmg),
-            ],
+            ["/usr/bin/hdiutil", "create", "-fs", "HFS+", "-volname", volname, "-size", f"{size_mb}m", "-type", "UDIF", "-ov", str(rw_dmg)],
             "hdiutil create UDIF",
         )
 
@@ -383,15 +390,7 @@ def build_dmg(
             dst_app = rw_mnt / app_name
             run_checked(
                 runner,
-                [
-                    "/usr/bin/ditto",
-                    "--norsrc",
-                    "--noextattr",
-                    "--noqtn",
-                    "--noacl",
-                    str(app_path),
-                    str(dst_app),
-                ],
+                ["/usr/bin/ditto", "--norsrc", "--noextattr", "--noqtn", "--noacl", str(app_path), str(dst_app)],
                 "ditto copy app bundle",
             )
             normalize_permissions(dst_app)
@@ -434,16 +433,7 @@ def build_dmg(
                 tmp_out.unlink()
             run_checked(
                 runner,
-                [
-                    "/usr/bin/hdiutil",
-                    "convert",
-                    str(rw_dmg),
-                    "-format",
-                    "ULFO",
-                    "-ov",
-                    "-o",
-                    str(tmp_out),
-                ],
+                ["/usr/bin/hdiutil", "convert", str(rw_dmg), "-format", "ULFO", "-ov", "-o", str(tmp_out)],
                 "hdiutil convert ULFO",
             )
             os.chmod(tmp_out, 0o644)

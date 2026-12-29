@@ -436,6 +436,19 @@ pub const CATALOG_EN_JSON: str = r#"{
     "created_age_fmt": "Created {$age}",
     "tip_copy_command": "Copy command",
     "a11y_copy_quickstart": "Copy quick-start Docker command to clipboard",
-    "a11y_image_rosetta": "x86_64 image running via Rosetta"
+    "a11y_image_rosetta": "x86_64 image running via Rosetta",
+    "action_check_updates_menu": "Check for Updates...",
+    "settings_updates_heading": "Software Updates",
+    "settings_updates_version_build": "Version {$version} (build {$build})",
+    "settings_updates_version_dev": "Version {$version} (development build)",
+    "settings_updates_auto_label": "Automatically check for updates",
+    "settings_updates_check_btn": "Check for Updates",
+    "settings_updates_relaunching": "Stopping Linux runtime to install update...",
+    "settings_updates_dev_note": "Automatic updates require a packaged BloodCrate.app bundle.",
+    "settings_updates_load_err": "Updater framework could not be loaded from this app bundle.",
+    "toast_updates_dev_build": "Updates are only available in packaged BloodCrate.app builds",
+    "toast_updates_load_err": "Could not start the update checker for this bundle",
+    "toast_updates_auto_on": "Automatic update checks enabled",
+    "toast_updates_auto_off": "Automatic update checks disabled"
   }
 }"#

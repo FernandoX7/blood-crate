@@ -9,7 +9,7 @@ echo "==> [1/7] AI harness, toolchain parity, package isolation, CI quota, shell
 python3 scripts/check-harness.py
 python3 scripts/check-toolchain.py --offline
 python3 -B -m unittest scripts/test_check_toolchain.py
-for s in scripts/*.sh scripts/vm/*.sh; do
+for s in scripts/*.sh scripts/vm/*.sh scripts/release/*.sh; do
   if [ -f "$s" ]; then
     bash -n "$s"
   fi

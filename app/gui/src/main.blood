@@ -140,6 +140,9 @@ pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
     if state.menubar_wake_fd >= 0i32 {
         sh.fd(state.menubar_wake_fd, GuiMsg.MenuBarWake)
     }
+    if state.updater_wake_fd >= 0i32 {
+        sh.fd(state.updater_wake_fd, GuiMsg.UpdaterWake)
+    }
     if state.toast.visible && state.toast.deadline_armed && state.toast.expire_ns > 0u64 {
         sh.at("toast_expire", state.toast.expire_ns, GuiMsg.DismissToast)
     }
@@ -157,27 +160,6 @@ priv fn sync_toast_deadline(mut s: AppState) needs { ui.WindowHost } {
             s.toast.deadline_armed = true
         }
     }
-}
-
-priv fn sync_menubar_if_needed(mut state: AppState) needs { bloodcrate_sys_darwin.DarwinNative } {
-    if !state.menubar_enabled || !state.menubar_dirty {
-        return
-    }
-    let payload = build_menubar_payload(state.snap, state.locale)
-    let same = payload.len() == state.last_menubar_bytes.len()
-    if same {
-        for i in 0u64..payload.len() {
-            if payload[i] != state.last_menubar_bytes[i] {
-                same = false
-                break
-            }
-        }
-    }
-    if !same {
-        let _ = bloodcrate_sys_darwin.menubar_set_menu(payload.view_of())
-        state.last_menubar_bytes = move payload
-    }
-    state.menubar_dirty = false
 }
 
 priv fn drain_menubar_actions(
@@ -207,6 +189,13 @@ priv fn drain_menubar_actions(
             .ContainerStop { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Stop }),
             .MachineStart { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Start }),
             .MachineStop { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Stop }),
+            .CheckUpdates => {
+                if state.updater.availability != bloodcrate_sys_darwin.UpdaterAvailability.Ready {
+                    state.window_visible = true
+                    let _ = bloodcrate_sys_darwin.menubar_activate_app()
+                }
+                request_update_check(mut state)
+            },
             .Quit => cmds.quit(),
             .Unknown => (),
         }
@@ -381,6 +370,8 @@ pub fn main() -> u8 {
         state.window_h = opts.window_h
         state.wake_read_fd = wp.read_fd
         state.smoke_ms = opts.smoke_ms
+        prepare_updater_state(mut state, paths.root_dir)
+        let auto_schedule_updates = opts.smoke_ms == 0u64
 
         scope {
             let daemon_task = fork {
@@ -403,8 +394,9 @@ pub fn main() -> u8 {
                 run_term_streamer(cfg.clone(), term_ch, tw, es, stop_flag)
             }
 
-            // Register menubar_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
+            // Register menubar_shutdown & updater_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
             defer {
+                bloodcrate_sys_darwin.updater_shutdown()
                 if state.menubar_enabled {
                     bloodcrate_sys_darwin.menubar_shutdown()
                 }
@@ -457,6 +449,8 @@ pub fn main() -> u8 {
                     }
                     let _ = drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
+                    let _ = drain_updater_events(mut s)
+                    let _ = sync_updater_runtime(mut s, auto_schedule_updates)
                     sync_toast_deadline(mut s)
                     win_visible.store(s.window_visible, std.sync.Ordering.Release)
                     let tab_ix: u64 = match s.tab {
@@ -470,7 +464,10 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut s)
                 },
             ) {
-                if drain_backend_events(mut state, ev_ch) {
+                let ui_dirty = drain_backend_events(mut state, ev_ch)
+                if drain_updater_events(mut state) { ui_dirty = true }
+                if sync_updater_runtime(mut state, auto_schedule_updates) { ui_dirty = true }
+                if ui_dirty {
                     runner.invalidate(ui.app.MAIN)
                     runner.wake_now()
                 }

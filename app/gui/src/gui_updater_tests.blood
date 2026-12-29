@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct UpdaterSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn input_updater(mut sc: ui.Scene<GuiMsg>, mut h: UpdaterSceneHarness, ev: ui.Input) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+}
+
+priv fn click_updater_id(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: UpdaterSceneHarness, id: ui.Id) {
+    let .Some(r) = sc.rect_of(id) else { assert false; return }
+    let cx = r.x + r.w / 2.0
+    let cy = r.y + r.h / 2.0
+    input_updater(mut sc, mut h, ui.Input.Down { x: cx, y: cy })
+    input_updater(mut sc, mut h, ui.Input.Up { x: cx, y: cy })
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "menubar_and_updater_events_en_es_parity" {
+    let snap = DashboardSnapshot {}
+    let raw_en = build_menubar_payload(snap, bloodcrate_l10n.Locale.En)
+    let txt_en = std.text.from_utf8_lossy(raw_en.view_of())
+    assert txt_en.contains("check_updates")
+    assert txt_en.contains("Check for Updates...")
+
+    let raw_es = build_menubar_payload(snap, bloodcrate_l10n.Locale.Es)
+    let txt_es = std.text.from_utf8_lossy(raw_es.view_of())
+    assert txt_es.contains("check_updates")
+    assert txt_es.contains("Buscar actualizaciones...")
+
+    assert parse_menubar_action("check_updates") is .CheckUpdates
+    assert parse_updater_event("menu_check") == UpdaterBridgeEvent.MenuCheck
+    assert parse_updater_event("state_changed") == UpdaterBridgeEvent.StateChanged
+    assert parse_updater_event("relaunch_pending") == UpdaterBridgeEvent.RelaunchPending
+    assert parse_updater_event("other") == UpdaterBridgeEvent.Unknown
+
+    let u_dev = UpdaterUiState { version_label: "0.1.0", build_label: "" }
+    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.En) == "Version 0.1.0 (development build)"
+    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.Es) == "Version 0.1.0 (compilacion de desarrollo)"
+
+    let u_pkg = UpdaterUiState { version_label: "0.1.1", build_label: "2" }
+    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.En) == "Version 0.1.1 (build 2)"
+    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.Es) == "Version 0.1.1 (compilacion 2)"
+}
+
+test "updater_state_transitions_dev_ready_and_load_failed" {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    let out: Vec<BackendCmd> = []
+    let cmds = ui.Cmds.new<GuiMsg>()
+
+    update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
+    assert !s.updater.pending_check_now
+    assert s.toast.visible && !s.toast.is_err
+    assert s.toast.text.contains("BloodCrate.app")
+
+    update_app(mut s, GuiMsg.ToggleAutoUpdates, mut cmds, mut out)
+    assert !s.updater.auto_checks && s.updater.pending_auto_toggle is .None
+
+    s.updater.availability = bloodcrate_sys_darwin.UpdaterAvailability.Ready
+    s.updater.can_check = true
+    update_app(mut s, GuiMsg.ToggleAutoUpdates, mut cmds, mut out)
+    assert s.updater.auto_checks
+    assert s.updater.pending_auto_toggle == Option<bool>.Some(true)
+
+    update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
+    assert s.updater.pending_check_now
+
+    s.updater.availability = bloodcrate_sys_darwin.UpdaterAvailability.LoadFailed
+    s.updater.pending_check_now = false
+    update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
+    assert !s.updater.pending_check_now
+    assert s.toast.visible && s.toast.is_err
+
+    s.updater.app_menu_dirty = false
+    update_app(mut s, GuiMsg.SetLocalePref(LocalePref.Es), mut cmds, mut out)
+    assert s.locale == bloodcrate_l10n.Locale.Es
+    assert s.updater.app_menu_dirty
+}
+
+test "scene_settings_updates_card_clicks_switch_and_button" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, 960.0)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Light)
+    let st = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Light)
+    st.tab = GuiTab.Settings
+    st.snap.telemetry.connected = true
+    st.updater.availability = bloodcrate_sys_darwin.UpdaterAvailability.Ready
+    st.updater.can_check = true
+    st.updater.version_label = "0.1.0"
+    st.updater.build_label = "1"
+    let h = UpdaterSceneHarness { state: move st }
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let upd_root = ui.Id.root()
+        .child("stage")
+        .child("root")
+        .child("main")
+        .child("body")
+        .child("set_scroll")
+        .child("upd_card")
+    let chk_id = upd_root.child("upd_hdr").child("upd_chk")
+    let sw_id = upd_root.child("sw_auto_upd")
+    assert sc.rect_of(chk_id) is .Some(_)
+    assert sc.rect_of(sw_id) is .Some(_)
+
+    // Click Check for Updates button and Auto-Check switch inside live Scene layout.
+    click_updater_id(mut sc, mut sh, mut h, chk_id)
+    assert h.state.updater.pending_check_now
+
+    click_updater_id(mut sc, mut sh, mut h, sw_id)
+    assert h.state.updater.auto_checks
+    assert h.state.updater.pending_auto_toggle == Option<bool>.Some(true)
+
+    // Render DevBuild notice and relaunch_pending states in Dark/Spanish cleanly.
+    h.state.theme = ThemeMode.Dark
+    h.state.locale = bloodcrate_l10n.Locale.Es
+    h.state.updater.availability = bloodcrate_sys_darwin.UpdaterAvailability.DevBuild
+    h.state.updater.build_label = ""
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    h.state.updater.availability = bloodcrate_sys_darwin.UpdaterAvailability.Ready
+    h.state.updater.relaunch_pending = true
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}

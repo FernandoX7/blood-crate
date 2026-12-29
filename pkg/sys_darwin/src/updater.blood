@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_darwin
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdaterAvailability {
+    DevBuild,
+    Ready,
+    LoadFailed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct UpdaterBundleMeta {
+    pub short_version: str = "",
+    pub build_number: str = "",
+}
+
+pub fn updater_status_from_code(code: i32) -> UpdaterAvailability {
+    if code == 1i32 {
+        UpdaterAvailability.Ready
+    } else if code == 2i32 {
+        UpdaterAvailability.LoadFailed
+    } else {
+        UpdaterAvailability.DevBuild
+    }
+}
+
+pub fn parse_updater_bundle_meta(raw: str) -> UpdaterBundleMeta {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return UpdaterBundleMeta {}
+    }
+    let sep = std.bytes.find(std.bytes.of_str(trimmed).view_of(), 0u64, trimmed.len(), "\t")
+    if sep < trimmed.len() {
+        UpdaterBundleMeta {
+            short_version: trimmed[0u64..sep].trim(),
+            build_number: trimmed[(sep + 1u64)..trimmed.len()].trim(),
+        }
+    } else {
+        UpdaterBundleMeta {
+            short_version: "",
+            build_number: trimmed,
+        }
+    }
+}
+
+pub fn updater_prepare(data_dir: str) -> UpdaterBundleMeta needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let d_cs = try { std.ffi.CStr.from_str(data_dir)? } catch { std.Malformed { .. } => return UpdaterBundleMeta {} }
+        let buf = std.bytes.Bytes.zeroed(128u64)
+        let n = DarwinNative.updater_prepare(d_cs, mut buf.slice_mut(0u64, 128u64))
+        if n <= 0i32 {
+            return UpdaterBundleMeta {}
+        }
+        let len = n.to_u64()
+        let capped = if len > 128u64 { 128u64 } else { len }
+        buf.resize(capped, 0u8)
+        parse_updater_bundle_meta((try buf.to_str()).ok() ?? "")
+    }
+}
+
+pub fn updater_start(auto_schedule: bool) -> UpdaterAvailability needs { DarwinNative } {
+    updater_status_from_code(DarwinNative.updater_start(if auto_schedule { 1i32 } else { 0i32 }))
+}
+
+pub fn updater_wake_fd() -> i32 needs { DarwinNative } {
+    DarwinNative.updater_wake_fd()
+}
+
+pub fn updater_attach_app_menu(check_title: str) -> i32 needs { DarwinNative } {
+    provide { std.mem.Arena } {
+        let t_cs = try { std.ffi.CStr.from_str(check_title)? } catch { std.Malformed { .. } => return -22i32 }
+        DarwinNative.updater_attach_app_menu(t_cs)
+    }
+}
+
+pub fn updater_status() -> UpdaterAvailability needs { DarwinNative } {
+    updater_status_from_code(DarwinNative.updater_status())
+}
+
+pub fn updater_get_auto_checks() -> bool needs { DarwinNative } {
+    DarwinNative.updater_get_auto_checks() != 0i32
+}
+
+pub fn updater_set_auto_checks(enabled: bool) -> i32 needs { DarwinNative } {
+    DarwinNative.updater_set_auto_checks(if enabled { 1i32 } else { 0i32 })
+}
+
+pub fn updater_can_check() -> bool needs { DarwinNative } {
+    DarwinNative.updater_can_check() != 0i32
+}
+
+pub fn updater_check_for_updates() -> i32 needs { DarwinNative } {
+    DarwinNative.updater_check_for_updates()
+}
+
+pub fn updater_poll_event() -> Option<str> needs { DarwinNative } {
+    let buf = std.bytes.Bytes.zeroed(64u64)
+    let n = DarwinNative.updater_poll_event(mut buf.slice_mut(0u64, 64u64))
+    if n <= 0i32 {
+        return Option<str>.None
+    }
+    let len = n.to_u64()
+    let capped = if len > 64u64 { 64u64 } else { len }
+    buf.resize(capped, 0u8)
+    Option<str>.Some((try buf.to_str()).ok() ?? "")
+}
+
+pub fn updater_shutdown() needs { DarwinNative } {
+    DarwinNative.updater_shutdown()
+}

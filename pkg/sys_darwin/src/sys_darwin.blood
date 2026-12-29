@@ -47,6 +47,17 @@ pub shareable extern service DarwinNative {
     fn system_is_dark() -> i32 = "bc_darwin_system_is_dark"
     fn prefers_reduced_motion() -> i32 = "bc_darwin_prefers_reduced_motion"
     fn preferred_language(mut out_buf: [u8]) -> i32 = "bc_darwin_preferred_language"
+    fn updater_prepare(data_dir_utf8: std.ffi.CStr, mut build_out: [u8]) -> i32 = "bc_darwin_updater_prepare"
+    fn updater_start(auto_schedule: i32) -> i32 = "bc_darwin_updater_start"
+    fn updater_wake_fd() -> i32 = "bc_darwin_updater_wake_fd"
+    fn updater_attach_app_menu(check_title_utf8: std.ffi.CStr) -> i32 = "bc_darwin_updater_attach_app_menu"
+    fn updater_status() -> i32 = "bc_darwin_updater_status"
+    fn updater_get_auto_checks() -> i32 = "bc_darwin_updater_get_auto_checks"
+    fn updater_set_auto_checks(enabled: i32) -> i32 = "bc_darwin_updater_set_auto_checks"
+    fn updater_can_check() -> i32 = "bc_darwin_updater_can_check"
+    fn updater_check_for_updates() -> i32 = "bc_darwin_updater_check_for_updates"
+    fn updater_poll_event(mut out_buf: [u8]) -> i32 = "bc_darwin_updater_poll_event"
+    fn updater_shutdown() = "bc_darwin_updater_shutdown"
 }
 
 @derive(Copy, std.Eq, std.Show)

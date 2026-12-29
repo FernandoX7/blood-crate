@@ -436,6 +436,19 @@ pub const CATALOG_ES_JSON: str = r#"{
     "created_age_fmt": "Creado {$age}",
     "tip_copy_command": "Copiar comando",
     "a11y_copy_quickstart": "Copiar comando rapido de Docker al portapapeles",
-    "a11y_image_rosetta": "Imagen x86_64 ejecutada con Rosetta"
+    "a11y_image_rosetta": "Imagen x86_64 ejecutada con Rosetta",
+    "action_check_updates_menu": "Buscar actualizaciones...",
+    "settings_updates_heading": "Actualizaciones de software",
+    "settings_updates_version_build": "Version {$version} (compilacion {$build})",
+    "settings_updates_version_dev": "Version {$version} (compilacion de desarrollo)",
+    "settings_updates_auto_label": "Buscar actualizaciones automaticamente",
+    "settings_updates_check_btn": "Buscar actualizaciones",
+    "settings_updates_relaunching": "Deteniendo entorno Linux para instalar actualizacion...",
+    "settings_updates_dev_note": "Las actualizaciones automaticas requieren un paquete BloodCrate.app.",
+    "settings_updates_load_err": "No se pudo cargar el modulo de actualizaciones desde este paquete.",
+    "toast_updates_dev_build": "Las actualizaciones solo estan disponibles en paquetes BloodCrate.app",
+    "toast_updates_load_err": "No se pudo iniciar el comprobador de actualizaciones para este paquete",
+    "toast_updates_auto_on": "Comprobacion automatica de actualizaciones habilitada",
+    "toast_updates_auto_off": "Comprobacion automatica de actualizaciones deshabilitada"
   }
 }"#

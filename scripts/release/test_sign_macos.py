@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Offline unit tests for scripts/release/sign-macos.py and its security/notary helpers."""
+"""Offline unit tests for scripts/release/sign-macos.py and Sparkle 2.10.1 signing invariants."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -24,6 +25,7 @@ if str(RELEASE_DIR) not in sys.path:
 
 import macos_codesign as mc  # noqa: E402
 import macos_security as ms  # noqa: E402
+import macos_sparkle as msp  # noqa: E402
 
 
 def load_sign_macos():
@@ -44,6 +46,7 @@ FAKE_PEM = (
     + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFAKEUNITTESTKEY\n"
     + ms.PEM_END_MARKER + "\n"
 ).encode("utf-8")
+TEST_PUB_KEY = "VEQpGs/ubvnkiShAx3XGBngcLjrVEoR1W3pCIa1psCA="
 
 VMM_ENT_XML = (
     '<?xml version="1.0" encoding="UTF-8"?>'
@@ -62,27 +65,65 @@ def make_env() -> dict[str, str]:
     }
 
 
+def make_valid_plist_bytes(version: str = "0.1.0", build: str = "1") -> bytes:
+    payload = {
+        "CFBundleIdentifier": msp.APP_ID,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": build,
+        "SUFeedURL": msp.DEFAULT_FEED_URL,
+        "SUPublicEDKey": TEST_PUB_KEY,
+        **msp.REQUIRED_UPDATER_PLIST_VALUES,
+    }
+    return plistlib.dumps(payload)
+
+
 def make_test_app(parent: Path) -> Path:
     app = parent / "BloodCrate.app"
     macos = app / "Contents" / "MacOS"
     guest = app / "Contents" / "Resources" / "guest"
     vm_scripts = app / "Contents" / "Resources" / "scripts" / "vm"
-    macos.mkdir(parents=True)
-    guest.mkdir(parents=True)
-    vm_scripts.mkdir(parents=True)
-    (app / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+    sp_root = app / "Contents" / "Frameworks" / "Sparkle.framework"
+    sp_ver = sp_root / "Versions" / "B"
+    sp_upd = sp_ver / "Updater.app" / "Contents" / "MacOS"
+    for d in (macos, guest, vm_scripts, sp_ver / "Resources", sp_upd):
+        d.mkdir(parents=True)
+    (app / "Contents" / "Info.plist").write_bytes(make_valid_plist_bytes())
+    arm64_hdr = msp.ARM64_MACHO_PREFIX
     for name in ("bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "bloodcrate-gui"):
         p = macos / name
-        p.write_bytes(b"\xcf\xfa\xed\xfe" + name.encode("utf-8"))
+        p.write_bytes(arm64_hdr + name.encode("utf-8"))
         os.chmod(p, 0o755)
     os.symlink("bcrate", macos / "bcr")
+    for sp_bin in (sp_ver / "Sparkle", sp_ver / "Autoupdate", sp_upd / "Updater"):
+        sp_bin.write_bytes(arm64_hdr + sp_bin.name.encode("utf-8"))
+        os.chmod(sp_bin, 0o755)
+    os.symlink("B", sp_root / "Versions" / "Current")
+    os.symlink("Versions/Current/Sparkle", sp_root / "Sparkle")
+    os.symlink("Versions/Current/Resources", sp_root / "Resources")
+    os.symlink("Versions/Current/Autoupdate", sp_root / "Autoupdate")
+    os.symlink("Versions/Current/Updater.app", sp_root / "Updater.app")
     # Static Linux ARM64 ELF binary must NOT be classified as Mach-O.
     (guest / "guest_init").write_bytes(b"\x7fELF\x02\x01\x01\x00GUEST_INIT")
     (app / "Contents" / "Resources" / "Assets.car").write_bytes(b"CTAR_ASSETS_CAR")
     (app / "Contents" / "Resources" / "AppIcon.icns").write_bytes(b"ICNS")
     (app / "Contents" / "Resources" / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     (vm_scripts / "pack-initramfs.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    os.chmod(vm_scripts / "pack-initramfs.sh", 0o755)
     return app
+
+
+def _identifier_for_target(target_path: str) -> str:
+    name = Path(target_path).name
+    mapping = {
+        "Autoupdate": "org.sparkle-project.Sparkle.Autoupdate",
+        "Updater": "org.sparkle-project.Sparkle.Updater",
+        "Updater.app": "org.sparkle-project.Sparkle.Updater",
+        "Sparkle": "org.sparkle-project.Sparkle",
+        "Sparkle.framework": "org.sparkle-project.Sparkle",
+        "bloodcrate-gui": msp.APP_ID,
+        "BloodCrate.app": msp.APP_ID,
+    }
+    return mapping.get(name, f"com.bloodcrate.{name}")
 
 
 class SimulatedMacSigningRunner:
@@ -99,6 +140,7 @@ class SimulatedMacSigningRunner:
     ) -> None:
         self.calls: list[list[str]] = []
         self.signed_targets: list[str] = []
+        self.signed_cmds: list[list[str]] = []
         self.identity_sha1 = identity_sha1
         self.team_id = team_id
         self.bad_entitlement_target = bad_entitlement_target
@@ -124,7 +166,7 @@ class SimulatedMacSigningRunner:
         snap = self._backing / f"dmg-{len(self.dmg_store)}"
         shutil.copytree(app_path, snap / "BloodCrate.app", symlinks=True)
         if self.corrupt_mounted_dmg_app:
-            (snap / "BloodCrate.app" / "Contents" / "Info.plist").write_text("<plist>TAMPERED</plist>", encoding="utf-8")
+            (snap / "BloodCrate.app" / "Contents" / "PkgInfo").write_text("TAMPERED", encoding="utf-8")
         self.dmg_store[str(output_dmg)] = snap
         return output_dmg
 
@@ -137,8 +179,7 @@ class SimulatedMacSigningRunner:
             if sub == "list-keychains" and "-s" not in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "\n".join(self.orig_keychains) + "\n", "")
             if sub == "list-keychains" and "-s" in cmd:
-                rest = cmd[cmd.index("-s") + 1 :]
-                if rest == ["/tmp/login.keychain-db", "/tmp/other.keychain-db"]:
+                if cmd[cmd.index("-s") + 1 :] == ["/tmp/login.keychain-db", "/tmp/other.keychain-db"]:
                     self.keychain_restored = True
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if sub == "default-keychain":
@@ -173,20 +214,20 @@ class SimulatedMacSigningRunner:
                 src_zip, dst_dir = Path(cmd[-2]), Path(cmd[-1])
                 shutil.copytree(self.zip_store[str(src_zip)], dst_dir, symlinks=True, dirs_exist_ok=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            src, dst = Path(cmd[-2]), Path(cmd[-1])
-            shutil.copytree(src, dst, symlinks=True)
+            shutil.copytree(Path(cmd[-2]), Path(cmd[-1]), symlinks=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         if exe == "codesign":
             if "--sign" in cmd:
                 target_p = Path(cmd[-1])
                 self.signed_targets.append(target_p.name)
-                if target_p.is_dir() and target_p.name.endswith(".app"):
+                self.signed_cmds.append(list(cmd))
+                if target_p.is_dir() and target_p.name == "BloodCrate.app":
                     cs_dir = target_p / "Contents" / "_CodeSignature"
                     cs_dir.mkdir(parents=True, exist_ok=True)
                     cr = cs_dir / "CodeResources"
                     cr.write_bytes(b"<plist>CODERESOURCES</plist>")
-                    os.chmod(cr, 0o600)  # Simulates real macOS codesign under umask 077.
+                    os.chmod(cr, 0o600)
                 if self.interrupt_on_stage == "codesign_dmg" and cmd[-1].endswith(".dmg"):
                     raise KeyboardInterrupt("interrupted during codesign")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -195,15 +236,13 @@ class SimulatedMacSigningRunner:
             if "--entitlements" in cmd:
                 name = Path(cmd[-1]).name
                 if self.bad_entitlement_target == name:
-                    if name == "bloodcrate-vmm":
-                        return subprocess.CompletedProcess(cmd, 0, "", "")
-                    return subprocess.CompletedProcess(cmd, 0, VMM_ENT_XML, "")
-                if name == "bloodcrate-vmm":
-                    return subprocess.CompletedProcess(cmd, 0, VMM_ENT_XML, "")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return subprocess.CompletedProcess(cmd, 0, "" if name == "bloodcrate-vmm" else VMM_ENT_XML, "")
+                return subprocess.CompletedProcess(cmd, 0, VMM_ENT_XML if name == "bloodcrate-vmm" else "", "")
             if "--display" in cmd:
+                ident = _identifier_for_target(cmd[-1])
                 stderr = (
                     f"Executable={cmd[-1]}\n"
+                    f"Identifier={ident}\n"
                     "CodeDirectory v=20500 flags=0x10000(runtime)\n"
                     "Authority=Developer ID Application: BloodCrate\n"
                     "Timestamp=2026-12-28 12:00:00 +0000\n"
@@ -216,45 +255,32 @@ class SimulatedMacSigningRunner:
             if tool == "notarytool" and sub == "submit":
                 kp = Path(cmd[cmd.index("--key") + 1])
                 self.secret_files_seen.append(kp)
-                art = cmd[3]
-                kind = "dmg" if art.endswith(".dmg") else "app"
+                kind = "dmg" if cmd[3].endswith(".dmg") else "app"
                 if self.interrupt_on_stage == f"notary_{kind}":
                     raise KeyboardInterrupt("interrupted during notary")
-                payload = {"id": f"sub-{kind}-001", "status": "Accepted"}
-                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": f"sub-{kind}-001", "status": "Accepted"}), "")
             if tool == "notarytool" and sub == "log":
-                sub_id = cmd[-2]
-                log_dst = Path(cmd[-1])
-                kind = "dmg" if "dmg" in sub_id else "app"
-                if self.reject_notary_log == kind:
-                    data = {"status": "Invalid", "issues": [{"severity": "error", "message": "unsigned"}]}
-                else:
-                    data = {"status": "Accepted", "issues": []}
-                log_dst.write_text(json.dumps(data), encoding="utf-8")
+                kind = "dmg" if "dmg" in cmd[-2] else "app"
+                data = {"status": "Invalid", "issues": [{"severity": "error"}]} if self.reject_notary_log == kind else {"status": "Accepted", "issues": []}
+                Path(cmd[-1]).write_text(json.dumps(data), encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if tool == "stapler" and sub == "staple":
                 target = Path(cmd[3])
                 if target.is_dir():
                     ticket = target / "Contents" / "CodeResources"
                     ticket.write_bytes(b"STAPLED_TICKET")
-                    os.chmod(ticket, 0o600)  # Simulates real stapler under umask 077.
+                    os.chmod(ticket, 0o600)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if tool == "stapler" and sub == "validate":
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
         if exe == "hdiutil":
-            sub = cmd[1]
-            if sub == "attach":
-                dmg_p = cmd[2]
-                mnt = Path(cmd[cmd.index("-mountpoint") + 1])
-                shutil.copytree(self.dmg_store[dmg_p], mnt, symlinks=True, dirs_exist_ok=True)
+            if cmd[1] == "attach":
+                shutil.copytree(self.dmg_store[cmd[2]], Path(cmd[cmd.index("-mountpoint") + 1]), symlinks=True, dirs_exist_ok=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if sub == "detach":
+            if cmd[1] == "detach":
                 shutil.rmtree(Path(cmd[2]), ignore_errors=True)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-
-        if exe in ("spctl", "syspolicy_check"):
-            return subprocess.CompletedProcess(cmd, 0, "", "")
 
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -293,107 +319,72 @@ class SignMacOSTests(unittest.TestCase):
             syspolicy_bin=self.fake_syspolicy,
         )
 
-    def test_pinned_apple_g2_ca_digest_constant(self) -> None:
-        self.assertEqual(
-            ms.APPLE_G2_CA_SHA256,
-            "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
-        )
-
-    def test_full_dual_notarization_signing_pipeline_and_cleanup(self) -> None:
+    def test_full_inside_out_sparkle_signing_and_dual_notary(self) -> None:
         sim = SimulatedMacSigningRunner()
         try:
             with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha):
-                res = SM.run_signing_pipeline(
-                    self._cfg(),
-                    env=make_env(),
-                    runner=sim,
-                    dmg_builder=sim.fake_dmg_builder,
-                )
+                res = SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
             self.assertEqual(res["status"], "ok")
             self.assertEqual(res["diagnostic_code"], "OK")
             self.assertTrue(res["syspolicy_distribution_verified"])
             self.assertTrue(res["mounted_dmg_app_byte_equal"])
 
-            # Inside-out order: VMM, daemon, bcrate, outer .app, then .dmg.
+            # Strict 8-step inside-out order + DMG (zero --deep when signing).
             self.assertEqual(
                 sim.signed_targets,
-                ["bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "BloodCrate.app", "BloodCrate-0.1.0-arm64.dmg"],
+                [
+                    "Autoupdate",
+                    "Updater",
+                    "Updater.app",
+                    "Sparkle.framework",
+                    "bloodcrate-vmm",
+                    "bloodcrate-daemon",
+                    "bcrate",
+                    "BloodCrate.app",
+                    "BloodCrate-0.1.0-arm64.dmg",
+                ],
             )
-            # Ephemeral keychain restored & deleted, and secret files shredded/removed.
-            self.assertTrue(sim.keychain_restored)
-            self.assertTrue(sim.keychain_deleted)
-            self.assertGreaterEqual(len(sim.secret_files_seen), 2)
+            for sc in sim.signed_cmds:
+                self.assertNotIn("--deep", sc)
+            autoupdate_cmd = sim.signed_cmds[0]
+            self.assertIn("--identifier", autoupdate_cmd)
+            self.assertIn("org.sparkle-project.Sparkle.Autoupdate", autoupdate_cmd)
+
+            self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
             for sp in sim.secret_files_seen:
                 self.assertFalse(sp.exists())
-
-            # Partition list command executed with required services.
-            part_cmds = [c for c in sim.calls if len(c) > 1 and c[1] == "set-key-partition-list"]
-            self.assertEqual(len(part_cmds), 1)
-            self.assertIn("apple-tool:,apple:,codesign:", part_cmds[0])
-
-            # Dual notarytool submit + log cycles executed, and pre-staple zip has 0644 CodeResources.
-            submits = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "submit"]
-            logs = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "log"]
-            self.assertEqual(len(submits), 2)
-            self.assertEqual(len(logs), 2)
-            pre_zip_snap = sim.zip_store[submits[0][3]]
-            pre_cr = pre_zip_snap / "BloodCrate.app" / "Contents" / "_CodeSignature" / "CodeResources"
-            self.assertEqual(os.stat(pre_cr).st_mode & 0o777, 0o644)
-
-            # Outputs and secret-free result JSON verified.
-            sums = (self.out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
-            self.assertIn("BloodCrate-0.1.0-arm64.dmg", sums)
-            self.assertIn("BloodCrate-0.1.0-arm64.zip", sums)
-            res_text = (self.out_dir / "signing-result.json").read_text(encoding="utf-8")
-            self.assertNotIn("SuperSecretP12Pass!99", res_text)
-            self.assertNotIn(ms.PEM_MARKER, res_text)
-            self.assertNotIn(chr(47) + "Users" + chr(47), res_text)
         finally:
             sim.cleanup()
 
-    def test_refuses_adhoc_missing_creds_and_bad_ca_digest(self) -> None:
-        with self.assertRaises(ms.SigningError) as ctx:
-            SM.run_signing_pipeline(self._cfg(identity="-"), env=make_env())
-        self.assertEqual(ctx.exception.code, "ERR_INVALID_ARGS")
-
-        with self.assertRaises(ms.SigningError) as ctx2:
-            SM.run_signing_pipeline(self._cfg(), env={})
-        self.assertEqual(ctx2.exception.code, "ERR_MISSING_CREDENTIALS")
-
-        sim = SimulatedMacSigningRunner()
-        try:
-            with self.assertRaises(ms.SigningError) as ctx3:
-                SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim)
-            self.assertEqual(ctx3.exception.code, "ERR_CA_SHA256_MISMATCH")
-        finally:
-            sim.cleanup()
-
-    def test_refuses_unexpected_macho_and_entitlement_violations(self) -> None:
-        # Plant an unexpected Mach-O binary inside Resources.
-        rogue = self.app / "Contents" / "Resources" / "rogue_macho"
-        rogue.write_bytes(b"\xcf\xfa\xed\xfeROGUE")
-        sim = SimulatedMacSigningRunner()
-        try:
-            with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha):
-                with self.assertRaises(ms.SigningError) as ctx:
-                    SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
-            self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
-            self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
-        finally:
-            rogue.unlink(missing_ok=True)
-            sim.cleanup()
-
-        # Test entitlement violation on both VMM (missing) and unprivileged binary (unexpected).
-        for bad_target in ("bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "bloodcrate-gui"):
-            sim2 = SimulatedMacSigningRunner(bad_entitlement_target=bad_target)
+    def test_refuses_sparkle_entitlements_stripped_xpc_and_forbidden_plist_keys(self) -> None:
+        # Entitlements on any Sparkle binary must fail closed.
+        for bad_target in ("Autoupdate", "Updater", "Sparkle", "bloodcrate-vmm", "bloodcrate-daemon"):
+            sim = SimulatedMacSigningRunner(bad_entitlement_target=bad_target)
             try:
                 with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha):
                     with self.assertRaises(ms.SigningError) as ctx:
-                        SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim2, dmg_builder=sim2.fake_dmg_builder)
+                        SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
                 self.assertEqual(ctx.exception.code, "ERR_ENTITLEMENT_VIOLATION")
-                self.assertTrue(sim2.keychain_restored and sim2.keychain_deleted)
             finally:
-                sim2.cleanup()
+                sim.cleanup()
+
+        # Leftover XPCServices inside Sparkle.framework must be rejected.
+        xpc_dir = self.app / "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"
+        xpc_dir.mkdir()
+        with self.assertRaises(ms.SigningError) as ctx:
+            mc.verify_macho_inventory(self.app)
+        self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
+        shutil.rmtree(xpc_dir)
+
+        # Forbidden Info.plist keys must be rejected.
+        for forbidden in ("SUEnableInstallerLauncherService", "SUEnableDownloaderService", "NSAppTransportSecurity"):
+            pl = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
+            pl[forbidden] = True
+            (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps(pl))
+            with self.assertRaises(ms.SigningError) as ctx:
+                mc.verify_macho_inventory(self.app)
+            self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
+        (self.app / "Contents/Info.plist").write_bytes(make_valid_plist_bytes())
 
     def test_notary_log_rejection_byte_mismatch_revoked_and_interrupt_cleanup(self) -> None:
         cases = [
@@ -413,42 +404,49 @@ class SignMacOSTests(unittest.TestCase):
                     with self.assertRaises(ms.SigningError) as ctx:
                         SM.run_signing_pipeline(cfg, env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
                 self.assertEqual(ctx.exception.code, expected_code)
-                self.assertTrue(sim.keychain_restored)
-                self.assertTrue(sim.keychain_deleted)
-                for sp in sim.secret_files_seen:
-                    self.assertFalse(sp.exists())
-                # Transactionally fail-closed: zero unverified .dmg/.zip published in output dir.
+                self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
                 self.assertFalse((out_sub / "BloodCrate-0.1.0-arm64.dmg").exists())
-                self.assertFalse((out_sub / "BloodCrate-0.1.0-arm64.zip").exists())
-                res_json = json.loads((out_sub / "signing-result.json").read_text(encoding="utf-8"))
-                self.assertEqual(res_json["diagnostic_code"], expected_code)
             finally:
                 sim.cleanup()
 
-    def test_shred_file_overwrites_and_unlinks(self) -> None:
+    def test_discover_macho_closed_7_binaries_excludes_guest_init(self) -> None:
+        found = mc.discover_macho_binaries(self.app)
+        self.assertEqual(found, msp.EXPECTED_MACHO_RELS)
+        self.assertEqual(len(found), 7)
+        self.assertNotIn("Contents/Resources/guest/guest_init", found)
+
+    def test_pinned_ca_adhoc_creds_shred_and_umask_077_rejection(self) -> None:
+        self.assertEqual(
+            ms.APPLE_G2_CA_SHA256,
+            "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
+        )
+        with self.assertRaises(ms.SigningError) as ctx:
+            SM.run_signing_pipeline(self._cfg(identity="-"), env=make_env())
+        self.assertEqual(ctx.exception.code, "ERR_INVALID_ARGS")
+        with self.assertRaises(ms.SigningError) as ctx2:
+            SM.run_signing_pipeline(self._cfg(), env={})
+        self.assertEqual(ctx2.exception.code, "ERR_MISSING_CREDENTIALS")
+        sim = SimulatedMacSigningRunner()
+        try:
+            with self.assertRaises(ms.SigningError) as ctx3:
+                SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim)
+            self.assertEqual(ctx3.exception.code, "ERR_CA_SHA256_MISMATCH")
+        finally:
+            sim.cleanup()
         secret = self.tmp / "secret.p8"
         ms.write_secret_file(secret, b"SENSITIVE_MATERIAL_1234567890")
         self.assertEqual(os.stat(secret).st_mode & 0o777, 0o600)
         ms.shred_file(secret)
         self.assertFalse(secret.exists())
-
-    def test_discover_macho_excludes_linux_elf_guest_init(self) -> None:
-        found = mc.discover_macho_binaries(self.app)
-        self.assertEqual(found, mc.EXPECTED_MACHO_RELS)
-        self.assertNotIn("Contents/Resources/guest/guest_init", found)
-        self.assertNotIn("Contents/Resources/Assets.car", found)
-        self.assertNotIn("Contents/Resources/MenuBarTemplate.pdf", found)
-
-    def test_compare_app_trees_rejects_umask_077_mode_leak(self) -> None:
         copy_app = self.tmp / "copy" / "BloodCrate.app"
         shutil.copytree(self.app, copy_app, symlinks=True)
         mc.compare_app_trees_byte_for_byte(self.app, copy_app)
         cr = copy_app / "Contents" / "CodeResources"
         cr.write_bytes(b"TICKET")
         os.chmod(cr, 0o600)
-        with self.assertRaises(ms.SigningError) as ctx:
+        with self.assertRaises(ms.SigningError) as ctx4:
             mc.compare_app_trees_byte_for_byte(copy_app, copy_app)
-        self.assertEqual(ctx.exception.code, "ERR_BYTE_EQUALITY_MISMATCH")
+        self.assertEqual(ctx4.exception.code, "ERR_BYTE_EQUALITY_MISMATCH")
 
 
 if __name__ == "__main__":

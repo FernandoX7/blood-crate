@@ -402,3 +402,33 @@ test "system_appearance_and_reduce_motion_queries_succeed" {
         }
     }
 }
+
+test "updater_dev_build_fallback_and_meta_parse" {
+    let m1 = parse_updater_bundle_meta("0.1.0\t42")
+    assert m1.short_version == "0.1.0" && m1.build_number == "42"
+    let m2 = parse_updater_bundle_meta("7")
+    assert m2.short_version.is_empty() && m2.build_number == "7"
+    let m3 = parse_updater_bundle_meta("   ")
+    assert m3.short_version.is_empty() && m3.build_number.is_empty()
+    assert updater_status_from_code(0i32) == UpdaterAvailability.DevBuild
+    assert updater_status_from_code(1i32) == UpdaterAvailability.Ready
+    assert updater_status_from_code(2i32) == UpdaterAvailability.LoadFailed
+
+    if !std.os.macos() {
+        return
+    }
+    provide { DarwinNative } {
+        let meta = updater_prepare("/tmp/bloodcrate-updater-unit-test")
+        assert meta.build_number.is_empty()
+        let wfd = updater_wake_fd()
+        assert wfd >= 0i32
+        assert updater_status() == UpdaterAvailability.DevBuild
+        assert !updater_get_auto_checks()
+        assert !updater_can_check()
+        assert updater_set_auto_checks(true) < 0i32
+        assert updater_check_for_updates() < 0i32
+        assert updater_poll_event() is .None
+        updater_shutdown()
+        assert updater_wake_fd() < 0i32
+    }
+}

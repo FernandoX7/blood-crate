@@ -26,6 +26,8 @@ pub struct AppState {
     pub menubar_enabled: bool = false,
     pub wake_read_fd: i32 = -1i32,
     pub menubar_wake_fd: i32 = -1i32,
+    pub updater_wake_fd: i32 = -1i32,
+    pub updater: UpdaterUiState = UpdaterUiState {},
     pub smoke_ms: u64 = 0u64,
     pub smoke_armed: bool = false,
     pub snap: DashboardSnapshot = DashboardSnapshot {},
@@ -161,7 +163,7 @@ pub fn update_app(
 ) {
     let is_passive = match msg {
         .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
-        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .WindowResized { .. } => true,
+        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake | .WindowResized { .. } => true,
         _ => false,
     }
     if !is_passive {
@@ -215,6 +217,7 @@ pub fn update_app(
             if next != s.locale {
                 s.locale = next
                 s.menubar_dirty = true
+                s.updater.app_menu_dirty = true
             }
         },
         .TooltipEnter { target_id, text, x, y, w, h } => {
@@ -462,8 +465,10 @@ pub fn update_app(
             out_cmds.push(BackendCmd.SetRosetta { enabled: next, restart: false })
         },
         .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
+        .CheckForUpdates => request_update_check(mut s),
+        .ToggleAutoUpdates => toggle_auto_update_checks(mut s),
         .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
-        .BackendWake | .MenuBarWake => (),
+        .BackendWake | .MenuBarWake | .UpdaterWake => (),
         .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },
         .DismissToast => clear_toast(mut s),
         .SmokeQuit | .QuitApp => cmds.quit(),

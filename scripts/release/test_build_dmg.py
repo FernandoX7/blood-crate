@@ -112,6 +112,21 @@ def make_fake_app(parent: Path) -> Path:
         sp = vm_scripts / sc
         sp.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
         os.chmod(sp, 0o700)
+    # Minimal closed Sparkle 2.10.1 framework fixture (3 arm64 Mach-Os + 5 symlinks).
+    sp_root = app / "Contents" / "Frameworks" / "Sparkle.framework"
+    sp_ver = sp_root / "Versions" / "B"
+    sp_upd = sp_ver / "Updater.app" / "Contents" / "MacOS"
+    (sp_ver / "Resources").mkdir(parents=True)
+    sp_upd.mkdir(parents=True)
+    arm64_hdr = b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + b"\x00" * 56
+    for sp_bin in (sp_ver / "Sparkle", sp_ver / "Autoupdate", sp_upd / "Updater"):
+        sp_bin.write_bytes(arm64_hdr)
+        os.chmod(sp_bin, 0o700)
+    os.symlink("B", sp_root / "Versions" / "Current")
+    os.symlink("Versions/Current/Sparkle", sp_root / "Sparkle")
+    os.symlink("Versions/Current/Resources", sp_root / "Resources")
+    os.symlink("Versions/Current/Autoupdate", sp_root / "Autoupdate")
+    os.symlink("Versions/Current/Updater.app", sp_root / "Updater.app")
     return app
 
 

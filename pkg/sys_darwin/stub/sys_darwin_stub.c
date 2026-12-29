@@ -275,3 +275,54 @@ int32_t bc_darwin_preferred_language(uint8_t *out_buf, size_t out_cap) {
     (void)out_cap;
     return 0;
 }
+
+int32_t bc_darwin_updater_prepare(const char *data_dir_utf8, uint8_t *build_out, size_t build_cap) {
+    (void)data_dir_utf8;
+    (void)build_out;
+    (void)build_cap;
+    return 0;
+}
+
+int32_t bc_darwin_updater_start(int32_t auto_schedule) {
+    (void)auto_schedule;
+    return 0;
+}
+
+int32_t bc_darwin_updater_wake_fd(void) {
+    return -1;
+}
+
+int32_t bc_darwin_updater_attach_app_menu(const char *check_title_utf8) {
+    (void)check_title_utf8;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_updater_status(void) {
+    return 0;
+}
+
+int32_t bc_darwin_updater_get_auto_checks(void) {
+    return 0;
+}
+
+int32_t bc_darwin_updater_set_auto_checks(int32_t enabled) {
+    (void)enabled;
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_updater_can_check(void) {
+    return 0;
+}
+
+int32_t bc_darwin_updater_check_for_updates(void) {
+    return -ENOSYS;
+}
+
+int32_t bc_darwin_updater_poll_event(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf;
+    (void)out_cap;
+    return 0;
+}
+
+void bc_darwin_updater_shutdown(void) {
+}

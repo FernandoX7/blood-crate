@@ -74,10 +74,11 @@ jobs:
       - name: Run quality gate
         run: ./scripts/gate.sh
 
-      - name: Assemble unsigned BloodCrate.app bundle
+      - name: Fetch verified Sparkle 2.10.1 and assemble unsigned BloodCrate.app bundle
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          ./scripts/release/fetch-sparkle.sh
           ./scripts/package-macos.sh --version "$INPUT_VERSION" --unsigned-app-only --out-dir dist/unsigned
           ditto -c -k --keepParent dist/unsigned/BloodCrate.app dist/unsigned/BloodCrate-unsigned.zip
 
@@ -115,7 +116,7 @@ jobs:
           python3 -m venv .dmg-venv
           .dmg-venv/bin/pip install --require-hashes --no-deps -r scripts/release/requirements-dmg.txt
 
-      - name: Run fail-closed ephemeral keychain signing & dual notarization
+      - name: Run fail-closed ephemeral keychain signing, dual notarization & optional appcast
         env:
           INPUT_VERSION: ${{ inputs.version }}
           BLOODCRATE_SIGNING_P12_BASE64: ${{ secrets.BLOODCRATE_SIGNING_P12_BASE64 }}
@@ -125,13 +126,20 @@ jobs:
           BLOODCRATE_NOTARY_ISSUER_ID: ${{ secrets.BLOODCRATE_NOTARY_ISSUER_ID }}
           BLOODCRATE_SIGNING_IDENTITY: ${{ secrets.BLOODCRATE_SIGNING_IDENTITY }}
           BLOODCRATE_TEAM_ID: ${{ secrets.BLOODCRATE_TEAM_ID }}
+          BLOODCRATE_SPARKLE_PRIVATE_KEY: ${{ secrets.BLOODCRATE_SPARKLE_PRIVATE_KEY }}
         run: |
+          APPCAST_FLAGS=()
+          if [ -n "${BLOODCRATE_SPARKLE_PRIVATE_KEY:-}" ]; then
+            SPARKLE_DIR="$(./scripts/release/fetch-sparkle.sh --print-dir)"
+            APPCAST_FLAGS+=(--generate-appcast --sign-update "$SPARKLE_DIR/bin/sign_update")
+          fi
           .dmg-venv/bin/python scripts/release/sign-macos.py \
             --app dist/unsigned/BloodCrate.app \
             --output-dir dist/signed \
             --version "$INPUT_VERSION" \
             --identity "$BLOODCRATE_SIGNING_IDENTITY" \
-            --team-id "$BLOODCRATE_TEAM_ID"
+            --team-id "$BLOODCRATE_TEAM_ID" \
+            "${APPCAST_FLAGS[@]}"
 
       - name: Upload sanitized signing diagnostic JSON
         if: always()
@@ -150,6 +158,8 @@ jobs:
             dist/signed/BloodCrate-*.zip
             dist/signed/SHA256SUMS.txt
             dist/signed/signing-result.json
+            dist/signed/appcast.xml
+            dist/signed/notes/
           retention-days: 14
 
   verify-and-release:
@@ -160,6 +170,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download signed release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -206,6 +219,15 @@ jobs:
           xcrun stapler validate "$VERIFY_TMP/BloodCrate.app"
           spctl --assess --type execute --verbose=4 "$VERIFY_TMP/BloodCrate.app"
           /usr/bin/syspolicy_check distribution "$VERIFY_TMP/BloodCrate.app"
+          python3 scripts/release/macos_sparkle.py verify-bundle --signed --app "$VERIFY_TMP/BloodCrate.app" --version "$INPUT_VERSION"
+          if [ -f dist/signed/appcast.xml ]; then
+            python3 scripts/release/generate-appcast.py verify \
+              --appcast dist/signed/appcast.xml \
+              --zip "$ZIP" \
+              --notes "dist/signed/notes/${INPUT_VERSION}.html" \
+              --expected-version "$INPUT_VERSION" \
+              --require-stapled-ticket
+          fi
 
       - name: Create draft GitHub Release (when publish_release is true)
         if: ${{ inputs.publish_release }}

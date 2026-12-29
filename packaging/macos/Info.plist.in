@@ -39,5 +39,31 @@
     <string>Copyright (c) BloodCrate Contributors. Dual-licensed under MIT OR Apache-2.0.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>SUFeedURL</key>
+    <string>__FEED_URL__</string>
+    <key>SUPublicEDKey</key>
+    <string>__PUBLIC_ED_KEY__</string>
+    <key>SUPromptUserOnFirstLaunch</key>
+    <false/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
+    <key>SUAllowsAutomaticUpdates</key>
+    <true/>
+    <key>SUScheduledImpatientCheckInterval</key>
+    <integer>604800</integer>
+    <key>SUEnableSystemProfiling</key>
+    <false/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>SURequireSignedFeed</key>
+    <true/>
+    <key>SUSignedFeedFailureExpirationInterval</key>
+    <integer>1728000</integer>
+    <key>SUShowReleaseNotes</key>
+    <true/>
+    <key>SUEnableJavaScript</key>
+    <false/>
 </dict>
 </plist>
