@@ -99,25 +99,30 @@ pub fn cmd_machine_create(
     }
 }
 
-pub fn cmd_machine_list(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_machine_list(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
     let paths = resolve_paths(data_dir)
     match unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/machines", b"", 10000u64) {
         .Ok(resp) => {
             if resp.status != 200u16 {
-                print_machine_err(locale, extract_daemon_err(resp, locale))
+                let msg = bloodcrate_l10n.t1(locale, "cli.machine_action_failed", "detail", extract_daemon_err(resp, locale))
+                write_cli_err(mode, msg)
                 return 1u8
             }
             let .Some(rows) = parse_machines_json(resp.body.view_of()) else {
-                write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                write_cli_err(mode, bloodcrate_l10n.t(locale, "cli.err_json_parse"))
                 return 1u8
             }
-            write_lines(format_machines_lines(rows.view_of(), locale))
+            if mode == OutputMode.Json {
+                write_line(format_machines_json(rows.view_of()))
+            } else {
+                write_lines(format_machines_lines(rows.view_of(), locale))
+            }
             0u8
         },
         .Err(_) => {
-            print_daemon_unreachable(locale, paths.docker_sock)
+            write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
     }

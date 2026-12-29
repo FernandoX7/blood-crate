@@ -326,7 +326,7 @@ pub fn cmd_stop(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 nee
     1u8
 }
 
-pub fn cmd_status(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_status(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
@@ -335,10 +335,14 @@ pub fn cmd_status(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 n
 } {
     let paths = resolve_paths(data_dir)
     let .Some(info) = query_status(paths.docker_sock, 2000u64) else {
-        write_line(bloodcrate_l10n.t(locale, "cli.status_header"))
-        write_line(bloodcrate_l10n.t(locale, "cli.status_stopped"))
-        write_line(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", paths.docker_sock))
-        write_line(bloodcrate_l10n.t(locale, "cli.status_hint_start"))
+        if mode == OutputMode.Json {
+            write_line(format_status_json(Option<StatusInfo>.None, Option<u64>.None, paths.docker_sock))
+        } else {
+            write_line(bloodcrate_l10n.t(locale, "cli.status_header"))
+            write_line(bloodcrate_l10n.t(locale, "cli.status_stopped"))
+            write_line(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", paths.docker_sock))
+            write_line(bloodcrate_l10n.t(locale, "cli.status_hint_start"))
+        }
         return 0u8
     }
     let running_count = Option<u64>.None
@@ -351,11 +355,15 @@ pub fn cmd_status(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 n
             }
         }
     }
-    write_lines(format_status_lines(info, running_count, locale))
+    if mode == OutputMode.Json {
+        write_line(format_status_json(Option<StatusInfo>.Some(info), running_count, paths.docker_sock))
+    } else {
+        write_lines(format_status_lines(info, running_count, locale))
+    }
     0u8
 }
 
-pub fn cmd_ps(all: bool, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_ps(all: bool, data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
@@ -366,23 +374,27 @@ pub fn cmd_ps(all: bool, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) 
     let target = if all { "/containers/json?all=1" } else { "/containers/json" }
     match unix_http_request(paths.docker_sock, "GET", target, b"", 10000u64) {
         .Err(_) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+            write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
         .Ok(resp) => {
             if resp.status != 200u16 {
                 let code = resp.status
                 let det = bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", "$code")
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
+                write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
                 return 1u8
             }
             match parse_containers_json(resp.body.view_of()) {
                 .Some(rows) => {
-                    write_lines(format_ps_lines(rows, locale))
+                    if mode == OutputMode.Json {
+                        write_line(format_ps_json(rows.view_of()))
+                    } else {
+                        write_lines(format_ps_lines(rows, locale))
+                    }
                     0u8
                 },
                 .None => {
-                    write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                    write_cli_err(mode, bloodcrate_l10n.t(locale, "cli.err_json_parse"))
                     1u8
                 },
             }
@@ -390,7 +402,7 @@ pub fn cmd_ps(all: bool, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) 
     }
 }
 
-pub fn cmd_images(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_images(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
@@ -400,23 +412,27 @@ pub fn cmd_images(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 n
     let paths = resolve_paths(data_dir)
     match unix_http_request(paths.docker_sock, "GET", "/images/json", b"", 10000u64) {
         .Err(_) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+            write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
         .Ok(resp) => {
             if resp.status != 200u16 {
                 let code = resp.status
                 let det = bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", "$code")
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
+                write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", det))
                 return 1u8
             }
             match parse_images_json(resp.body.view_of()) {
                 .Some(rows) => {
-                    write_lines(format_images_lines(rows, locale))
+                    if mode == OutputMode.Json {
+                        write_line(format_images_json(rows.view_of()))
+                    } else {
+                        write_lines(format_images_lines(rows, locale))
+                    }
                     0u8
                 },
                 .None => {
-                    write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                    write_cli_err(mode, bloodcrate_l10n.t(locale, "cli.err_json_parse"))
                     1u8
                 },
             }
@@ -447,27 +463,33 @@ pub fn cmd_shell(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 ne
     }
 }
 
-pub fn cmd_version(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_version(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
     std.sys.Stdio,
 } {
-    write_line(bloodcrate_l10n.t1(locale, "cli.version_line", "version", bloodcrate_core.VERSION))
     let paths = resolve_paths(data_dir)
+    let srv_opt = Option<DockerVersionInfo>.None
     if unix_http_request(paths.docker_sock, "GET", "/version", b"", 2000u64) is .Ok(resp) {
         if resp.status == 200u16 {
-            if parse_docker_version_json(resp.body.view_of()) is .Some(v) {
-                let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("api", std.text.escape_term_hazards(v.api_version)),
-                    bloodcrate_l10n.arg("server", std.text.escape_term_hazards(v.server_version)),
-                ]
-                write_line(bloodcrate_l10n.t_args(locale, "cli.server_version_line", args.view_of()))
-                return 0u8
-            }
+            srv_opt = parse_docker_version_json(resp.body.view_of())
         }
     }
-    write_line(bloodcrate_l10n.t(locale, "cli.server_offline"))
+    if mode == OutputMode.Json {
+        write_line(format_version_json(bloodcrate_core.VERSION, srv_opt))
+        return 0u8
+    }
+    write_line(bloodcrate_l10n.t1(locale, "cli.version_line", "version", bloodcrate_core.VERSION))
+    if srv_opt is .Some(v) {
+        let args: Vec<bloodcrate_l10n.L10nArg> = [
+            bloodcrate_l10n.arg("api", std.text.escape_term_hazards(v.api_version)),
+            bloodcrate_l10n.arg("server", std.text.escape_term_hazards(v.server_version)),
+        ]
+        write_line(bloodcrate_l10n.t_args(locale, "cli.server_version_line", args.view_of()))
+    } else {
+        write_line(bloodcrate_l10n.t(locale, "cli.server_offline"))
+    }
     0u8
 }

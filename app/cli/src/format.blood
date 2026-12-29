@@ -63,23 +63,32 @@ pub fn short_id(id: str) -> str {
 }
 
 pub fn pad_col(s: str, width: u64) -> str {
-    if s.len() == width {
+    let dw = std.text.str_width(s)
+    if dw == width {
         return s.clone()
     }
     let b = std.bytes.Bytes.new()
-    if s.len() > width {
-        let cut = width
-        while cut > 0u64 && (s.byte(cut) & 0xC0u8) == 0x80u8 {
-            cut = cut - 1u64
+    if dw > width {
+        let byte_off: u64 = 0u64
+        let used_w: u64 = 0u64
+        let n = s.len()
+        while byte_off < n {
+            let cl = std.text.cluster_bounded(s, byte_off, n)
+            let next_off = if cl.end > byte_off { cl.end } else { byte_off + 1u64 }
+            if used_w + cl.width > width {
+                break
+            }
+            used_w = used_w + cl.width
+            byte_off = if next_off <= n { next_off } else { n }
         }
-        b.push_str(s[0u64..cut])
-        for _i in cut..width {
+        b.push_str(s[0u64..byte_off])
+        for _i in used_w..width {
             b.push_byte(32u8)
         }
         return (try b.to_str()).ok() ?? s.clone()
     }
     b.push_str(s)
-    for _i in s.len()..width {
+    for _i in dw..width {
         b.push_byte(32u8)
     }
     (try b.to_str()).ok() ?? s.clone()

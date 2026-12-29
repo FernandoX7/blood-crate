@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+@derive(Copy, std.Eq)
+pub enum OutputMode {
+    Text,
+    Json,
+}
+
+pub fn output_mode_from(json: bool) -> OutputMode {
+    if json { OutputMode.Json } else { OutputMode.Text }
+}
+
+pub fn write_cli_err(mode: OutputMode, msg: str) needs { std.sys.Stdio } {
+    if mode == OutputMode.Json {
+        write_line(format_error_json(msg))
+    } else {
+        write_line(msg)
+    }
+}
+
+pub struct DoctorCheck {
+    pub id: str = "",
+    pub status: str = "ok",
+    pub label: str = "",
+    pub detail: str = "",
+}
+
+pub fn format_error_json(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", message)
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_status_json(
+    info_opt: Option<StatusInfo>,
+    running_containers: Option<u64>,
+    fallback_sock: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match info_opt {
+        .Some(info) => {
+            w.field_bool("connected", true)
+            w.field_str("version", info.version)
+            w.field_u64("daemon_pid", info.daemon_pid)
+            w.field_bool("vm_running", info.vm_running)
+            w.field_u64("vm_pid", info.vm_pid)
+            w.field_u64("vm_uptime_ms", info.vm_uptime_ms)
+            w.field_u64("cpus", info.cpus)
+            w.field_u64("memory_mib", info.memory_mib)
+            w.field_u64("balloon_min_mib", info.balloon_min_mib)
+            w.field_u64("balloon_target_mib", info.balloon_target_mib)
+            w.field_u64("guest_mem_total_mib", info.guest_mem_total_mib)
+            w.field_u64("guest_mem_available_mib", info.guest_mem_available_mib)
+            w.field_u64("guest_mem_cached_mib", info.guest_mem_cached_mib)
+            w.field_str("host_mem_pressure", info.host_mem_pressure)
+            w.field_bool("disk_mounted", info.disk_mounted)
+            w.field_bool("net_up", info.net_up)
+            w.field_bool("docker_ready", info.docker_ready)
+            w.field_bool("rosetta_enabled", info.rosetta_enabled)
+            w.field_bool("clipboard_enabled", info.clipboard_enabled)
+            w.field_bool("ssh_agent_configured", info.ssh_agent_configured)
+            w.field_str("guest_ip", info.guest_ip)
+            w.field_str("docker_sock", if info.docker_sock.is_empty() { fallback_sock } else { info.docker_sock })
+            w.field_str("disk_path", info.disk_path)
+            w.field_u64("dns_port", info.dns_port)
+            w.field_str("dns_domain", info.dns_domain)
+            w.field_u64("forwarded_ports_count", info.forwarded_ports_count)
+            w.field_u64("port_conflicts_count", info.port_conflicts_count)
+            match running_containers {
+                .Some(n) => w.field_u64("running_containers", n),
+                .None => w.field_null("running_containers"),
+            }
+        },
+        .None => {
+            w.field_bool("connected", false)
+            w.field_str("version", bloodcrate_core.VERSION)
+            w.field_bool("vm_running", false)
+            w.field_bool("docker_ready", false)
+            w.field_str("docker_sock", fallback_sock)
+            w.field_null("running_containers")
+        },
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_ps_json(rows: [ContainerRow]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("id", r.id)
+        w.field_str("image", r.image)
+        w.field_str("status", r.status)
+        w.field_str("name", r.name)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn format_images_json(rows: [ImageRow]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for r in rows {
+        w.begin_object()
+        w.field_str("repository", r.repo)
+        w.field_str("tag", r.tag)
+        w.field_str("id", r.id)
+        w.field_u64("size_bytes", r.size)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn write_machine_row_json(mut w: std.json.Writer, m: MachineRow) {
+    w.begin_object()
+    w.field_str("name", m.name)
+    w.field_str("distro", m.distro)
+    w.field_bool("running", m.running)
+    w.field_u64("cpus", m.cpus)
+    w.field_u64("memory_mib", m.memory_mib)
+    w.field_str("guest_ip", m.guest_ip)
+    w.field_u64("disk_logical_bytes", m.disk_logical_bytes)
+    w.field_u64("disk_allocated_bytes", m.disk_allocated_bytes)
+    w.field_u64("snapshot_count", m.snapshot_count)
+    w.field_u64("snapshots_allocated_bytes", m.snapshots_allocated_bytes)
+    w.end_object()
+}
+
+pub fn format_machines_json(rows: [MachineRow]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("machines")
+    w.begin_array()
+    for m in rows {
+        write_machine_row_json(mut w, m)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_df_json(rep: DfReportRow) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("docker")
+    w.begin_object()
+    w.field_bool("available", rep.docker.available)
+    w.field_u64("images_count", rep.docker.images_count)
+    w.field_u64("images_size", rep.docker.images_size)
+    w.field_u64("images_reclaimable", rep.docker.images_reclaimable)
+    w.field_u64("containers_count", rep.docker.containers_count)
+    w.field_u64("containers_size", rep.docker.containers_size)
+    w.field_u64("volumes_count", rep.docker.volumes_count)
+    w.field_u64("volumes_size", rep.docker.volumes_size)
+    w.field_u64("buildcache_count", rep.docker.buildcache_count)
+    w.field_u64("buildcache_size", rep.docker.buildcache_size)
+    w.field_u64("buildcache_reclaimable", rep.docker.buildcache_reclaimable)
+    w.end_object()
+    w.field_bool("docker_vm_running", rep.docker_vm_running)
+    w.field_u64("docker_disk_logical", rep.docker_disk_logical)
+    w.field_u64("docker_disk_allocated", rep.docker_disk_allocated)
+    w.key("machines")
+    w.begin_array()
+    for m in rep.machines {
+        write_machine_row_json(mut w, m)
+    }
+    w.end_array()
+    w.field_u64("total_logical_bytes", rep.total_logical_bytes)
+    w.field_u64("total_allocated_bytes", rep.total_allocated_bytes)
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_doctor_json(checks: [DoctorCheck], issues: u64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", issues == 0u64)
+    w.field_u64("issues", issues)
+    w.key("checks")
+    w.begin_array()
+    for c in checks {
+        w.begin_object()
+        w.field_str("id", c.id)
+        w.field_str("status", c.status)
+        w.field_str("label", c.label)
+        w.field_str("detail", c.detail)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn format_version_json(cli_version: str, server_opt: Option<DockerVersionInfo>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("cli_version", cli_version)
+    match server_opt {
+        .Some(v) => {
+            w.field_bool("server_online", true)
+            w.field_str("api_version", v.api_version)
+            w.field_str("server_version", v.server_version)
+        },
+        .None => {
+            w.field_bool("server_online", false)
+            w.field_null("api_version")
+            w.field_null("server_version")
+        },
+    }
+    w.end_object()
+    w.finish()
+}

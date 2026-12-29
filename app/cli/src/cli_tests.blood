@@ -49,8 +49,9 @@ test "cli_parses_all_subcommands" {
         }
     }
     match ps_cmd {
-        .Ps { all, data_dir } => {
+        .Ps { all, json, data_dir } => {
             assert all
+            assert !json
             assert (data_dir ?? "") == "/tmp/bc-test"
         },
         _ => assert false,

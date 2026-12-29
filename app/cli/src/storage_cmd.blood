@@ -328,25 +328,30 @@ pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Local
     out
 }
 
-pub fn cmd_df(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_df(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
     let paths = resolve_paths(data_dir)
     match unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/df", b"", 30000u64) {
         .Ok(resp) => {
             if resp.status != 200u16 {
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", extract_daemon_err(resp, locale)))
+                let msg = bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", extract_daemon_err(resp, locale))
+                write_cli_err(mode, msg)
                 return 1u8
             }
             let .Some(rep) = parse_df_json(resp.body.view_of()) else {
-                write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                write_cli_err(mode, bloodcrate_l10n.t(locale, "cli.err_json_parse"))
                 return 1u8
             }
-            write_lines(format_df_lines(rep, locale))
+            if mode == OutputMode.Json {
+                write_line(format_df_json(rep))
+            } else {
+                write_lines(format_df_lines(rep, locale))
+            }
             0u8
         },
         .Err(_) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+            write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
     }

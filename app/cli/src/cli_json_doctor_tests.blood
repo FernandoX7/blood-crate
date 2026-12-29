@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_cli
+
+test "pad_col_aligns_utf8_spanish_accents_wide_chars_and_truncation" {
+    // Spanish accented strings have byte len > display width; pad_col must align by display width.
+    let es_word = "M\u{00E1}quina"
+    assert es_word.len() == 8u64
+    assert std.text.str_width(es_word) == 7u64
+    let p_es = pad_col(es_word, 10u64)
+    assert std.text.str_width(p_es) == 10u64
+    assert p_es == "M\u{00E1}quina   "
+
+    let en_word = "Machine"
+    let p_en = pad_col(en_word, 10u64)
+    assert std.text.str_width(p_en) == std.text.str_width(p_es)
+
+    // Multi-byte UTF-8 truncation respects display width and never splits UTF-8 code points.
+    let long_es = "En ejecuci\u{00F3}n ahora"
+    let trunc_es = pad_col(long_es, 12u64)
+    assert std.text.str_width(trunc_es) == 12u64
+    assert trunc_es == "En ejecuci\u{00F3}n"
+
+    // Wide CJK characters (display width 2) never overflow width and pad remaining 1 column cleanly.
+    let cjk = "\u{4E2D}\u{6587}abc"
+    let trunc_cjk = pad_col(cjk, 3u64)
+    assert std.text.str_width(trunc_cjk) == 3u64
+    assert trunc_cjk == "\u{4E2D} "
+
+    // Boundary width 0 produces empty string.
+    assert pad_col("abc", 0u64).is_empty()
+
+    // Spanish table columns with accented entries align cleanly to identical display widths.
+    let rows: Vec<ContainerRow> = [
+        ContainerRow { id: "aaa111", image: "im\u{00E1}gen:v1", status: "En ejecuci\u{00F3}n", name: "n1" },
+        ContainerRow { id: "bbb222", image: "alpine:3.22", status: "Up 5s", name: "n2" },
+    ]
+    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.Es)
+    assert lines.len() == 4u64
+    // Prefix up to container name must have identical display width for both accented and ASCII rows.
+    let idx1 = (try lines[1u64].find("n1")).ok() ?? 0u64
+    let idx2 = (try lines[2u64].find("n2")).ok() ?? 0u64
+    assert std.text.str_width(lines[1u64][0u64..idx1]) == std.text.str_width(lines[2u64][0u64..idx2])
+}
+
+test "cli_json_flag_parsing_and_writer_roundtrip_all_seven_commands" {
+    // 1. Parse --json on all 7 commands.
+    assert (cli.parse<BcrateCmd>(["status", "--json"])?) is .Status { json: true, .. }
+    assert (cli.parse<BcrateCmd>(["ps", "-a", "--json"])?) is .Ps { all: true, json: true, .. }
+    assert (cli.parse<BcrateCmd>(["images", "--json"])?) is .Images { json: true, .. }
+    assert (cli.parse<BcrateCmd>(["machine", "list", "--json"])?) is .Machine(.List { json: true, .. })
+    assert (cli.parse<BcrateCmd>(["m", "ls", "--json"])?) is .Machine(.List { json: true, .. })
+    assert (cli.parse<BcrateCmd>(["df", "--json"])?) is .Df { json: true, .. }
+    assert (cli.parse<BcrateCmd>(["doctor", "--json"])?) is .Doctor { json: true, .. }
+    assert (cli.parse<BcrateCmd>(["version", "--json"])?) is .Version { json: true, .. }
+
+    // 2. status --json (online + offline)
+    let st_online = format_status_json(
+        Option<StatusInfo>.Some(StatusInfo {
+            version: "0.1.0",
+            daemon_pid: 42u64,
+            vm_running: true,
+            cpus: 4u64,
+            memory_mib: 2048u64,
+            docker_ready: true,
+            docker_sock: "/tmp/docker.sock",
+        }),
+        Option<u64>.Some(3u64),
+        "/tmp/docker.sock",
+    )
+    let c_st = std.json.Cursor.new(std.bytes.of_str(st_online).view_of())
+    assert (try c_st.bool_or("connected", false)).ok() == Option<bool>.Some(true)
+    assert (try c_st.u64_or("running_containers", 0u64)).ok() == Option<u64>.Some(3u64)
+
+    let st_off = format_status_json(Option<StatusInfo>.None, Option<u64>.None, "/tmp/docker.sock")
+    let c_off = std.json.Cursor.new(std.bytes.of_str(st_off).view_of())
+    assert (try c_off.bool_or("connected", true)).ok() == Option<bool>.Some(false)
+
+    // 3. ps --json
+    let ps_j = format_ps_json([ContainerRow { id: "abc123", image: "alpine:latest", status: "Up 2s", name: "web" }])
+    let c_ps = std.json.Cursor.new(std.bytes.of_str(ps_j).view_of())
+    assert (try c_ps.kind()).ok() == Option<std.json.Kind>.Some(std.json.Kind.Array)
+    let .Some(ps_el) = ((try c_ps.next_elem()).ok() ?? Option<std.json.Cursor>.None) else { assert false; return }
+    assert ((try ps_el.str_or("name", "")).ok() ?? "") == "web"
+
+    // 4. images --json
+    let img_j = format_images_json([ImageRow { repo: "alpine", tag: "3.22", id: "deadbeef", size: 8192u64 }])
+    let c_img = std.json.Cursor.new(std.bytes.of_str(img_j).view_of())
+    let .Some(img_el) = ((try c_img.next_elem()).ok() ?? Option<std.json.Cursor>.None) else { assert false; return }
+    assert ((try img_el.str_or("repository", "")).ok() ?? "") == "alpine"
+    assert ((try img_el.u64_or("size_bytes", 0u64)).ok() ?? 0u64) == 8192u64
+
+    // 5. machine list --json (round-trips through parse_machines_json!)
+    let m_j = format_machines_json([MachineRow { name: "dev1", distro: "alpine", running: true, cpus: 2u64, memory_mib: 1024u64 }])
+    let .Some(m_rt) = parse_machines_json(std.bytes.of_str(m_j).view_of()) else { assert false; return }
+    assert m_rt.len() == 1u64 && m_rt[0u64].name == "dev1" && m_rt[0u64].running
+
+    // 6. df --json (round-trips through parse_df_json!)
+    let df_j = format_df_json(DfReportRow {
+        docker: DockerDfRow { available: true, images_count: 2u64, images_size: 4096u64 },
+        docker_vm_running: true,
+        total_logical_bytes: 10000u64,
+        total_allocated_bytes: 2048u64,
+    })
+    let .Some(df_rt) = parse_df_json(std.bytes.of_str(df_j).view_of()) else { assert false; return }
+    assert df_rt.docker.available && df_rt.docker.images_count == 2u64 && df_rt.total_allocated_bytes == 2048u64
+
+    // 7. doctor --json
+    let doc_j = format_doctor_json([
+        DoctorCheck { id: "host_macos", status: "ok", label: "Host macOS", detail: "macOS 15.4" },
+        DoctorCheck { id: "cache_dir", status: "fail", label: "Cache dir", detail: "not writable" },
+    ], 1u64)
+    let c_doc = std.json.Cursor.new(std.bytes.of_str(doc_j).view_of())
+    assert (try c_doc.bool_or("ok", true)).ok() == Option<bool>.Some(false)
+    assert (try c_doc.u64_or("issues", 0u64)).ok() == Option<u64>.Some(1u64)
+
+    // 8. version --json (online + offline) + error JSON
+    let v_on = format_version_json("0.1.0", Option<DockerVersionInfo>.Some(DockerVersionInfo { api_version: "1.51", server_version: "28.3.3" }))
+    let c_von = std.json.Cursor.new(std.bytes.of_str(v_on).view_of())
+    assert (try c_von.bool_or("server_online", false)).ok() == Option<bool>.Some(true)
+    assert ((try c_von.str_or("api_version", "")).ok() ?? "") == "1.51"
+
+    let v_off = format_version_json("0.1.0", Option<DockerVersionInfo>.None)
+    let c_voff = std.json.Cursor.new(std.bytes.of_str(v_off).view_of())
+    assert (try c_voff.bool_or("server_online", true)).ok() == Option<bool>.Some(false)
+
+    let err_j = format_error_json("daemon \"offline\"")
+    let c_err = std.json.Cursor.new(std.bytes.of_str(err_j).view_of())
+    assert ((try c_err.str_or("error", "")).ok() ?? "") == "daemon \"offline\""
+}
+
+test "doctor_macos_version_dir_writability_and_docker_host_hints" {
+    // 1. macOS Sequoia >= 15.0 version parser
+    assert parse_macos_version("15.0") == Option<(u64, u64)>.Some((15u64, 0u64))
+    assert parse_macos_version("15.4.1\n") == Option<(u64, u64)>.Some((15u64, 4u64))
+    assert parse_macos_version("26.1") == Option<(u64, u64)>.Some((26u64, 1u64))
+    assert parse_macos_version("14.7.2") == Option<(u64, u64)>.Some((14u64, 7u64))
+    assert parse_macos_version("") is .None
+    assert parse_macos_version("invalid") is .None
+
+    // 2. Directory writability probe on existing dir and nested non-existent child inside writable temp dir.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bc-doc-w-")?
+        let base = dir.path().clone()
+        defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
+        assert probe_dir_writable(base)
+        assert probe_dir_writable(std.path.join(base, "sub/nested"))
+        assert !probe_dir_writable("")
+    }
+
+    // 3. DOCKER_HOST / /var/run/docker.sock reachability evaluation across all 5 cases (en & es).
+    let sock = "/tmp/bc/docker.sock"
+    let e_ok = evaluate_docker_host_hint(Option<str>.Some("unix:///tmp/bc/docker.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.En)
+    assert e_ok.status == "ok" && e_ok.detail.contains(sock)
+
+    let e_other = evaluate_docker_host_hint(Option<str>.Some("unix:///other.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es)
+    assert e_other.status == "warn" && e_other.detail.contains("DOCKER_HOST")
+
+    let e_link = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En)
+    assert e_link.status == "ok" && e_link.detail.contains("/var/run/docker.sock")
+
+    let e_other_sock = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/other.sock"), true, bloodcrate_l10n.Locale.En)
+    assert e_other_sock.status == "warn" && e_other_sock.detail.contains("DOCKER_HOST")
+
+    let e_hint = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es)
+    assert e_hint.status == "warn" && e_hint.detail.contains("--symlink-docker-sock")
+}

@@ -18,6 +18,8 @@ pub enum MachineCmd {
     },
     @cli.Command(alias: "ls", help: "List Linux machines")
     List {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -144,6 +146,8 @@ pub enum BcrateCmd {
     },
     @cli.Command(help: "Show Linux VM and container runtime status")
     Status {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -151,11 +155,15 @@ pub enum BcrateCmd {
     Ps {
         @cli.Command(short: "a", long: "all", help: "Include stopped containers")
         all: bool = false,
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
     @cli.Command(help: "List container images")
     Images {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -198,6 +206,8 @@ pub enum BcrateCmd {
     },
     @cli.Command(help: "Show unified container and machine disk usage")
     Df {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -219,11 +229,15 @@ pub enum BcrateCmd {
     },
     @cli.Command(help: "Run BloodCrate environment diagnostics")
     Doctor {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
     @cli.Command(help: "Show BloodCrate and Docker Engine versions")
     Version {
+        @cli.Command(long: "json", help: "Emit machine-readable JSON output")
+        json: bool = false,
         @cli.Command(long: "data-dir", help: "Runtime state directory")
         data_dir: Option<str> = Option<str>.None,
     },
@@ -250,7 +264,7 @@ priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale) -> u8
         .Create { name, distro, cpus, memory_mib, data_dir } => {
             cmd_machine_create(name, distro, cpus, memory_mib, data_dir, locale)
         },
-        .List { data_dir } => cmd_machine_list(data_dir, locale),
+        .List { json, data_dir } => cmd_machine_list(data_dir, output_mode_from(json), locale),
         .Start { name, data_dir } => cmd_machine_start(name, data_dir, locale),
         .Stop { name, data_dir } => cmd_machine_stop(name, data_dir, locale),
         .Clone { source, target, data_dir } => cmd_machine_clone(source, target, data_dir, locale),
@@ -304,9 +318,9 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 ne
             }, locale)
         },
         .Stop { data_dir } => cmd_stop(data_dir, locale),
-        .Status { data_dir } => cmd_status(data_dir, locale),
-        .Ps { all, data_dir } => cmd_ps(all, data_dir, locale),
-        .Images { data_dir } => cmd_images(data_dir, locale),
+        .Status { json, data_dir } => cmd_status(data_dir, output_mode_from(json), locale),
+        .Ps { all, json, data_dir } => cmd_ps(all, data_dir, output_mode_from(json), locale),
+        .Images { json, data_dir } => cmd_images(data_dir, output_mode_from(json), locale),
         .Shell { data_dir } => cmd_shell(data_dir, locale),
         .Machine(mcmd) => dispatch_machine(mcmd, locale),
         .Run { machine, tty, no_tty, cwd, data_dir, cmd } => {
@@ -326,11 +340,11 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 ne
                 data_dir: data_dir.clone(),
             }, cmd.view_of(), locale)
         },
-        .Df { data_dir } => cmd_df(data_dir, locale),
+        .Df { json, data_dir } => cmd_df(data_dir, output_mode_from(json), locale),
         .Compact { target, data_dir } => cmd_compact(target, data_dir, locale),
         .Dns { setup, resolver_path, data_dir } => cmd_dns(setup, resolver_path, data_dir, locale),
-        .Doctor { data_dir } => cmd_doctor(data_dir, locale),
-        .Version { data_dir } => cmd_version(data_dir, locale),
+        .Doctor { json, data_dir } => cmd_doctor(data_dir, output_mode_from(json), locale),
+        .Version { json, data_dir } => cmd_version(data_dir, output_mode_from(json), locale),
     }
 }
 
