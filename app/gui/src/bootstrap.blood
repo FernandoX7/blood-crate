@@ -384,6 +384,7 @@ pub fn handle_start_runtime(
             if r.status == 200u16 {
                 if parse_telemetry_json(r.body.view_of()) is .Some(tel) {
                     if tel.vm_running && tel.docker_ready {
+                        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(DashboardSnapshot { telemetry: tel }))
                         emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.BootstrapProgress { active: false, stage_key: "" })
                         return Result<bool, str>.Ok(ran_bootstrap)
                     }

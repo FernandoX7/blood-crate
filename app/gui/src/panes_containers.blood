@@ -92,8 +92,8 @@ pub fn draw_containers_pane(
                     justify: ui.Justify.SpaceBetween,
                 }
                 v.row_at("crow", i, row_box) { mut v =>
-                    v.on_click(GuiMsg.SelectContainer(c.id.clone()))
                     v.col("info", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.on_click(GuiMsg.SelectContainer(c.id.clone()))
                         v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                             v.text("n", c.name, name_st)
                             draw_status_badge(mut v, "b", st_lbl, st_tone, pal)

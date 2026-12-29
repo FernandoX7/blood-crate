@@ -204,8 +204,8 @@ pub fn draw_machines_pane(
                 let st_tone = if m.running { StatusTone.Running } else { StatusTone.Stopped }
 
                 v.row_at("mrow", i, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                    v.on_click(GuiMsg.SelectMachine(m.name.clone()))
                     v.col("info", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.on_click(GuiMsg.SelectMachine(m.name.clone()))
                         v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                             v.text("n", m.name, name_st)
                             draw_status_badge(mut v, "st", st_lbl, st_tone, pal)
