@@ -367,15 +367,13 @@ priv fn run_hostsvc_poll_loop(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
     let waker_opt = try {
         Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
     } catch {
         std.sys.IoError { .. } => Option<std.sys.Waker>.None,
     }
-    match move waker_opt {
-        .Some(w) => cfg.set_bridge_waker(move w),
-        .None => (),
-    }
+    if move waker_opt is .Some(w) { cfg.set_bridge_waker(move w); has_waker = true }
     defer cfg.clear_bridge_waker()
 
     let tunnels: Vec<HostTunnelSlot> = Vec.with_capacity<HostTunnelSlot>(MAX_HS_TUNNELS)
@@ -450,10 +448,11 @@ priv fn run_hostsvc_poll_loop(
             continue
         }
         let wait_timeout = match next_clip_deadline {
-            .None => Option<u64>.None,
+            .None => if has_waker { Option<u64>.None } else { Option<u64>.Some(25000000u64) },
             .Some(dl) => {
                 let now2 = std.perf.now_ns()
-                Option<u64>.Some(if dl <= now2 { 0u64 } else { dl - now2 })
+                let rem = if dl <= now2 { 0u64 } else { dl - now2 }
+                Option<u64>.Some(if !has_waker && rem > 25000000u64 { 25000000u64 } else { rem })
             },
         }
         let n_ev = try {

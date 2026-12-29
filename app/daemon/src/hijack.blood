@@ -6,13 +6,18 @@ priv const MAX_RELAY_BUF: u64 = 65536u64
 priv const MAX_MUX_SESSIONS: u64 = 128u64
 priv const MUX_TOKEN_BASE: u64 = 100u64
 
+priv struct WakeSlotInner {
+    waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
+    shutdown: bool = false,
+}
+
 pub struct WakeSlot {
-    priv state: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    priv state: std.sync.Shared<std.sync.Mutex<WakeSlotInner>>,
 }
 
 pub fn WakeSlot.new() -> WakeSlot {
     WakeSlot {
-        state: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(Option<std.sys.Waker>.None),
+        state: std.sync.Shared.new_mutex<WakeSlotInner>(WakeSlotInner {}),
     }
 }
 
@@ -22,49 +27,43 @@ pub fn WakeSlot.share(s: WakeSlot) -> WakeSlot {
 
 pub fn WakeSlot.release(move s: WakeSlot) {
     let WakeSlot { state } = move s
-    std.sync.Shared.release_mutex_with(move state, |move opt| {
-        match move opt {
-            .Some(w) => w.release(),
-            .None => (),
-        }
+    std.sync.Shared.release_mutex_with(move state, |move st| {
+        let WakeSlotInner { waker, .. } = move st
+        if move waker is .Some(w) { w.release() }
     })
 }
 
 pub fn WakeSlot.set(s: WakeSlot, move w: std.sys.Waker) {
-    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
-        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.Some(move w))
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.waker, Option<std.sys.Waker>.Some(move w))
     })
-    match move prev {
-        .Some(old) => old.release(),
-        .None => (),
-    }
+    if move prev is .Some(old) { old.release() }
 }
 
 pub fn WakeSlot.clear(s: WakeSlot) {
-    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
-        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.None)
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.waker, Option<std.sys.Waker>.None)
     })
-    match move prev {
-        .Some(old) => old.release(),
-        .None => (),
-    }
+    if move prev is .Some(old) { old.release() }
 }
 
 pub fn WakeSlot.wake(s: WakeSlot) {
-    let w_opt = std.sync.Shared.with_mutex(s.state, |mut slot| {
-        if slot is .Some(w) {
-            Option<std.sys.Waker>.Some(w.share())
-        } else {
-            Option<std.sys.Waker>.None
-        }
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut st| {
+        if st.waker is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
     })
-    match move w_opt {
-        .Some(w) => {
-            w.wake()
-            w.release()
-        },
-        .None => (),
-    }
+    if move w_opt is .Some(w) { w.wake(); w.release() }
+}
+
+pub fn WakeSlot.notify_shutdown(s: WakeSlot) {
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.shutdown = true
+        if st.waker is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
+    })
+    if move w_opt is .Some(w) { w.wake(); w.release() }
+}
+
+pub fn WakeSlot.is_shutdown(s: WakeSlot) -> bool {
+    std.sync.Shared.with_mutex(s.state, |mut st| st.shutdown)
 }
 
 pub linear struct MuxSession {
@@ -381,7 +380,7 @@ pub fn run_relay_mux(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let ch_closed = false
 
-    while true {
+    while !wake.is_shutdown() {
         while !ch_closed {
             match ch.try_recv() {
                 .Ok(sess) => admit_mux_session(move sess, mut slots),
@@ -429,7 +428,7 @@ pub fn run_relay_mux(
             active_count = active_count + 1u64
         }
 
-        if ch_closed && active_count == 0u64 {
+        if wake.is_shutdown() || (ch_closed && active_count == 0u64) {
             break
         }
         if active_count == 0u64 {

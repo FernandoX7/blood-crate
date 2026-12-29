@@ -190,16 +190,21 @@ priv fn drain_menubar_actions(
 priv fn drain_backend_events(
     mut state: AppState,
     ev_ch: std.sync.Channel<BackendEvent>,
-) needs { bloodcrate_sys_darwin.DarwinNative } {
+) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     if state.wake_read_fd >= 0i32 {
         bloodcrate_sys_darwin.drain_wake_pipe(state.wake_read_fd)
     }
+    let any = false
     while true {
         match ev_ch.try_recv() {
-            .Ok(ev) => apply_backend_event(mut state, ev),
+            .Ok(ev) => {
+                apply_backend_event(mut state, ev)
+                any = true
+            },
             .Err(.Empty) | .Err(.Closed) => break,
         }
     }
+    any
 }
 
 priv fn flush_backend_cmds(
@@ -408,7 +413,7 @@ pub fn main() -> u8 {
                 |mut s, move msg, mut cmds| {
                     let out_cmds: Vec<BackendCmd> = []
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
-                    drain_backend_events(mut s, ev_ch)
+                    let _ = drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
                     sync_toast_deadline(mut s)
                     win_visible.store(s.window_visible, std.sync.Ordering.Release)
@@ -423,7 +428,10 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut s)
                 },
             ) {
-                drain_backend_events(mut state, ev_ch)
+                if drain_backend_events(mut state, ev_ch) {
+                    runner.invalidate(ui.app.MAIN)
+                    runner.wake_now()
+                }
                 sync_toast_deadline(mut state)
                 flush_clipboard_io(runner, mut state, term_sink, term_wake)
                 sync_menubar_if_needed(mut state)

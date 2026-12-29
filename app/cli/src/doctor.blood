@@ -22,7 +22,10 @@ pub fn parse_macos_version(raw: str) -> Option<(u64, u64)> {
         return Option<(u64, u64)>.None
     }
     let min: u64 = 0u64
-    if dot1 + 1u64 < t.len() {
+    if dot1 < t.len() {
+        if dot1 + 1u64 >= t.len() {
+            return Option<(u64, u64)>.None
+        }
         let rest = t[(dot1 + 1u64)..t.len()]
         let dot2 = rest.len()
         for j in 0u64..rest.len() {
@@ -32,7 +35,10 @@ pub fn parse_macos_version(raw: str) -> Option<(u64, u64)> {
             }
         }
         let min_opt: Option<u64> = try std.num.parse_u64(rest[0u64..dot2])
-        min = min_opt ?? 0u64
+        let .Some(mv) = min_opt else {
+            return Option<(u64, u64)>.None
+        }
+        min = mv
     }
     Option<(u64, u64)>.Some((maj, min))
 }
@@ -42,6 +48,10 @@ priv fn parent_dir_str(p: str) -> str {
     while n > 1u64 && p.byte(n - 1u64) == 47u8 {
         n = n - 1u64
     }
+    let clean = p[0u64..n]
+    if clean == "." || clean == "/" {
+        return ""
+    }
     let i = n
     while i > 0u64 {
         i = i - 1u64
@@ -49,7 +59,7 @@ priv fn parent_dir_str(p: str) -> str {
             return if i == 0u64 { "/" } else { p[0u64..i].clone() }
         }
     }
-    ""
+    "."
 }
 
 pub fn probe_dir_writable(dir: str) -> bool needs { std.sys.Fs } {
@@ -98,6 +108,10 @@ pub fn evaluate_docker_host_hint(
     locale: bloodcrate_l10n.Locale,
 ) -> DockerHostEval {
     let expected = "unix://$bloodcrate_sock"
+    let var_run_linked = match var_run_target {
+        .Some(tgt) => tgt == bloodcrate_sock,
+        .None => false,
+    }
     if docker_host_env is .Some(raw) {
         let cur = raw.trim()
         if !cur.is_empty() {
@@ -105,6 +119,12 @@ pub fn evaluate_docker_host_hint(
                 return DockerHostEval {
                     status: "ok",
                     detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_host_ok", "socket", bloodcrate_sock),
+                }
+            }
+            if var_run_linked && cur == "unix://$DEFAULT_VAR_RUN_DOCKER_SOCK" {
+                return DockerHostEval {
+                    status: "ok",
+                    detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
                 }
             }
             let args: Vec<bloodcrate_l10n.L10nArg> = [
@@ -117,15 +137,13 @@ pub fn evaluate_docker_host_hint(
             }
         }
     }
-    if var_run_target is .Some(tgt) {
-        if tgt == bloodcrate_sock {
-            return DockerHostEval {
-                status: "ok",
-                detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
-            }
+    if var_run_linked {
+        return DockerHostEval {
+            status: "ok",
+            detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
         }
     }
-    if var_run_exists {
+    if var_run_exists || var_run_target is .Some(_) {
         return DockerHostEval {
             status: "warn",
             detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_other", "socket", bloodcrate_sock),

@@ -173,6 +173,7 @@ pub fn PipeTableState.drain_actions(mut st: PipeTableState, mut out: Vec<http.Pi
 priv struct PipeTableInner {
     core: PipeTableState = PipeTableState {},
     waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
+    shutdown: bool = false,
 }
 
 priv fn pipe_action_conn(act: http.PipeAction) -> http.ConnId {
@@ -247,19 +248,21 @@ pub fn DockerPipeTable.clear_waker(t: DockerPipeTable) {
 
 pub fn DockerPipeTable.wake_reactor(t: DockerPipeTable) {
     let w_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
-        if st.waker is .Some(w) {
-            Option<std.sys.Waker>.Some(w.share())
-        } else {
-            Option<std.sys.Waker>.None
-        }
+        if st.waker is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
     })
-    match move w_opt {
-        .Some(w) => {
-            w.wake()
-            w.release()
-        },
-        .None => (),
-    }
+    if move w_opt is .Some(w) { w.wake(); w.release() }
+}
+
+pub fn DockerPipeTable.notify_shutdown(t: DockerPipeTable) {
+    let w_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
+        st.shutdown = true
+        if st.waker is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
+    })
+    if move w_opt is .Some(w) { w.wake(); w.release() }
+}
+
+pub fn DockerPipeTable.is_shutdown(t: DockerPipeTable) -> bool {
+    std.sync.Shared.with_mutex(t.state, |mut st| st.shutdown)
 }
 
 pub fn DockerPipeTable.register_req(t: DockerPipeTable, move req_wire: Vec<u8>) -> Option<http.FlightId> {

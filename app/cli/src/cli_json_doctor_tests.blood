@@ -136,27 +136,36 @@ test "doctor_macos_version_dir_writability_and_docker_host_hints" {
     assert parse_macos_version("14.7.2") == Option<(u64, u64)>.Some((14u64, 7u64))
     assert parse_macos_version("") is .None
     assert parse_macos_version("invalid") is .None
+    assert parse_macos_version("15.abc") is .None
+    assert parse_macos_version("15.") is .None
 
-    // 2. Directory writability probe on existing dir and nested non-existent child inside writable temp dir.
+    // 2. Directory writability probe on existing dir, nested non-existent child, and relative non-existent child.
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bc-doc-w-")?
         let base = dir.path().clone()
         defer { let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false } }
         assert probe_dir_writable(base)
         assert probe_dir_writable(std.path.join(base, "sub/nested"))
+        assert probe_dir_writable("nonexistent-rel-doctor-probe-dir")
         assert !probe_dir_writable("")
     }
 
-    // 3. DOCKER_HOST / /var/run/docker.sock reachability evaluation across all 5 cases (en & es).
+    // 3. DOCKER_HOST / /var/run/docker.sock reachability evaluation across all cases (en & es).
     let sock = "/tmp/bc/docker.sock"
     let e_ok = evaluate_docker_host_hint(Option<str>.Some("unix:///tmp/bc/docker.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.En)
     assert e_ok.status == "ok" && e_ok.detail.contains(sock)
+
+    let e_var_run_host = evaluate_docker_host_hint(Option<str>.Some("unix:///var/run/docker.sock"), sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En)
+    assert e_var_run_host.status == "ok" && e_var_run_host.detail.contains("/var/run/docker.sock")
 
     let e_other = evaluate_docker_host_hint(Option<str>.Some("unix:///other.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es)
     assert e_other.status == "warn" && e_other.detail.contains("DOCKER_HOST")
 
     let e_link = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En)
     assert e_link.status == "ok" && e_link.detail.contains("/var/run/docker.sock")
+
+    let e_broken = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/dead.sock"), false, bloodcrate_l10n.Locale.En)
+    assert e_broken.status == "warn" && e_broken.detail.contains("elsewhere")
 
     let e_other_sock = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/other.sock"), true, bloodcrate_l10n.Locale.En)
     assert e_other_sock.status == "warn" && e_other_sock.detail.contains("DOCKER_HOST")

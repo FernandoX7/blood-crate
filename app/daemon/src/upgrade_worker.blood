@@ -319,7 +319,7 @@ pub fn run_upgrade_handshaker(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
     let ch_closed = false
 
-    while true {
+    while !hs_wake.is_shutdown() {
         while !ch_closed {
             match ch.try_recv() {
                 .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, mux_wake, tty_cache, mut slots),
@@ -355,7 +355,7 @@ pub fn run_upgrade_handshaker(
             active_count = active_count + 1u64
         }
 
-        if ch_closed && active_count == 0u64 {
+        if hs_wake.is_shutdown() || (ch_closed && active_count == 0u64) {
             break
         }
         if active_count == 0u64 {

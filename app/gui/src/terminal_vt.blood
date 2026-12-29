@@ -177,15 +177,31 @@ pub fn resolve_run_style(term: vt.Terminal, st: vt.Style, pal: ThemePalette) -> 
     ResolvedRunStyle { fg, bg_opt, bold, italic, underline, strike, hidden }
 }
 
-pub fn split_run_at_col(run: vt.CellRun, cur_c: u64) -> (str, str, str) {
+pub struct CursorRunSplit {
+    pub before: str,
+    pub mid: str,
+    pub after: str,
+    pub mid_start_col: u64,
+    pub mid_end_col: u64,
+}
+
+pub fn split_run_at_col(run: vt.CellRun, cur_c: u64) -> CursorRunSplit {
     if cur_c < run.start_col || cur_c >= run.end_col || run.text.is_empty() {
-        return (run.text.clone(), "", "")
+        return CursorRunSplit {
+            before: run.text.clone(),
+            mid: "",
+            after: "",
+            mid_start_col: cur_c,
+            mid_end_col: cur_c,
+        }
     }
     let col = run.start_col
     let byte_off: u64 = 0u64
     let n = run.text.len()
     let mid_start = n
     let mid_end = n
+    let mid_sc = cur_c
+    let mid_ec = cur_c + 1u64
     while byte_off < n {
         let cl = std.text.cluster_bounded(run.text, byte_off, n)
         let next_off = if cl.end > byte_off { cl.end } else { byte_off + 1u64 }
@@ -193,17 +209,25 @@ pub fn split_run_at_col(run: vt.CellRun, cur_c: u64) -> (str, str, str) {
         if cur_c >= col && cur_c < col + cw && mid_start == n {
             mid_start = byte_off
             mid_end = if next_off <= n { next_off } else { n }
+            mid_sc = col
+            mid_ec = if col + cw <= run.end_col { col + cw } else { run.end_col }
             break
         }
         col = col + cw
         byte_off = next_off
     }
     if mid_start < n {
-        let b = run.text[0u64..mid_start].clone()
-        let m = run.text[mid_start..mid_end].clone()
-        let a = if mid_end < n { run.text[mid_end..n].clone() } else { "" }
-        (b, m, a)
+        let before = run.text[0u64..mid_start].clone()
+        let mid = run.text[mid_start..mid_end].clone()
+        let after = if mid_end < n { run.text[mid_end..n].clone() } else { "" }
+        CursorRunSplit { before, mid, after, mid_start_col: mid_sc, mid_end_col: mid_ec }
     } else {
-        (run.text.clone(), "", "")
+        CursorRunSplit {
+            before: run.text.clone(),
+            mid: "",
+            after: "",
+            mid_start_col: cur_c,
+            mid_end_col: cur_c,
+        }
     }
 }

@@ -323,15 +323,13 @@ pub fn run_port_forwarder(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
     let waker_opt = try {
         Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
     } catch {
         std.sys.IoError { .. } => Option<std.sys.Waker>.None,
     }
-    match move waker_opt {
-        .Some(w) => store.set_fwd_waker(move w),
-        .None => (),
-    }
+    if move waker_opt is .Some(w) { store.set_fwd_waker(move w); has_waker = true }
     defer store.clear_fwd_waker()
 
     let slots: Vec<BoundListenerSlot> = Vec.with_capacity<BoundListenerSlot>(MAX_FWD_LISTENERS)
@@ -442,7 +440,7 @@ pub fn run_port_forwarder(
         }
 
         let wait_timeout: Option<u64> = if conflicts.is_empty() {
-            Option<u64>.None
+            if has_waker { Option<u64>.None } else { Option<u64>.Some(100000000u64) }
         } else {
             let earliest: u64 = conflicts[0u64].next_retry_ns
             for i in 1u64..conflicts.len() {
@@ -452,7 +450,7 @@ pub fn run_port_forwarder(
             }
             let now2 = std.perf.now_ns()
             let rem = if earliest <= now2 { 0u64 } else { earliest - now2 }
-            Option<u64>.Some(rem)
+            Option<u64>.Some(if !has_waker && rem > 100000000u64 { 100000000u64 } else { rem })
         }
 
         let n_ev = try {

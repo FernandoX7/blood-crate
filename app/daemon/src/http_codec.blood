@@ -220,6 +220,7 @@ priv fn is_fixed_hop_by_hop(name: str) -> bool {
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-authenticate")
         || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy-connection")
         || name.eq_ignore_ascii_case("te")
         || name.eq_ignore_ascii_case("trailer")
 }
@@ -231,10 +232,11 @@ priv fn should_forward_req_header(name: str, val: str, keep_upgrade: bool, conn_
     if name.eq_ignore_ascii_case("expect") {
         return false
     }
-    if !keep_upgrade {
-        if is_fixed_hop_by_hop(name) || name.eq_ignore_ascii_case("upgrade") || header_in_list(name, conn_nominated) {
-            return false
-        }
+    if keep_upgrade && name.eq_ignore_ascii_case("upgrade") {
+        return true
+    }
+    if is_fixed_hop_by_hop(name) || name.eq_ignore_ascii_case("upgrade") || header_in_list(name, conn_nominated) {
+        return false
     }
     true
 }
@@ -261,27 +263,31 @@ pub fn build_upstream_http_request(
     }
     out.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
 
-    // Collect RFC 9110 Section 7.6.1 Connection-nominated hop-by-hop header names when not upgrading.
+    // Collect RFC 9110 Section 7.6.1 Connection-nominated hop-by-hop header names across all requests.
     let conn_nominated: Vec<str> = []
+    let saw_valid_upgrade_conn = false
     let n = raw_headers.len()
-    if !keep_upgrade {
-        let scan: u64 = 0u64
-        while scan < n {
-            let eol = find_crlf(raw_headers, scan) ?? n
-            if eol > scan {
-                let colon = std.bytes.find_byte(raw_headers, scan, eol, 58u8)
-                if colon > scan && colon < eol {
-                    let hname = std.text.from_utf8_lossy(raw_headers[scan..colon])
-                    if hname.eq_ignore_ascii_case("connection") {
-                        collect_connection_tokens(trim_http_ows(raw_headers[(colon + 1u64)..eol]), mut conn_nominated)
+    let scan: u64 = 0u64
+    while scan < n {
+        let eol = find_crlf(raw_headers, scan) ?? n
+        if eol > scan {
+            let colon = std.bytes.find_byte(raw_headers, scan, eol, 58u8)
+            if colon > scan && colon < eol {
+                let hname = std.text.from_utf8_lossy(raw_headers[scan..colon])
+                if hname.eq_ignore_ascii_case("connection") {
+                    let hval = trim_http_ows(raw_headers[(colon + 1u64)..eol])
+                    if http.is_valid_request_header(hname, hval) {
+                        collect_connection_tokens(hval, mut conn_nominated)
+                        if keep_upgrade && header_in_list("upgrade", conn_nominated.view_of()) {
+                            saw_valid_upgrade_conn = true
+                        }
                     }
                 }
             }
-            scan = if eol + 2u64 <= n { eol + 2u64 } else { n }
         }
+        scan = if eol + 2u64 <= n { eol + 2u64 } else { n }
     }
 
-    let saw_conn = false
     let pos: u64 = 0u64
     while pos < n {
         let eol = find_crlf(raw_headers, pos) ?? n
@@ -291,9 +297,6 @@ pub fn build_upstream_http_request(
                 let hname = std.text.from_utf8_lossy(raw_headers[pos..colon])
                 let hval = trim_http_ows(raw_headers[(colon + 1u64)..eol])
                 if should_forward_req_header(hname, hval, keep_upgrade, conn_nominated.view_of()) {
-                    if hname.eq_ignore_ascii_case("connection") {
-                        saw_conn = true
-                    }
                     out.push_str(hname)
                     out.push_str(": ")
                     out.push_str(hval)
@@ -304,7 +307,9 @@ pub fn build_upstream_http_request(
         pos = if eol + 2u64 <= n { eol + 2u64 } else { n }
     }
 
-    if !keep_upgrade && !saw_conn {
+    if keep_upgrade && saw_valid_upgrade_conn {
+        out.push_str("Connection: Upgrade\r\n")
+    } else if !keep_upgrade {
         out.push_str("Connection: close\r\n")
     }
     if !body.is_empty() || method == http.Method.Post || method == http.Method.Put {
@@ -368,9 +373,9 @@ pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
     }
 
     // RFC 9110 Section 7.6.1: remove Connection-nominated custom hop-by-hop headers
-    // (preserving Upgrade on 101 Switching Protocols).
+    // (preserving Upgrade only on 101 Switching Protocols).
     let nom_v = nominated.view_of()
-    if head.status != 101u16 && header_in_list("upgrade", nom_v) {
+    if head.status != 101u16 {
         head.upgrade_proto = ""
     }
     for pair in move raw_kept {

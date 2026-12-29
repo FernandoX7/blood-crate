@@ -213,15 +213,13 @@ pub fn run_dns_server(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
     let waker_opt = try {
         Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
     } catch {
         std.sys.IoError { .. } => Option<std.sys.Waker>.None,
     }
-    match move waker_opt {
-        .Some(w) => store.set_waker(move w),
-        .None => (),
-    }
+    if move waker_opt is .Some(w) { store.set_waker(move w); has_waker = true }
     defer store.clear_waker()
     let reg = try {
         std.sys.Poll.register_fd(mut poller, udp_fd.borrow(), std.sys.Token { raw: DNS_TOKEN }, std.sys.Interest.of(.Readable))?
@@ -238,8 +236,9 @@ pub fn run_dns_server(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let wait_opt = if has_waker { Option<u64>.None } else { Option<u64>.Some(100000000u64) }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.None)?
+            std.sys.Poll.wait(mut poller, mut events, wait_opt)?
         } catch {
             std.sys.IoError { .. } => break
         }

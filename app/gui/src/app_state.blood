@@ -336,6 +336,9 @@ pub fn update_app(
         },
         .TermSendBytes(bytes) => {
             if s.term_state.connected && !bytes.is_empty() {
+                if s.term_state.snap.scroll.viewport_offset > 0u64 {
+                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
+                }
                 out_cmds.push(BackendCmd.TermInput { data: move bytes })
             }
         },
@@ -349,12 +352,18 @@ pub fn update_app(
         },
         .TermPaste => {
             if s.term_state.connected {
+                if s.term_state.snap.scroll.viewport_offset > 0u64 {
+                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
+                }
                 s.pending_clipboard_paste = true
             }
         },
         .TermCmdInput(txt) => s.term_state.cmd_input = txt,
         .TermCmdSubmit => {
             if s.term_state.connected {
+                if s.term_state.snap.scroll.viewport_offset > 0u64 {
+                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
+                }
                 let raw = std.bytes.Bytes.new()
                 raw.push_str(s.term_state.cmd_input)
                 raw.push_byte(13u8)

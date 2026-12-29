@@ -66,10 +66,17 @@ test "vt_snapshot_ansi_16_256_truecolor_attributes_scroll_copy_and_bracketed_pas
     }
     assert saw_bold && saw_italic && saw_underline && saw_reverse && saw_rgb_fg
 
-    // Verify UTF-8 cluster-safe split around cursor on multi-byte accented text.
+    // Verify UTF-8 cluster-safe split around cursor on accented AND wide CJK (width-2) text.
     let fake_run = vt.CellRun { start_col: 0u64, end_col: 4u64, text: "caf\u{00E9}", style: vt.Style.default(), pinned: true }
-    let (b0, m0, a0) = split_run_at_col(fake_run, 3u64)
-    assert b0 == "caf" && m0 == "\u{00E9}" && a0.is_empty()
+    let sp0 = split_run_at_col(fake_run, 3u64)
+    assert sp0.before == "caf" && sp0.mid == "\u{00E9}" && sp0.after.is_empty() && sp0.mid_start_col == 3u64 && sp0.mid_end_col == 4u64
+
+    let cjk_run = vt.CellRun { start_col: 0u64, end_col: 7u64, text: "\u{4E2D}\u{6587}abc", style: vt.Style.default(), pinned: true }
+    let sp_cjk0 = split_run_at_col(cjk_run, 0u64)
+    assert sp_cjk0.before.is_empty() && sp_cjk0.mid == "\u{4E2D}" && sp_cjk0.after == "\u{6587}abc"
+    assert sp_cjk0.mid_start_col == 0u64 && sp_cjk0.mid_end_col == 2u64
+    let sp_cjk1 = split_run_at_col(cjk_run, 1u64)
+    assert sp_cjk1.mid == "\u{4E2D}" && sp_cjk1.mid_start_col == 0u64 && sp_cjk1.mid_end_col == 2u64 && sp_cjk1.after == "\u{6587}abc"
 
     // Theme sync updates vt.ColorScheme and ANSI 16 normal vs bright colors are distinct.
     assert ansi16_color(dark, 4u8) != ansi16_color(dark, 12u8)
@@ -192,8 +199,23 @@ test "scene_container_search_filter_shortcuts_terminal_wheel_paste_and_reduced_m
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dx: 0.0, dy: -24.0 })
     assert h.state.term_state.snap.scroll.viewport_offset > 0u64
 
+    // Escape while terminal screen_wrap holds focus sends 0x1B to PTY (does NOT close drawer) and snaps to bottom.
+    h.out_cmds.clear()
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.detail_mode == ContainerDetailMode.Terminal
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+    assert h.out_cmds.len() == 1u64
+    let sent_esc = match h.out_cmds[0u64] {
+        .TermInput { data } => data.len() == 1u64 && data[0u64] == 27u8,
+        _ => false,
+    }
+    assert sent_esc
+
+    // Scroll back again, then Cmd+V paste snaps back to bottom and sets pending_clipboard_paste.
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dx: 0.0, dy: -24.0 })
+    assert h.state.term_state.snap.scroll.viewport_offset > 0u64
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 118u32 }, mods: ui.Mods { cmd: true } })
-    assert h.state.pending_clipboard_paste
+    assert h.state.pending_clipboard_paste && h.state.term_state.snap.scroll.viewport_offset == 0u64
 
     let .Some(cpy_r) = sc.rect_of(body.child("term_drawer").child("hdr").child("rhs").child("cpy")) else { assert false; return }
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: cpy_r.x + cpy_r.w / 2.0, y: cpy_r.y + cpy_r.h / 2.0 })

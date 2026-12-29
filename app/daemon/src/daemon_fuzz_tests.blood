@@ -269,6 +269,7 @@ test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut 
     raw.push_str("$keep_hdr: 1.47\r\n")
     raw.push_str("Upgrade: tcp\r\n")
     raw.push_str("Keep-Alive: timeout=5\r\n")
+    raw.push_str("Proxy-Connection: keep-alive\r\n")
     raw.push_str("TE: trailers\r\n")
     raw.push_str("$hop2: secret-hop-2\r\n")
     if !conn_before {
@@ -287,6 +288,7 @@ test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut 
         assert !pair.0.eq_ignore_ascii_case(hop2)
         assert !pair.0.eq_ignore_ascii_case("connection")
         assert !pair.0.eq_ignore_ascii_case("keep-alive")
+        assert !pair.0.eq_ignore_ascii_case("proxy-connection")
         assert !pair.0.eq_ignore_ascii_case("te")
         if pair.0.eq_ignore_ascii_case(keep_hdr) && pair.1 == "1.47" {
             saw_keep = true
@@ -303,6 +305,8 @@ test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut 
     let req_hdrs = std.bytes.Bytes.new()
     req_hdrs.push_str("Connection: $hop1, Upgrade\r\n")
     req_hdrs.push_str("$hop1: dropme\r\n")
+    req_hdrs.push_str("Proxy-Connection: keep-alive\r\n")
+    req_hdrs.push_str("Proxy-Authorization: Basic secret\r\n")
     req_hdrs.push_str("Upgrade: h2c\r\n")
     req_hdrs.push_str("Expect: 100-continue\r\n")
     req_hdrs.push_str("X-Safe: ok\r\n")
@@ -312,9 +316,17 @@ test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut 
     let wire_s = std.text.from_utf8_lossy(wire.view_of())
     assert wire_s.contains("X-Safe: ok\r\n")
     assert !wire_s.contains("$hop1: dropme")
+    assert !wire_s.contains("Proxy-Connection")
+    assert !wire_s.contains("Proxy-Authorization")
     assert !wire_s.contains("Expect: 100-continue")
     assert !wire_s.contains("Upgrade: h2c")
     assert wire_s.contains("Connection: close\r\n")
+
+    // Even when keep_upgrade=true, custom Connection-nominated and proxy hop-by-hop headers are stripped.
+    let up_wire = build_upstream_http_request(http.Method.Post, b"/containers/c1/attach", b"", req_hdrs.view_of(), b"", true)
+    let up_s = std.text.from_utf8_lossy(up_wire.view_of())
+    assert up_s.contains("Connection: Upgrade\r\n") && up_s.contains("Upgrade: h2c\r\n")
+    assert !up_s.contains("$hop1: dropme") && !up_s.contains("Proxy-Authorization") && !up_s.contains("Proxy-Connection")
 }
 
 @tag("fuzz")

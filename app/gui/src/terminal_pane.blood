@@ -121,7 +121,7 @@ priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState
         }
     }
 
-    // Pass 1: Background spans, reverse-video fills, underline/strikethrough bars, and cursor.
+    // Pass 1: Background spans, reverse-video fills, and cursor highlight.
     for r in 0u64..snap.rows.len() {
         let ry = r.to_f64().to_f32() * row_h
         let row = snap.rows[r]
@@ -135,37 +135,43 @@ priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState
         }
         for run in row.runs {
             if run.end_col <= run.start_col { continue }
-            let rs = resolve_run_style(ts.term, run.style, pal)
-            let x = run.start_col.to_f64().to_f32() * cell_w
-            let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w
             if run.style.has_attr(vt.ATTR_REVERSE) {
+                let rs = resolve_run_style(ts.term, run.style, pal)
                 if rs.bg_opt is .Some(fill) {
+                    let x = run.start_col.to_f64().to_f32() * cell_w
+                    let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: ry, w, h: row_h }, fill })
                 }
             }
-            if rs.underline && !rs.hidden {
-                let ul_c = resolve_vt_color(ts.term, run.style.underline_color(), rs.fg, pal)
-                let uy = ry + row_h - TOK_TERM_UNDERLINE_H - TOK_TERM_UNDERLINE_H
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: uy, w, h: TOK_TERM_UNDERLINE_H }, fill: ul_c })
-            }
-            if rs.strike && !rs.hidden {
-                let sy = ry + row_h / 2.0
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: sy, w, h: TOK_TERM_UNDERLINE_H }, fill: rs.fg })
+        }
+    }
+    let cur_sc = cur_c
+    let cur_ec = cur_c + 1u64
+    if cur_vis && cur_r < snap.rows.len() {
+        for run in snap.rows[cur_r].runs {
+            if cur_c >= run.start_col && cur_c < run.end_col {
+                let sp = split_run_at_col(run, cur_c)
+                if sp.mid_end_col > sp.mid_start_col {
+                    cur_sc = sp.mid_start_col
+                    cur_ec = sp.mid_end_col
+                }
+                break
             }
         }
     }
     if cur_vis {
-        let cx = cur_c.to_f64().to_f32() * cell_w
+        let cx = cur_sc.to_f64().to_f32() * cell_w
+        let cw = (cur_ec - cur_sc).to_f64().to_f32() * cell_w
         let cy = cur_r.to_f64().to_f32() * row_h
         let c_rect = match cur_shape {
-            .Block => ui.Rect { x: cx, y: cy, w: cell_w, h: row_h },
-            .Underline => ui.Rect { x: cx, y: cy + row_h - TOK_TERM_CURSOR_BAR_W, w: cell_w, h: TOK_TERM_CURSOR_BAR_W },
+            .Block => ui.Rect { x: cx, y: cy, w: cw, h: row_h },
+            .Underline => ui.Rect { x: cx, y: cy + row_h - TOK_TERM_CURSOR_BAR_W, w: cw, h: TOK_TERM_CURSOR_BAR_W },
             .Bar => ui.Rect { x: cx, y: cy, w: TOK_TERM_CURSOR_BAR_W, h: row_h },
         }
         let _ = v.paint_rect(ui.PaintRect { at: c_rect, fill: pal.term_cursor_bg })
     }
 
-    // Pass 2: Styled ANSI 16/256/TrueColor text runs (splitting around Block cursor for contrast).
+    // Pass 2: Styled ANSI 16/256/TrueColor text runs (wide-char safe cursor split) + foreground decorations.
     for r in 0u64..snap.rows.len() {
         let ry = r.to_f64().to_f32() * row_h
         let row = snap.rows[r]
@@ -176,25 +182,39 @@ priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState
             let fnt = font_terminal_styled(rs.bold, rs.italic)
             let hit_block_cur = cur_vis && cur_shape == vt.CursorShape.Block && r == cur_r && cur_c >= run.start_col && cur_c < run.end_col
             if hit_block_cur {
-                let (before, mid, after) = split_run_at_col(run, cur_c)
-                if !before.is_empty() {
+                let sp = split_run_at_col(run, cur_c)
+                if !sp.before.is_empty() && sp.mid_start_col > run.start_col {
                     let x0 = run.start_col.to_f64().to_f32() * cell_w
-                    let w0 = (cur_c - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(before, ui.PaintText { at: ui.Rect { x: x0, y: ry, w: w0, h: row_h }, color: rs.fg, font: fnt })
+                    let w0 = (sp.mid_start_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
+                    let _ = v.paint_text(sp.before, ui.PaintText { at: ui.Rect { x: x0, y: ry, w: w0, h: row_h }, color: rs.fg, font: fnt })
                 }
-                if !mid.is_empty() {
-                    let xm = cur_c.to_f64().to_f32() * cell_w
-                    let _ = v.paint_text(mid, ui.PaintText { at: ui.Rect { x: xm, y: ry, w: cell_w + cell_w, h: row_h }, color: pal.term_cursor_fg, font: fnt })
+                if !sp.mid.is_empty() && sp.mid_end_col > sp.mid_start_col {
+                    let xm = sp.mid_start_col.to_f64().to_f32() * cell_w
+                    let wm = (sp.mid_end_col - sp.mid_start_col).to_f64().to_f32() * cell_w + cell_w
+                    let _ = v.paint_text(sp.mid, ui.PaintText { at: ui.Rect { x: xm, y: ry, w: wm, h: row_h }, color: pal.term_cursor_fg, font: fnt })
                 }
-                if !after.is_empty() && cur_c + 1u64 < run.end_col {
-                    let xa = (cur_c + 1u64).to_f64().to_f32() * cell_w
-                    let wa = (run.end_col - cur_c - 1u64).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(after, ui.PaintText { at: ui.Rect { x: xa, y: ry, w: wa, h: row_h }, color: rs.fg, font: fnt })
+                if !sp.after.is_empty() && sp.mid_end_col < run.end_col {
+                    let xa = sp.mid_end_col.to_f64().to_f32() * cell_w
+                    let wa = (run.end_col - sp.mid_end_col).to_f64().to_f32() * cell_w + cell_w
+                    let _ = v.paint_text(sp.after, ui.PaintText { at: ui.Rect { x: xa, y: ry, w: wa, h: row_h }, color: rs.fg, font: fnt })
                 }
             } else {
                 let x = run.start_col.to_f64().to_f32() * cell_w
                 let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
                 let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect { x, y: ry, w, h: row_h }, color: rs.fg, font: fnt })
+            }
+            if rs.underline || rs.strike {
+                let rx = run.start_col.to_f64().to_f32() * cell_w
+                let rw = (run.end_col - run.start_col).to_f64().to_f32() * cell_w
+                if rs.underline {
+                    let ul_c = resolve_vt_color(ts.term, run.style.underline_color(), rs.fg, pal)
+                    let uy = ry + row_h - TOK_TERM_UNDERLINE_H - TOK_TERM_UNDERLINE_H
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx, y: uy, w: rw, h: TOK_TERM_UNDERLINE_H }, fill: ul_c })
+                }
+                if rs.strike {
+                    let sy = ry + row_h / 2.0
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx, y: sy, w: rw, h: TOK_TERM_UNDERLINE_H }, fill: rs.fg })
+                }
             }
         }
     }

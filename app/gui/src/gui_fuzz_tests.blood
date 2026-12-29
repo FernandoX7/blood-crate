@@ -185,7 +185,8 @@ test "fuzz_gui_app_state_reducer_logs_and_terminal_ansi_snapshot_invariants" (_s
                 let _ = resolve_run_style(st.term_state.term, run.style, pal)
                 if run.start_col < run.end_col {
                     let mid_col = run.start_col + (run.end_col - run.start_col) / 2u64
-                    let _ = split_run_at_col(run, mid_col)
+                    let sp = split_run_at_col(run, mid_col)
+                    assert sp.mid_start_col <= sp.mid_end_col && sp.mid_end_col <= run.end_col
                 }
             }
         }

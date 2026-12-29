@@ -381,13 +381,55 @@ test "pipe_table_cancel_and_clear_semantics_stay_bounded" {
 
 test "parse_upstream_head_strips_rfc9110_hop_by_hop_headers" {
     let raw = std.bytes.of_str(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: secret\r\nTrailer: X-End\r\nX-Docker-Api: 1.47\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nUpgrade: h2c\r\nTE: trailers\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: secret\r\nTrailer: X-End\r\nX-Docker-Api: 1.47\r\n"
     )
     let res = parse_upstream_head(raw.view_of())
     let .Ok(head) = move res else { assert false; return }
     assert head.status == 200u16
     assert head.is_chunked
+    assert head.upgrade_proto.is_empty()
     assert head.content_type == "application/json"
     assert head.headers.len() == 1u64
     assert head.headers[0u64].0 == "X-Docker-Api" && head.headers[0u64].1 == "1.47"
+}
+
+test "relay_mux_exits_immediately_on_notify_shutdown_with_active_unclosed_session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let ch = std.sync.Channel.new<MuxSession>(4u64)
+        defer std.sync.Channel.close_drain(move ch) { move s => close_mux_session(move s) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let (c_peer, c_mux) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move c_peer)
+        let (v_peer, v_mux) = try {
+            std.sys.Unix.pair_nonblocking()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move c_mux)
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move v_peer)
+        scope {
+            let mux_task = fork {
+                let mw = mux_wake.share()
+                defer mw.release()
+                run_relay_mux(ch, mw)
+            }
+            let sess = MuxSession { left_fd: move c_mux, left_init: [], right_fd: move v_mux, right_init: [] }
+            match sink.try_send(move sess) {
+                .Ok(()) => mux_wake.wake(),
+                .Err(.Full { item }) | .Err(.Closed { item }) => { close_mux_session(move item); assert false },
+            }
+            poll_sleep_ms(20u64)
+            let t0 = std.perf.now_ns()
+            std.sync.Channel.close(ch)
+            mux_wake.notify_shutdown()
+            std.tasks.Task.join_ok(move mux_task)
+            assert (std.perf.now_ns() - t0) < 500000000u64
+        }
+    }
 }

@@ -208,8 +208,12 @@ priv fn step_pipe_slot(
     }
     if ev.writable && !s.tx.is_empty() {
         if !flush_hs_tx(s.vsock_fd, mut s.tx) {
-            fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
-            return
+            if s.phase == 1u8 {
+                s.tx.clear()
+            } else {
+                fail_pipe_slot(mut poller, mut s, 502u16, pipe_tbl, handle)
+                return
+            }
         }
     }
     if ev.readable || ev.hangup {
@@ -376,15 +380,13 @@ pub fn run_pipe_reactor(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
     let waker_opt = try {
         Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
     } catch {
         std.sys.IoError { .. } => Option<std.sys.Waker>.None,
     }
-    match move waker_opt {
-        .Some(w) => pipe_tbl.set_waker(move w),
-        .None => (),
-    }
+    if move waker_opt is .Some(w) { pipe_tbl.set_waker(move w); has_waker = true }
     defer pipe_tbl.clear_waker()
 
     let slots: Vec<PipeSlot> = Vec.with_capacity<PipeSlot>(MAX_PIPE_SLOTS)
@@ -394,7 +396,7 @@ pub fn run_pipe_reactor(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
     let ch_closed = false
 
-    while true {
+    while !pipe_tbl.is_shutdown() {
         while !ch_closed {
             let next_try = ch.try_recv()
             match move next_try {
@@ -447,7 +449,7 @@ pub fn run_pipe_reactor(
             }
             active_count = active_count + 1u64
         }
-        if ch_closed && active_count == 0u64 {
+        if pipe_tbl.is_shutdown() || (ch_closed && active_count == 0u64) {
             break
         }
         if active_count == 0u64 {
@@ -463,10 +465,11 @@ pub fn run_pipe_reactor(
             continue
         }
         let wait_timeout = match next_head_dl {
-            .None => Option<u64>.None,
+            .None => if has_waker { Option<u64>.None } else { Option<u64>.Some(25000000u64) },
             .Some(dl) => {
                 let now2 = std.perf.now_ns()
-                Option<u64>.Some(if dl <= now2 { 0u64 } else { dl - now2 })
+                let rem = if dl <= now2 { 0u64 } else { dl - now2 }
+                Option<u64>.Some(if !has_waker && rem > 25000000u64 { 25000000u64 } else { rem })
             },
         }
         let n_ev = try {
