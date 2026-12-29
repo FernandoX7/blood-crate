@@ -9,6 +9,7 @@ pub fn draw_segmented_control(
     choice: u64,
     width: f32,
     pal: ThemePalette,
+    mode: ThemeMode,
     mut cursor: HoverCursorSink,
     pick: |u64| -> GuiMsg,
 ) {
@@ -34,7 +35,7 @@ pub fn draw_segmented_control(
         border: Option<ui.Color>.Some(pal.border_segment_thumb),
         shadow_blur: TOK_SHADOW_THUMB_BLUR,
         shadow_dy: TOK_SHADOW_THUMB_DY,
-        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+        shadow_alpha: shadow_thumb_alpha_for(mode),
         transition: ui.Transition.Curve(motion.SNAP.enter),
     })
     let seg_id = v.scope_id().child(key)
@@ -80,6 +81,7 @@ pub fn draw_pill_tabs(
     labels: [str],
     active: u64,
     pal: ThemePalette,
+    mode: ThemeMode,
     mut cursor: HoverCursorSink,
     pick: |u64| -> GuiMsg,
 ) {
@@ -116,7 +118,7 @@ pub fn draw_pill_tabs(
                         color: Option<ui.Color>.Some(pal.text_primary),
                         shadow_blur: TOK_SHADOW_THUMB_BLUR,
                         shadow_dy: TOK_SHADOW_THUMB_DY,
-                        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+                        shadow_alpha: shadow_thumb_alpha_for(mode),
                         font: fnt,
                         text_trim: ui.TextTrim.Cap,
                         focus_for: owner,
@@ -152,6 +154,7 @@ pub fn draw_switch_row(
     label: str,
     checked: bool,
     pal: ThemePalette,
+    mode: ThemeMode,
     mut cursor: HoverCursorSink,
     move msg: GuiMsg,
 ) {
@@ -211,7 +214,7 @@ pub fn draw_switch_row(
                         bg: Option<ui.Color>.Some(pal.bg_switch_thumb),
                         shadow_blur: TOK_SHADOW_THUMB_BLUR,
                         shadow_dy: TOK_SHADOW_THUMB_DY,
-                        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+                        shadow_alpha: shadow_thumb_alpha_for(mode),
                         transition: ui.Transition.Curve(motion.SNAP.enter),
                     })
                     v.col("thumb", ui.Box { style: thumb_st, w: ui.Sizing.Fixed { pt: TOK_SWITCH_THUMB_W }, h: ui.Sizing.Fixed { pt: thumb_h } }) { mut _v => () }
@@ -240,7 +243,6 @@ pub fn draw_select_dropdown(
         cursor.pointer_hot = true
     }
     let has_sel = selected is .Some(ix) && ix < options.len()
-    let rim = glass_rim_for(mode)
 
     v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
         v.stack("trigger", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_MD } }) { mut v =>
@@ -293,12 +295,11 @@ pub fn draw_select_dropdown(
                 border_w: TOK_BORDER_HAIRLINE,
                 bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
                 border: Option<ui.Color>.Some(pal.glass_rim_overlay),
-                glass: ui.Glass.Surface,
-                glass_rim: Option<ui.GlassRim>.Some(rim),
+                glass: ui.Glass.Flat,
                 frost: TOK_GLASS_FROST_OVERLAY,
                 shadow_blur: TOK_SHADOW_POPOVER_BLUR,
                 shadow_dy: TOK_SHADOW_POPOVER_DY,
-                shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
+                shadow_alpha: shadow_popover_alpha_for(mode),
                 transition: motion_transition(TOK_MOTION_FAST_MS),
             })
             v.col("menu", ui.Box { style: menu_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>

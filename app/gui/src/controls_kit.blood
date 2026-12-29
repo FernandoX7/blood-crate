@@ -368,17 +368,17 @@ pub fn draw_hud_overlays(
     pal: ThemePalette,
     mut cursor: HoverCursorSink,
 ) {
-    let show_ctx = state.ctx_menu.menu.open
-    let show_tip = !show_ctx && state.tooltip.sm.is_visible() && !state.tooltip.text.is_empty()
+    let show_confirm = state.confirm_delete is .Some(_)
+    let show_ctx = !show_confirm && state.ctx_menu.menu.open
+    let show_tip = !show_confirm && !show_ctx && state.tooltip.sm.is_visible() && !state.tooltip.text.is_empty()
     let show_toast = state.toast.visible
-    if !show_ctx && !show_tip && !show_toast {
+    if !show_confirm && !show_ctx && !show_tip && !show_toast {
         return
     }
     let hud_st = v.style(ui.Style {
         overlay: true,
         blocks_input: false,
     })
-    let rim = glass_rim_for(state.theme)
     let left_pad = if state.sidebar_open { TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_WORKSPACE_X }
 
     v.stack("hud_overlay", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
@@ -401,12 +401,11 @@ pub fn draw_hud_overlays(
                 border_w: TOK_BORDER_HAIRLINE,
                 bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
                 border: Option<ui.Color>.Some(pal.glass_rim_overlay),
-                glass: ui.Glass.Surface,
-                glass_rim: Option<ui.GlassRim>.Some(rim),
+                glass: ui.Glass.Flat,
                 frost: TOK_GLASS_FROST_OVERLAY,
                 shadow_blur: TOK_SHADOW_POPOVER_BLUR,
                 shadow_dy: TOK_SHADOW_POPOVER_DY,
-                shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
+                shadow_alpha: shadow_popover_alpha_for(state.theme),
                 enter_dy: TOK_TOOLTIP_ENTER_DY,
                 transition: motion_transition(TOK_MOTION_NORMAL_MS),
             })
@@ -443,6 +442,9 @@ pub fn draw_hud_overlays(
         }
         if show_ctx {
             draw_context_menu_overlay(mut v, state, pal, mut cursor)
+        }
+        if show_confirm {
+            draw_confirm_dialog_overlay(mut v, state, pal, mut cursor)
         }
     }
 }

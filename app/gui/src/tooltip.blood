@@ -175,7 +175,6 @@ pub fn draw_anchored_tooltip_overlay(
     }
     let (tx, ty) = compute_anchored_tooltip_pos(state.tooltip.anchor, tip_w, state.window_w, state.window_h, min_x)
     let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
-    let rim = glass_rim_for(state.theme)
     let pill_st = v.style(ui.Style {
         overlay: true,
         blocks_input: false,
@@ -185,12 +184,11 @@ pub fn draw_anchored_tooltip_overlay(
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
         border: Option<ui.Color>.Some(pal.glass_rim_overlay),
-        glass: ui.Glass.Surface,
-        glass_rim: Option<ui.GlassRim>.Some(rim),
+        glass: ui.Glass.Flat,
         frost: TOK_GLASS_FROST_OVERLAY,
         shadow_blur: TOK_SHADOW_CARD_BLUR,
         shadow_dy: TOK_SHADOW_CARD_DY,
-        shadow_alpha: TOK_SHADOW_CARD_ALPHA,
+        shadow_alpha: shadow_card_alpha_for(state.theme),
         enter_dy: TOK_TOOLTIP_ENTER_DY,
         transition: motion_transition(TOK_MOTION_FAST_MS),
     })

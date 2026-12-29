@@ -19,7 +19,7 @@ priv fn draw_selected_machine_inspector(
     mut cursor: HoverCursorSink,
 ) {
     let loc = state.locale
-    let cst = card_style(mut v, pal, false)
+    let cst = card_style(mut v, pal, state.theme, false)
     let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
@@ -88,14 +88,21 @@ priv fn draw_selected_machine_inspector(
         if m.snapshots.is_empty() {
             v.text("sempty", bloodcrate_l10n.t(loc, "gui.machine_snaps_empty"), muted_st)
         } else {
-            let srow_st = list_row_style(mut v, pal, false)
             v.scroll("slist", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, max_h: TOK_SNAP_LIST_MAX_H, gap: TOK_SPACE_XS }) { mut v =>
                 for si in 0u64..m.snapshots.len() {
                     let sn = m.snapshots[si]
-                    let sn_meta = bloodcrate_l10n.t_args(loc, "gui.machine_snap_meta", [
+                    let srow_id = v.id_at("srow", si)
+                    let srow_hot = v.is_hovered(srow_id) || v.hover_within(srow_id)
+                    if srow_hot {
+                        cursor.pointer_hot = true
+                    }
+                    let srow_st = list_row_style(mut v, pal, if srow_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+                    let base_meta = bloodcrate_l10n.t_args(loc, "gui.machine_snap_meta", [
                         bloodcrate_l10n.arg("name", sn.name),
                         bloodcrate_l10n.arg("allocated", bloodcrate_l10n.format_bytes(loc, sn.allocated_bytes)),
                     ])
+                    let sn_age = format_relative_age(state.snap.fetched_unix, sn.created_unix, loc)
+                    let sn_meta = if sn_age.is_empty() { base_meta } else { "$base_meta \u{00B7} $sn_age" }
                     v.row_at("srow", si, ui.Box { style: srow_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                         v.text("sn", sn_meta, mono_st)
                         v.row("sacts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
@@ -120,7 +127,7 @@ priv fn draw_selected_machine_inspector(
                                     btn: BtnSpec { variant: ActionVariant.Danger, compact: true, disabled: m.running },
                                 },
                                 pal,
-                                GuiMsg.SnapDelete { name: m.name.clone(), snapshot: sn.name.clone() },
+                                GuiMsg.RequestDelete(ConfirmDeleteTarget.Snapshot { machine_name: m.name.clone(), snapshot_name: sn.name.clone() }),
                                 mut cursor,
                             )
                         }
@@ -157,7 +164,7 @@ pub fn draw_machines_pane(
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
     let in_st = input_style(mut v, pal)
-    let bar_st = card_style(mut v, pal, true)
+    let bar_st = card_style(mut v, pal, state.theme, true)
     let scroll_st = scroll_list_style(mut v)
 
     v.row("m_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
@@ -195,7 +202,7 @@ pub fn draw_machines_pane(
             |move s| GuiMsg.CreateNameInput(move s),
         )
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CreateMachineSubmit)
-        draw_segmented_control(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, pal, mut cursor, |ix| GuiMsg.CreateDistroSelect(ix))
+        draw_segmented_control(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, pal, state.theme, mut cursor, |ix| GuiMsg.CreateDistroSelect(ix))
         draw_icon_action_btn(
             mut v,
             "create_btn",
@@ -218,13 +225,20 @@ pub fn draw_machines_pane(
                 detail: bloodcrate_l10n.t(loc, "gui.machines_empty_detail"),
             },
             pal,
+            state.theme,
         )
     } else {
         v.scroll("m_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
             for i in 0u64..state.snap.machines.len() {
                 let m = state.snap.machines[i]
                 let selected = m.name == state.selected_machine_name
-                let rst = list_row_style(mut v, pal, selected)
+                let row_id = v.id_at("mrow", i)
+                let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
+                let info_id = row_id.child("info")
+                if v.is_hovered(info_id) || v.hover_within(info_id) {
+                    cursor.pointer_hot = true
+                }
+                let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
                 let ip_disp = if m.guest_ip.is_empty() { "-" } else { m.guest_ip }
                 let disk_disp = bloodcrate_l10n.format_bytes(loc, m.disk_allocated_bytes)
                 let m_args: Vec<bloodcrate_l10n.L10nArg> = [
@@ -234,7 +248,9 @@ pub fn draw_machines_pane(
                     bloodcrate_l10n.arg("ip", ip_disp),
                     bloodcrate_l10n.arg("disk", disk_disp),
                 ]
-                let meta_line = bloodcrate_l10n.t_args(loc, "gui.machine_meta_line", m_args.view_of())
+                let base_meta = bloodcrate_l10n.t_args(loc, "gui.machine_meta_line", m_args.view_of())
+                let m_age = format_created_age(state.snap.fetched_unix, m.created_unix, loc)
+                let meta_line = if m_age.is_empty() { base_meta } else { "$base_meta \u{00B7} $m_age" }
                 let st_tone = if m.running { StatusTone.Running } else { StatusTone.Stopped }
 
                 let mrow_box = ui.Box {
@@ -338,7 +354,7 @@ pub fn draw_machines_pane(
                                     btn: BtnSpec { variant: ActionVariant.Danger },
                                 },
                                 pal,
-                                GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Delete },
+                                GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name: m.name.clone() }),
                                 mut cursor,
                             )
                         }

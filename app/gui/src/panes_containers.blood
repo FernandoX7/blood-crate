@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-priv fn format_container_meta(c: ContainerItem) -> str {
+pub const QUICKSTART_DOCKER_CMD: str = "docker run -it -p 80:80 docker/getting-started"
+
+priv fn format_container_meta(c: ContainerItem, now_unix: u64, loc: bloodcrate_l10n.Locale) -> str {
     let b = std.bytes.Bytes.new()
     if !c.image.is_empty() {
         b.push_str(c.image)
@@ -9,6 +11,11 @@ priv fn format_container_meta(c: ContainerItem) -> str {
     if !c.status.is_empty() {
         if !b.is_empty() { b.push_str(" \u{00B7} ") }
         b.push_str(c.status)
+    }
+    let created_lbl = format_created_age(now_unix, c.created_unix, loc)
+    if !created_lbl.is_empty() {
+        if !b.is_empty() { b.push_str(" \u{00B7} ") }
+        b.push_str(created_lbl)
     }
     if !c.short_id.is_empty() {
         if !b.is_empty() { b.push_str(" \u{00B7} ") }
@@ -134,16 +141,53 @@ pub fn draw_containers_pane(
     }
 
     if total_ctrs == 0u64 {
-        draw_empty_card(
-            mut v,
-            "c_empty",
-            EmptyCardSpec {
-                symbol: "shippingbox",
-                title: bloodcrate_l10n.t(loc, "gui.containers_empty_title"),
-                detail: bloodcrate_l10n.t(loc, "gui.containers_empty_detail"),
-            },
-            pal,
-        )
+        let cst = card_style(mut v, pal, state.theme, false)
+        let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+        let d_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_body() })
+        let qs_well_st = v.style(ui.Style {
+            pad: ui.Insets { left: TOK_SPACE_MD, top: TOK_SPACE_XS, right: TOK_SPACE_XS, bottom: TOK_SPACE_XS },
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_input),
+            border: Option<ui.Color>.Some(pal.border_subtle),
+        })
+        let qs_cmd_st = v.style(ui.Style {
+            color: Option<ui.Color>.Some(pal.text_primary),
+            font: font_mono(),
+            text_trim: ui.TextTrim.Cap,
+        })
+        let empty_box = ui.Box {
+            style: cst,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Hug,
+            gap: TOK_SPACE_SM,
+            align: ui.Align.Center,
+            pad: ui.Insets.all(TOK_SPACE_XXL),
+        }
+        v.col("c_empty", empty_box) { mut v =>
+            v.system_symbol("sym", "shippingbox", TOK_SPACE_XL, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            v.decorative()
+            v.text("t", bloodcrate_l10n.t(loc, "gui.containers_empty_title"), h_st)
+            v.text("d", bloodcrate_l10n.t(loc, "gui.containers_empty_detail"), d_st)
+            v.spacer("qs_sp", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fixed { pt: TOK_SPACE_XS })
+            v.row("qs_well", ui.Box { style: qs_well_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                v.text("cmd", QUICKSTART_DOCKER_CMD, qs_cmd_st)
+                draw_square_icon_btn(
+                    mut v,
+                    "cpy_qs",
+                    IconBtnSpec {
+                        symbol: "doc.on.doc",
+                        a11y: bloodcrate_l10n.t(loc, "gui.a11y_copy_quickstart"),
+                        tooltip: bloodcrate_l10n.t(loc, "gui.tip_copy_command"),
+                        btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                    },
+                    pal,
+                    GuiMsg.CopyText(QUICKSTART_DOCKER_CMD),
+                    mut cursor,
+                )
+            }
+        }
     } else if filtered_ix.is_empty() {
         draw_empty_card(
             mut v,
@@ -154,6 +198,7 @@ pub fn draw_containers_pane(
                 detail: bloodcrate_l10n.t(loc, "gui.containers_filter_empty_detail"),
             },
             pal,
+            state.theme,
         )
     } else {
         v.scroll("c_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
@@ -162,10 +207,16 @@ pub fn draw_containers_pane(
                 let c = state.snap.containers[i]
                 let selected = c.id == state.selected_container_id
                 let is_run = c.state == "running"
-                let rst = list_row_style(mut v, pal, selected)
+                let row_id = v.id_at("crow", k)
+                let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
+                let info_id = row_id.child("info")
+                if v.is_hovered(info_id) || v.hover_within(info_id) {
+                    cursor.pointer_hot = true
+                }
+                let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
                 let sym = if is_run { "shippingbox.fill" } else { "shippingbox" }
                 let st_tone = if is_run { StatusTone.Running } else { StatusTone.Stopped }
-                let meta_line = format_container_meta(c)
+                let meta_line = format_container_meta(c, state.snap.fetched_unix, loc)
                 let show_dns = !c.dns_host.is_empty() && (!state.sidebar_open || state.window_w >= TOK_WINDOW_DEFAULT_W)
                 let row_box = ui.Box {
                     style: rst,
@@ -304,7 +355,7 @@ pub fn draw_containers_pane(
                                 btn: BtnSpec { variant: ActionVariant.Danger },
                             },
                             pal,
-                            GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Delete },
+                            GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: c.id.clone(), name: c.name.clone() }),
                             mut cursor,
                         )
                     }

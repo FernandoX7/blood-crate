@@ -314,13 +314,13 @@ test "dynamic_pty_resize_and_inline_snapshot_restore_delete_and_stop_error" {
     let rst_rect = sc.rect_of(srow_id.child("rst"))
     let del_rect = sc.rect_of(srow_id.child("del"))
     assert rst_rect is .Some(_) && del_rect is .Some(_)
-    if rst_rect is .Some(rr) {
-        click_rect_center(mut sc, mut sh, mut h, rr)
-    }
-    if del_rect is .Some(dr) {
-        click_rect_center(mut sc, mut sh, mut h, dr)
-    }
-    assert h.out_cmds.len() == 2u64
+    if rst_rect is .Some(rr) { click_rect_center(mut sc, mut sh, mut h, rr) }
+    if del_rect is .Some(dr) { click_rect_center(mut sc, mut sh, mut h, dr) }
+    assert h.out_cmds.len() == 1u64 && h.state.confirm_delete == Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Snapshot { machine_name: "dev-deb", snapshot_name: "clean" })
+    let cfr_id = ui.Id.root().child("stage").child("hud_overlay").child("confirm_layer").child("confirm_center").child("mid").child("confirm_card").child("btns").child("confirm")
+    let .Some(cfr) = sc.rect_of(cfr_id) else { assert false; return }
+    click_rect_center(mut sc, mut sh, mut h, cfr)
+    assert h.state.confirm_delete is .None && h.out_cmds.len() == 2u64
     let got_rst = match h.out_cmds[0u64] {
         .MachineSnapshotRestore { name, snapshot } => name == "dev-deb" && snapshot == "clean",
         _ => false,

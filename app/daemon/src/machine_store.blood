@@ -5,6 +5,7 @@ pub struct SnapshotInfo {
     pub name: str = "",
     pub logical_bytes: u64 = 0u64,
     pub allocated_bytes: u64 = 0u64,
+    pub created_epoch_s: u64 = 0u64,
 }
 
 pub struct MachineInfo {
@@ -18,6 +19,7 @@ pub struct MachineInfo {
     pub disk_allocated_bytes: u64 = 0u64,
     pub snapshot_count: u64 = 0u64,
     pub snapshots_allocated_bytes: u64 = 0u64,
+    pub created_epoch_s: u64 = 0u64,
 }
 
 pub struct DiskCompactResult {
@@ -172,15 +174,9 @@ pub fn list_machine_snapshots(root_dir: str, name: str) -> Vec<SnapshotInfo> nee
         }
         let snap = e.name[0u64..(e.name.len() - 4u64)].clone()
         let full = std.path.join(mp.snapshots_dir, e.name)
-        let st = match bloodcrate_sys_darwin.stat_disk_usage(full) {
-            .Ok(s) => s,
-            .Err(_) => bloodcrate_sys_darwin.DiskUsageStat {},
-        }
-        out.push(SnapshotInfo {
-            name: snap,
-            logical_bytes: st.logical_bytes,
-            allocated_bytes: st.allocated_bytes,
-        })
+        let st = match bloodcrate_sys_darwin.stat_disk_usage(full) { .Ok(s) => s, .Err(_) => bloodcrate_sys_darwin.DiskUsageStat {} }
+        let created_s: u64 = try { let f = std.sys.Fs.stat(full)?; if f.modified.ns > 0i64 { (f.modified.ns / 1000000000i64).to_u64() } else { 0u64 } } catch { std.sys.IoError { .. } => 0u64 }
+        out.push(SnapshotInfo { name: snap, logical_bytes: st.logical_bytes, allocated_bytes: st.allocated_bytes, created_epoch_s: created_s })
     }
     out
 }

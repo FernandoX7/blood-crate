@@ -199,6 +199,41 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
                             GuiMsg.ToggleSidebar,
                             mut cursor,
                         )
+                        if !state.sidebar_open {
+                            let mark_st = v.style(ui.Style {
+                                radius: TOK_BRAND_MARK_RADIUS,
+                                corners: ui.CornerShape.Squircle,
+                                bg: Option<ui.Color>.Some(pal.accent_primary),
+                            })
+                            let btitle_st = v.style(ui.Style {
+                                color: Option<ui.Color>.Some(pal.text_primary),
+                                font: ui.Font.sized(TOK_FONT_CALLOUT_PT, ui.FACE_SEMIBOLD),
+                                text_trim: ui.TextTrim.Cap,
+                            })
+                            let sep_st = v.style(ui.Style {
+                                radius: TOK_RADIUS_NONE,
+                                bg: Option<ui.Color>.Some(pal.border_subtle),
+                            })
+                            v.row("tb_brand", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                v.row("mark", ui.Box {
+                                    style: mark_st,
+                                    w: ui.Sizing.Fixed { pt: TOK_BRAND_MARK_SIZE },
+                                    h: ui.Sizing.Fixed { pt: TOK_BRAND_MARK_SIZE },
+                                    align: ui.Align.Center,
+                                    justify: ui.Justify.Center,
+                                }) { mut v =>
+                                    v.decorative()
+                                    v.system_symbol("ic", "shippingbox.fill", TOK_BRAND_MARK_ICON_PT, TOK_BRAND_MARK_ICON_PT, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: pal.text_on_accent })
+                                }
+                                v.text("ttl", bloodcrate_l10n.t(loc, "gui.app_title"), btitle_st)
+                            }
+                            v.rect("tb_sep", ui.Box {
+                                style: sep_st,
+                                w: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE },
+                                h: ui.Sizing.Fixed { pt: TOK_TOPBAR_SEP_H },
+                            })
+                            v.decorative()
+                        }
                         draw_status_indicator(mut v, "rt_st", rt_sym, rt_lbl, rt_tone, pal, false)
                         if tel.connected && tel.memory_mib > 0u64 {
                             let mem_lbl = bloodcrate_l10n.t_args(loc, "gui.topbar_telemetry", [

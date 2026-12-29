@@ -41,6 +41,7 @@ pub struct AppState {
     pub pointer_hot: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false),
     pub tooltip: AnchoredTooltipState = AnchoredTooltipState {},
     pub ctx_menu: ContextMenuState = ContextMenuState {},
+    pub confirm_delete: Option<ConfirmDeleteTarget> = Option<ConfirmDeleteTarget>.None,
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
@@ -74,7 +75,7 @@ pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppStat
     }
 }
 
-priv fn machine_is_running(s: AppState, name: str) -> bool {
+pub fn machine_is_running(s: AppState, name: str) -> bool {
     for i in 0u64..s.snap.machines.len() {
         if s.snap.machines[i].name == name {
             return s.snap.machines[i].running
@@ -128,6 +129,21 @@ priv fn close_active_detail(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
     out_cmds.push(BackendCmd.TermClose)
 }
 
+priv fn open_term_session(mut s: AppState, label: str, move target: TerminalTarget, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.detail_dragging = false
+    s.splitter_hovered = false
+    s.log_stream_id = s.log_stream_id + 1u64
+    s.term_session_id = s.term_session_id + 1u64
+    let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
+    s.term_state.rows = rows
+    s.term_state.cols = cols
+    s.term_state.reset_for(label)
+    cmds.focus(term_screen_id())
+    out_cmds.push(BackendCmd.LogsStop)
+    out_cmds.push(BackendCmd.TermOpen { session_id: s.term_session_id, target, rows, cols })
+}
+
 priv fn find_container_name(s: AppState, cid: str) -> str {
     for i in 0u64..s.snap.containers.len() {
         if s.snap.containers[i].id == cid {
@@ -156,6 +172,7 @@ pub fn update_app(
             let changed = t != s.tab
             s.tab = t
             s.lang_menu_open = false
+            s.confirm_delete = Option<ConfirmDeleteTarget>.None
             close_context_menu(mut s.ctx_menu)
             tooltip_reset(mut s.tooltip)
             s.detail_dragging = false
@@ -201,7 +218,7 @@ pub fn update_app(
             }
         },
         .TooltipEnter { target_id, text, x, y, w, h } => {
-            if !s.ctx_menu.menu.open {
+            if !s.ctx_menu.menu.open && s.confirm_delete is .None {
                 let anchor = ui.Rect.new(x.to_f64().to_f32(), y.to_f64().to_f32(), w.to_f64().to_f32(), h.to_f64().to_f32())
                 tooltip_on_enter(mut s.tooltip, target_id, text, anchor, mut cmds)
             }
@@ -255,63 +272,14 @@ pub fn update_app(
         },
         .OpenContainerTerm { id, name } => {
             s.selected_container_id = id.clone()
-            s.detail_mode = ContainerDetailMode.Terminal
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            s.log_stream_id = s.log_stream_id + 1u64
-            s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
-            s.term_state.rows = rows
-            s.term_state.cols = cols
-            s.term_state.reset_for(name.clone())
-            cmds.focus(term_screen_id())
-            out_cmds.push(BackendCmd.LogsStop)
-            out_cmds.push(BackendCmd.TermOpen {
-                session_id: s.term_session_id,
-                target: TerminalTarget.ContainerShell { id, name },
-                rows: s.term_state.rows,
-                cols: s.term_state.cols,
-            })
+            open_term_session(mut s, name.clone(), move TerminalTarget.ContainerShell { id, name }, mut cmds, mut out_cmds)
         },
         .OpenMachineTerm(name) => {
             s.selected_machine_name = name.clone()
-            s.detail_mode = ContainerDetailMode.Terminal
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            s.log_stream_id = s.log_stream_id + 1u64
-            s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
-            s.term_state.rows = rows
-            s.term_state.cols = cols
-            s.term_state.reset_for(name.clone())
-            cmds.focus(term_screen_id())
-            out_cmds.push(BackendCmd.LogsStop)
-            out_cmds.push(BackendCmd.TermOpen {
-                session_id: s.term_session_id,
-                target: TerminalTarget.MachineShell { name },
-                rows: s.term_state.rows,
-                cols: s.term_state.cols,
-            })
+            open_term_session(mut s, name.clone(), move TerminalTarget.MachineShell { name }, mut cmds, mut out_cmds)
         },
-        .OpenVmTerm => {
-            if !s.snap.telemetry.vm_running { return }
-            s.detail_mode = ContainerDetailMode.Terminal
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            s.log_stream_id = s.log_stream_id + 1u64
-            s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
-            s.term_state.rows = rows
-            s.term_state.cols = cols
-            s.term_state.reset_for("vm")
-            cmds.focus(term_screen_id())
-            out_cmds.push(BackendCmd.LogsStop)
-            out_cmds.push(BackendCmd.TermOpen {
-                session_id: s.term_session_id,
-                target: TerminalTarget.VmShell,
-                rows: s.term_state.rows,
-                cols: s.term_state.cols,
-            })
+        .OpenVmTerm => if s.snap.telemetry.vm_running {
+            open_term_session(mut s, "vm", move TerminalTarget.VmShell, mut cmds, mut out_cmds)
         },
         .CloseDetail => close_active_detail(mut s, mut out_cmds),
         .ToggleDetailExpand => {
@@ -373,7 +341,9 @@ pub fn update_app(
             }
         },
         .EscapeKey => {
-            if s.ctx_menu.menu.open {
+            if s.confirm_delete is .Some(_) {
+                s.confirm_delete = Option<ConfirmDeleteTarget>.None
+            } else if s.ctx_menu.menu.open {
                 close_context_menu(mut s.ctx_menu)
             } else if s.lang_menu_open {
                 s.lang_menu_open = false
@@ -406,8 +376,12 @@ pub fn update_app(
                 sync_terminal_grid_for_state(mut s, mut out_cmds)
             }
         },
-        .ContainerAct { id, op } => out_cmds.push(BackendCmd.ContainerAction { id, op }),
-        .MachineAct { name, op } => out_cmds.push(BackendCmd.MachineAction { name, op }),
+        .ContainerAct { id, op } => if op == ContainerOp.Delete {
+            update_app(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: id.clone(), name: find_container_name(s, id) }), mut cmds, mut out_cmds)
+        } else { out_cmds.push(BackendCmd.ContainerAction { id, op }) },
+        .MachineAct { name, op } => if op == MachineOp.Delete {
+            update_app(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name }), mut cmds, mut out_cmds)
+        } else { out_cmds.push(BackendCmd.MachineAction { name, op }) },
         .CreateNameInput(txt) => s.create_name_input = txt,
         .CreateDistroSelect(ix) => s.create_distro_idx = ix,
         .CreateMachineSubmit => {
@@ -448,13 +422,17 @@ pub fn update_app(
                 out_cmds.push(BackendCmd.MachineSnapshotRestore { name, snapshot })
             }
         },
-        .SnapDelete { name, snapshot } => {
-            if !machine_is_running(s, name) && !name.is_empty() && !snapshot.is_empty() {
-                out_cmds.push(BackendCmd.MachineSnapshotDelete { name, snapshot })
+        .RequestDelete(target) => {
+            if can_request_delete(s, target) {
+                s.lang_menu_open = false
+                close_context_menu(mut s.ctx_menu)
+                tooltip_reset(mut s.tooltip)
+                s.confirm_delete = Option<ConfirmDeleteTarget>.Some(move target)
+                cmds.focus(confirm_cancel_btn_id())
             }
         },
-        .DeleteImage(id) => out_cmds.push(BackendCmd.ImageDelete { id }),
-        .DeleteVolume(name) => out_cmds.push(BackendCmd.VolumeDelete { name }),
+        .CancelDelete => s.confirm_delete = Option<ConfirmDeleteTarget>.None,
+        .ConfirmDelete => exec_confirm_delete(mut s, mut out_cmds),
         .CompactStorage => {
             if !s.compacting && s.snap.telemetry.connected {
                 s.compacting = true

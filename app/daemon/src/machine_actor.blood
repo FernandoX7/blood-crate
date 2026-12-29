@@ -136,6 +136,7 @@ priv fn build_machine_list(
             disk_allocated_bytes: st.allocated_bytes,
             snapshot_count: snaps.len(),
             snapshots_allocated_bytes: snap_alloc,
+            created_epoch_s: meta.created_epoch_s,
         })
     }
     out

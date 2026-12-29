@@ -48,17 +48,24 @@ pub fn motion_transition(duration_ms: u64) -> ui.Transition {
     ui.Transition.Curve(motion.Spring { duration: sec, bounce: TOK_SPACE_NONE })
 }
 
-pub fn glass_rim_for(mode: ThemeMode) -> ui.GlassRim {
-    let glow = if mode == ThemeMode.Dark { TOK_GLASS_GLOW_DARK } else { TOK_GLASS_GLOW_LIGHT }
-    let wash = if mode == ThemeMode.Dark { TOK_GLASS_WASH_DARK } else { TOK_GLASS_WASH_LIGHT }
-    ui.GlassRim {
-        width: TOK_GLASS_RIM_W,
-        glow_spread: TOK_GLASS_GLOW_SPREAD,
-        glow,
-        prism: TOK_SPACE_NONE,
-        sheen: TOK_GLASS_SHEEN,
-        corner: TOK_GLASS_CORNER,
-        wash,
+pub fn shadow_card_alpha_for(mode: ThemeMode) -> f32 {
+    match mode {
+        .Dark => TOK_SHADOW_CARD_ALPHA_DARK,
+        .Light => TOK_SHADOW_CARD_ALPHA_LIGHT,
+    }
+}
+
+pub fn shadow_popover_alpha_for(mode: ThemeMode) -> f32 {
+    match mode {
+        .Dark => TOK_SHADOW_POPOVER_ALPHA_DARK,
+        .Light => TOK_SHADOW_POPOVER_ALPHA_LIGHT,
+    }
+}
+
+pub fn shadow_thumb_alpha_for(mode: ThemeMode) -> f32 {
+    match mode {
+        .Dark => TOK_SHADOW_THUMB_ALPHA_DARK,
+        .Light => TOK_SHADOW_THUMB_ALPHA_LIGHT,
     }
 }
 
@@ -122,11 +129,11 @@ pub fn scroll_list_style(mut v: ui.View<GuiMsg>) -> ui.StyleId {
     })
 }
 
-pub fn card_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, elevated: bool) -> ui.StyleId {
-    let fill = if elevated { pal.bg_surface_elevated } else { pal.bg_surface }
-    let blur = if elevated { TOK_SHADOW_POPOVER_BLUR } else { TOK_SHADOW_CARD_BLUR }
-    let dy = if elevated { TOK_SHADOW_POPOVER_DY } else { TOK_SHADOW_CARD_DY }
-    let alpha = if elevated { TOK_SHADOW_POPOVER_ALPHA } else { TOK_SHADOW_CARD_ALPHA }
+pub fn card_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, mode: ThemeMode, elevated: bool) -> ui.StyleId {
+    let fill = if elevated && mode == ThemeMode.Dark { pal.bg_surface_elevated } else { pal.bg_surface }
+    let blur = TOK_SHADOW_CARD_BLUR
+    let dy = TOK_SHADOW_CARD_DY
+    let alpha = shadow_card_alpha_for(mode)
     let rad = if elevated { TOK_RADIUS_XL } else { TOK_RADIUS_MD }
     let pad_pt = if elevated { TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_LG }
     let bdr = if elevated { pal.border_default } else { pal.border_subtle }
@@ -144,10 +151,31 @@ pub fn card_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, elevated: bool) -> 
     })
 }
 
-pub fn list_row_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, selected: bool) -> ui.StyleId {
-    let bg = if selected { pal.bg_surface_selected } else { pal.bg_surface }
+@derive(Copy, std.Eq)
+pub enum RowVisualState {
+    Normal,
+    Hovered,
+    Selected,
+}
+
+pub fn list_row_style(mut v: ui.View<GuiMsg>, pal: ThemePalette, visual: RowVisualState) -> ui.StyleId {
+    let selected = visual == RowVisualState.Selected
+    let hovered = visual == RowVisualState.Hovered
+    let bg = if selected {
+        pal.bg_surface_selected
+    } else if hovered {
+        pal.bg_surface_hover
+    } else {
+        pal.bg_surface
+    }
     let hbg = if selected { pal.bg_surface_selected } else { pal.bg_surface_hover }
-    let bdr = if selected { pal.border_selected } else { pal.border_subtle }
+    let bdr = if selected {
+        pal.border_selected
+    } else if hovered {
+        pal.border_default
+    } else {
+        pal.border_subtle
+    }
     let hbdr = if selected { pal.border_selected } else { pal.border_default }
     v.style(ui.Style {
         pad: ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_MD),
@@ -291,8 +319,9 @@ pub fn draw_metric_card(
     key: str,
     spec: MetricCardSpec,
     pal: ThemePalette,
+    mode: ThemeMode,
 ) {
-    let cst = card_style(mut v, pal, false)
+    let cst = card_style(mut v, pal, mode, false)
     let cap_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro(), text_trim: ui.TextTrim.Cap })
     let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_display(), text_trim: ui.TextTrim.Cap })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
@@ -310,8 +339,9 @@ pub fn draw_empty_card(
     key: str,
     spec: EmptyCardSpec,
     pal: ThemePalette,
+    mode: ThemeMode,
 ) {
-    let cst = card_style(mut v, pal, false)
+    let cst = card_style(mut v, pal, mode, false)
     let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
     let d_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_body() })
     let box_cfg = ui.Box {

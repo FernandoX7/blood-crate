@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct PolishHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn input_polish(mut sc: ui.Scene<GuiMsg>, mut h: PolishHarness, ev: ui.Input) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+}
+
+priv fn step_polish(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: PolishHarness, ev: ui.Input) {
+    input_polish(mut sc, mut h, ev)
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_polish(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: PolishHarness, x: f32, y: f32) {
+    input_polish(mut sc, mut h, ui.Input.Down { x, y })
+    input_polish(mut sc, mut h, ui.Input.Up { x, y })
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_polish_id(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: PolishHarness, id: ui.Id) {
+    let .Some(r) = sc.rect_of(id) else { assert false; return }
+    click_polish(mut sc, mut sh, mut h, r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn right_click_polish(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: PolishHarness, x: f32, y: f32) {
+    let rmods: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    for k in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+        let ev = ui.engine.HostEvent {
+            kind: k,
+            mods: rmods,
+            a: (x * 16.0).to_i32(),
+            b: (y * 16.0).to_i32(),
+            t_ns: 1000000u64,
+        }
+        let _ = ui.engine.dispatch_host_event_with(
+            ev,
+            mut sc,
+            mut h,
+            |hh, mut v| draw_app(hh.state, mut v),
+            |mut hh, move msg, move cmds| {
+                update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+                move cmds
+            },
+        )
+    }
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn confirm_card_id() -> ui.Id {
+    ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("confirm_layer")
+        .child("confirm_center")
+        .child("mid")
+        .child("confirm_card")
+}
+
+test "relative_age_formatter_rfc3339_parser_and_image_arch_metadata" {
+    let now: u64 = 1798500000u64
+    let en = bloodcrate_l10n.Locale.En
+    let es = bloodcrate_l10n.Locale.Es
+
+    // Safe zero and future clock-skew handling (zero underflow or trap).
+    assert format_relative_age(now, 0u64, en) == ""
+    assert format_relative_age(0u64, now, en) == ""
+    assert format_created_age(now, 0u64, en) == ""
+    assert format_relative_age(now, now + 3600u64, en) == "Just now"
+    assert format_relative_age(now, now + 3600u64, es) == "Ahora mismo"
+    assert format_relative_age(now, now - 45u64, en) == "Just now"
+
+    // Minutes, hours, days, weeks, months, years in both en and es.
+    assert format_relative_age(now, now - 720u64, en) == "12m ago"
+    assert format_relative_age(now, now - 720u64, es) == "hace 12 min"
+    assert format_relative_age(now, now - 10800u64, en) == "3h ago"
+    assert format_relative_age(now, now - 10800u64, es) == "hace 3 h"
+    assert format_relative_age(now, now - 86400u64, en) == "1 day ago"
+    assert format_relative_age(now, now - 432000u64, en) == "5 days ago"
+    assert format_relative_age(now, now - 432000u64, es) == "hace 5 d\u{00ED}as"
+    assert format_relative_age(now, now - 1209600u64, en) == "2 weeks ago"
+    assert format_relative_age(now, now - 1209600u64, es) == "hace 2 semanas"
+    assert format_relative_age(now, now - 7776000u64, en) == "3 months ago"
+    assert format_relative_age(now, now - 7776000u64, es) == "hace 3 meses"
+    assert format_relative_age(now, now - 63072000u64, en) == "2 years ago"
+    assert format_relative_age(now, now - 63072000u64, es) == "hace 2 a\u{00F1}os"
+    assert format_created_age(now, now - 10800u64, en) == "Created 3h ago"
+    assert format_created_age(now, now - 10800u64, es) == "Creado hace 3 h"
+
+    // RFC 3339 parsing for Docker Volume CreatedAt.
+    let parsed_ts = parse_rfc3339_unix_s("2026-12-28T04:59:02Z")
+    assert parsed_ts > 1700000000u64
+    assert parse_rfc3339_unix_s("") == 0u64
+    assert parse_rfc3339_unix_s("not-a-timestamp") == 0u64
+
+    // JSON parsers populate created_unix & image Architecture cleanly.
+    let cj = r#"[{"Id":"abc1234567890000","Image":"nginx:alpine","State":"running","Status":"Up 5m","Created":1798499000,"Names":["/api"],"Ports":[]}]"#
+    let ctrs = parse_containers_list(std.bytes.of_str(cj).view_of(), "bloodcrate.local")
+    assert ctrs.len() == 1u64 && ctrs[0u64].created_unix == 1798499000u64
+
+    let ij = r#"[{"Id":"sha256:aaaa1111bbbb2222","RepoTags":["demo/x86:1"],"Size":9000,"Created":1798400000,"Architecture":"amd64"},{"Id":"sha256:cccc3333dddd4444","RepoTags":["alpine:latest"],"Size":8000,"Created":1798450000,"Architecture":"arm64"}]"#
+    let imgs = parse_images_list(std.bytes.of_str(ij).view_of())
+    assert imgs.len() == 2u64
+    assert imgs[0u64].created_unix == 1798400000u64 && imgs[0u64].arch == "amd64" && is_rosetta_image_arch(imgs[0u64].arch)
+    assert imgs[1u64].created_unix == 1798450000u64 && imgs[1u64].arch == "arm64" && !is_rosetta_image_arch(imgs[1u64].arch)
+
+    let vj = r#"{"Volumes":[{"Name":"pgdata","Driver":"local","Mountpoint":"/m","CreatedAt":"2026-12-28T04:59:02Z"}]}"#
+    let vols = parse_volumes_list(std.bytes.of_str(vj).view_of())
+    assert vols.len() == 1u64 && vols[0u64].created_unix == parsed_ts
+
+    let mj = r#"{"machines":[{"name":"dev1","distro":"alpine","running":false,"cpus":2,"memory_mib":1024,"guest_ip":"","disk_logical_bytes":100,"disk_allocated_bytes":50,"snapshot_count":1,"created_epoch_s":1798410000}]}"#
+    let ms = parse_machines_list(std.bytes.of_str(mj).view_of(), "bloodcrate.local")
+    assert ms.len() == 1u64 && ms[0u64].created_unix == 1798410000u64
+
+    let sj = r#"{"snapshots":[{"name":"s1","logical_bytes":100,"allocated_bytes":50,"created_epoch_s":1798420000}]}"#
+    let sns = parse_machine_snapshots(std.bytes.of_str(sj).view_of())
+    assert sns.len() == 1u64 && sns[0u64].created_unix == 1798420000u64
+
+    // Bounded ImageArchCache lookup/insert & snapshot_visually_eq minute bucketing.
+    let cache = ImageArchCache {}
+    assert cache.lookup("sha256:1") is .None
+    cache.insert("sha256:1", normalize_image_arch("x86_64"))
+    assert cache.lookup("sha256:1") == Option<str>.Some("amd64")
+
+    let sa = DashboardSnapshot { fetched_unix: 1798500005u64 }
+    let sb = DashboardSnapshot { fetched_unix: 1798500050u64 }
+    let sc = DashboardSnapshot { fetched_unix: 1798500065u64 }
+    assert snapshot_visually_eq(sa, sb, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
+    assert snapshot_visually_eq(sa, sb, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
+    assert snapshot_visually_eq(sa, sc, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
+    assert !snapshot_visually_eq(sa, sc, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
+}
+
+test "mandatory_delete_confirmation_modal_guards_all_five_resources_and_cancels_safely" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = PolishHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.snap.machines[1u64].snapshot_count = 1u64
+    h.state.snap.machines[1u64].snapshots = [
+        MachineSnapshotItem { name: "snap-clean", logical_bytes: 1024u64, allocated_bytes: 512u64, created_unix: 1798490000u64 },
+    ]
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let body = app_root_id().child("main").child("body")
+    let card_id = confirm_card_id()
+    let cancel_id = confirm_cancel_btn_id()
+    let confirm_id = card_id.child("btns").child("confirm")
+    let ctx_menu_id = ui.Id.root().child("stage").child("hud_overlay").child("ctx_layer").child("ctx_pos").child("cr").child("ctx_menu")
+
+    // 1. Container row trash button -> opens modal, zero BackendCmd; Cancel button aborts cleanly.
+    let c0_del = body.child("c_list").child("crow").index(0u64).child("acts").child("del")
+    click_polish_id(mut sc, mut sh, mut h, c0_del)
+    assert h.out_cmds.is_empty()
+    assert h.state.confirm_delete == Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Container { id: "abcdef1234567890", name: "web" })
+    assert sc.rect_of(card_id) is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, cancel_id)
+    assert h.state.confirm_delete is .None && h.out_cmds.is_empty() && sc.rect_of(card_id) is .None
+
+    // 2. Escape cancels modal; outside backdrop click cancels modal; Enter on default-focused Cancel stays safe!
+    click_polish_id(mut sc, mut sh, mut h, c0_del)
+    assert h.state.confirm_delete is .Some(_)
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.confirm_delete is .None && h.out_cmds.is_empty()
+
+    click_polish_id(mut sc, mut sh, mut h, c0_del)
+    assert h.state.confirm_delete is .Some(_)
+    click_polish(mut sc, mut sh, mut h, 24.0, 24.0)
+    assert h.state.confirm_delete is .None && h.out_cmds.is_empty()
+
+    click_polish_id(mut sc, mut sh, mut h, c0_del)
+    assert h.state.confirm_delete is .Some(_)
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert h.state.confirm_delete is .None && h.out_cmds.is_empty()
+
+    // 3. Container context menu Delete -> opens modal -> Confirm dispatches ContainerAction(Delete).
+    let .Some(c0_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("info")) else { assert false; return }
+    right_click_polish(mut sc, mut sh, mut h, c0_r.x + 40.0, c0_r.y + c0_r.h / 2.0)
+    assert h.state.ctx_menu.menu.open
+    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(9u64))
+    assert !h.state.ctx_menu.menu.open && h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, confirm_id)
+    assert h.state.confirm_delete is .None && h.out_cmds.len() == 1u64
+    let got_ctr_del = match h.out_cmds[0u64] {
+        .ContainerAction { id, op: ContainerOp.Delete } => id == "abcdef1234567890",
+        _ => false,
+    }
+    assert got_ctr_del
+
+    // 4. Machines tab: stopped machine dev-deb row delete + context-menu delete, plus snapshot delete.
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 50u32 }, mods: ui.Mods { cmd: true } })
+    h.state.selected_machine_name = "dev-deb"
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    h.out_cmds.clear()
+    click_polish_id(mut sc, mut sh, mut h, body.child("m_list").child("mrow").index(1u64).child("acts").child("del"))
+    assert h.out_cmds.is_empty()
+    assert h.state.confirm_delete == Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Machine { name: "dev-deb" })
+    click_polish_id(mut sc, mut sh, mut h, confirm_id)
+    let got_m_del = match h.out_cmds[0u64] {
+        .MachineAction { name, op: MachineOp.Delete } => name == "dev-deb",
+        _ => false,
+    }
+    assert got_m_del
+
+    // Snapshot context-menu Delete -> opens modal -> Confirm dispatches MachineSnapshotDelete.
+    h.out_cmds.clear()
+    let .Some(sn_r) = sc.rect_of(body.child("m_insp").child("slist").child("srow").index(0u64)) else { assert false; return }
+    right_click_polish(mut sc, mut sh, mut h, sn_r.x + 24.0, sn_r.y + sn_r.h / 2.0)
+    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(3u64))
+    assert h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, confirm_id)
+    let got_sn_del = match h.out_cmds[0u64] {
+        .MachineSnapshotDelete { name, snapshot } => name == "dev-deb" && snapshot == "snap-clean",
+        _ => false,
+    }
+    assert got_sn_del
+
+    // 5. Storage tab -> Images & Volumes row delete + context-menu delete all require confirmation.
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods { cmd: true } })
+    click_polish_id(mut sc, mut sh, mut h, body.child("st_tabs").index(1u64).child("tab"))
+    h.out_cmds.clear()
+    click_polish_id(mut sc, mut sh, mut h, body.child("st_body").child("irow").index(0u64).child("r").child("del"))
+    assert h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, confirm_id)
+    let got_img_del = match h.out_cmds[0u64] {
+        .ImageDelete { id } => id == "sha256:1122334455667788",
+        _ => false,
+    }
+    assert got_img_del
+
+    click_polish_id(mut sc, mut sh, mut h, body.child("st_tabs").index(2u64).child("tab"))
+    h.out_cmds.clear()
+    let .Some(vr) = sc.rect_of(body.child("st_body").child("vrow").index(0u64)) else { assert false; return }
+    right_click_polish(mut sc, mut sh, mut h, vr.x + 24.0, vr.y + vr.h / 2.0)
+    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(2u64))
+    assert h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, confirm_id)
+    let got_vol_del = match h.out_cmds[0u64] {
+        .VolumeDelete { name } => name == "pgdata",
+        _ => false,
+    }
+    assert got_vol_del
+
+    // Spanish localization of all 5 modal targets includes exact names cleanly.
+    let (es_t, es_b) = confirm_delete_title_body(ConfirmDeleteTarget.Snapshot { machine_name: "dev-deb", snapshot_name: "clean" }, bloodcrate_l10n.Locale.Es)
+    assert es_t.contains("instantanea") && es_b.contains("clean") && es_b.contains("dev-deb")
+}
+
+test "collapsed_brand_mark_row_hover_all_five_lists_amd64_chip_and_empty_quickstart_copy" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Light)
+    let h = PolishHarness { state: AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Light) }
+    h.state.window_w = TOK_WINDOW_MIN_W
+    h.state.window_h = TOK_WINDOW_MIN_H
+    h.state.snap = sample_snapshot()
+    h.state.snap.fetched_unix = 1798500000u64
+    h.state.snap.machines[1u64].snapshot_count = 1u64
+    h.state.snap.machines[1u64].snapshots = [
+        MachineSnapshotItem { name: "s0", logical_bytes: 1024u64, allocated_bytes: 512u64, created_unix: 1798490000u64 },
+    ]
+    h.state.snap.images.push(ImageItem {
+        id: "sha256:9988776655443322",
+        short_id: "998877665544",
+        repo: "amd64/busybox",
+        tag: "latest",
+        size: 4200000u64,
+        created_unix: 1798400000u64,
+        arch: "amd64",
+    })
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let tb_l = app_root_id().child("main").child("topbar").child("tb_l")
+    let body = app_root_id().child("main").child("body")
+
+    // 1. Expanded sidebar hides inline topbar brand mark; collapsing shows 16 pt mark + "Blood Crate" + separator without crowding 880 pt es layout.
+    assert sc.rect_of(tb_l.child("tb_brand")) is .None
+    assert sc.rect_of(tb_l.child("tb_sep")) is .None
+    click_polish_id(mut sc, mut sh, mut h, tb_l.child("sb_tog"))
+    assert !h.state.sidebar_open
+    let .Some(sb_r) = sc.rect_of(tb_l.child("sb_tog")) else { assert false; return }
+    let .Some(br_r) = sc.rect_of(tb_l.child("tb_brand")) else { assert false; return }
+    let .Some(mk_r) = sc.rect_of(tb_l.child("tb_brand").child("mark")) else { assert false; return }
+    let .Some(sp_r) = sc.rect_of(tb_l.child("tb_sep")) else { assert false; return }
+    let .Some(mc_r) = sc.rect_of(tb_l.child("mem_ch")) else { assert false; return }
+    assert sb_r.x >= TOK_TRAFFIC_LIGHT_CLEARANCE - 0.5
+    assert (mk_r.w - TOK_BRAND_MARK_SIZE).abs() <= 0.5 && (mk_r.h - TOK_BRAND_MARK_SIZE).abs() <= 0.5
+    assert br_r.x >= sb_r.x + sb_r.w
+    assert sp_r.x >= br_r.x + br_r.w
+    assert mc_r.x + mc_r.w <= TOK_WINDOW_MIN_W - TOK_SPACE_WORKSPACE_X + 1.0
+
+    // 2. Row hover & Pointer cursor activate across all 5 lists (Containers, Machines, Snapshots, Images, Volumes).
+    let .Some(cr0) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("info")) else { assert false; return }
+    step_polish(mut sc, mut sh, mut h, ui.Input.Move { x: cr0.x + 20.0, y: cr0.y + cr0.h / 2.0 })
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 50u32 }, mods: ui.Mods { cmd: true } })
+    h.state.selected_machine_name = "dev-deb"
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(mr0) = sc.rect_of(body.child("m_list").child("mrow").index(0u64).child("info")) else { assert false; return }
+    step_polish(mut sc, mut sh, mut h, ui.Input.Move { x: mr0.x + 20.0, y: mr0.y + mr0.h / 2.0 })
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    let .Some(sr0) = sc.rect_of(body.child("m_insp").child("slist").child("srow").index(0u64)) else { assert false; return }
+    step_polish(mut sc, mut sh, mut h, ui.Input.Move { x: sr0.x + 20.0, y: sr0.y + sr0.h / 2.0 })
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods { cmd: true } })
+    click_polish_id(mut sc, mut sh, mut h, body.child("st_tabs").index(1u64).child("tab"))
+    // Rosetta amd64 chip renders ONLY on x86_64 image (index 1), absent on arm64/unknown image (index 0).
+    let i0 = body.child("st_body").child("irow").index(0u64)
+    let i1 = body.child("st_body").child("irow").index(1u64)
+    assert sc.rect_of(i0.child("l").child("txt").child("top").child("arch")) is .None
+    assert sc.rect_of(i1.child("l").child("txt").child("top").child("arch")) is .Some(_)
+    let .Some(ir0) = sc.rect_of(i0) else { assert false; return }
+    step_polish(mut sc, mut sh, mut h, ui.Input.Move { x: ir0.x + 20.0, y: ir0.y + ir0.h / 2.0 })
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    click_polish_id(mut sc, mut sh, mut h, body.child("st_tabs").index(2u64).child("tab"))
+    let .Some(vr0) = sc.rect_of(body.child("st_body").child("vrow").index(0u64)) else { assert false; return }
+    step_polish(mut sc, mut sh, mut h, ui.Input.Move { x: vr0.x + 20.0, y: vr0.y + vr0.h / 2.0 })
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    // 3. Empty Containers card displays quick-start command + one-click Copy button that copies command and opens toast.
+    step_polish(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 49u32 }, mods: ui.Mods { cmd: true } })
+    h.state.snap.containers.clear()
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let qs_well = body.child("c_empty").child("qs_well")
+    assert sc.rect_of(qs_well.child("cmd")) is .Some(_)
+    click_polish_id(mut sc, mut sh, mut h, qs_well.child("cpy_qs"))
+    assert h.state.pending_clipboard_write == Option<str>.Some(QUICKSTART_DOCKER_CMD)
+    assert h.state.toast.visible && !h.state.toast.is_err
+}
+
+test "light_dark_theme_split_shadows_neutral_palette_and_headless_metal_overlays" {
+    // Theme-split shadows: Light shadows are cleanly lighter than Dark shadows.
+    assert shadow_card_alpha_for(ThemeMode.Light) < shadow_card_alpha_for(ThemeMode.Dark)
+    assert shadow_popover_alpha_for(ThemeMode.Light) < shadow_popover_alpha_for(ThemeMode.Dark)
+    assert shadow_thumb_alpha_for(ThemeMode.Light) < shadow_thumb_alpha_for(ThemeMode.Dark)
+
+    // Light selected row is warm-harmonious (r > b), and overlay surfaces differ cleanly across themes.
+    let light = palette_for(ThemeMode.Light)
+    let dark = palette_for(ThemeMode.Dark)
+    assert light.bg_surface_selected.r > light.bg_surface_selected.b
+    assert light.bg_glass_overlay != dark.bg_glass_overlay
+    assert light.bg_modal_scrim != dark.bg_modal_scrim
+
+    provide { std.sys.Env.Snapshot, ui.WindowHost } {
+        let out_dir = std.sys.Env.var("BLOODCRATE_GUI_SCREENSHOT_DIR") ?? ""
+        for mode in [ThemeMode.Dark, ThemeMode.Light] {
+            let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+            defer runner.close()
+            let st = AppState.new(bloodcrate_l10n.Locale.En, mode)
+            st.theme_pref = if mode == ThemeMode.Dark { ThemePref.Dark } else { ThemePref.Light }
+            st.snap = sample_snapshot()
+            st.snap.fetched_unix = 1798500000u64
+            st.confirm_delete = Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Container {
+                id: "abcdef1234567890",
+                name: "web",
+            })
+            let _ = runner.next(
+                mut st,
+                |s, mut sh| shell_app(s, mut sh),
+                |_id, s, mut v| draw_app(s, mut v),
+                |mut s, move msg, mut cmds| { let o: Vec<BackendCmd> = []; update_app(mut s, move msg, mut cmds, mut o) },
+            )
+            if !out_dir.is_empty() {
+                let tag = if mode == ThemeMode.Dark { "dark" } else { "light" }
+                let h = runner.window_handle(ui.app.MAIN)
+                let p = "$out_dir/polish-confirm-$tag.png"
+                let _ = ui.WindowHost.screenshot(h, std.bytes.of_str(p).view_of())
+            }
+        }
+    }
+}

@@ -121,7 +121,8 @@ pub fn parse_containers_list(body: [u8], domain: str) -> Vec<ContainerItem> {
             }
             let dns_host = if !name.is_empty() { "$name.$dom" } else { "" }
             let ports_text = format_container_ports(el)?
-            items.push(ContainerItem { id, short_id: short, name, image, state, status, dns_host, ports_text })
+            let created_unix = el.u64_or("Created", 0u64)?
+            items.push(ContainerItem { id, short_id: short, name, image, state, status, dns_host, ports_text, created_unix })
         }
         items
     } catch {
@@ -153,6 +154,7 @@ pub fn parse_machines_list(body: [u8], domain: str) -> Vec<MachineItem> {
                         disk_allocated_bytes: el.u64_or("disk_allocated_bytes", 0u64)?,
                         snapshot_count: el.u64_or("snapshot_count", 0u64)?,
                         snapshots_allocated_bytes: el.u64_or("snapshots_allocated_bytes", 0u64)?,
+                        created_unix: el.u64_or("created_epoch_s", 0u64)?,
                     })
                 }
             }
@@ -179,6 +181,7 @@ pub fn parse_machine_snapshots(body: [u8]) -> Vec<MachineSnapshotItem> {
                         name,
                         logical_bytes: el.u64_or("logical_bytes", 0u64)?,
                         allocated_bytes: el.u64_or("allocated_bytes", 0u64)?,
+                        created_unix: el.u64_or("created_epoch_s", 0u64)?,
                     })
                 }
             }
@@ -212,6 +215,8 @@ pub fn parse_images_list(body: [u8]) -> Vec<ImageItem> {
             let id = el.str_or("Id", "")?
             let short = short_hex_id(id)
             let size = el.u64_or("Size", 0u64)?
+            let created_unix = el.u64_or("Created", 0u64)?
+            let arch = normalize_image_arch(el.str_or("Architecture", "")?)
             let pushed = false
             if el.opt_field("RepoTags")? is .Some(rt_c) {
                 if rt_c.kind()? == std.json.Kind.Array {
@@ -220,13 +225,13 @@ pub fn parse_images_list(body: [u8]) -> Vec<ImageItem> {
                         let .Some(tc) = rtc.next_elem()? else { break }
                         if tc.kind()? != std.json.Kind.Str { continue }
                         let (repo, tag) = split_image_tag(tc.as_str()?)
-                        items.push(ImageItem { id: id.clone(), short_id: short.clone(), repo, tag, size })
+                        items.push(ImageItem { id: id.clone(), short_id: short.clone(), repo, tag, size, created_unix, arch: arch.clone() })
                         pushed = true
                     }
                 }
             }
             if !pushed {
-                items.push(ImageItem { id, short_id: short, repo: "<none>", tag: "<none>", size })
+                items.push(ImageItem { id, short_id: short, repo: "<none>", tag: "<none>", size, created_unix, arch })
             }
         }
         items
@@ -249,6 +254,7 @@ pub fn parse_volumes_list(body: [u8]) -> Vec<VolumeItem> {
                         name: el.str_or("Name", "")?,
                         driver: el.str_or("Driver", "local")?,
                         mountpoint: el.str_or("Mountpoint", "")?,
+                        created_unix: parse_rfc3339_unix_s(el.str_or("CreatedAt", "")?),
                     })
                 }
             }

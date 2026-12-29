@@ -99,6 +99,15 @@ pub enum ContextMenuTarget {
     Snapshot { machine_name: str, snapshot_name: str, machine_running: bool },
 }
 
+@derive(std.Eq, std.Show)
+pub enum ConfirmDeleteTarget {
+    Container { id: str, name: str },
+    Machine { name: str },
+    Image { id: str, repo_tag: str },
+    Volume { name: str },
+    Snapshot { machine_name: str, snapshot_name: str },
+}
+
 @derive(std.Eq)
 pub struct ContainerItem {
     pub id: str = "",
@@ -109,6 +118,7 @@ pub struct ContainerItem {
     pub status: str = "",
     pub dns_host: str = "",
     pub ports_text: str = "",
+    pub created_unix: u64 = 0u64,
 }
 
 @derive(std.Eq, std.Show)
@@ -116,6 +126,7 @@ pub struct MachineSnapshotItem {
     pub name: str = "",
     pub logical_bytes: u64 = 0u64,
     pub allocated_bytes: u64 = 0u64,
+    pub created_unix: u64 = 0u64,
 }
 
 @derive(std.Eq)
@@ -132,6 +143,7 @@ pub struct MachineItem {
     pub snapshot_count: u64 = 0u64,
     pub snapshots_allocated_bytes: u64 = 0u64,
     pub snapshots: Vec<MachineSnapshotItem> = [],
+    pub created_unix: u64 = 0u64,
 }
 
 @derive(std.Eq)
@@ -141,6 +153,8 @@ pub struct ImageItem {
     pub repo: str = "",
     pub tag: str = "",
     pub size: u64 = 0u64,
+    pub created_unix: u64 = 0u64,
+    pub arch: str = "",
 }
 
 @derive(std.Eq)
@@ -148,6 +162,7 @@ pub struct VolumeItem {
     pub name: str = "",
     pub driver: str = "",
     pub mountpoint: str = "",
+    pub created_unix: u64 = 0u64,
 }
 
 @derive(std.Eq)
@@ -209,6 +224,7 @@ pub struct DashboardSnapshot {
     pub images: Vec<ImageItem> = [],
     pub volumes: Vec<VolumeItem> = [],
     pub storage: StorageSummary = StorageSummary {},
+    pub fetched_unix: u64 = 0u64,
 }
 
 pub enum BackendCmd {
@@ -304,9 +320,9 @@ pub enum GuiMsg {
     SnapNameInput(str),
     SnapCreateSubmit,
     SnapRestore { name: str, snapshot: str },
-    SnapDelete { name: str, snapshot: str },
-    DeleteImage(str),
-    DeleteVolume(str),
+    RequestDelete(ConfirmDeleteTarget),
+    CancelDelete,
+    ConfirmDelete,
     CompactStorage,
     StartRuntime,
     StopRuntime,

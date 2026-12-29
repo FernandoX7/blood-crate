@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+/// Stable `ui.Id` of the safe default `Cancel` button inside the delete confirmation alert sheet.
+pub fn confirm_cancel_btn_id() -> ui.Id {
+    ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("confirm_layer")
+        .child("confirm_center")
+        .child("mid")
+        .child("confirm_card")
+        .child("btns")
+        .child("cancel")
+}
+
+/// Returns true when the requested destructive deletion is currently permitted.
+pub fn can_request_delete(s: AppState, target: ConfirmDeleteTarget) -> bool {
+    match target {
+        .Container { id, .. } => !id.is_empty(),
+        .Machine { name } => !name.is_empty() && !machine_is_running(s, name),
+        .Image { id, .. } => !id.is_empty(),
+        .Volume { name } => !name.is_empty(),
+        .Snapshot { machine_name, snapshot_name } => {
+            !machine_name.is_empty() && !snapshot_name.is_empty() && !machine_is_running(s, machine_name)
+        },
+    }
+}
+
+/// Resolves localized alert title and body text naming the exact resource to be deleted.
+pub fn confirm_delete_title_body(
+    target: ConfirmDeleteTarget,
+    loc: bloodcrate_l10n.Locale,
+) -> (str, str) {
+    match target {
+        .Container { name, id } => {
+            let disp = if name.is_empty() { short_hex_id(id) } else { name }
+            (
+                bloodcrate_l10n.t(loc, "gui.confirm_delete_container_title"),
+                bloodcrate_l10n.t1(loc, "gui.confirm_delete_container_body", "name", disp),
+            )
+        },
+        .Machine { name } => (
+            bloodcrate_l10n.t(loc, "gui.confirm_delete_machine_title"),
+            bloodcrate_l10n.t1(loc, "gui.confirm_delete_machine_body", "name", name),
+        ),
+        .Image { repo_tag, id } => {
+            let disp = if repo_tag.is_empty() { short_hex_id(id) } else { repo_tag }
+            (
+                bloodcrate_l10n.t(loc, "gui.confirm_delete_image_title"),
+                bloodcrate_l10n.t1(loc, "gui.confirm_delete_image_body", "name", disp),
+            )
+        },
+        .Volume { name } => (
+            bloodcrate_l10n.t(loc, "gui.confirm_delete_volume_title"),
+            bloodcrate_l10n.t1(loc, "gui.confirm_delete_volume_body", "name", name),
+        ),
+        .Snapshot { machine_name, snapshot_name } => (
+            bloodcrate_l10n.t(loc, "gui.confirm_delete_snapshot_title"),
+            bloodcrate_l10n.t_args(loc, "gui.confirm_delete_snapshot_body", [
+                bloodcrate_l10n.arg("snapshot", snapshot_name),
+                bloodcrate_l10n.arg("machine", machine_name),
+            ]),
+        ),
+    }
+}
+
+/// Clears the active confirmation modal and dispatches the confirmed destructive `BackendCmd`.
+pub fn exec_confirm_delete(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    let pending = std.mem.replace<Option<ConfirmDeleteTarget>>(mut s.confirm_delete, Option<ConfirmDeleteTarget>.None)
+    let .Some(target) = move pending else { return }
+    match move target {
+        .Container { id, .. } => {
+            if !id.is_empty() {
+                out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Delete })
+            }
+        },
+        .Machine { name } => {
+            if !name.is_empty() && !machine_is_running(s, name) {
+                out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Delete })
+            }
+        },
+        .Image { id, .. } => {
+            if !id.is_empty() {
+                out_cmds.push(BackendCmd.ImageDelete { id })
+            }
+        },
+        .Volume { name } => {
+            if !name.is_empty() {
+                out_cmds.push(BackendCmd.VolumeDelete { name })
+            }
+        },
+        .Snapshot { machine_name, snapshot_name } => {
+            if !machine_name.is_empty() && !snapshot_name.is_empty() && !machine_is_running(s, machine_name) {
+                out_cmds.push(BackendCmd.MachineSnapshotDelete { name: machine_name, snapshot: snapshot_name })
+            }
+        },
+    }
+}
+
+/// Renders the native macOS matte-frosted delete confirmation alert sheet above all HUD layers.
+/// Focus starts on the safe `Cancel` button on open; `Escape` or outside backdrop click cancels;
+/// explicit click (or Tab + Enter/Space) on Blood Crimson `Delete` confirms destruction.
+pub fn draw_confirm_dialog_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let .Some(target) = state.confirm_delete else {
+        return
+    }
+    let loc = state.locale
+    let (title, body) = confirm_delete_title_body(target, loc)
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: Option<ui.Color>.Some(pal.bg_modal_scrim),
+    })
+    let clear_modal_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+    })
+    let pass_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+    })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets.all(TOK_SPACE_WORKSPACE_X),
+        radius: TOK_RADIUS_XL,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+        border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+        glass: ui.Glass.Flat,
+        frost: TOK_GLASS_FROST_OVERLAY,
+        shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+        shadow_dy: TOK_SHADOW_POPOVER_DY,
+        shadow_alpha: shadow_popover_alpha_for(state.theme),
+        enter_dy: TOK_TOOLTIP_ENTER_DY,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let badge_st = v.style(ui.Style {
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        bg: Option<ui.Color>.Some(pal.status_danger_bg),
+    })
+    let title_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_primary),
+        font: font_heading(),
+    })
+    let body_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_secondary),
+        font: font_body(),
+    })
+
+    v.stack("confirm_layer", ui.Box { style: scrim_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        // Full-viewport scrim click-to-cancel backdrop declared BEFORE the centered card.
+        v.rect("confirm_backdrop", ui.Box { style: clear_modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| match ev.kind {
+            .Down { .. } => ui.Reply<GuiMsg>.Send(GuiMsg.CancelDelete),
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+
+        v.col("confirm_center", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("top", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+            v.row("mid", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+                v.spacer("left", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+                v.col("confirm_card", ui.Box { style: card_st, w: ui.Sizing.Fixed { pt: TOK_CONFIRM_DIALOG_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_LG }) { mut v =>
+                    v.describe_dialog()
+                    v.describe_label(title)
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CancelDelete)
+                    v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start }) { mut v =>
+                        v.row("icon_box", ui.Box {
+                            style: badge_st,
+                            w: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                            h: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                            align: ui.Align.Center,
+                            justify: ui.Justify.Center,
+                        }) { mut v =>
+                            v.decorative()
+                            v.system_symbol("ic", "trash.fill", TOK_ICON_SIZE_MD, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.status_danger })
+                        }
+                        v.col("copy", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                            v.text("ttl", title, title_st)
+                            v.text("msg", body, body_st)
+                        }
+                    }
+                    v.row("btns", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, justify: ui.Justify.End, align: ui.Align.Center }) { mut v =>
+                        draw_action_btn(
+                            mut v,
+                            "cancel",
+                            bloodcrate_l10n.t(loc, "gui.action_cancel"),
+                            BtnSpec { variant: ActionVariant.Secondary, compact: false },
+                            pal,
+                            GuiMsg.CancelDelete,
+                            mut cursor,
+                        )
+                        draw_action_btn(
+                            mut v,
+                            "confirm",
+                            bloodcrate_l10n.t(loc, "gui.action_delete"),
+                            BtnSpec { variant: ActionVariant.Primary, compact: false },
+                            pal,
+                            GuiMsg.ConfirmDelete,
+                            mut cursor,
+                        )
+                    }
+                }
+                v.spacer("right", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+            }
+            v.spacer("bottom", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+        }
+    }
+}

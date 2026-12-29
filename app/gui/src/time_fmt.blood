@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const SECS_PER_MIN: u64 = 60u64
+priv const SECS_PER_HOUR: u64 = 3600u64
+priv const SECS_PER_DAY: u64 = 86400u64
+priv const SECS_PER_WEEK: u64 = 604800u64
+priv const SECS_PER_MONTH: u64 = 2592000u64
+priv const SECS_PER_YEAR: u64 = 31536000u64
+priv const MAX_IMAGE_ARCH_CACHE: u64 = 256u64
+
+/// Parses an RFC 3339 timestamp string (such as Docker Volume `CreatedAt`) into Unix epoch seconds.
+/// Returns `0` for empty, pre-epoch, or malformed timestamps without trapping.
+pub fn parse_rfc3339_unix_s(raw: str) -> u64 {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return 0u64
+    }
+    try {
+        let ts = std.time.parse_rfc3339(clean)?
+        if ts.ns <= 0i64 {
+            0u64
+        } else {
+            (ts.ns / 1000000000i64).to_u64()
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+    }
+}
+
+/// Formats a localized relative age (`"Just now"`, `"12m ago"`, `"3h ago"`, `"5 days ago"`,
+/// or Spanish equivalents) from Unix epoch seconds. Returns `""` when `created_unix == 0`
+/// or `now_unix == 0`; clamps future clock skew safely to `"Just now"` without underflow.
+pub fn format_relative_age(
+    now_unix: u64,
+    created_unix: u64,
+    loc: bloodcrate_l10n.Locale,
+) -> str {
+    if created_unix == 0u64 || now_unix == 0u64 {
+        return ""
+    }
+    if created_unix >= now_unix {
+        return bloodcrate_l10n.t(loc, "gui.age_just_now")
+    }
+    let diff = now_unix - created_unix
+    if diff < SECS_PER_MIN {
+        bloodcrate_l10n.t(loc, "gui.age_just_now")
+    } else if diff < SECS_PER_HOUR {
+        let mins = diff / SECS_PER_MIN
+        bloodcrate_l10n.t1(loc, "gui.age_minutes", "n", "$mins")
+    } else if diff < SECS_PER_DAY {
+        let hrs = diff / SECS_PER_HOUR
+        bloodcrate_l10n.t1(loc, "gui.age_hours", "n", "$hrs")
+    } else if diff < SECS_PER_WEEK {
+        bloodcrate_l10n.format_count(loc, "gui.age_days", diff / SECS_PER_DAY)
+    } else if diff < SECS_PER_MONTH {
+        bloodcrate_l10n.format_count(loc, "gui.age_weeks", diff / SECS_PER_WEEK)
+    } else if diff < SECS_PER_YEAR {
+        bloodcrate_l10n.format_count(loc, "gui.age_months", diff / SECS_PER_MONTH)
+    } else {
+        bloodcrate_l10n.format_count(loc, "gui.age_years", diff / SECS_PER_YEAR)
+    }
+}
+
+/// Formats `"Created <age>"` / `"Creado <age>"`, or `""` when timestamp metadata is unavailable.
+pub fn format_created_age(
+    now_unix: u64,
+    created_unix: u64,
+    loc: bloodcrate_l10n.Locale,
+) -> str {
+    let age = format_relative_age(now_unix, created_unix, loc)
+    if age.is_empty() {
+        return ""
+    }
+    bloodcrate_l10n.t1(loc, "gui.created_age_fmt", "age", age)
+}
+
+/// Normalizes Docker image `Architecture` strings to canonical compact labels (`"amd64"` / `"arm64"`).
+pub fn normalize_image_arch(raw: str) -> str {
+    let clean = raw.trim()
+    if clean == "amd64" || clean == "x86_64" {
+        "amd64"
+    } else if clean == "arm64" || clean == "aarch64" {
+        "arm64"
+    } else {
+        ""
+    }
+}
+
+/// Returns true when the container image targets x86_64 (`amd64`), which runs under Apple Silicon Rosetta.
+pub fn is_rosetta_image_arch(arch: str) -> bool {
+    arch == "amd64" || arch == "x86_64"
+}
+
+pub struct ImageArchEntry {
+    pub id: str,
+    pub arch: str,
+}
+
+/// Bounded in-memory cache mapping immutable Docker image IDs (`sha256:...`) to normalized architecture
+/// so `/images/<id>/json` is queried at most once per image lifetime (zero steady-state polling overhead).
+pub struct ImageArchCache {
+    pub entries: Vec<ImageArchEntry> = [],
+}
+
+pub fn ImageArchCache.lookup(c: ImageArchCache, id: str) -> Option<str> {
+    if id.is_empty() {
+        return Option<str>.None
+    }
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].id == id {
+            return Option<str>.Some(c.entries[i].arch.clone())
+        }
+    }
+    Option<str>.None
+}
+
+pub fn ImageArchCache.insert(mut c: ImageArchCache, id: str, arch: str) {
+    if id.is_empty() {
+        return
+    }
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].id == id {
+            c.entries[i].arch = arch.clone()
+            return
+        }
+    }
+    if c.entries.len() >= MAX_IMAGE_ARCH_CACHE {
+        c.entries.clear()
+    }
+    c.entries.push(ImageArchEntry { id: id.clone(), arch: arch.clone() })
+}

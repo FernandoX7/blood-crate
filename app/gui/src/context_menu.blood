@@ -117,7 +117,7 @@ pub fn resolve_context_menu_action(
             } else if action_id == "copy_id" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
             } else if action_id == "delete" {
-                Option<GuiMsg>.Some(GuiMsg.ContainerAct { id: id.clone(), op: ContainerOp.Delete })
+                Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: id.clone(), name: name.clone() }))
             } else {
                 Option<GuiMsg>.None
             }
@@ -136,7 +136,7 @@ pub fn resolve_context_menu_action(
             } else if action_id == "copy_dns" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(dns_host.clone()))
             } else if action_id == "delete" && !running {
-                Option<GuiMsg>.Some(GuiMsg.MachineAct { name: name.clone(), op: MachineOp.Delete })
+                Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name: name.clone() }))
             } else {
                 Option<GuiMsg>.None
             }
@@ -147,7 +147,7 @@ pub fn resolve_context_menu_action(
             } else if action_id == "copy_id" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
             } else if action_id == "delete" {
-                Option<GuiMsg>.Some(GuiMsg.DeleteImage(id.clone()))
+                Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Image { id: id.clone(), repo_tag: repo_tag.clone() }))
             } else {
                 Option<GuiMsg>.None
             }
@@ -156,7 +156,7 @@ pub fn resolve_context_menu_action(
             if action_id == "copy_name" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
             } else if action_id == "delete" {
-                Option<GuiMsg>.Some(GuiMsg.DeleteVolume(name.clone()))
+                Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Volume { name: name.clone() }))
             } else {
                 Option<GuiMsg>.None
             }
@@ -167,7 +167,10 @@ pub fn resolve_context_menu_action(
             } else if action_id == "copy_name" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(snapshot_name.clone()))
             } else if action_id == "delete" && !machine_running {
-                Option<GuiMsg>.Some(GuiMsg.SnapDelete { name: machine_name.clone(), snapshot: snapshot_name.clone() })
+                Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Snapshot {
+                    machine_name: machine_name.clone(),
+                    snapshot_name: snapshot_name.clone(),
+                }))
             } else {
                 Option<GuiMsg>.None
             }
@@ -317,7 +320,6 @@ pub fn draw_context_menu_overlay(
         state.window_w,
         state.window_h,
     )
-    let rim = glass_rim_for(state.theme)
     let modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
     let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
     let panel_st = v.style(ui.Style {
@@ -329,12 +331,11 @@ pub fn draw_context_menu_overlay(
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
         border: Option<ui.Color>.Some(pal.glass_rim_overlay),
-        glass: ui.Glass.Surface,
-        glass_rim: Option<ui.GlassRim>.Some(rim),
+        glass: ui.Glass.Flat,
         frost: TOK_GLASS_FROST_OVERLAY,
         shadow_blur: TOK_SHADOW_POPOVER_BLUR,
         shadow_dy: TOK_SHADOW_POPOVER_DY,
-        shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
+        shadow_alpha: shadow_popover_alpha_for(state.theme),
         transition: motion_transition(TOK_MOTION_FAST_MS),
     })
 

@@ -103,6 +103,7 @@ priv fn write_machine_info_json(mut w: std.json.Writer, m: MachineInfo) {
     w.field_u64("disk_allocated_bytes", m.disk_allocated_bytes)
     w.field_u64("snapshot_count", m.snapshot_count)
     w.field_u64("snapshots_allocated_bytes", m.snapshots_allocated_bytes)
+    w.field_u64("created_epoch_s", m.created_epoch_s)
     w.end_object()
 }
 
@@ -298,6 +299,7 @@ pub fn handle_machine_control_route(
                     w.field_str("name", sn.name)
                     w.field_u64("logical_bytes", sn.logical_bytes)
                     w.field_u64("allocated_bytes", sn.allocated_bytes)
+                    w.field_u64("created_epoch_s", sn.created_epoch_s)
                     w.end_object()
                 }
                 w.end_array()
