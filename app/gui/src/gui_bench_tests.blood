@@ -72,8 +72,8 @@ pub fn bench_gui_parse_http_head(mut b: std.perf.Bencher) -> u64 {
     let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
     let acc: u64 = 0u64
     while b.step() {
-        let (st, chkd) = parse_http_head(head)
-        acc = acc.wrapping_add(st.to_u64() + (if chkd { 1u64 } else { 0u64 }))
+        let hm = parse_http_head(head)
+        acc = acc.wrapping_add(hm.status.to_u64() + (if hm.is_chunked { 1u64 } else { 0u64 }))
     }
     acc
 }

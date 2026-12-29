@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn write_raw_mock(cli: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Poll } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let _ = send_all_nb(cli, b, 2000u64)
+}
+
+priv fn run_framing_mock_server(
+    sock_path: str,
+    ready_sink: std.sync.Sink<bool>,
+    stop_srv: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let listener = try { std.sys.Unix.listen(sock_path, 16i32)? } catch {
+        std.sys.IoError { .. } => { let _ = ready_sink.try_send(false); return }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ready_sink.try_send(true)
+    while !stop_srv.load(std.sync.Ordering.Acquire) {
+        let _ = poll_fd_wait_ns(listener, PollDir.Read, 30000000u64)
+        let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+        let .Some(cli) = move cli_opt else { continue }
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let req = std.bytes.Bytes.new()
+        for _i in 0u64..40u64 {
+            let _ = try { let _ = std.sys.Net.recv_upto(cli, mut req, 4096u64)?; true } catch { std.sys.IoError { .. } => false }
+            if find_header_end(req.view_of()) is .Some(_) { break }
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 20000000u64)
+        }
+        let txt = std.text.from_utf8_lossy(req.view_of())
+        if txt.starts_with("GET /cl-hold ") {
+            let body = r#"{"ok":"cl"}"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+            // Deliberately hold socket open; client must finish immediately on Content-Length.
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 1500000000u64)
+        } else if txt.starts_with("GET /chunked-hold ") {
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"a\":1\r\n1\r\n}\r\n0\r\n\r\n")
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 1500000000u64)
+        } else if txt.starts_with("GET /no-content ") {
+            write_raw_mock(cli, "HTTP/1.1 204 No Content\r\n\r\n")
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 1500000000u64)
+        } else if txt.starts_with("GET /cl-trunc ") {
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"cut\":true}")
+        } else if txt.starts_with("GET /chunk-trunc ") {
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n")
+        }
+        std.sys.Net.close_quiet(move cli)
+    }
+}
+
+test "http_client_content_length_and_chunked_finish_immediately_without_peer_close" {
+    // Pure header parsing edge cases.
+    let h1 = parse_http_head(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n")
+    assert h1.status == 200u16 && !h1.is_chunked && h1.content_length == Option<u64>.Some(128u64)
+    let h2 = parse_http_head(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n")
+    assert h2.status == 200u16 && h2.is_chunked && h2.content_length is .None
+    let h3 = parse_http_head(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n")
+    assert h3.content_length is .None
+    let h4 = parse_http_head(b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999999999999\r\n")
+    assert h4.content_length is .None
+
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let sock = "/tmp/bc-gui-frame-${bloodcrate_sys_darwin.current_pid()}-${(std.perf.now_ns() + 131u64) % 1000000u64}.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let stop_srv = std.sync.Atomic.new<bool>(false)
+        scope {
+            let srv = fork {
+                let rs = ready.sink()
+                defer std.sync.Sink.release(move rs)
+                run_framing_mock_server(sock, rs, stop_srv)
+            }
+            assert (match ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
+
+            let t0 = std.perf.now_ns()
+            let r_cl = gui_http_request(sock, "GET", "/cl-hold", b"", 2500u64)
+            let dt_cl_ms = (std.perf.now_ns() - t0) / 1000000u64
+            assert dt_cl_ms < 500u64
+            match r_cl {
+                .Ok(r) => assert r.status == 200u16 && std.text.from_utf8_lossy(r.body.view_of()) == r#"{"ok":"cl"}"#,
+                .Err(_) => assert false,
+            }
+
+            let t1 = std.perf.now_ns()
+            let r_ch = gui_http_request(sock, "GET", "/chunked-hold", b"", 2500u64)
+            let dt_ch_ms = (std.perf.now_ns() - t1) / 1000000u64
+            assert dt_ch_ms < 500u64
+            match r_ch {
+                .Ok(r) => assert r.status == 200u16 && std.text.from_utf8_lossy(r.body.view_of()) == r#"{"a":1}"#,
+                .Err(_) => assert false,
+            }
+
+            let t2 = std.perf.now_ns()
+            let r_nc = gui_http_request(sock, "GET", "/no-content", b"", 2500u64)
+            let dt_nc_ms = (std.perf.now_ns() - t2) / 1000000u64
+            assert dt_nc_ms < 500u64
+            match r_nc {
+                .Ok(r) => assert r.status == 204u16 && r.body.is_empty(),
+                .Err(_) => assert false,
+            }
+
+            // Truncated Content-Length or chunked body must fail with "eof" instead of returning corrupt partial JSON.
+            assert gui_http_request(sock, "GET", "/cl-trunc", b"", 1500u64) is .Err("eof")
+            assert gui_http_request(sock, "GET", "/chunk-trunc", b"", 1500u64) is .Err("eof")
+
+            stop_srv.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv fn run_fault_snapshot_server(
+    sock_path: str,
+    ready_sink: std.sync.Sink<bool>,
+    stop_srv: std.sync.Atomic<bool>,
+    mode: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let listener = try { std.sys.Unix.listen(sock_path, 16i32)? } catch {
+        std.sys.IoError { .. } => { let _ = ready_sink.try_send(false); return }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = ready_sink.try_send(true)
+    while !stop_srv.load(std.sync.Ordering.Acquire) {
+        let _ = poll_fd_wait_ns(listener, PollDir.Read, 30000000u64)
+        let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }
+        let .Some(cli) = move cli_opt else { continue }
+        let _ = try { std.sys.Net.set_nonblocking(cli, true)?; true } catch { std.sys.IoError { .. } => false }
+        let req = std.bytes.Bytes.new()
+        for _i in 0u64..40u64 {
+            let _ = try { let _ = std.sys.Net.recv_upto(cli, mut req, 4096u64)?; true } catch { std.sys.IoError { .. } => false }
+            if find_header_end(req.view_of()) is .Some(_) { break }
+            let _ = poll_fd_wait_ns(cli, PollDir.Read, 20000000u64)
+        }
+        let m = mode.load(std.sync.Ordering.Acquire)
+        let txt = std.text.from_utf8_lossy(req.view_of())
+        if txt.starts_with("GET /_bloodcrate/status ") {
+            if m == 2u64 {
+                write_raw_mock(cli, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            } else {
+                let dready = if m == 3u64 { "false" } else { "true" }
+                let b = "{\"version\":\"0.1.0\",\"daemon_pid\":42,\"vm_running\":true,\"vm_pid\":43,\"cpus\":2,\"memory_mib\":2048,\"docker_ready\":$dready,\"dns_port\":10053,\"dns_domain\":\"bloodcrate.local\",\"forwarded_ports\":[]}"
+                write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+            }
+        } else if m == 1u64 {
+            // Simulate transient proxy errors across all secondary list endpoints.
+            write_raw_mock(cli, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        } else if txt.starts_with("GET /_bloodcrate/machines/m1/snapshots ") {
+            let b = r#"{"snapshots":[{"name":"clean","logical_bytes":1024,"allocated_bytes":512}]}"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else if txt.starts_with("GET /_bloodcrate/machines ") {
+            let b = r#"{"machines":[{"name":"m1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":1048576,"disk_allocated_bytes":65536,"snapshot_count":1}]}"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else if txt.starts_with("GET /_bloodcrate/df ") {
+            let b = r#"{"docker":{"available":true,"images_count":1,"images_size":4096,"containers_count":1,"volumes_count":1},"docker_vm_running":true,"docker_disk_logical":1048576,"docker_disk_allocated":65536,"machines":[],"total_logical_bytes":2097152,"total_allocated_bytes":131072}"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else if txt.starts_with("GET /containers/json") {
+            let b = r#"[{"Id":"c10000000000","Image":"alpine:latest","State":"running","Status":"Up 10s","Names":["/demo"],"Ports":[]}]"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else if txt.starts_with("GET /images/json") {
+            let b = r#"[{"Id":"sha256:112233445566","RepoTags":["alpine:latest"],"Size":4096}]"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else if txt.starts_with("GET /volumes") {
+            let b = r#"{"Volumes":[{"Name":"v1","Driver":"local","Mountpoint":"/var/lib/docker/volumes/v1"}]}"#
+            write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
+        } else {
+            write_raw_mock(cli, "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        }
+        std.sys.Net.close_quiet(move cli)
+    }
+}
+
+test "snapshot_fetch_preserves_lists_on_transient_errors_and_clears_on_real_offline" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let sock = "/tmp/bc-gui-snapf-${bloodcrate_sys_darwin.current_pid()}-${(std.perf.now_ns() + 277u64) % 1000000u64}.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let stop_srv = std.sync.Atomic.new<bool>(false)
+        let mode = std.sync.Atomic.new<u64>(0u64)
+        let cfg = BackendConfig {
+            root_dir: "/tmp", docker_sock: sock.clone(), daemon_log: "/tmp/bc-gui-snapf.log",
+            home_dir: "/tmp", ssh_auth_sock: "", is_default_root: false, wake_write_fd: -1i32,
+        }
+        scope {
+            let srv = fork {
+                let rs = ready.sink()
+                defer std.sync.Sink.release(move rs)
+                run_fault_snapshot_server(sock, rs, stop_srv, mode)
+            }
+            assert (match ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
+
+            let misses: u64 = 0u64
+            // 1. Healthy poll populates all lists.
+            let s0 = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut misses)
+            assert misses == 0u64 && s0.telemetry.connected && s0.telemetry.docker_ready
+            assert s0.containers.len() == 1u64 && s0.machines.len() == 1u64 && s0.machines[0u64].snapshots.len() == 1u64
+            assert s0.images.len() == 1u64 && s0.volumes.len() == 1u64 && s0.storage.docker_available
+
+            // 2. Transient 502 errors on containers/machines/images/volumes/df preserve every prior list.
+            mode.store(1u64, std.sync.Ordering.Release)
+            let s1 = fetch_dashboard_snapshot_tracked(cfg, true, s0, mut misses)
+            assert s1.telemetry.connected && s1.containers.len() == 1u64 && s1.containers[0u64].name == "demo"
+            assert s1.machines.len() == 1u64 && s1.machines[0u64].snapshots.len() == 1u64
+            assert s1.images.len() == 1u64 && s1.volumes.len() == 1u64 && s1.storage.docker_available
+
+            // 3. Transient 503 on /_bloodcrate/status preserves prev during grace (1st & 2nd misses), offline on 3rd.
+            mode.store(2u64, std.sync.Ordering.Release)
+            let s2a = fetch_dashboard_snapshot_tracked(cfg, false, s1, mut misses)
+            assert misses == 1u64 && s2a.telemetry.connected && s2a.containers.len() == 1u64
+            let s2b = fetch_dashboard_snapshot_tracked(cfg, false, s2a, mut misses)
+            assert misses == 2u64 && s2b.telemetry.connected && s2b.containers.len() == 1u64
+            let s2c = fetch_dashboard_snapshot_tracked(cfg, false, s2b, mut misses)
+            assert misses == 0u64 && !s2c.telemetry.connected && s2c.containers.is_empty()
+
+            // 4. Genuine 200 status with docker_ready == false clears containers/images/volumes while keeping machines.
+            mode.store(3u64, std.sync.Ordering.Release)
+            let s3 = fetch_dashboard_snapshot_tracked(cfg, true, s1, mut misses)
+            assert s3.telemetry.connected && !s3.telemetry.docker_ready
+            assert s3.containers.is_empty() && s3.images.is_empty() && s3.volumes.is_empty()
+            assert s3.machines.len() == 1u64
+
+            // 5. Hard connect failure (nonexistent socket) goes offline immediately without grace delay.
+            let dead_cfg = BackendConfig { docker_sock: "/tmp/bc-gui-nonexistent-sock-9999.sock", ..cfg.clone() }
+            let s4 = fetch_dashboard_snapshot_tracked(dead_cfg, false, s1, mut misses)
+            assert !s4.telemetry.connected && s4.containers.is_empty() && misses == 0u64
+
+            stop_srv.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}
+
+priv struct UxSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_ux_scene(mut sc: ui.Scene<GuiMsg>, mut sh: ui.FakeShell, mut h: UxSceneHarness, ev: ui.Input) {
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    sc.input_with(
+        mut h, ev, |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_ux_rect(mut sc: ui.Scene<GuiMsg>, mut sh: ui.FakeShell, mut h: UxSceneHarness, r: ui.Rect) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Down { x: cx, y: cy })
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Up { x: cx, y: cy })
+}
+
+test "appearance_3way_live_sync_macos_locale_and_select_dropdown_ux" {
+    // 1. System locale resolution falls back to macOS NSLocale.preferredLanguages when env vars are unset.
+    assert resolve_system_locale(.None, .None, .None, Option<str>.Some("es-MX")) == bloodcrate_l10n.Locale.Es
+    assert resolve_system_locale(.None, .None, .None, Option<str>.Some("es-419")) == bloodcrate_l10n.Locale.Es
+    assert resolve_system_locale(.None, .None, .None, Option<str>.Some("en-US")) == bloodcrate_l10n.Locale.En
+    assert resolve_system_locale(.None, .None, .None, Option<str>.Some("fr-FR")) == bloodcrate_l10n.Locale.En
+    assert resolve_system_locale(.None, .None, Option<str>.Some("en_US.UTF-8"), Option<str>.Some("es-MX")) == bloodcrate_l10n.Locale.En
+
+    if std.os.macos() {
+        provide { bloodcrate_sys_darwin.DarwinNative } {
+            let pref = bloodcrate_sys_darwin.preferred_language()
+            assert pref is .Some(_)
+            if pref is .Some(tag) {
+                assert !tag.is_empty()
+            }
+        }
+    }
+
+    // 2. Scene test for Settings -> 3-way Appearance (System|Light|Dark) and Language select dropdown.
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = UxSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.tab = GuiTab.Settings
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // Topbar must have no Light/Spanish toggle buttons.
+    assert sc.rect_of(ui.Id.root().child("root").child("main").child("topbar").child("tb_r")) is .None
+
+    // Live OS appearance change updates effective theme when on ThemePref.System, ignored when overridden to Light.
+    assert h.state.theme_pref == ThemePref.System && h.state.theme == ThemeMode.Dark
+    apply_backend_event(mut h.state, BackendEvent.SystemAppearanceChanged { dark: false })
+    assert h.state.theme == ThemeMode.Light
+    let ctrl = ui.Id.root().child("root").child("main").child("body").child("set_scroll").child("ctrl_card")
+    let .Some(sr) = sc.rect_of(ctrl.child("th_r").child("th_seg")) else { assert false; return }
+    let third = sr.w / 3.0
+    click_ux_rect(mut sc, mut sh, mut h, ui.Rect { x: sr.x + third + third, y: sr.y, w: third, h: sr.h })
+    assert h.state.theme_pref == ThemePref.Dark && h.state.theme == ThemeMode.Dark
+    apply_backend_event(mut h.state, BackendEvent.SystemAppearanceChanged { dark: false })
+    assert h.state.theme == ThemeMode.Dark
+    click_ux_rect(mut sc, mut sh, mut h, ui.Rect { x: sr.x, y: sr.y, w: third, h: sr.h })
+    assert h.state.theme_pref == ThemePref.System && h.state.theme == ThemeMode.Light
+
+    // Open ui.kit.select language dropdown, pick Spanish (index 2), reopen & close with Escape, reopen & close on tab switch.
+    let lg_sel = ctrl.child("lg_r").child("lg_wrap").child("lg_sel")
+    let .Some(tr) = sc.rect_of(lg_sel.child("trigger").child("action")) else { assert false; return }
+    assert !h.state.lang_menu_open
+    click_ux_rect(mut sc, mut sh, mut h, tr)
+    assert h.state.lang_menu_open
+    assert sc.rect_of(lg_sel.child("menu").index(0u64).child("item")) is .Some(_)
+    assert sc.rect_of(lg_sel.child("menu").index(1u64).child("item")) is .Some(_)
+    let .Some(es_r) = sc.rect_of(lg_sel.child("menu").index(2u64).child("item")) else { assert false; return }
+    h.state.menubar_dirty = false
+    click_ux_rect(mut sc, mut sh, mut h, es_r)
+    assert !h.state.lang_menu_open && h.state.locale_pref == LocalePref.Es && h.state.locale == bloodcrate_l10n.Locale.Es && h.state.menubar_dirty
+
+    // Reopen and close via Escape.
+    let .Some(tr2) = sc.rect_of(lg_sel.child("trigger").child("action")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, tr2)
+    assert h.state.lang_menu_open
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.lang_menu_open
+
+    // Reopen and close via tab switch.
+    click_ux_rect(mut sc, mut sh, mut h, tr2)
+    assert h.state.lang_menu_open
+    let .Some(nav_c) = sc.rect_of(ui.Id.root().child("root").child("sidebar").child("nav_c")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, nav_c)
+    assert h.state.tab == GuiTab.Containers && !h.state.lang_menu_open
+}
+
+test "drawer_drag_resize_cursor_expand_restore_autofocus_and_vm_shell_ergonomics" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = UxSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 1. Click container row Terminal button -> opens terminal, auto-focuses screen_wrap, no cmdbar/hint.
+    let body = ui.Id.root().child("root").child("main").child("body")
+    let .Some(sh_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("sh")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, sh_r)
+    assert h.state.detail_mode == ContainerDetailMode.Terminal
+    apply_backend_event(mut h.state, BackendEvent.TermStatus { session_id: h.state.term_session_id, open: true, connected: true, label: "web" })
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let drawer = body.child("term_drawer")
+    assert sc.rect_of(drawer.child("cmdbar")) is .None
+    assert sc.rect_of(drawer.child("hint")) is .None
+
+    // Direct typing immediately reaches PTY via auto-focus without extra click!
+    h.out_cmds.clear()
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Commit { text: "pwd" })
+    assert h.out_cmds.len() == 1u64
+    let typed_ok = match h.out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "pwd",
+        _ => false,
+    }
+    assert typed_ok
+
+    // 2. Hover top splitter -> ResizeNS cursor; leave -> Default cursor.
+    let .Some(sp_r) = sc.rect_of(drawer.child("splitter")) else { assert false; return }
+    let (spx, spy) = (sp_r.x + sp_r.w / 2.0, sp_r.y + sp_r.h / 2.0)
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Move { x: spx, y: spy })
+    assert h.state.splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.ResizeNS
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Move { x: spx, y: 12.0 })
+    assert !h.state.splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    // 3. Drag splitter UP 140 pt -> drawer grows, vt rows increase, BackendCmd.TermResize emitted!
+    let rows_before = h.state.term_state.rows
+    let h_before = effective_detail_panel_h(h.state)
+    h.out_cmds.clear()
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Down { x: spx, y: spy })
+    assert h.state.detail_dragging && desired_pointer_cursor(h.state) == ui.PointerCursor.ResizeNS
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Move { x: spx, y: spy - 140.0 })
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Up { x: spx, y: spy - 140.0 })
+    assert !h.state.detail_dragging
+    assert effective_detail_panel_h(h.state) > h_before + 100.0
+    assert h.state.term_state.rows > rows_before
+    let saw_drag_resize = for c in h.out_cmds {
+        if c is .TermResize { rows, .. } {
+            if rows == h.state.term_state.rows { break true }
+        }
+    } else { false }
+    assert saw_drag_resize
+
+    // 4. One-click Expand fills workspace (hides container header/list) & emits TermResize; Escape restores split, next Escape closes.
+    let rows_split = h.state.term_state.rows
+    h.out_cmds.clear()
+    let .Some(exp_r) = sc.rect_of(drawer.child("hdr").child("rhs").child("exp")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, exp_r)
+    assert h.state.detail_expanded && sc.rect_of(body.child("c_list")) is .None && sc.rect_of(body.child("c_hdr")) is .None
+    assert h.state.term_state.rows > rows_split
+    let saw_exp_resize = for c in h.out_cmds {
+        if c is .TermResize { rows, .. } {
+            if rows == h.state.term_state.rows { break true }
+        }
+    } else { false }
+    assert saw_exp_resize
+
+    // Clicking Restore Split returns to split view and restores c_list + splitter.
+    let .Some(rest_r) = sc.rect_of(drawer.child("hdr").child("rhs").child("exp")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, rest_r)
+    assert !h.state.detail_expanded && sc.rect_of(body.child("c_list")) is .Some(_) && sc.rect_of(drawer.child("splitter")) is .Some(_)
+
+    // Re-expand, move focus off screen_wrap (click cpy button), then Escape #1 restores split and Escape #2 closes drawer.
+    let .Some(exp_r2) = sc.rect_of(drawer.child("hdr").child("rhs").child("exp")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, exp_r2)
+    assert h.state.detail_expanded
+    let .Some(cpy_r) = sc.rect_of(drawer.child("hdr").child("rhs").child("cpy")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, cpy_r)
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.detail_expanded && h.state.detail_mode == ContainerDetailMode.Terminal
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.detail_mode == ContainerDetailMode.None
+
+    // 5. Logs drawer also supports drag-resize and Expand / Restore Split.
+    let .Some(logs_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("logs")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, logs_r)
+    assert h.state.detail_mode == ContainerDetailMode.Logs
+    let ldrawer = body.child("log_drawer")
+    assert sc.rect_of(ldrawer.child("splitter")) is .Some(_)
+    let .Some(lexp) = sc.rect_of(ldrawer.child("hdr").child("btns").child("exp")) else { assert false; return }
+    click_ux_rect(mut sc, mut sh, mut h, lexp)
+    assert h.state.detail_expanded && sc.rect_of(body.child("c_list")) is .None
+    step_ux_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.detail_expanded && h.state.detail_mode == ContainerDetailMode.Logs
+
+    // 6. Headless Runner exercises sync_pointer_cursor + Settings 3-way Appearance & Language dropdown cleanly.
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+        defer runner.close()
+        let rstate = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        rstate.snap = sample_snapshot()
+        rstate.detail_mode = ContainerDetailMode.Terminal
+        rstate.splitter_hovered = true
+        let _ = runner.next(
+            mut rstate,
+            |s, mut sh| shell_app(s, mut sh),
+            |_id, s, mut v| draw_app(s, mut v),
+            |mut s, move msg, mut cmds| { let o: Vec<BackendCmd> = []; update_app(mut s, move msg, mut cmds, mut o) },
+        )
+        sync_pointer_cursor(mut runner, rstate)
+        rstate.splitter_hovered = false
+        sync_pointer_cursor(mut runner, rstate)
+    }
+}

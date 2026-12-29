@@ -269,3 +269,9 @@ int32_t bc_darwin_system_is_dark(void) {
 int32_t bc_darwin_prefers_reduced_motion(void) {
     return 0;
 }
+
+int32_t bc_darwin_preferred_language(uint8_t *out_buf, size_t out_cap) {
+    (void)out_buf;
+    (void)out_cap;
+    return 0;
+}

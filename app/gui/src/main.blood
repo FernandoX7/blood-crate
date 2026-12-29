@@ -4,8 +4,7 @@ namespace bloodcrate_gui
 pub struct GuiOpts {
     pub data_dir: str = "",
     pub locale_override: Option<bloodcrate_l10n.Locale> = Option<bloodcrate_l10n.Locale>.None,
-    pub theme: ThemeMode = ThemeMode.Dark,
-    pub theme_explicit: bool = false,
+    pub theme_pref: ThemePref = ThemePref.System,
     pub initial_tab: GuiTab = GuiTab.Containers,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
     pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
@@ -36,8 +35,13 @@ pub fn parse_gui_args(args: Vec<str>) -> GuiOpts {
             } else if a == "--locale" {
                 opts.locale_override = Option<bloodcrate_l10n.Locale>.Some(bloodcrate_l10n.negotiate_locale(v))
             } else if a == "--theme" {
-                opts.theme = if v == "light" { ThemeMode.Light } else { ThemeMode.Dark }
-                opts.theme_explicit = true
+                opts.theme_pref = if v == "light" {
+                    ThemePref.Light
+                } else if v == "dark" {
+                    ThemePref.Dark
+                } else {
+                    ThemePref.System
+                }
             } else if a == "--tab" {
                 if v == "machines" {
                     opts.initial_tab = GuiTab.Machines
@@ -71,15 +75,34 @@ pub fn parse_gui_args(args: Vec<str>) -> GuiOpts {
     opts
 }
 
-priv fn detect_gui_locale(override_opt: Option<bloodcrate_l10n.Locale>) -> bloodcrate_l10n.Locale needs { std.sys.Env } {
-    if override_opt is .Some(loc) {
-        return loc
-    }
-    bloodcrate_l10n.detect_locale(
+priv fn detect_system_gui_locale() -> bloodcrate_l10n.Locale needs {
+    std.sys.Env,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    resolve_system_locale(
         std.sys.Env.var("LC_ALL"),
         std.sys.Env.var("LC_MESSAGES"),
         std.sys.Env.var("LANG"),
+        bloodcrate_sys_darwin.preferred_language(),
     )
+}
+
+pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
+    if state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {
+        ui.PointerCursor.ResizeNS
+    } else {
+        ui.PointerCursor.Default
+    }
+}
+
+priv fn sync_pointer_cursor(
+    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
+    state: AppState,
+) needs { ui.WindowHost } {
+    let want = desired_pointer_cursor(state)
+    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+        let _ = win.set_cursor(want)
+    })
 }
 
 pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
@@ -281,7 +304,13 @@ priv fn flush_clipboard_io(
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative, ui.WindowHost } {
         let opts = parse_gui_args(std.os.args())
-        let locale = detect_gui_locale(opts.locale_override)
+        let sys_locale = detect_system_gui_locale()
+        let locale_pref = match opts.locale_override {
+            .Some(bloodcrate_l10n.Locale.En) => LocalePref.En,
+            .Some(bloodcrate_l10n.Locale.Es) => LocalePref.Es,
+            .None => LocalePref.System,
+        }
+        let locale = resolve_locale(locale_pref, sys_locale)
         if opts.show_help {
             let line = "${bloodcrate_l10n.t(locale, "gui.app_title")} (${bloodcrate_core.VERSION})\n"
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
@@ -336,14 +365,13 @@ pub fn main() -> u8 {
         let term_sink = term_ch.sink()
         defer std.sync.Sink.release(move term_sink)
 
-        let init_theme = if opts.theme_explicit {
-            opts.theme
-        } else if bloodcrate_sys_darwin.system_is_dark() {
-            ThemeMode.Dark
-        } else {
-            ThemeMode.Light
-        }
+        let sys_dark = bloodcrate_sys_darwin.system_is_dark()
+        let init_theme = resolve_theme_mode(opts.theme_pref, sys_dark)
         let state = AppState.new(locale, init_theme)
+        state.theme_pref = opts.theme_pref
+        state.system_is_dark = sys_dark
+        state.locale_pref = locale_pref
+        state.system_locale = sys_locale
         state.reduced_motion = bloodcrate_sys_darwin.prefers_reduced_motion()
         state.tab = opts.initial_tab
         state.window_w = opts.window_w
@@ -413,6 +441,17 @@ pub fn main() -> u8 {
                 |mut s, move msg, mut cmds| {
                     let out_cmds: Vec<BackendCmd> = []
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
+                    if s.theme_pref == ThemePref.System {
+                        let live_dark = bloodcrate_sys_darwin.system_is_dark()
+                        if live_dark != s.system_is_dark {
+                            s.system_is_dark = live_dark
+                            let resolved = resolve_theme_mode(s.theme_pref, live_dark)
+                            if resolved != s.theme {
+                                s.theme = resolved
+                                s.term_state.sync_theme(resolved)
+                            }
+                        }
+                    }
                     let _ = drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
                     sync_toast_deadline(mut s)
@@ -434,6 +473,7 @@ pub fn main() -> u8 {
                 }
                 sync_toast_deadline(mut state)
                 flush_clipboard_io(runner, mut state, term_sink, term_wake)
+                sync_pointer_cursor(mut runner, state)
                 sync_menubar_if_needed(mut state)
             }
 

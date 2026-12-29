@@ -127,6 +127,16 @@ pub fn draw_machines_pane(
     pal: ThemePalette,
 ) {
     let loc = state.locale
+    let drawer_layout = DrawerLayoutSpec {
+        panel_h: effective_detail_panel_h(state),
+        expanded: state.detail_expanded,
+        splitter_hovered: state.splitter_hovered,
+        dragging: state.detail_dragging,
+    }
+    if state.detail_expanded && state.detail_mode == ContainerDetailMode.Terminal {
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc)
+        return
+    }
     let th = ui_theme_for(state.theme)
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
@@ -274,6 +284,6 @@ pub fn draw_machines_pane(
     }
 
     if state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, compute_detail_panel_h(state.window_h), pal, loc)
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc)
     }
 }

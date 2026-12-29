@@ -11,9 +11,14 @@ pub struct ToastNotice {
 
 pub struct AppState {
     pub tab: GuiTab = GuiTab.Containers,
+    pub theme_pref: ThemePref = ThemePref.System,
+    pub system_is_dark: bool = true,
     pub theme: ThemeMode = ThemeMode.Dark,
     pub reduced_motion: bool = false,
+    pub locale_pref: LocalePref = LocalePref.System,
+    pub system_locale: bloodcrate_l10n.Locale = bloodcrate_l10n.Locale.En,
     pub locale: bloodcrate_l10n.Locale = bloodcrate_l10n.Locale.En,
+    pub lang_menu_open: bool = false,
     pub window_visible: bool = true,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
     pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
@@ -27,6 +32,11 @@ pub struct AppState {
     pub container_search: str = "",
     pub selected_machine_name: str = "",
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
+    pub detail_custom_h: f32 = TOK_SPACE_NONE,
+    pub detail_expanded: bool = false,
+    pub detail_drag_start_h: f32 = TOK_SPACE_NONE,
+    pub detail_dragging: bool = false,
+    pub splitter_hovered: bool = false,
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
@@ -50,78 +60,13 @@ pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppStat
     let ts = TerminalSurfaceState.new()
     ts.sync_theme(theme)
     AppState {
-        locale,
+        theme_pref: ThemePref.System,
+        system_is_dark: theme == ThemeMode.Dark,
         theme,
+        locale_pref: LocalePref.System,
+        system_locale: locale,
+        locale,
         term_state: move ts,
-    }
-}
-
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
-    if needle.is_empty() { return true }
-    let hn = hay.len()
-    let nn = needle.len()
-    if nn > hn { return false }
-    let limit = hn - nn
-    for i in 0u64..=limit {
-        let matched = for j in 0u64..nn {
-            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
-                break false
-            }
-        } else { true }
-        if matched { return true }
-    }
-    false
-}
-
-pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
-    let q = query.trim()
-    if q.is_empty() { return true }
-    contains_ignore_ascii_case(c.name, q)
-        || contains_ignore_ascii_case(c.image, q)
-        || contains_ignore_ascii_case(c.state, q)
-        || contains_ignore_ascii_case(c.dns_host, q)
-        || contains_ignore_ascii_case(c.short_id, q)
-}
-
-priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str {
-    if detail == "connect" { return bloodcrate_l10n.t(loc, "cli.err_shell_connect") }
-    if detail == "send" { return bloodcrate_l10n.t(loc, "cli.err_shell_send") }
-    if detail == "recv" { return bloodcrate_l10n.t(loc, "cli.err_shell_recv") }
-    if detail == "eof" { return bloodcrate_l10n.t(loc, "cli.err_shell_eof") }
-    if detail == "timeout" { return bloodcrate_l10n.t(loc, "cli.err_shell_timeout") }
-    if detail == "http_head" { return bloodcrate_l10n.t(loc, "cli.err_shell_protocol") }
-    if detail == "bootstrap_script_missing" { return bloodcrate_l10n.t(loc, "cli.bootstrap_script_missing") }
-    if detail == "bootstrap_failed" { return bloodcrate_l10n.t(loc, "daemon.err_vmm_missing_paths") }
-    if detail.starts_with("http_") && detail.len() > 5u64 {
-        return bloodcrate_l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
-    }
-    detail.clone()
-}
-
-priv fn reconcile_selections(mut s: AppState) {
-    if !s.selected_container_id.is_empty() {
-        let found = for i in 0u64..s.snap.containers.len() {
-            if s.snap.containers[i].id == s.selected_container_id { break true }
-        } else {
-            false
-        }
-        if !found { s.selected_container_id = "" }
-    }
-    let m_found = for i in 0u64..s.snap.machines.len() {
-        if s.snap.machines[i].name == s.selected_machine_name { break true }
-    } else {
-        false
-    }
-    if !m_found {
-        s.selected_machine_name = if !s.snap.machines.is_empty() {
-            s.snap.machines[0u64].name.clone()
-        } else {
-            ""
-        }
     }
 }
 
@@ -138,7 +83,7 @@ priv fn selected_machine_is_running(s: AppState) -> bool {
     machine_is_running(s, s.selected_machine_name)
 }
 
-priv fn set_toast(mut s: AppState, is_err: bool, text: str) {
+pub fn set_toast(mut s: AppState, is_err: bool, text: str) {
     s.toast = ToastNotice {
         visible: true,
         is_err,
@@ -154,75 +99,29 @@ priv fn clear_toast(mut s: AppState) {
     s.toast.deadline_armed = false
 }
 
-pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
-    let loc = s.locale
-    match ev {
-        .Snapshot(snap) => {
-            s.snap = snap.clone()
-            reconcile_selections(mut s)
-            s.menubar_dirty = true
-        },
-        .BootstrapProgress { active, stage_key } => {
-            s.bootstrapping = active
-            s.bootstrap_stage_key = stage_key.clone()
-        },
-        .Toast { is_err, key, detail } => {
-            let txt = if detail.is_empty() {
-                bloodcrate_l10n.t(loc, key)
-            } else {
-                bloodcrate_l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, detail))
-            }
-            set_toast(mut s, is_err, txt)
-        },
-        .CompactDone { ok, reclaimed_bytes, err_detail } => {
-            s.compacting = false
-            let txt = if ok {
-                let sz = bloodcrate_l10n.format_bytes(loc, reclaimed_bytes)
-                bloodcrate_l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz)
-            } else {
-                bloodcrate_l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, err_detail))
-            }
-            set_toast(mut s, !ok, txt)
-        },
-        .LogChunk { stream_id, container_id, reset, text } => {
-            if stream_id == s.log_stream_id && container_id == s.logs.container_id {
-                if reset {
-                    s.logs.lines.clear()
-                    s.logs.partial = ""
-                }
-                s.logs.push_chunk(text)
-            }
-        },
-        .TermChunk { session_id, reset, bytes } => {
-            if session_id == s.term_session_id && s.detail_mode == ContainerDetailMode.Terminal {
-                if reset {
-                    s.term_state.term = vt.Terminal.new(s.term_state.rows.to_u64(), s.term_state.cols.to_u64())
-                    s.term_state.sync_theme(s.theme)
-                    s.term_state.snap = vt.Snapshot.empty()
-                    s.term_state.feed_chunks = 0u64
-                }
-                if bytes.is_empty() {
-                    if reset { s.term_state.sync_snapshot() }
-                } else {
-                    s.term_state.feed_bytes(bytes.view_of())
-                }
-            }
-        },
-        .TermStatus { session_id, open, connected, label } => {
-            if session_id != s.term_session_id {
-                return
-            }
-            s.term_state.open = open
-            s.term_state.connecting = false
-            s.term_state.connected = connected
-            if !label.is_empty() {
-                s.term_state.label = label.clone()
-            }
-            if !open && s.detail_mode == ContainerDetailMode.Terminal {
-                s.detail_mode = ContainerDetailMode.None
-            }
-        },
+priv fn sync_terminal_grid_for_state(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    let panel_h = effective_detail_panel_h(s)
+    let (new_rows, new_cols) = compute_terminal_grid_for_panel(s.window_w, panel_h)
+    if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
+        s.term_state.resize(new_rows, new_cols)
+        if s.term_state.open && (s.term_state.connected || s.term_state.connecting) {
+            out_cmds.push(BackendCmd.TermResize { rows: new_rows, cols: new_cols })
+        }
     }
+}
+
+priv fn close_active_detail(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    s.detail_mode = ContainerDetailMode.None
+    s.detail_expanded = false
+    s.detail_dragging = false
+    s.splitter_hovered = false
+    s.log_stream_id = s.log_stream_id + 1u64
+    s.term_session_id = s.term_session_id + 1u64
+    s.term_state.open = false
+    s.term_state.connecting = false
+    s.term_state.connected = false
+    out_cmds.push(BackendCmd.LogsStop)
+    out_cmds.push(BackendCmd.TermClose)
 }
 
 priv fn find_container_name(s: AppState, cid: str) -> str {
@@ -244,6 +143,13 @@ pub fn update_app(
         .SelectTab(t) => {
             let changed = t != s.tab
             s.tab = t
+            s.lang_menu_open = false
+            s.detail_dragging = false
+            s.splitter_hovered = false
+            if changed && s.detail_expanded {
+                s.detail_expanded = false
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
             if changed && t == GuiTab.Storage {
                 out_cmds.push(BackendCmd.RefreshAll)
             }
@@ -253,22 +159,30 @@ pub fn update_app(
         .ContainerSearchClear => s.container_search = "",
         .SelectMachine(name) => s.selected_machine_name = name,
         .SelectStorageSub(ix) => s.storage_sub_tab = ix,
-        .ToggleTheme => {
-            s.theme = if s.theme == ThemeMode.Dark { ThemeMode.Light } else { ThemeMode.Dark }
-            s.term_state.sync_theme(s.theme)
+        .SetThemePref(pref) => {
+            s.theme_pref = pref
+            let next = resolve_theme_mode(pref, s.system_is_dark)
+            if next != s.theme {
+                s.theme = next
+                s.term_state.sync_theme(next)
+            }
         },
-        .SetTheme(mode) => {
-            s.theme = mode
-            s.term_state.sync_theme(mode)
-        },
-        .SetLocale(loc) => {
-            s.locale = loc
-            s.menubar_dirty = true
+        .ToggleLangMenu => s.lang_menu_open = !s.lang_menu_open,
+        .SetLocalePref(pref) => {
+            s.locale_pref = pref
+            s.lang_menu_open = false
+            let next = resolve_locale(pref, s.system_locale)
+            if next != s.locale {
+                s.locale = next
+                s.menubar_dirty = true
+            }
         },
         .OpenContainerLogs(cid) => {
             let cname = find_container_name(s, cid)
             s.selected_container_id = cid.clone()
             s.detail_mode = ContainerDetailMode.Logs
+            s.detail_dragging = false
+            s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
             s.term_state.open = false
@@ -281,9 +195,15 @@ pub fn update_app(
         .OpenContainerTerm { id, name } => {
             s.selected_container_id = id.clone()
             s.detail_mode = ContainerDetailMode.Terminal
+            s.detail_dragging = false
+            s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
+            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            s.term_state.rows = rows
+            s.term_state.cols = cols
             s.term_state.reset_for(name.clone())
+            cmds.focus(term_screen_id())
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
                 session_id: s.term_session_id,
@@ -295,9 +215,15 @@ pub fn update_app(
         .OpenMachineTerm(name) => {
             s.selected_machine_name = name.clone()
             s.detail_mode = ContainerDetailMode.Terminal
+            s.detail_dragging = false
+            s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
+            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            s.term_state.rows = rows
+            s.term_state.cols = cols
             s.term_state.reset_for(name.clone())
+            cmds.focus(term_screen_id())
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
                 session_id: s.term_session_id,
@@ -309,9 +235,15 @@ pub fn update_app(
         .OpenVmTerm => {
             if !s.snap.telemetry.vm_running { return }
             s.detail_mode = ContainerDetailMode.Terminal
+            s.detail_dragging = false
+            s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
+            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            s.term_state.rows = rows
+            s.term_state.cols = cols
             s.term_state.reset_for("vm")
+            cmds.focus(term_screen_id())
             out_cmds.push(BackendCmd.LogsStop)
             out_cmds.push(BackendCmd.TermOpen {
                 session_id: s.term_session_id,
@@ -320,16 +252,37 @@ pub fn update_app(
                 cols: s.term_state.cols,
             })
         },
-        .CloseDetail => {
-            s.detail_mode = ContainerDetailMode.None
-            s.log_stream_id = s.log_stream_id + 1u64
-            s.term_session_id = s.term_session_id + 1u64
-            s.term_state.open = false
-            s.term_state.connecting = false
-            s.term_state.connected = false
-            out_cmds.push(BackendCmd.LogsStop)
-            out_cmds.push(BackendCmd.TermClose)
+        .CloseDetail => close_active_detail(mut s, mut out_cmds),
+        .ToggleDetailExpand => {
+            if s.detail_mode == ContainerDetailMode.None { return }
+            s.detail_expanded = !s.detail_expanded
+            s.detail_dragging = false
+            s.splitter_hovered = false
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+            if s.detail_mode == ContainerDetailMode.Terminal {
+                cmds.focus(term_screen_id())
+            }
         },
+        .DetailResizeStart => {
+            if s.detail_mode == ContainerDetailMode.None { return }
+            s.detail_dragging = true
+            s.detail_drag_start_h = effective_detail_panel_h(s)
+        },
+        .DetailResizeDrag(dy_pt) => {
+            if !s.detail_dragging || s.detail_mode == ContainerDetailMode.None { return }
+            let target_h = s.detail_drag_start_h - dy_pt.to_f64().to_f32()
+            s.detail_custom_h = clamp_detail_panel_h(target_h, s.window_h)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
+        .DetailResizeEnd => s.detail_dragging = false,
+        .DetailResizeStep(grow) => {
+            if s.detail_mode == ContainerDetailMode.None || s.detail_expanded { return }
+            let cur = effective_detail_panel_h(s)
+            let next = if grow { cur + TOK_SPACE_XXL } else { cur - TOK_SPACE_XXL }
+            s.detail_custom_h = clamp_detail_panel_h(next, s.window_h)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
+        .DetailSplitterHover(hov) => s.splitter_hovered = hov && s.detail_mode != ContainerDetailMode.None,
         .ClearLogs => {
             s.logs.lines.clear()
             s.logs.partial = ""
@@ -358,29 +311,16 @@ pub fn update_app(
                 s.pending_clipboard_paste = true
             }
         },
-        .TermCmdInput(txt) => s.term_state.cmd_input = txt,
-        .TermCmdSubmit => {
-            if s.term_state.connected {
-                if s.term_state.snap.scroll.viewport_offset > 0u64 {
-                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
-                }
-                let raw = std.bytes.Bytes.new()
-                raw.push_str(s.term_state.cmd_input)
-                raw.push_byte(13u8)
-                s.term_state.cmd_input = ""
-                out_cmds.push(BackendCmd.TermInput { data: std.bytes.Bytes.into_vec(move raw) })
-            }
-        },
         .EscapeKey => {
-            if s.detail_mode != ContainerDetailMode.None {
-                s.detail_mode = ContainerDetailMode.None
-                s.log_stream_id = s.log_stream_id + 1u64
-                s.term_session_id = s.term_session_id + 1u64
-                s.term_state.open = false
-                s.term_state.connecting = false
-                s.term_state.connected = false
-                out_cmds.push(BackendCmd.LogsStop)
-                out_cmds.push(BackendCmd.TermClose)
+            if s.lang_menu_open {
+                s.lang_menu_open = false
+            } else if s.detail_mode != ContainerDetailMode.None && s.detail_expanded {
+                s.detail_expanded = false
+                s.detail_dragging = false
+                s.splitter_hovered = false
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            } else if s.detail_mode != ContainerDetailMode.None {
+                close_active_detail(mut s, mut out_cmds)
             } else if s.toast.visible {
                 clear_toast(mut s)
             } else if !s.container_search.is_empty() {
@@ -389,17 +329,12 @@ pub fn update_app(
         },
         .WindowResized { w, h } => {
             if w < 100u64 || h < 100u64 { return }
-            let wf = w.to_f64().to_f32()
-            let hf = h.to_f64().to_f32()
-            s.window_w = wf
-            s.window_h = hf
-            let (new_rows, new_cols) = compute_terminal_grid(wf, hf)
-            if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
-                s.term_state.resize(new_rows, new_cols)
-                if s.term_state.open && (s.term_state.connected || s.term_state.connecting) {
-                    out_cmds.push(BackendCmd.TermResize { rows: new_rows, cols: new_cols })
-                }
+            s.window_w = w.to_f64().to_f32()
+            s.window_h = h.to_f64().to_f32()
+            if s.detail_custom_h > TOK_SPACE_NONE {
+                s.detail_custom_h = clamp_detail_panel_h(s.detail_custom_h, s.window_h)
             }
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
         },
         .ContainerAct { id, op } => {
             out_cmds.push(BackendCmd.ContainerAction { id, op })

@@ -129,6 +129,7 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `button_height_sm` | `26.0` | Compact inline row action button height |
 | `button_height_md` | `32.0` | Primary toolbar and form button height |
 | `status_dot_size` | `8.0` | Circular live status indicator diameter |
+| `icon_size_xs` | `12.0` | Compact inline SF Symbol size inside drawer header buttons |
 | `icon_size_sm` | `14.0` | Inline SF Symbol icon size |
 | `icon_size_md` | `16.0` | Sidebar and header SF Symbol icon size |
 | `window_default_w` | `1160.0` | Initial desktop window width |
@@ -136,14 +137,20 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `window_min_w` | `880.0` | Minimum desktop window width |
 | `window_min_h` | `580.0` | Minimum desktop window height |
 | `detail_panel_h` | `276.0` | Split log viewer and terminal drawer height |
+| `detail_min_h` | `160.0` | Minimum draggable height of split terminal and logs drawers |
+| `detail_max_chrome_pt` | `220.0` | Minimum vertical workspace chrome preserved above split drawers |
+| `splitter_hit_h` | `14.0` | Interactive vertical hit target height of drawer top resize splitter |
+| `splitter_pill_w` | `36.0` | Centered resize grabber pill width on drawer splitter |
+| `splitter_pill_h` | `4.0` | Centered resize grabber pill height on drawer splitter |
 | `meter_width` | `150.0` | Telemetry progress meter width |
 | `field_width_sm` | `120.0` | Compact form field width |
 | `field_width_md` | `190.0` | Standard name/snapshot input field width |
 | `field_width_lg` | `280.0` | Wide command/filter input field width |
+| `segment_width_3way` | `240.0` | Width of 3-way segmented control and paired dropdown in Settings |
 | `col_w_size` | `110.0` | Storage size column width |
 | `metric_card_min_h` | `96.0` | Uniform minimum height for Storage summary metric cards |
 | `term_char_advance_pt` | `7.2` | Monospace terminal glyph advance width at 12 pt (`SF Mono`) |
-| `term_chrome_overhead_pt` | `132.0` | Combined terminal drawer header, hint, command bar, padding, and gaps |
+| `term_chrome_overhead_pt` | `80.0` | Combined terminal drawer splitter, header, padding, and gaps |
 | `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
 | `term_underline_h` | `1.0` | Underline and strikethrough stroke height inside terminal grid |
 | `term_cursor_bar_w` | `2.0` | Bar and underline cursor stroke thickness inside terminal grid |

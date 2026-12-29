@@ -86,10 +86,48 @@ pub fn snapshot_visually_eq(
         && a.storage == b.storage
 }
 
-pub fn fetch_dashboard_snapshot(
+priv const STATUS_TRANSIENT_GRACE_LIMIT: u64 = 3u64
+
+priv fn json_root_is(body: [u8], expected: std.json.Kind) -> bool {
+    let cur = std.json.Cursor.new(body)
+    try { cur.kind()? == expected } catch { std.json.Bad { .. } => false }
+}
+
+priv fn prev_machine_snapshots(prev: [MachineItem], name: str) -> Vec<MachineSnapshotItem> {
+    for i in 0u64..prev.len() {
+        if prev[i].name == name {
+            return prev[i].snapshots.clone()
+        }
+    }
+    []
+}
+
+priv fn preserve_prev_on_transient(
+    prev: DashboardSnapshot,
+    dns_installed: bool,
+    ssh_installed: bool,
+    mut transient_misses: u64,
+) -> Option<DashboardSnapshot> {
+    if !prev.telemetry.connected {
+        transient_misses = 0u64
+        return Option<DashboardSnapshot>.None
+    }
+    transient_misses = transient_misses + 1u64
+    if transient_misses < STATUS_TRANSIENT_GRACE_LIMIT {
+        let kept = prev.clone()
+        kept.telemetry.dns_resolver_installed = dns_installed
+        kept.telemetry.ssh_config_installed = ssh_installed
+        return Option<DashboardSnapshot>.Some(move kept)
+    }
+    transient_misses = 0u64
+    Option<DashboardSnapshot>.None
+}
+
+pub fn fetch_dashboard_snapshot_tracked(
     cfg: BackendConfig,
     include_storage_assets: bool,
     prev: DashboardSnapshot,
+    mut status_transient_misses: u64,
 ) -> DashboardSnapshot needs {
     std.sys.Fs,
     std.sys.Net,
@@ -105,14 +143,30 @@ pub fn fetch_dashboard_snapshot(
 
     let st_resp = match gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 2500u64) {
         .Ok(r) => move r,
-        .Err(_) => return snap,
+        .Err(err) => {
+            if err == "connect" {
+                status_transient_misses = 0u64
+                return snap
+            }
+            if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+                return kept
+            }
+            return snap
+        },
     }
     if st_resp.status != 200u16 {
+        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+            return kept
+        }
         return snap
     }
     let .Some(tel) = parse_telemetry_json(st_resp.body.view_of()) else {
+        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+            return kept
+        }
         return snap
     }
+    status_transient_misses = 0u64
     tel.dns_resolver_installed = dns_installed
     tel.ssh_config_installed = ssh_installed
     if tel.docker_sock.is_empty() {
@@ -121,51 +175,79 @@ pub fn fetch_dashboard_snapshot(
     let dom = tel.dns_domain.clone()
     snap.telemetry = move tel
 
+    let got_machines = false
     if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines", b"", 4000u64) is .Ok(mr) {
-        if mr.status == 200u16 {
+        if mr.status == 200u16 && json_root_is(mr.body.view_of(), std.json.Kind.Object) {
             let ms = parse_machines_list(mr.body.view_of(), dom)
             for i in 0u64..ms.len() {
                 if ms[i].snapshot_count > 0u64 {
                     let mname = ms[i].name.clone()
+                    let got_snaps = false
                     if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/machines/$mname/snapshots", b"", 4000u64) is .Ok(sr) {
-                        if sr.status == 200u16 {
+                        if sr.status == 200u16 && json_root_is(sr.body.view_of(), std.json.Kind.Object) {
                             ms[i].snapshots = parse_machine_snapshots(sr.body.view_of())
+                            got_snaps = true
                         }
+                    }
+                    if !got_snaps {
+                        ms[i].snapshots = prev_machine_snapshots(prev.machines.view_of(), mname)
                     }
                 }
             }
             snap.machines = move ms
+            got_machines = true
         }
     }
+    if !got_machines {
+        snap.machines = prev.machines.clone()
+    }
+
     if include_storage_assets {
+        let got_df = false
         if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/df", b"", 8000u64) is .Ok(dr) {
-            if dr.status == 200u16 {
+            if dr.status == 200u16 && json_root_is(dr.body.view_of(), std.json.Kind.Object) {
                 snap.storage = parse_storage_summary(dr.body.view_of())
-            } else {
-                snap.storage = prev.storage.clone()
+                got_df = true
             }
-        } else {
+        }
+        if !got_df {
             snap.storage = prev.storage.clone()
         }
     } else {
         snap.storage = prev.storage.clone()
     }
+
     if snap.telemetry.docker_ready {
+        let got_ctrs = false
         if gui_http_request(cfg.docker_sock, "GET", "/containers/json?all=1", b"", 4000u64) is .Ok(cr) {
-            if cr.status == 200u16 {
+            if cr.status == 200u16 && json_root_is(cr.body.view_of(), std.json.Kind.Array) {
                 snap.containers = parse_containers_list(cr.body.view_of(), dom)
+                got_ctrs = true
             }
         }
+        if !got_ctrs {
+            snap.containers = prev.containers.clone()
+        }
         if include_storage_assets {
+            let got_imgs = false
             if gui_http_request(cfg.docker_sock, "GET", "/images/json", b"", 4000u64) is .Ok(ir) {
-                if ir.status == 200u16 {
+                if ir.status == 200u16 && json_root_is(ir.body.view_of(), std.json.Kind.Array) {
                     snap.images = parse_images_list(ir.body.view_of())
+                    got_imgs = true
                 }
             }
+            if !got_imgs {
+                snap.images = prev.images.clone()
+            }
+            let got_vols = false
             if gui_http_request(cfg.docker_sock, "GET", "/volumes", b"", 4000u64) is .Ok(vr) {
-                if vr.status == 200u16 {
+                if vr.status == 200u16 && json_root_is(vr.body.view_of(), std.json.Kind.Object) {
                     snap.volumes = parse_volumes_list(vr.body.view_of())
+                    got_vols = true
                 }
+            }
+            if !got_vols {
+                snap.volumes = prev.volumes.clone()
             }
         } else {
             snap.images = prev.images.clone()
@@ -173,4 +255,18 @@ pub fn fetch_dashboard_snapshot(
         }
     }
     snap
+}
+
+pub fn fetch_dashboard_snapshot(
+    cfg: BackendConfig,
+    include_storage_assets: bool,
+    prev: DashboardSnapshot,
+) -> DashboardSnapshot needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+} {
+    let misses: u64 = 0u64
+    fetch_dashboard_snapshot_tracked(cfg, include_storage_assets, prev, mut misses)
 }

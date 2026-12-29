@@ -25,6 +25,20 @@ pub fn draw_containers_pane(
     pal: ThemePalette,
 ) {
     let loc = state.locale
+    let drawer_layout = DrawerLayoutSpec {
+        panel_h: effective_detail_panel_h(state),
+        expanded: state.detail_expanded,
+        splitter_hovered: state.splitter_hovered,
+        dragging: state.detail_dragging,
+    }
+    if state.detail_expanded && state.detail_mode != ContainerDetailMode.None {
+        match state.detail_mode {
+            .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc),
+            .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc),
+            .None => (),
+        }
+        return
+    }
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
@@ -45,9 +59,10 @@ pub fn draw_containers_pane(
             draw_status_badge(mut v, "cnt", cnt_lbl, StatusTone.Info, pal)
         }
         v.row("c_rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-            draw_action_btn(
+            draw_icon_action_btn(
                 mut v,
                 "vm_sh",
+                "terminal",
                 bloodcrate_l10n.t(loc, "gui.action_vm_shell"),
                 BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: !state.snap.telemetry.vm_running },
                 pal,
@@ -190,10 +205,9 @@ pub fn draw_containers_pane(
         }
     }
 
-    let panel_h = compute_detail_panel_h(state.window_h)
     match state.detail_mode {
-        .Logs => draw_log_viewer_pane(mut v, state.logs, panel_h, pal, loc),
-        .Terminal => draw_terminal_pane(mut v, state.term_state, panel_h, pal, loc),
+        .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc),
+        .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc),
         .None => (),
     }
 }

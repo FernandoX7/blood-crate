@@ -14,7 +14,6 @@ pub struct TerminalSurfaceState {
     pub connecting: bool = false,
     pub connected: bool = false,
     pub label: str = "",
-    pub cmd_input: str = "",
     pub feed_chunks: u64 = 0u64,
     pub color_scheme: vt.ColorScheme = vt.ColorScheme.Dark,
 }
@@ -223,12 +222,17 @@ priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState
 pub fn draw_terminal_pane(
     mut v: ui.View<GuiMsg>,
     ts: TerminalSurfaceState,
-    panel_h: f32,
+    layout: DrawerLayoutSpec,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
 ) {
+    let shell_pad = if layout.expanded {
+        ui.Insets.all(TOK_SPACE_MD)
+    } else {
+        ui.Insets { left: TOK_SPACE_MD, top: TOK_SPACE_XS, right: TOK_SPACE_MD, bottom: TOK_SPACE_MD }
+    }
     let shell_st = v.style(ui.Style {
-        pad: ui.Insets.all(TOK_SPACE_MD),
+        pad: shell_pad,
         radius: TOK_RADIUS_LG,
         corners: ui.CornerShape.Squircle,
         border_w: TOK_BORDER_HAIRLINE,
@@ -241,7 +245,6 @@ pub fn draw_terminal_pane(
         clip_children: true,
     })
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
-    let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
 
     let disp_label = if ts.label == "vm" || ts.label.is_empty() {
         bloodcrate_l10n.t(locale, "gui.vm_shell_name")
@@ -258,8 +261,23 @@ pub fn draw_terminal_pane(
     }
     let status_tone = if ts.connected { StatusTone.Running } else if ts.connecting { StatusTone.Starting } else { StatusTone.Stopped }
     let scroll_off = ts.snap.scroll.viewport_offset
+    let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
+    let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
+    let exp_lbl = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.action_restore_split")
+    } else {
+        bloodcrate_l10n.t(locale, "gui.action_expand")
+    }
+    let exp_a11y = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.a11y_restore_drawer")
+    } else {
+        bloodcrate_l10n.t(locale, "gui.a11y_expand_drawer")
+    }
 
-    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: panel_h }, gap: TOK_SPACE_SM }) { mut v =>
+    v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_XS }) { mut v =>
+        if !layout.expanded {
+            draw_drawer_splitter(mut v, layout, pal, locale)
+        }
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                 v.text("ttl", heading, title_st)
@@ -275,11 +293,12 @@ pub fn draw_terminal_pane(
                 }
                 draw_action_btn(mut v, "cpy", bloodcrate_l10n.t(locale, "gui.action_copy_output"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.TermCopyOutput)
                 v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_copy_terminal"))
+                draw_icon_action_btn(mut v, "exp", exp_sym, exp_lbl, BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ToggleDetailExpand)
+                v.describe_label(exp_a11y)
                 draw_action_btn(mut v, "close", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.CloseDetail)
                 v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_terminal"))
             }
         }
-        v.text("hint", bloodcrate_l10n.t(locale, "gui.term_hint"), muted_st)
         v.col("screen_wrap", ui.Box { style: grid_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
             paint_terminal_snapshot(mut v, ts, pal)
         }
@@ -333,25 +352,5 @@ pub fn draw_terminal_pane(
                 _ => ui.Reply<GuiMsg>.Pass,
             }
         })
-        let in_st = input_style(mut v, pal)
-        v.row("cmdbar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-            v.field(
-                "term_cmd",
-                bloodcrate_l10n.t(locale, "gui.term_cmd_placeholder"),
-                ts.cmd_input,
-                ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
-                |move s| GuiMsg.TermCmdInput(move s),
-            )
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.TermCmdSubmit)
-            draw_action_btn(
-                mut v,
-                "send",
-                bloodcrate_l10n.t(locale, "gui.action_send"),
-                BtnSpec { variant: ActionVariant.Primary, compact: true, disabled: !ts.connected },
-                pal,
-                GuiMsg.TermCmdSubmit,
-            )
-            v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_send_command"))
-        }
     }
 }

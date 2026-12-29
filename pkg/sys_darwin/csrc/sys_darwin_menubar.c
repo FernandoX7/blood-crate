@@ -239,9 +239,7 @@ static void bc_setup_status_item_main(const char *title, const char *tooltip) {
 }
 
 static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len) {
-    if (g_status_item == nil) {
-        return;
-    }
+    if (g_status_item == nil) return;
     if (g_menu_open) {
         uint8_t *copy = (uint8_t *)malloc(items_len);
         if (copy != NULL) {
@@ -255,31 +253,20 @@ static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len) {
     void *pool = objc_autoreleasePoolPush();
     Class menu_cls = objc_getClass("NSMenu");
     Class item_cls = objc_getClass("NSMenuItem");
-    if (menu_cls == Nil || item_cls == Nil) {
-        objc_autoreleasePoolPop(pool);
-        return;
-    }
+    if (menu_cls == Nil || item_cls == Nil) { objc_autoreleasePoolPop(pool); return; }
     id target = bc_ensure_menu_target();
     id menu = ((id (*)(Class, SEL))objc_msgSend)(menu_cls, sel_registerName("alloc"));
     menu = ((id (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("initWithTitle:"), bc_nsstring("BloodCrate"));
     ((void (*)(id, SEL, BOOL))objc_msgSend)(menu, sel_registerName("setAutoenablesItems:"), NO);
-    if (target != nil) {
-        ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("setDelegate:"), target);
-    }
+    if (target != nil) ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("setDelegate:"), target);
 
     size_t pos = 0;
     while (pos < items_len) {
         size_t start = pos;
-        while (pos < items_len && items_nul[pos] != 0) {
-            pos++;
-        }
+        while (pos < items_len && items_nul[pos] != 0) pos++;
         size_t rec_len = pos - start;
-        if (pos < items_len && items_nul[pos] == 0) {
-            pos++;
-        }
-        if (rec_len == 0) {
-            continue;
-        }
+        if (pos < items_len && items_nul[pos] == 0) pos++;
+        if (rec_len == 0) continue;
         char rec[512];
         size_t copy_len = rec_len < (sizeof(rec) - 1) ? rec_len : (sizeof(rec) - 1);
         memcpy(rec, items_nul + start, copy_len);
@@ -292,37 +279,25 @@ static void bc_apply_menu_main(const uint8_t *items_nul, size_t items_len) {
             continue;
         }
         char *t1 = strchr(rec, '\t');
-        if (t1 == NULL) {
-            continue;
-        }
+        if (t1 == NULL) continue;
         char *action = t1 + 1;
         char *t2 = strchr(action, '\t');
-        if (t2 == NULL) {
-            continue;
-        }
+        if (t2 == NULL) continue;
         *t2 = '\0';
         char *label = t2 + 1;
 
         id mi = ((id (*)(Class, SEL))objc_msgSend)(item_cls, sel_registerName("alloc"));
         SEL act_sel = (kind == 'H') ? (SEL)0 : sel_registerName("bcMenuAction:");
         mi = ((id (*)(id, SEL, id, SEL, id))objc_msgSend)(
-            mi,
-            sel_registerName("initWithTitle:action:keyEquivalent:"),
-            bc_nsstring(label),
-            act_sel,
-            bc_nsstring("")
-        );
+            mi, sel_registerName("initWithTitle:action:keyEquivalent:"),
+            bc_nsstring(label), act_sel, bc_nsstring(""));
         if (kind == 'H') {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(mi, sel_registerName("setEnabled:"), NO);
         } else {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(mi, sel_registerName("setEnabled:"), YES);
-            if (target != nil) {
-                ((void (*)(id, SEL, id))objc_msgSend)(mi, sel_registerName("setTarget:"), target);
-            }
+            if (target != nil) ((void (*)(id, SEL, id))objc_msgSend)(mi, sel_registerName("setTarget:"), target);
             ((void (*)(id, SEL, id))objc_msgSend)(mi, sel_registerName("setRepresentedObject:"), bc_nsstring(action));
-            if (kind == 'C') {
-                ((void (*)(id, SEL, long))objc_msgSend)(mi, sel_registerName("setState:"), 1L);
-            }
+            if (kind == 'C') ((void (*)(id, SEL, long))objc_msgSend)(mi, sel_registerName("setState:"), 1L);
         }
         ((void (*)(id, SEL, id))objc_msgSend)(menu, sel_registerName("addItem:"), mi);
         ((void (*)(id, SEL))objc_msgSend)(mi, sel_registerName("release"));
@@ -489,4 +464,31 @@ int32_t bc_darwin_prefers_reduced_motion(void) {
     }
     objc_autoreleasePoolPop(pool);
     return reduced;
+}
+
+int32_t bc_darwin_preferred_language(uint8_t *out_buf, size_t out_cap) {
+    if (out_buf == NULL || out_cap == 0) return 0;
+    Class loc_cls = objc_getClass("NSLocale");
+    if (loc_cls == Nil) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    int32_t written = 0;
+    SEL langs_sel = sel_registerName("preferredLanguages");
+    if (((BOOL (*)(Class, SEL, SEL))objc_msgSend)(loc_cls, sel_registerName("respondsToSelector:"), langs_sel)) {
+        id langs = ((id (*)(Class, SEL))objc_msgSend)(loc_cls, langs_sel);
+        SEL first_sel = sel_registerName("firstObject");
+        if (langs != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(langs, sel_registerName("respondsToSelector:"), first_sel)) {
+            id first = ((id (*)(id, SEL))objc_msgSend)(langs, first_sel);
+            if (first != nil) {
+                const char *utf8 = ((const char *(*)(id, SEL))objc_msgSend)(first, sel_registerName("UTF8String"));
+                if (utf8 != NULL && utf8[0] != '\0') {
+                    size_t len = strlen(utf8);
+                    if (len > out_cap) len = out_cap;
+                    memcpy(out_buf, utf8, len);
+                    written = (int32_t)len;
+                }
+            }
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return written;
 }

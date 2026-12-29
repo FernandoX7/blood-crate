@@ -2,6 +2,56 @@
 namespace bloodcrate_gui
 
 @derive(Copy, std.Eq, std.Show)
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LocalePref {
+    System,
+    En,
+    Es,
+}
+
+pub fn resolve_theme_mode(pref: ThemePref, system_dark: bool) -> ThemeMode {
+    match pref {
+        .System => if system_dark { ThemeMode.Dark } else { ThemeMode.Light },
+        .Light => ThemeMode.Light,
+        .Dark => ThemeMode.Dark,
+    }
+}
+
+pub fn resolve_locale(pref: LocalePref, system_locale: bloodcrate_l10n.Locale) -> bloodcrate_l10n.Locale {
+    match pref {
+        .System => system_locale,
+        .En => bloodcrate_l10n.Locale.En,
+        .Es => bloodcrate_l10n.Locale.Es,
+    }
+}
+
+pub fn resolve_system_locale(
+    lc_all: Option<str>,
+    lc_messages: Option<str>,
+    lang: Option<str>,
+    darwin_pref: Option<str>,
+) -> bloodcrate_l10n.Locale {
+    let has_env = (lc_all is .Some(v) && !v.trim().is_empty())
+        || (lc_messages is .Some(v) && !v.trim().is_empty())
+        || (lang is .Some(v) && !v.trim().is_empty())
+    if has_env {
+        return bloodcrate_l10n.detect_locale(lc_all, lc_messages, lang)
+    }
+    if darwin_pref is .Some(tag) {
+        if !tag.trim().is_empty() {
+            return bloodcrate_l10n.negotiate_locale(tag)
+        }
+    }
+    bloodcrate_l10n.Locale.En
+}
+
+@derive(Copy, std.Eq, std.Show)
 pub enum GuiTab {
     Containers,
     Machines,
@@ -186,6 +236,7 @@ pub enum BackendEvent {
     LogChunk { stream_id: u64, container_id: str, reset: bool, text: str },
     TermChunk { session_id: u64, reset: bool, bytes: Vec<u8> },
     TermStatus { session_id: u64, open: bool, connected: bool, label: str },
+    SystemAppearanceChanged { dark: bool },
 }
 
 @derive(std.Eq, std.Show)
@@ -196,14 +247,20 @@ pub enum GuiMsg {
     ContainerSearchClear,
     SelectMachine(str),
     SelectStorageSub(u64),
-    ToggleTheme,
-    SetTheme(ThemeMode),
-    SetLocale(bloodcrate_l10n.Locale),
+    SetThemePref(ThemePref),
+    ToggleLangMenu,
+    SetLocalePref(LocalePref),
     OpenContainerLogs(str),
     OpenContainerTerm { id: str, name: str },
     OpenMachineTerm(str),
     OpenVmTerm,
     CloseDetail,
+    ToggleDetailExpand,
+    DetailResizeStart,
+    DetailResizeDrag(i32),
+    DetailResizeEnd,
+    DetailResizeStep(bool),
+    DetailSplitterHover(bool),
     ClearLogs,
     TermSendBytes(Vec<u8>),
     TermScroll(i64),
@@ -212,8 +269,6 @@ pub enum GuiMsg {
     TermJumpBottom,
     TermCopyOutput,
     TermPaste,
-    TermCmdInput(str),
-    TermCmdSubmit,
     EscapeKey,
     WindowResized { w: u64, h: u64 },
     ContainerAct { id: str, op: ContainerOp },

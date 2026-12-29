@@ -55,8 +55,8 @@ test "headless_runner_renders_all_panes_themes_and_en_es_locales_cleanly" {
             GuiMsg.SelectStorageSub(1u64),
             GuiMsg.SelectStorageSub(2u64),
             GuiMsg.SelectTab(GuiTab.Settings),
-            GuiMsg.SetTheme(ThemeMode.Light),
-            GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es),
+            GuiMsg.SetThemePref(ThemePref.Light),
+            GuiMsg.SetLocalePref(LocalePref.Es),
             GuiMsg.SelectTab(GuiTab.Containers),
         ]
 
@@ -139,22 +139,10 @@ test "scene_synthetic_terminal_click_focus_keystrokes_and_enter_submit" {
         _ => false,
     }
     assert got_ls && got_cr && got_etx
-
-    // 2. Focus term_cmd field, set text, and press Enter to submit TermCmdSubmit.
-    let field_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("cmdbar").child("term_cmd")
-    let f_rect_opt = sc.rect_of(field_id)
-    assert f_rect_opt is .Some(_)
-    let .Some(fr) = f_rect_opt else { return }
-    h.state.term_state.cmd_input = "uname -a"
-    h.out_cmds.clear()
-    click_rect_center(mut sc, mut sh, mut h, fr)
-    step_scene_and_send(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Enter })
-    assert h.out_cmds.len() == 1u64
-    let got_cmd = match h.out_cmds[0u64] {
-        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "uname -a\r",
-        _ => false,
-    }
-    assert got_cmd && h.state.term_state.cmd_input.is_empty()
+    // 2. Redundant cmdbar / term_cmd field and hint line must be absent.
+    let drawer_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer")
+    assert sc.rect_of(drawer_id.child("cmdbar")) is .None
+    assert sc.rect_of(drawer_id.child("hint")) is .None
 }
 
 test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active" {
@@ -193,7 +181,7 @@ test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active
     assert h.state.logs.container_id == "abcdef1234567890"
     assert !h.out_cmds.is_empty()
 
-    // 2. Click Settings in sidebar, then click already-active Dark segment (must stay Dark) and Light segment (must switch to Light).
+    // 2. Click Settings in sidebar, then exercise 3-way System | Light | Dark segments.
     let nav_p_id = ui.Id.root().child("root").child("sidebar").child("nav_p")
     let nav_rect_opt = sc.rect_of(nav_p_id)
     assert nav_rect_opt is .Some(_)
@@ -204,14 +192,18 @@ test "scene_disabled_button_blocks_clicks_and_theme_segments_never_invert_active
     let seg_rect_opt = sc.rect_of(seg_id)
     assert seg_rect_opt is .Some(_)
     let .Some(sr) = seg_rect_opt else { return }
-    let dark_r = ui.Rect { x: sr.x, y: sr.y, w: sr.w / 2.0, h: sr.h }
-    let light_r = ui.Rect { x: sr.x + sr.w / 2.0, y: sr.y, w: sr.w / 2.0, h: sr.h }
+    let third = sr.w / 3.0
+    let sys_r = ui.Rect { x: sr.x, y: sr.y, w: third, h: sr.h }
+    let light_r = ui.Rect { x: sr.x + third, y: sr.y, w: third, h: sr.h }
+    let dark_r = ui.Rect { x: sr.x + third + third, y: sr.y, w: third, h: sr.h }
     click_rect_center(mut sc, mut sh, mut h, dark_r)
-    assert h.state.theme == ThemeMode.Dark
+    assert h.state.theme_pref == ThemePref.Dark && h.state.theme == ThemeMode.Dark
     click_rect_center(mut sc, mut sh, mut h, light_r)
-    assert h.state.theme == ThemeMode.Light
+    assert h.state.theme_pref == ThemePref.Light && h.state.theme == ThemeMode.Light
     click_rect_center(mut sc, mut sh, mut h, light_r)
-    assert h.state.theme == ThemeMode.Light
+    assert h.state.theme_pref == ThemePref.Light && h.state.theme == ThemeMode.Light
+    click_rect_center(mut sc, mut sh, mut h, sys_r)
+    assert h.state.theme_pref == ThemePref.System && h.state.theme == ThemeMode.Dark
 }
 
 test "compact_error_resets_flag_stale_streams_ignored_and_rosetta_persists" {
@@ -458,7 +450,9 @@ test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels
     let txt = ui.OutlineText {}
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
     assert sh.updates > 0u64 && !sh.crow_is_btn && sh.crow_stop_ok
-    assert sh.names.contains("Switch to light appearance") && sh.names.contains("Switch interface language to Spanish")
+    // Topbar must not contain theme/language buttons anymore.
+    assert sc.rect_of(ui.Id.root().child("root").child("main").child("topbar").child("tb_r")) is .None
+    assert sh.names.contains("Open shared Linux VM shell for the container engine")
     assert sh.names.contains("Stop container web") && sh.names.contains("Close terminal drawer")
     let wrap_id = ui.Id.root().child("root").child("main").child("body").child("term_drawer").child("screen_wrap")
     let .Some(wr) = sc.rect_of(wrap_id) else { assert false; return }
@@ -473,9 +467,14 @@ test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels
     }
     assert probe_draws.load(std.sync.Ordering.Relaxed) == 0u64
 
-    // Click topbar language switcher -> Spanish, then click Linux Machines tab -> verify machine action a11y too.
+    // Switch to Spanish via Settings -> Language select dropdown, then return to Containers & Machines to verify localized a11y.
+    let set_body = ui.Id.root().child("root").child("main").child("body")
+    let lg_sel = set_body.child("set_scroll").child("ctrl_card").child("lg_r").child("lg_wrap").child("lg_sel")
     for target_id in [
-        ui.Id.root().child("root").child("main").child("topbar").child("tb_r").child("lg_btn"),
+        ui.Id.root().child("root").child("sidebar").child("nav_p"),
+        lg_sel.child("trigger").child("action"),
+        lg_sel.child("menu").index(2u64).child("item"),
+        ui.Id.root().child("root").child("sidebar").child("nav_c"),
         ui.Id.root().child("root").child("sidebar").child("nav_m"),
     ] {
         let .Some(r) = sc.rect_of(target_id) else { assert false; return }
@@ -489,7 +488,7 @@ test "scene_terminal_on_input_masked_skips_move_and_wheel_probes_and_a11y_labels
         let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
         if h.state.tab == GuiTab.Containers {
             assert h.state.locale == bloodcrate_l10n.Locale.Es
-            assert sh.names.contains("Cambiar a apariencia clara") && sh.names.contains("Cambiar idioma de interfaz a ingles")
+            assert sh.names.contains("Abrir consola de la VM Linux compartida del motor de contenedores")
             assert sh.names.contains("Detener contenedor web") && sh.names.contains("Cerrar panel de terminal")
         }
     }

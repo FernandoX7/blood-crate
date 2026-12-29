@@ -223,13 +223,6 @@ pub fn DockerLogDemuxer.feed_into(mut d: DockerLogDemuxer, input: [u8], mut out:
     }
 }
 
-pub fn decode_chunked_full(raw: [u8]) -> Vec<u8> {
-    let dec = GuiChunkDecoder.new()
-    let out = std.bytes.Bytes.new()
-    dec.feed(raw, mut out)
-    std.bytes.Bytes.into_vec(move out)
-}
-
 priv fn parse_status_code(line: str) -> u16 {
     let sp = (try line.find(" ")).ok() ?? line.len()
     if sp >= line.len() { return 0u16 }
@@ -247,10 +240,39 @@ priv fn parse_status_code(line: str) -> u16 {
     ((b0 - 48u8).to_u16() * 100u16) + ((b1 - 48u8).to_u16() * 10u16) + (b2 - 48u8).to_u16()
 }
 
-pub fn parse_http_head(head_bytes: [u8]) -> (u16, bool) {
+@derive(Copy, std.Eq, std.Show)
+pub struct GuiHttpHead {
+    pub status: u16 = 0u16,
+    pub is_chunked: bool = false,
+    pub content_length: Option<u64> = Option<u64>.None,
+}
+
+priv fn parse_decimal_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return Option<u64>.None
+    }
+    let val: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option<u64>.None
+        }
+        let d = (b - 48u8).to_u64()
+        if val > (0xFFFF_FFFF_FFFF_FFFFu64 - d) / 10u64 {
+            return Option<u64>.None
+        }
+        val = val * 10u64 + d
+    }
+    Option<u64>.Some(val)
+}
+
+pub fn parse_http_head(head_bytes: [u8]) -> GuiHttpHead {
     let head_str = std.text.from_utf8_lossy(head_bytes)
     let status: u16 = 0u16
     let is_chunked = false
+    let cl_val = Option<u64>.None
+    let cl_conflict = false
     let first = true
     for line in head_str.lines() {
         let clean = line.trim()
@@ -268,8 +290,18 @@ pub fn parse_http_head(head_bytes: [u8]) -> (u16, bool) {
                 && std.text.ascii_lower_str(v).contains("chunked")
             {
                 is_chunked = true
+            } else if k.eq_ignore_ascii_case("content-length") {
+                match parse_decimal_u64(v) {
+                    .Some(n) => match cl_val {
+                        .Some(prev) => if prev != n { cl_conflict = true },
+                        .None => cl_val = Option<u64>.Some(n),
+                    },
+                    .None => cl_conflict = true,
+                }
             }
         }
     }
-    (status, is_chunked)
+    // RFC 9112 section 6.3: Transfer-Encoding: chunked overrides Content-Length.
+    let eff_cl = if is_chunked || cl_conflict { Option<u64>.None } else { cl_val }
+    GuiHttpHead { status, is_chunked, content_length: eff_cl }
 }

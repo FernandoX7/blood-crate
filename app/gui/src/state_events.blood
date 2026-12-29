@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn > hn { return false }
+    let limit = hn - nn
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..nn {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    contains_ignore_ascii_case(c.name, q)
+        || contains_ignore_ascii_case(c.image, q)
+        || contains_ignore_ascii_case(c.state, q)
+        || contains_ignore_ascii_case(c.dns_host, q)
+        || contains_ignore_ascii_case(c.short_id, q)
+}
+
+priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str {
+    if detail == "connect" { return bloodcrate_l10n.t(loc, "cli.err_shell_connect") }
+    if detail == "send" { return bloodcrate_l10n.t(loc, "cli.err_shell_send") }
+    if detail == "recv" { return bloodcrate_l10n.t(loc, "cli.err_shell_recv") }
+    if detail == "eof" { return bloodcrate_l10n.t(loc, "cli.err_shell_eof") }
+    if detail == "timeout" { return bloodcrate_l10n.t(loc, "cli.err_shell_timeout") }
+    if detail == "http_head" { return bloodcrate_l10n.t(loc, "cli.err_shell_protocol") }
+    if detail == "bootstrap_script_missing" { return bloodcrate_l10n.t(loc, "cli.bootstrap_script_missing") }
+    if detail == "bootstrap_failed" { return bloodcrate_l10n.t(loc, "daemon.err_vmm_missing_paths") }
+    if detail.starts_with("http_") && detail.len() > 5u64 {
+        return bloodcrate_l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
+    }
+    detail.clone()
+}
+
+priv fn reconcile_selections(mut s: AppState) {
+    if !s.selected_container_id.is_empty() {
+        let found = for i in 0u64..s.snap.containers.len() {
+            if s.snap.containers[i].id == s.selected_container_id { break true }
+        } else {
+            false
+        }
+        if !found { s.selected_container_id = "" }
+    }
+    let m_found = for i in 0u64..s.snap.machines.len() {
+        if s.snap.machines[i].name == s.selected_machine_name { break true }
+    } else {
+        false
+    }
+    if !m_found {
+        s.selected_machine_name = if !s.snap.machines.is_empty() {
+            s.snap.machines[0u64].name.clone()
+        } else {
+            ""
+        }
+    }
+}
+
+pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
+    let loc = s.locale
+    match ev {
+        .Snapshot(snap) => {
+            s.snap = snap.clone()
+            reconcile_selections(mut s)
+            s.menubar_dirty = true
+        },
+        .BootstrapProgress { active, stage_key } => {
+            s.bootstrapping = active
+            s.bootstrap_stage_key = stage_key.clone()
+        },
+        .Toast { is_err, key, detail } => {
+            let txt = if detail.is_empty() {
+                bloodcrate_l10n.t(loc, key)
+            } else {
+                bloodcrate_l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, detail))
+            }
+            set_toast(mut s, is_err, txt)
+        },
+        .CompactDone { ok, reclaimed_bytes, err_detail } => {
+            s.compacting = false
+            let txt = if ok {
+                let sz = bloodcrate_l10n.format_bytes(loc, reclaimed_bytes)
+                bloodcrate_l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz)
+            } else {
+                bloodcrate_l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, err_detail))
+            }
+            set_toast(mut s, !ok, txt)
+        },
+        .LogChunk { stream_id, container_id, reset, text } => {
+            if stream_id == s.log_stream_id && container_id == s.logs.container_id {
+                if reset {
+                    s.logs.lines.clear()
+                    s.logs.partial = ""
+                }
+                s.logs.push_chunk(text)
+            }
+        },
+        .TermChunk { session_id, reset, bytes } => {
+            if session_id == s.term_session_id && s.detail_mode == ContainerDetailMode.Terminal {
+                if reset {
+                    s.term_state.term = vt.Terminal.new(s.term_state.rows.to_u64(), s.term_state.cols.to_u64())
+                    s.term_state.sync_theme(s.theme)
+                    s.term_state.snap = vt.Snapshot.empty()
+                    s.term_state.feed_chunks = 0u64
+                }
+                if bytes.is_empty() {
+                    if reset { s.term_state.sync_snapshot() }
+                } else {
+                    s.term_state.feed_bytes(bytes.view_of())
+                }
+            }
+        },
+        .TermStatus { session_id, open, connected, label } => {
+            if session_id != s.term_session_id {
+                return
+            }
+            s.term_state.open = open
+            s.term_state.connecting = false
+            s.term_state.connected = connected
+            if !label.is_empty() {
+                s.term_state.label = label.clone()
+            }
+            if !open && s.detail_mode == ContainerDetailMode.Terminal {
+                s.detail_mode = ContainerDetailMode.None
+                s.detail_expanded = false
+                s.detail_dragging = false
+                s.splitter_hovered = false
+            }
+        },
+        .SystemAppearanceChanged { dark } => {
+            s.system_is_dark = dark
+            if s.theme_pref == ThemePref.System {
+                let next = resolve_theme_mode(s.theme_pref, dark)
+                if next != s.theme {
+                    s.theme = next
+                    s.term_state.sync_theme(next)
+                }
+            }
+        },
+    }
+}

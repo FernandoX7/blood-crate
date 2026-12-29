@@ -103,4 +103,6 @@ test "mf2_plurals_en_and_es" {
 
     assert !format_bytes(Locale.En, 2500000u64).is_empty()
     assert !format_bytes(Locale.Es, 2500000u64).is_empty()
+    assert native_locale_name(Locale.En) == "English"
+    assert native_locale_name(Locale.Es) == "Espa\u{00F1}ol"
 }

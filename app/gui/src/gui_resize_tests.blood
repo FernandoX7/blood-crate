@@ -25,6 +25,12 @@ priv fn run_resize_and_error_mock_server(
     defer std.sys.Net.close_quiet(move listener)
     let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
     let _ = ready_sink.try_send(true)
+    let held_exec = Option<std.os.Fd>.None
+    defer {
+        if move held_exec is .Some(hfd) {
+            std.sys.Net.close_quiet(move hfd)
+        }
+    }
 
     while !stop_srv.load(std.sync.Ordering.Acquire) {
         let _ = poll_fd_wait_ns(listener, PollDir.Read, 40000000u64)
@@ -68,7 +74,11 @@ priv fn run_resize_and_error_mock_server(
             send_raw_resp(cli, "HTTP/1.1 201 Created\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
         } else if txt.starts_with("POST /exec/ex42/start ") {
             send_raw_resp(cli, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
-            let _ = poll_fd_wait_ns(cli, PollDir.Read, 400000000u64)
+            if move held_exec is .Some(old) {
+                std.sys.Net.close_quiet(move old)
+            }
+            held_exec = Option<std.os.Fd>.Some(move cli)
+            continue
         } else if txt.starts_with("POST /exec/ex42/resize?h=28&w=140 ") {
             saw_exec_resize.store(true, std.sync.Ordering.Release)
             send_raw_resp(cli, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -219,7 +229,7 @@ test "gui_bootstrap_progress_state_and_window_arg_parsing" {
     assert opts.initial_tab == GuiTab.Machines
     assert opts.window_w == TOK_WINDOW_MIN_W
     assert opts.window_h == TOK_WINDOW_MIN_H
-    assert opts.theme == ThemeMode.Light
+    assert opts.theme_pref == ThemePref.Light
 
     let small = parse_gui_args(["--width", "300", "--height", "200"])
     assert small.window_w == TOK_WINDOW_MIN_W
@@ -325,7 +335,7 @@ test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preed
     click_pt(mut sc, mut sh, mut h, cr0.x + 4.0, cr0.y + cr0.h - 3.0)
     assert h.state.selected_container_id == "abcdef1234567890" && sh.crow0_sel && !sh.crow1_sel
 
-    // Verify composed UTF-8 on screen_wrap + IME preedit/commit (dead-key accented é/ñ) on term_cmd field.
+    // Verify composed UTF-8 on screen_wrap + IME preedit/commit (dead-key accented é/ñ) on container search field.
     let .Some(wr) = sc.rect_of(body.child("term_drawer").child("screen_wrap")) else { assert false; return }
     click_pt(mut sc, mut sh, mut h, wr.x + wr.w / 2.0, wr.y + wr.h / 2.0)
     h.out_cmds.clear()
@@ -341,16 +351,14 @@ test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preed
     }
     assert got_utf8
 
-    let .Some(fr) = sc.rect_of(body.child("term_drawer").child("cmdbar").child("term_cmd")) else { assert false; return }
+    let .Some(fr) = sc.rect_of(body.child("c_filter").child("c_search")) else { assert false; return }
     click_pt(mut sc, mut sh, mut h, fr.x + fr.w / 2.0, fr.y + fr.h / 2.0)
-    h.out_cmds.clear()
     for ev in [
         ui.Input.Commit { text: "caf", composed: false },
         ui.Input.Preedit { text: "\u{00B4}", cursor_start: 0u32, cursor_end: 2u32 },
         ui.Input.Commit { text: "\u{00E9}", composed: true },
         ui.Input.Preedit { text: "\u{02DC}", cursor_start: 0u32, cursor_end: 2u32 },
         ui.Input.Commit { text: "\u{00F1}", composed: true },
-        ui.Input.Key { key: ui.KeyIn.Enter },
     ] {
         sc.input_with(
             mut h, ev, |hh, mut v| draw_app(hh.state, mut v),
@@ -358,12 +366,7 @@ test "scene_row_edge_padding_selects_row_and_exposes_selected_a11y_and_ime_preed
         )
         let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
     }
-    assert h.out_cmds.len() == 1u64
-    let got_ime_cmd = match h.out_cmds[0u64] {
-        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "caf\u{00E9}\u{00F1}\r",
-        _ => false,
-    }
-    assert got_ime_cmd && h.state.term_state.cmd_input.is_empty()
+    assert h.state.container_search == "caf\u{00E9}\u{00F1}"
 
     // Switch to Machines tab and click top/left padding of machine row 1 ("dev-deb"): must select it with SELECTED flag.
     let .Some(nm) = sc.rect_of(ui.Id.root().child("root").child("sidebar").child("nav_m")) else { assert false; return }
@@ -390,6 +393,12 @@ priv fn run_start_runtime_mock_server(
     defer std.sys.Net.close_quiet(move listener)
     let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
     let _ = ready_sink.try_send(true)
+    let held_exec = Option<std.os.Fd>.None
+    defer {
+        if move held_exec is .Some(hfd) {
+            std.sys.Net.close_quiet(move hfd)
+        }
+    }
     while !stop_srv.load(std.sync.Ordering.Acquire) {
         let _ = poll_fd_wait_ns(listener, PollDir.Read, 40000000u64)
         let cli_opt = try { Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None }

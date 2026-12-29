@@ -134,3 +134,11 @@ pub fn format_count(locale: Locale, key: str, count: u64) -> str {
 pub fn format_bytes(locale: Locale, bytes: u64) -> str {
     translator(locale).bytes(bytes)
 }
+
+/// Returns the native autonym for a supported locale (invariant across UI languages).
+pub fn native_locale_name(locale: Locale) -> str {
+    match locale {
+        Locale.En => "English",
+        Locale.Es => "Espa\u{00F1}ol",
+    }
+}

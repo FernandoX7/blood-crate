@@ -2,19 +2,74 @@
 namespace bloodcrate_gui
 
 priv const MIN_TERM_ROWS: u64 = 6u64
-priv const MAX_TERM_ROWS: u64 = 60u64
+priv const MAX_TERM_ROWS: u64 = 120u64
 priv const MIN_TERM_COLS: u64 = 40u64
 priv const MAX_TERM_COLS: u64 = 240u64
 
-pub fn compute_detail_panel_h(win_h: f32) -> f32 {
-    if !std.f32.is_finite(win_h) || win_h <= TOK_WINDOW_MIN_H {
-        return TOK_DETAIL_PANEL_H
-    }
-    let scaled = win_h * TOK_TERM_HEIGHT_RATIO
-    if scaled > TOK_DETAIL_PANEL_H { scaled } else { TOK_DETAIL_PANEL_H }
+pub fn term_screen_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("main")
+        .child("body")
+        .child("term_drawer")
+        .child("screen_wrap")
 }
 
-pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
+pub fn max_detail_panel_h(win_h: f32) -> f32 {
+    let eff_win = if std.f32.is_finite(win_h) && win_h > TOK_WINDOW_MIN_H {
+        win_h
+    } else {
+        TOK_WINDOW_MIN_H
+    }
+    let avail = eff_win - TOK_DETAIL_MAX_CHROME_PT
+    if avail > TOK_DETAIL_MIN_H { avail } else { TOK_DETAIL_MIN_H }
+}
+
+pub fn expanded_detail_panel_h(win_h: f32) -> f32 {
+    let eff_win = if std.f32.is_finite(win_h) && win_h > TOK_WINDOW_MIN_H {
+        win_h
+    } else {
+        TOK_WINDOW_MIN_H
+    }
+    let chrome = TOK_TOPBAR_HEIGHT + TOK_SPACE_LG + TOK_SPACE_LG
+    let avail = eff_win - chrome
+    if avail > TOK_DETAIL_MIN_H { avail } else { TOK_DETAIL_MIN_H }
+}
+
+pub fn clamp_detail_panel_h(raw_h: f32, win_h: f32) -> f32 {
+    if !std.f32.is_finite(raw_h) {
+        return TOK_DETAIL_MIN_H
+    }
+    let hi = max_detail_panel_h(win_h)
+    if raw_h < TOK_DETAIL_MIN_H {
+        TOK_DETAIL_MIN_H
+    } else if raw_h > hi {
+        hi
+    } else {
+        raw_h
+    }
+}
+
+pub fn compute_detail_panel_h(win_h: f32) -> f32 {
+    if !std.f32.is_finite(win_h) || win_h <= TOK_WINDOW_MIN_H {
+        return clamp_detail_panel_h(TOK_DETAIL_PANEL_H, TOK_WINDOW_MIN_H)
+    }
+    let scaled = win_h * TOK_TERM_HEIGHT_RATIO
+    let base = if scaled > TOK_DETAIL_PANEL_H { scaled } else { TOK_DETAIL_PANEL_H }
+    clamp_detail_panel_h(base, win_h)
+}
+
+pub fn effective_detail_panel_h(state: AppState) -> f32 {
+    if state.detail_expanded {
+        expanded_detail_panel_h(state.window_h)
+    } else if state.detail_custom_h > TOK_SPACE_NONE {
+        clamp_detail_panel_h(state.detail_custom_h, state.window_h)
+    } else {
+        compute_detail_panel_h(state.window_h)
+    }
+}
+
+pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
     let h_chrome = TOK_SIDEBAR_WIDTH
         + TOK_SPACE_LG + TOK_SPACE_LG
         + TOK_SPACE_MD + TOK_SPACE_MD
@@ -33,9 +88,13 @@ pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
         raw_cols
     }
 
-    let panel_h = compute_detail_panel_h(win_h)
-    let usable_h = if panel_h > TOK_TERM_CHROME_OVERHEAD_PT {
-        panel_h - TOK_TERM_CHROME_OVERHEAD_PT
+    let eff_panel = if std.f32.is_finite(panel_h) && panel_h > TOK_DETAIL_MIN_H {
+        panel_h
+    } else {
+        TOK_DETAIL_MIN_H
+    }
+    let usable_h = if eff_panel > TOK_TERM_CHROME_OVERHEAD_PT {
+        eff_panel - TOK_TERM_CHROME_OVERHEAD_PT
     } else {
         TOK_LINE_HEIGHT_TERMINAL_PT
     }
@@ -48,6 +107,10 @@ pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
         raw_rows
     }
     (rows.to_u16(), cols.to_u16())
+}
+
+pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
+    compute_terminal_grid_for_panel(win_w, compute_detail_panel_h(win_h))
 }
 
 priv fn ui_mods_to_vt(m: ui.Mods) -> vt.KeyMods {

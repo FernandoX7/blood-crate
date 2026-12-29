@@ -56,12 +56,17 @@ pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
 pub fn draw_log_viewer_pane(
     mut v: ui.View<GuiMsg>,
     lv: LogViewerState,
-    panel_h: f32,
+    layout: DrawerLayoutSpec,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
 ) {
+    let shell_pad = if layout.expanded {
+        ui.Insets.all(TOK_SPACE_MD)
+    } else {
+        ui.Insets { left: TOK_SPACE_MD, top: TOK_SPACE_XS, right: TOK_SPACE_MD, bottom: TOK_SPACE_MD }
+    }
     let shell_st = v.style(ui.Style {
-        pad: ui.Insets.all(TOK_SPACE_MD),
+        pad: shell_pad,
         radius: TOK_RADIUS_LG,
         corners: ui.CornerShape.Squircle,
         border_w: TOK_BORDER_HAIRLINE,
@@ -73,13 +78,30 @@ pub fn draw_log_viewer_pane(
     let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
     let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
     let heading = bloodcrate_l10n.t1(locale, "gui.logs_title", "name", lv.container_name)
+    let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
+    let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
+    let exp_lbl = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.action_restore_split")
+    } else {
+        bloodcrate_l10n.t(locale, "gui.action_expand")
+    }
+    let exp_a11y = if layout.expanded {
+        bloodcrate_l10n.t(locale, "gui.a11y_restore_drawer")
+    } else {
+        bloodcrate_l10n.t(locale, "gui.a11y_expand_drawer")
+    }
 
-    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: panel_h }, gap: TOK_SPACE_SM }) { mut v =>
+    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_XS }) { mut v =>
+        if !layout.expanded {
+            draw_drawer_splitter(mut v, layout, pal, locale)
+        }
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.text("ttl", heading, title_st)
             v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                 draw_action_btn(mut v, "clr", bloodcrate_l10n.t(locale, "gui.action_clear"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ClearLogs)
                 v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_clear_logs"))
+                draw_icon_action_btn(mut v, "exp", exp_sym, exp_lbl, BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ToggleDetailExpand)
+                v.describe_label(exp_a11y)
                 draw_action_btn(mut v, "cls", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.CloseDetail)
                 v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_logs"))
             }

@@ -20,8 +20,13 @@ priv fn step_studio_scene(
         ev,
         |hh, mut v| draw_app(hh.state, mut v),
         |mut hh, move msg, move cmds| {
+            let is_quit_msg = match msg {
+                .WindowCloseReq => !hh.state.menubar_enabled,
+                .SmokeQuit | .QuitApp => true,
+                _ => false,
+            }
             update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
-            if !cmds.is_empty() {
+            if is_quit_msg {
                 hh.quit_called = true
             }
             move cmds
@@ -107,11 +112,11 @@ test "vt_snapshot_ansi_16_256_truecolor_attributes_scroll_copy_and_bracketed_pas
 }
 
 test "scene_container_search_filter_shortcuts_terminal_wheel_paste_and_reduced_motion" {
-    // 1. Reduced motion wires WindowSpec.motion cleanly; parse_gui_args tracks explicit --theme.
+    // 1. Reduced motion wires WindowSpec.motion cleanly; parse_gui_args defaults to System theme.
     let opts_auto = parse_gui_args(["--locale", "en"])
-    assert !opts_auto.theme_explicit
+    assert opts_auto.theme_pref == ThemePref.System
     let opts_exp = parse_gui_args(["--theme", "light"])
-    assert opts_exp.theme_explicit && opts_exp.theme == ThemeMode.Light
+    assert opts_exp.theme_pref == ThemePref.Light
 
     let st_rm = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
     assert build_window_spec(st_rm).motion == ui.MotionPref.Full
@@ -277,11 +282,11 @@ test "headless_metal_renders_ansi_truecolor_terminal_and_container_filter" {
             let _ = ui.WindowHost.screenshot(host, std.bytes.of_str(p1).view_of())
         }
 
-        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetTheme(ThemeMode.Light), |mut s, move msg, mut cmds| {
+        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetThemePref(ThemePref.Light), |mut s, move msg, mut cmds| {
             let out: Vec<BackendCmd> = []
             update_app(mut s, move msg, mut cmds, mut out)
         })
-        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es), |mut s, move msg, mut cmds| {
+        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetLocalePref(LocalePref.Es), |mut s, move msg, mut cmds| {
             let out: Vec<BackendCmd> = []
             update_app(mut s, move msg, mut cmds, mut out)
         })

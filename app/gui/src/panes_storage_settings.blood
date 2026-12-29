@@ -303,22 +303,74 @@ pub fn draw_settings_pane(
             }
             draw_divider(mut v, "d3", pal)
 
-            // Appearance & Live Language Switchers
-            let th_labels: Vec<str> = [bloodcrate_l10n.t(loc, "gui.theme_dark"), bloodcrate_l10n.t(loc, "gui.theme_light")]
-            let th_ix: u64 = if state.theme == ThemeMode.Dark { 0u64 } else { 1u64 }
+            // Appearance (3-way System | Light | Dark) & Native Language Dropdown
+            let th_labels: Vec<str> = [
+                bloodcrate_l10n.t(loc, "gui.theme_system"),
+                bloodcrate_l10n.t(loc, "gui.theme_light"),
+                bloodcrate_l10n.t(loc, "gui.theme_dark"),
+            ]
+            let th_ix: u64 = match state.theme_pref {
+                .System => 0u64,
+                .Light => 1u64,
+                .Dark => 2u64,
+            }
             v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("l", bloodcrate_l10n.t(loc, "gui.settings_appearance_label"), body_st)
-                ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_FIELD_WIDTH_MD, th, |ix| {
-                    if ix == 0u64 { GuiMsg.SetTheme(ThemeMode.Dark) } else { GuiMsg.SetTheme(ThemeMode.Light) }
+                ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_SEGMENT_WIDTH_3WAY, th, |ix| {
+                    if ix == 0u64 {
+                        GuiMsg.SetThemePref(ThemePref.System)
+                    } else if ix == 1u64 {
+                        GuiMsg.SetThemePref(ThemePref.Light)
+                    } else {
+                        GuiMsg.SetThemePref(ThemePref.Dark)
+                    }
                 })
             }
-            let lang_labels: Vec<str> = [bloodcrate_l10n.t(loc, "gui.lang_en"), bloodcrate_l10n.t(loc, "gui.lang_es")]
-            let lang_ix: u64 = if loc == bloodcrate_l10n.Locale.En { 0u64 } else { 1u64 }
-            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                v.text("l", bloodcrate_l10n.t(loc, "gui.settings_language_label"), body_st)
-                ui.kit.segments(mut v, "lg_seg", lang_labels.view_of(), lang_ix, TOK_FIELD_WIDTH_MD, th, |ix| {
-                    if ix == 0u64 { GuiMsg.SetLocale(bloodcrate_l10n.Locale.En) } else { GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es) }
-                })
+            let sys_lang_lbl = bloodcrate_l10n.t1(
+                loc,
+                "gui.lang_system_fmt",
+                "lang",
+                bloodcrate_l10n.native_locale_name(state.system_locale),
+            )
+            let lang_opts: Vec<str> = [
+                sys_lang_lbl,
+                bloodcrate_l10n.native_locale_name(bloodcrate_l10n.Locale.En),
+                bloodcrate_l10n.native_locale_name(bloodcrate_l10n.Locale.Es),
+            ]
+            let lang_sel: u64 = match state.locale_pref {
+                .System => 0u64,
+                .En => 1u64,
+                .Es => 2u64,
+            }
+            let lg_lbl_st = v.style(ui.Style {
+                pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM),
+                color: Option<ui.Color>.Some(pal.text_secondary),
+                font: font_body(),
+            })
+            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Start, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("l", bloodcrate_l10n.t(loc, "gui.settings_language_label"), lg_lbl_st)
+                v.col("lg_wrap", ui.Box { w: ui.Sizing.Fixed { pt: TOK_SEGMENT_WIDTH_3WAY }, h: ui.Sizing.Hug }) { mut v =>
+                    ui.kit.select(
+                        mut v,
+                        "lg_sel",
+                        bloodcrate_l10n.t(loc, "gui.settings_language_label"),
+                        lang_opts.view_of(),
+                        Option<u64>.Some(lang_sel),
+                        state.lang_menu_open,
+                        th,
+                        GuiMsg.ToggleLangMenu,
+                        |ix| {
+                            if ix == 0u64 {
+                                GuiMsg.SetLocalePref(LocalePref.System)
+                            } else if ix == 1u64 {
+                                GuiMsg.SetLocalePref(LocalePref.En)
+                            } else {
+                                GuiMsg.SetLocalePref(LocalePref.Es)
+                            }
+                        },
+                    )
+                    v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_language_select"))
+                }
             }
         }
     }

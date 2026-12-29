@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
+priv const MAX_GUI_HTTP_HEAD: u64 = 65536u64
 priv const MAX_GUI_HTTP_BODY: u64 = 8388608u64
 priv const GUI_TOK_SOCK: u64 = 1u64
 
@@ -78,6 +79,40 @@ pub fn send_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, timeout_ms: u64) -> boo
     true
 }
 
+priv fn recv_nb_step(
+    conn: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline: u64,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let step = try {
+            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut buf, max_bytes)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+            std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, i32>.Err(-3i32) } else { Result<u64, i32>.Err(-2i32) },
+            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+        }
+        match step {
+            .Ok(n) => return Result<u64, str>.Ok(n),
+            .Err(-3i32) => continue,
+            .Err(-1i32) => {
+                let now = std.perf.now_ns()
+                if now >= deadline { return Result<u64, str>.Err("timeout") }
+                let rem = deadline - now
+                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+                let _ = poll_fd_wait_ns(conn, PollDir.Read, wait_ns)
+            },
+            .Err(_) => return Result<u64, str>.Err("recv"),
+        }
+    }
+    Result<u64, str>.Err("recv")
+}
+
+priv fn response_has_no_body(method: str, status: u16) -> bool {
+    method == "HEAD" || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+}
+
 pub fn gui_http_request(
     sock_path: str,
     method: str,
@@ -106,43 +141,104 @@ pub fn gui_http_request(
 
     let raw = std.bytes.Bytes.new()
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
-    let eof = false
-    while !eof && raw.len() < MAX_GUI_HTTP_BODY {
-        let step = try {
-            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut raw, 8192u64)?)
-        } catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
-            std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, i32>.Err(-3i32) } else { Result<u64, i32>.Err(-2i32) },
-            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+    let hend_opt = Option<u64>.None
+    while raw.len() < MAX_GUI_HTTP_HEAD {
+        if find_header_end(raw.view_of()) is .Some(pos) {
+            hend_opt = Option<u64>.Some(pos)
+            break
         }
-        match step {
-            .Ok(0u64) => eof = true,
-            .Ok(_) => (),
-            .Err(-3i32) => continue,
-            .Err(-1i32) => {
-                let now = std.perf.now_ns()
-                if now >= deadline { return Result<GuiHttpResp, str>.Err("timeout") }
-                let rem = deadline - now
-                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
-                let _ = poll_fd_wait_ns(conn, PollDir.Read, wait_ns)
+        match recv_nb_step(conn, mut raw, 8192u64, deadline) {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if find_header_end(raw.view_of()) is .Some(pos) {
+                    hend_opt = Option<u64>.Some(pos)
+                    break
+                }
             },
-            .Err(_) => return Result<GuiHttpResp, str>.Err("recv"),
+            .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
         }
     }
 
-    let .Some(hend) = find_header_end(raw.view_of()) else {
+    let .Some(hend) = hend_opt else {
         return Result<GuiHttpResp, str>.Err("http_head")
     }
-    let (status, is_chunked) = parse_http_head(raw.view_range(0u64, hend))
-    let body_slice = raw.view_range(hend + 4u64, raw.len())
-    let body_out: Vec<u8> = if is_chunked {
-        decode_chunked_full(body_slice)
-    } else {
-        let b = std.bytes.Bytes.new()
-        b.push_bytes(body_slice)
-        std.bytes.Bytes.into_vec(move b)
+    let head = parse_http_head(raw.view_range(0u64, hend))
+    if response_has_no_body(method, head.status) {
+        return Result<GuiHttpResp, str>.Ok(GuiHttpResp { status: head.status, body: [] })
     }
-    Result<GuiHttpResp, str>.Ok(GuiHttpResp { status, body: move body_out })
+    let body_start = hend + 4u64
+    let init_len = raw.len() - body_start
+
+    if head.is_chunked {
+        let cdec = GuiChunkDecoder.new()
+        let out = std.bytes.Bytes.new()
+        if init_len > 0u64 {
+            cdec.feed(raw.view_range(body_start, raw.len()), mut out)
+        }
+        let scratch = std.bytes.Bytes.new()
+        while !cdec.done && !cdec.failed && out.len() <= MAX_GUI_HTTP_BODY {
+            scratch.clear()
+            match recv_nb_step(conn, mut scratch, 8192u64, deadline) {
+                .Ok(0u64) => return Result<GuiHttpResp, str>.Err("eof"),
+                .Ok(_) => cdec.feed(scratch.view_of(), mut out),
+                .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
+            }
+        }
+        if cdec.failed {
+            return Result<GuiHttpResp, str>.Err("http_head")
+        }
+        if !cdec.done || out.len() > MAX_GUI_HTTP_BODY {
+            return Result<GuiHttpResp, str>.Err("recv")
+        }
+        return Result<GuiHttpResp, str>.Ok(GuiHttpResp {
+            status: head.status,
+            body: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+
+    if head.content_length is .Some(cl) {
+        if cl > MAX_GUI_HTTP_BODY {
+            return Result<GuiHttpResp, str>.Err("recv")
+        }
+        let out = std.bytes.Bytes.with_capacity(cl)
+        if init_len > 0u64 {
+            let take = if init_len < cl { init_len } else { cl }
+            out.push_bytes(raw.view_range(body_start, body_start + take))
+        }
+        while out.len() < cl {
+            let rem = cl - out.len()
+            let want = if rem < 8192u64 { rem } else { 8192u64 }
+            match recv_nb_step(conn, mut out, want, deadline) {
+                .Ok(0u64) => return Result<GuiHttpResp, str>.Err("eof"),
+                .Ok(_) => (),
+                .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
+            }
+        }
+        return Result<GuiHttpResp, str>.Ok(GuiHttpResp {
+            status: head.status,
+            body: std.bytes.Bytes.into_vec(move out),
+        })
+    }
+
+    // Close-delimited fallback when neither Content-Length nor Transfer-Encoding: chunked is present.
+    let out = std.bytes.Bytes.new()
+    if init_len > 0u64 {
+        let take = if init_len > MAX_GUI_HTTP_BODY { MAX_GUI_HTTP_BODY } else { init_len }
+        out.push_bytes(raw.view_range(body_start, body_start + take))
+    }
+    while out.len() < MAX_GUI_HTTP_BODY {
+        let rem = MAX_GUI_HTTP_BODY - out.len()
+        let want = if rem < 8192u64 { rem } else { 8192u64 }
+        match recv_nb_step(conn, mut out, want, deadline) {
+            .Ok(0u64) => break,
+            .Ok(_) => (),
+            .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
+        }
+    }
+    Result<GuiHttpResp, str>.Ok(GuiHttpResp {
+        status: head.status,
+        body: std.bytes.Bytes.into_vec(move out),
+    })
 }
 
 /// Opens a streaming HTTP/1.1 GET (for container `logs?follow=1`) or `101 Switching Protocols` Upgrade
@@ -230,7 +326,9 @@ pub fn gui_open_stream(
         std.sys.Net.close_quiet(move conn)
         return Result<GuiStreamConn, str>.Err("http_head")
     }
-    let (status, is_chunked) = parse_http_head(head.view_range(0u64, hend))
+    let head_meta = parse_http_head(head.view_range(0u64, hend))
+    let status = head_meta.status
+    let is_chunked = head_meta.is_chunked
     let expected_ok = if is_upgrade { status == 101u16 } else { status >= 200u16 && status < 300u16 }
     if !expected_ok {
         std.sys.Net.close_quiet(move conn)

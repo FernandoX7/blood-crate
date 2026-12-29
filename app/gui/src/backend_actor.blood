@@ -386,7 +386,9 @@ pub fn run_daemon_worker(
     std.sys.Process,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    let last_snap = fetch_dashboard_snapshot(cfg, true, DashboardSnapshot {})
+    let status_misses: u64 = 0u64
+    let last_sys_dark = bloodcrate_sys_darwin.system_is_dark()
+    let last_snap = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut status_misses)
     let last_assets_ns = std.perf.now_ns()
     let last_status_emit_ns = last_assets_ns
     let last_poll_ns = last_assets_ns
@@ -459,11 +461,18 @@ pub fn run_daemon_worker(
         if pending_refresh {
             let now = std.perf.now_ns()
             let visible = win_visible.load(std.sync.Ordering.Acquire)
+            if visible {
+                let cur_dark = bloodcrate_sys_darwin.system_is_dark()
+                if cur_dark != last_sys_dark {
+                    last_sys_dark = cur_dark
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.SystemAppearanceChanged { dark: cur_dark })
+                }
+            }
             let tab_id = active_tab.load(std.sync.Ordering.Acquire)
             let on_settings = tab_id == 3u64
             let need_assets = should_poll_storage_assets(force_assets, visible, tab_id, now, last_assets_ns)
             let allow_cosmetic = should_emit_cosmetic_status(visible, tab_id, now, last_status_emit_ns)
-            let next_snap = fetch_dashboard_snapshot(cfg, need_assets, last_snap)
+            let next_snap = fetch_dashboard_snapshot_tracked(cfg, need_assets, last_snap, mut status_misses)
             last_poll_ns = std.perf.now_ns()
             if need_assets {
                 last_assets_ns = last_poll_ns
