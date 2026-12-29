@@ -108,7 +108,7 @@ priv fn format_start_ready(locale: bloodcrate_l10n.Locale, ms: u64, socket: str)
 
 pub fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
     if detail.starts_with("msg:") && detail.len() > 4u64 {
-        return detail[4u64..detail.len()].clone()
+        return std.text.escape_term_hazards(detail[4u64..detail.len()].clone())
     }
     if detail == "connect" {
         return bloodcrate_l10n.t(locale, "cli.err_shell_connect")
@@ -126,7 +126,7 @@ pub fn localize_shell_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
         return bloodcrate_l10n.t(locale, "cli.err_shell_timeout")
     }
     if detail.starts_with("http_") {
-        let code = detail[5u64..detail.len()].clone()
+        let code = std.text.escape_term_hazards(detail[5u64..detail.len()].clone())
         return bloodcrate_l10n.t1(locale, "cli.err_http_status", "code", code)
     }
     bloodcrate_l10n.t(locale, "cli.err_shell_protocol")
@@ -460,8 +460,8 @@ pub fn cmd_version(data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 
         if resp.status == 200u16 {
             if parse_docker_version_json(resp.body.view_of()) is .Some(v) {
                 let args: Vec<bloodcrate_l10n.L10nArg> = [
-                    bloodcrate_l10n.arg("api", v.api_version),
-                    bloodcrate_l10n.arg("server", v.server_version),
+                    bloodcrate_l10n.arg("api", std.text.escape_term_hazards(v.api_version)),
+                    bloodcrate_l10n.arg("server", std.text.escape_term_hazards(v.server_version)),
                 ]
                 write_line(bloodcrate_l10n.t_args(locale, "cli.server_version_line", args.view_of()))
                 return 0u8

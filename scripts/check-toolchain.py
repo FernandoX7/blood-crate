@@ -18,9 +18,10 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SEMVER_INLINE_RE = re.compile(r"\b(\d+\.\d+\.\d+)\b")
 TOOLCHAIN_PIN_RE = re.compile(r'\btoolchain\s*:\s*"(\d+\.\d+\.\d+)"')
 BLOOD_DOC_VER_RE = re.compile(r"\bBlood\s+`?(\d+\.\d+\.\d+)`?")
-HARDCODED_BLOOD_VER_RE = re.compile(r"\b0\.0\.\d+\b")
+HARDCODED_BLOOD_VER_RE = re.compile(r"(?<![0-9A-Za-z_])v?0\.0\.\d+\b")
 PLIST_MINOS_RE = re.compile(
     r"<key>\s*LSMinimumSystemVersion\s*</key>\s*<string>\s*([0-9]+(?:\.[0-9]+)*)\s*</string>"
 )
@@ -241,6 +242,11 @@ def check_host_and_upstream(
                     f"host default Blood toolchain ({default_ver}) is newer than workspace.blood pin ({pin}); "
                     "note: `blood update --check` inspects host default, not workspace.blood"
                 )
+            elif dv_tuple and dv_tuple < pin_tuple:
+                warnings.append(
+                    f"host default Blood toolchain ({default_ver}) is older than workspace.blood pin ({pin}); "
+                    "note: `blood update --check` inspects host default, not workspace.blood"
+                )
 
     if check_upstream and not offline:
         up_res = runner(["blood", "update", "--check", "--json"], root)
@@ -256,9 +262,11 @@ def check_host_and_upstream(
         except json.JSONDecodeError:
             pass
         if up_code == 1:
-            warnings.append(
-                f"upstream Blood update available ({up_msg or 'exit 1'}); inspect UPGRADE.md and api-diff.txt before bumping workspace.blood"
-            )
+            parsed_vers = [t for v in SEMVER_INLINE_RE.findall(up_msg) if (t := parse_semver(v)) is not None]
+            if not parsed_vers or any(v > pin_tuple for v in parsed_vers):
+                warnings.append(
+                    f"upstream Blood update available ({up_msg or 'exit 1'}); inspect UPGRADE.md and api-diff.txt before bumping workspace.blood"
+                )
         elif up_code != 0:
             warnings.append(f"upstream `blood update --check` unavailable (exit {up_code}): {up_msg}")
 

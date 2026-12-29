@@ -52,7 +52,7 @@ jobs:
             curl -fsSL --retry 3 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
             (
               cd "$TMP_DIR"
-              grep "  ${ARCHIVE}\$" SHA256SUMS.txt > archive.sha256
+              awk -v f="${ARCHIVE}" '$2 == f { print $1 "  " $2; found=1 } END { exit !found }' SHA256SUMS.txt > archive.sha256
               shasum -a 256 -c archive.sha256
             )
             rm -rf "$INSTALL_DIR"

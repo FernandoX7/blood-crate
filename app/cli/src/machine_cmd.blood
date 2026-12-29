@@ -428,7 +428,7 @@ pub fn cmd_machine_run(
             let loc = if detail.starts_with("msg:") || detail == "connect" || detail == "send" || detail == "recv" || detail == "eof" || detail == "timeout" || detail.starts_with("http_") {
                 localize_shell_err(locale, detail)
             } else {
-                detail
+                std.text.escape_term_hazards(detail)
             }
             write_line(bloodcrate_l10n.t1(locale, "cli.run_failed", "detail", loc))
             1u8

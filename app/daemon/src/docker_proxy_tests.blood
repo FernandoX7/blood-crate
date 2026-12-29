@@ -294,8 +294,36 @@ test "pipe_table_cancel_and_clear_semantics_stay_bounded" {
     defer tbl.release()
     let cid = http.ConnId { slot: 7u32, gen: 3u32 }
     assert !tbl.is_cancelled(cid)
+    assert !tbl.take_refill(cid)
+    assert tbl.grant_refills([cid])
+    assert !tbl.grant_refills([cid])
+    assert tbl.take_refill(cid)
+    assert !tbl.take_refill(cid)
+
+    // Pushing OpenedHead atomically clears any stale pre-head refill and suppresses overlapping refills until drained.
+    assert tbl.grant_refills([cid])
+    let meta = http.RequestMeta { request_id: 1u64, route_id: 40u32 }
+    tbl.push_action(http.PipeAction.OpenedHead {
+        conn: cid,
+        meta,
+        status: 200u16,
+        headers: http.ClientHeaders.new(),
+        head_only: false,
+        minor: 1u8,
+        has_body: true,
+    })
+    assert !tbl.take_refill(cid)
+    assert !tbl.grant_refills([cid])
+    let drained: Vec<http.PipeAction> = []
+    tbl.drain_actions(mut drained)
+    assert drained.len() == 1u64
+    assert tbl.grant_refills([cid])
+
+    // Marking cancelled clears pending refills and rejects new refills.
     tbl.mark_cancelled(cid)
     assert tbl.is_cancelled(cid)
+    assert !tbl.take_refill(cid)
+    assert !tbl.grant_refills([cid])
     tbl.mark_cancelled(cid)
     tbl.clear_cancelled(cid)
     assert !tbl.is_cancelled(cid)
@@ -303,4 +331,17 @@ test "pipe_table_cancel_and_clear_semantics_stay_bounded" {
         tbl.mark_cancelled(http.ConnId { slot: 1u32, gen: g })
     }
     assert tbl.is_cancelled(http.ConnId { slot: 1u32, gen: 300u32 })
+}
+
+test "parse_upstream_head_strips_rfc9110_hop_by_hop_headers" {
+    let raw = std.bytes.of_str(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: secret\r\nTrailer: X-End\r\nX-Docker-Api: 1.47\r\n"
+    )
+    let res = parse_upstream_head(raw.view_of())
+    let .Ok(head) = move res else { assert false; return }
+    assert head.status == 200u16
+    assert head.is_chunked
+    assert head.content_type == "application/json"
+    assert head.headers.len() == 1u64
+    assert head.headers[0u64].0 == "X-Docker-Api" && head.headers[0u64].1 == "1.47"
 }

@@ -291,7 +291,13 @@ pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
                     if (try std.num.parse_u64(val)).ok() is .Some(cl) {
                         head.content_length = Option<u64>.Some(cl)
                     }
-                } else if !name.eq_ignore_ascii_case("connection") && !name.eq_ignore_ascii_case("trailer") {
+                } else if !name.eq_ignore_ascii_case("connection")
+                    && !name.eq_ignore_ascii_case("keep-alive")
+                    && !name.eq_ignore_ascii_case("proxy-authenticate")
+                    && !name.eq_ignore_ascii_case("proxy-authorization")
+                    && !name.eq_ignore_ascii_case("te")
+                    && !name.eq_ignore_ascii_case("trailer")
+                {
                     head.headers.push((name, val))
                 }
             }

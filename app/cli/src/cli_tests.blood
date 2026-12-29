@@ -450,4 +450,12 @@ test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
     let daemon_err = extract_daemon_err(UnixHttpResp { status: 500u16, body: move resp_body }, bloodcrate_l10n.Locale.En)
     assert !daemon_err.contains("\x1b") && !daemon_err.contains("\u{202E}") && !daemon_err.contains("\n")
     assert daemon_err.contains("\\x1b") && daemon_err.contains("\\u{202e}") && daemon_err.contains("\\n")
+
+    let shell_err = localize_shell_err(bloodcrate_l10n.Locale.En, "msg:bad\x1b[31m\u{202E}\n")
+    assert !shell_err.contains("\x1b") && !shell_err.contains("\u{202E}") && !shell_err.contains("\n")
+    assert shell_err.contains("\\x1b") && shell_err.contains("\\u{202e}") && shell_err.contains("\\n")
+
+    let dns_joined = join_hostnames(["web\x1b[31m.bloodcrate.local", "db\u{202E}.bloodcrate.local"])
+    assert !dns_joined.contains("\x1b") && !dns_joined.contains("\u{202E}")
+    assert dns_joined.contains("\\x1b") && dns_joined.contains("\\u{202e}")
 }

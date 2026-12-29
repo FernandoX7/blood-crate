@@ -104,7 +104,7 @@ priv fn join_hostnames(hosts: [str]) -> str {
         if i > 0u64 {
             b.push_str(", ")
         }
-        b.push_str(hosts[i])
+        b.push_str(std.text.escape_term_hazards(hosts[i]))
     }
     (try b.to_str()).ok() ?? ""
 }

@@ -130,11 +130,26 @@ class TestCheckToolchain(unittest.TestCase):
             root = Path(tmp)
             make_fixture(root)
             (root / ".agents" / "skills" / "blood-ground-truth" / "SKILL.md").write_text(
-                "# Blood 0.0.26 Ground Truth\n",
+                "# Blood 0.0.26 Ground Truth\nSee ~/.blood/toolchains/v0.0.26/share/skill/\n",
                 encoding="utf-8",
             )
             errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner())
-            self.assertTrue(any("hardcoded Blood version" in e for e in errors))
+            ver_errors = [e for e in errors if "hardcoded Blood version" in e]
+            self.assertEqual(len(ver_errors), 2)
+            self.assertTrue(any("v0.0.26" in e for e in ver_errors))
+
+    def test_older_host_default_does_not_false_trigger_upstream_when_pin_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, pin="0.0.26")
+            runner = fake_runner(active="0.0.26", default="0.0.25", update_code=1, update_out="blood 0.0.26 available")
+            errors, warnings, _, _ = MOD.run_checks(
+                root=root, check_upstream=True, offline=False, strict=False, runner=runner
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("older than workspace.blood pin", warnings[0])
+            self.assertNotIn("upstream Blood update available", warnings[0])
 
     def test_rejects_macos_deployment_target_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -385,6 +385,7 @@ pub fn main() -> u8 {
                 wpool.close()
                 std.sync.Channel.close(hs_ch)
                 std.sync.Channel.close(pipe_ch)
+                pipe_tbl.wake_reactor()
                 std.sync.Channel.close(fwd_ch)
                 machines_cli.close_sink()
                 std.sync.Channel.close(machine_ch)

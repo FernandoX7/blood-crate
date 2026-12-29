@@ -8,7 +8,7 @@ cd "$ROOT"
 echo "==> [1/7] AI harness, toolchain parity, package isolation, CI quota, shell syntax & hygiene check"
 python3 scripts/check-harness.py
 python3 scripts/check-toolchain.py --offline
-python3 -m unittest scripts/test_check_toolchain.py
+python3 -B -m unittest scripts/test_check_toolchain.py
 for s in scripts/*.sh scripts/vm/*.sh; do
   if [ -f "$s" ]; then
     bash -n "$s"
@@ -30,7 +30,7 @@ if [ -f scripts/audit-l10n.py ]; then
 fi
 if [ -d scripts/release ]; then
   echo "==> [release-tests] Running offline macOS signing & DMG builder unit tests"
-  python3 -m unittest discover -s scripts/release -p 'test_*.py'
+  python3 -B -m unittest discover -s scripts/release -p 'test_*.py'
 fi
 
 echo "==> [2/7] blood check"
