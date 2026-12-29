@@ -387,15 +387,23 @@ test "liquid_glass_toolbar_hover_tooltips_pointer_cursor_and_floating_toast_zero
     let stage = ui.Id.root().child("stage")
     let body = app_root_id().child("main").child("body")
     let hud_id = stage.child("hud_overlay")
-    let tip_id = hud_id.child("tip_band").child("hover_tip")
+    let tip_id = hud_id.child("tip_layer").child("tr").child("hover_tip")
     assert sc.rect_of(hud_id) is .None
     assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
 
+    // Hovering icon-only Delete button enters cold delay (not immediately visible) and sets Pointer cursor.
     let .Some(hdr_before) = sc.rect_of(body.child("c_hdr")) else { assert false; return }
     let .Some(del_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("del")) else { assert false; return }
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Move { x: del_r.x + del_r.w / 2.0, y: del_r.y + del_r.h / 2.0 })
-    assert sc.rect_of(tip_id) is .Some(_)
+    assert sc.rect_of(tip_id) is .None
     assert desired_pointer_cursor(h.state) == ui.PointerCursor.Pointer
+
+    // After native 450 ms cold hover delay, tooltip opens anchored directly adjacent to del_r.
+    let t_open_ns = (TOK_TOOLTIP_OPEN_DELAY_MS + 20u64) * 1000000u64
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: t_open_ns })
+    let .Some(tip_r) = sc.rect_of(tip_id) else { assert false; return }
+    assert tip_r.y >= del_r.y + del_r.h - 1.0 && tip_r.y <= del_r.y + del_r.h + 20.0
+    assert tip_r.x + tip_r.w <= TOK_WINDOW_DEFAULT_W - TOK_OVERLAY_MARGIN + 1.0
 
     // Moving pointer away to neutral space removes tooltip & restores Default cursor.
     step_studio_scene(mut sc, mut sh, mut h, ui.Input.Move { x: 10.0, y: 10.0 })
@@ -406,7 +414,7 @@ test "liquid_glass_toolbar_hover_tooltips_pointer_cursor_and_floating_toast_zero
     set_toast(mut h.state, false, bloodcrate_l10n.t(h.state.locale, "gui.toast_ok"))
     sc.invalidate()
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
-    let toast_id = hud_id.child("toast_band").child("toast")
+    let toast_id = hud_id.child("toast_wrap").child("toast_band").child("toast")
     assert sc.rect_of(toast_id) is .Some(_)
     let .Some(hdr_after) = sc.rect_of(body.child("c_hdr")) else { assert false; return }
     assert hdr_after.y == hdr_before.y

@@ -11,7 +11,7 @@ Never hardcode raw color, spacing, corner radius, border width, or typography si
 
 ## Design Principles
 
-1. **Navigation vs. Content Layer Hierarchy (Liquid Glass HIG):** Reserve behind-window vibrancy (`Toolbar.Unified { sidebar_w }` + `vibrancy: true`) and Metal Liquid Glass (`ui.Glass`, `ui.GlassRim`, `frost`) strictly for navigation chrome, active sidebar pills, elevated toolbar controls, and floating overlays (tooltips and toasts). Keep data lists, cards, and inspector surfaces on calm, opaque graphite (Dark) and crisp porcelain (Light) planes with WCAG AA/AAA contrast.
+1. **Navigation vs. Content Layer Hierarchy (Liquid Glass HIG):** Reserve behind-window vibrancy (`Toolbar.Unified { sidebar_w }` + `vibrancy: true` with a subtle `bg_sidebar_tint` depth veil) for the collapsible sidebar, borderless native translucent selection pills for sidebar navigation, sleek non-glossy borderless/capsule controls for the toolbar, and neutral frosted Metal Liquid Glass (`ui.Glass`, `ui.GlassRim`, `frost`) strictly for floating overlays (context menus, anchored hover tooltips, dropdown menus, and toasts). Keep data lists, cards, and inspector surfaces on calm, opaque graphite (Dark) and crisp porcelain (Light) planes with WCAG AA/AAA contrast.
 2. **Airy 8 pt Spatial Grid:** Use generous workspace margins (`20 pt` horizontal / `16 pt` vertical), spacious `56 pt` list rows with leading `28x28 pt` squircle SF Symbol status badges, recessed `36 pt` Spotlight search fields, and comfortable `16-20 pt` card padding.
 3. **Quiet Craft & Tactile Micro-Interactions:** Eliminate repetitive colored-dot capsule pills in favor of native SF Symbols and tabular typography (`SF Mono` / `ui.FACE_TABULAR_MONO`). Keep row selection calm (tinted fill + hairline accent border) and row destructive actions quiet ghost at rest, revealing soft crimson strictly on hover/press.
 4. **Zero Render-Thread Stalls & Accessible Bilingual Copy:** All daemon polling, Unix-socket HTTP/1.1 requests, streaming logs, and interactive terminal I/O run asynchronously off the Metal UI thread. Every visible label, tooltip, accessibility description, and menu bar item resolves through `pkg/l10n` (`blood-i18n` `en` and `es` CLDR catalogs) with zero hardcoded strings and zero em dashes.
@@ -28,28 +28,34 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `bg_surface_elevated` | `#242832FF` | `#F8F9FBFF` | Raised inspector, create toolbar, and secondary button fill |
 | `bg_surface_hover` | `#2B303CFF` | `#EEF1F6FF` | Tactile pointer hover tint on content surfaces |
 | `bg_surface_pressed` | `#323847FF` | `#E3E7F0FF` | Tactile pointer press tint on content surfaces |
-| `bg_surface_selected` | `#242935FF` | `#F4F6FAFF` | Calm selected row fill without competing with destructive cues |
-| `bg_nav_hover` | `#FFFFFF12` | `#0000000D` | Translucent hover fill over vibrant macOS sidebar |
-| `bg_nav_pressed` | `#FFFFFF1C` | `#00000017` | Translucent press fill over vibrant macOS sidebar |
-| `bg_glass_nav_active` | `#D9384E2E` | `#C8283E1A` | Liquid Glass active sidebar navigation pill fill |
-| `bg_glass_control` | `#2A2F3BB8` | `#F7F8FBE8` | Restrained Liquid Glass elevated toolbar utility button fill |
-| `bg_glass_control_hover` | `#353C4BD4` | `#FFFFFFFF` | Elevated Liquid Glass toolbar control hover fill |
-| `bg_glass_control_pressed` | `#232732E6` | `#ECEFF4F2` | Elevated Liquid Glass toolbar control press fill |
-| `bg_glass_overlay` | `#1E222CD8` | `#F9FAFCED` | Floating Liquid Glass tooltip and toast backdrop fill |
-| `glass_rim_nav` | `#FFFFFF30` | `#C8283E33` | Specular Liquid Glass rim catch-light on active sidebar pill |
-| `glass_rim_overlay` | `#FFFFFF38` | `#0000001C` | Specular Liquid Glass rim definition on toolbar glass controls and overlays |
+| `bg_surface_selected` | `#282F3FFF` | `#ECEFF6FF` | Confident selected Container and Machine row fill with clear Light and Dark contrast |
+| `bg_sidebar_tint` | `#0B0D1245` | `#1E293B14` | Refined translucent depth veil blended over live behind-window macOS sidebar vibrancy |
+| `bg_nav_hover` | `#3F47561A` | `#0F172A0B` | Translucent hover fill over vibrant macOS sidebar |
+| `bg_nav_pressed` | `#4B546638` | `#0F172A1E` | Translucent press fill over vibrant macOS sidebar |
+| `bg_nav_active` | `#3F47562E` | `#0F172A14` | Borderless native translucent selection pill for active sidebar item |
+| `bg_glass_overlay` | `#1E222CE0` | `#FAFAFCED` | Floating neutral frosted Liquid Glass context menu, tooltip, dropdown, and toast fill |
+| `glass_rim_overlay` | `#FFFFFF38` | `#00000024` | Specular Liquid Glass neutral rim definition on floating overlays |
+| `bg_menu_hover` | `#FFFFFF1A` | `#00000010` | Hovered or keyboard-highlighted floating context and dropdown menu item fill |
+| `bg_menu_pressed` | `#FFFFFF26` | `#0000001A` | Pressed floating context and dropdown menu item fill |
+| `bg_menu_danger_hover` | `#D9384E2E` | `#C8283E1C` | Soft crimson hover and highlight fill for destructive context menu item |
+| `bg_segment_track` | `#111319FF` | `#E4E8F0FF` | Recessed neutral track for segmented pickers, Storage pill tabs, and progress meter |
+| `bg_segment_thumb` | `#2D3342FF` | `#FFFFFFFF` | Elevated sliding thumb inside segmented pickers and Storage pill tabs |
+| `border_segment_thumb` | `#FFFFFF24` | `#00000014` | Crisp subtle hairline outline on elevated segmented control thumb |
+| `bg_switch_off` | `#394050FF` | `#CBD2DEFF` | Recessed neutral track for unchecked toggle switches |
+| `bg_switch_thumb` | `#F8FAFCFF` | `#FFFFFFFF` | High-contrast capsule knob inside toggle switches |
 | `bg_input` | `#101217FF` | `#ECEEF2FF` | Recessed Spotlight-style search and text input well |
 | `bg_input_hover` | `#151820FF` | `#E5E8EEFF` | Recessed input well hover fill |
 | `bg_terminal` | `#0C0E13FF` | `#12151DFF` | High-contrast terminal and live logs console surface |
-| `bg_term_btn` | `#FFFFFF12` | `#FFFFFF14` | Translucent drawer header control fill inside dark console |
-| `bg_term_btn_hover` | `#FFFFFF24` | `#FFFFFF28` | Translucent drawer header control hover fill |
-| `bg_term_btn_pressed` | `#FFFFFF33` | `#FFFFFF38` | Translucent drawer header control press fill |
+| `bg_term_btn` | `#00000000` | `#00000000` | Transparent borderless-at-rest drawer header icon control fill inside dark console |
+| `bg_term_btn_hover` | `#FFFFFF1C` | `#FFFFFF22` | Translucent drawer header control hover fill |
+| `bg_term_btn_pressed` | `#FFFFFF2E` | `#FFFFFF34` | Translucent drawer header control press fill |
 | `bg_badge_neutral` | `#FFFFFF12` | `#0000000A` | Quiet monospace DNS chip and neutral pill fill |
 | `border_subtle` | `#262B36FF` | `#E3E6EDFF` | Hairline pane divider, toolbar seam, and list separator |
 | `border_default` | `#343B4AFF` | `#D2D7E2FF` | Standard card, button, and input hairline stroke |
 | `border_strong` | `#475064FF` | `#B2BAC9FF` | Emphasized control and active drawer outline |
-| `border_selected` | `#D9384E66` | `#C8283E52` | Calm hairline accent stroke for selected list rows |
-| `border_term_subtle` | `#FFFFFF1C` | `#FFFFFF1F` | Subtle hairline outline inside dark terminal chrome |
+| `border_selected` | `#D9384EB8` | `#C8283EB8` | Confident Blood Crimson hairline selection border for selected list rows |
+| `border_term_subtle` | `#FFFFFF1C` | `#FFFFFF1F` | Subtle hairline divider inside dark terminal chrome |
+| `border_term_hover` | `#FFFFFF24` | `#FFFFFF28` | Subtle hairline stroke revealed on dark console header icon button hover |
 | `icon_btn_bg` | `#00000000` | `#00000000` | Transparent quiet icon button resting fill |
 | `icon_btn_hover_bg` | `#FFFFFF14` | `#0000000E` | Subtle hover pill behind row icon button |
 | `icon_btn_pressed_bg` | `#FFFFFF21` | `#0000001A` | Tactile press pill behind row icon button |
@@ -150,6 +156,8 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `border_hairline` | `1.0` | Standard hairline border and divider thickness |
 | `sidebar_width` | `228.0` | Native behind-window vibrancy sidebar width (`Toolbar.Unified`) |
 | `sidebar_top_inset` | `44.0` | Top safe-area inset below unified macOS traffic lights in sidebar |
+| `sidebar_footer_h` | `44.0` | Symmetric vertically centered sidebar footer band height below hairline divider |
+| `traffic_light_clearance` | `84.0` | Leading topbar inset when left sidebar is collapsed so macOS traffic lights never overlap |
 | `topbar_height` | `52.0` | Unified macOS toolbar header height |
 | `nav_item_height` | `34.0` | Comfortable sidebar navigation row height |
 | `row_height` | `56.0` | Airy container and Linux machine list row height |
@@ -157,6 +165,25 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `input_height` | `36.0` | Recessed macOS Spotlight search bar and form field height |
 | `button_height_sm` | `28.0` | Compact row action and square icon button size |
 | `button_height_md` | `34.0` | Standard toolbar and primary form button height |
+| `segment_height` | `32.0` | Height of recessed segmented pickers and Storage pill tab track |
+| `segment_pad` | `3.0` | Inner track inset around elevated sliding segmented control thumb |
+| `radius_segment_track` | `9.0` | Corner radius of recessed segmented picker track |
+| `radius_segment_thumb` | `6.5` | Concentric corner radius of elevated sliding segmented control thumb |
+| `switch_row_h` | `42.0` | Grouped Settings toggle switch row height |
+| `switch_w` | `42.0` | Toggle switch track width |
+| `switch_h` | `22.0` | Toggle switch track height |
+| `switch_thumb_w` | `24.0` | Toggle switch capsule thumb width |
+| `switch_thumb_inset` | `2.0` | Toggle switch concentric thumb inset |
+| `meter_height` | `6.0` | Telemetry progress meter track height |
+| `select_option_h` | `28.0` | Row height inside floating Language dropdown menu |
+| `ctx_menu_w` | `228.0` | Width of floating frosted Liquid Glass context menu |
+| `ctx_menu_row_h` | `28.0` | Row height of each action item inside floating context menu |
+| `ctx_menu_sep_h` | `9.0` | Total vertical slot height of hairline separator inside floating context menu |
+| `overlay_margin` | `8.0` | Viewport edge safety margin for anchored tooltips and context menus |
+| `tooltip_gap` | `6.0` | Vertical gap between hovered icon button and anchored hover tooltip |
+| `tooltip_min_w` | `64.0` | Minimum width estimate for anchored hover tooltip viewport clamping |
+| `tooltip_est_h` | `26.0` | Estimated single-line height of anchored hover tooltip for vertical flip |
+| `tooltip_char_pt` | `6.4` | Fallback average caption character advance width for tooltip placement |
 | `icon_size_xs` | `12.0` | Compact inline SF Symbol size inside drawer and chip controls |
 | `icon_size_sm` | `14.0` | Standard inline button and row badge SF Symbol size |
 | `icon_size_md` | `16.0` | Sidebar navigation and empty-state SF Symbol size |
@@ -200,6 +227,9 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `shadow_popover_blur` | `18.0` | Elevated inspector panel shadow blur radius (pt) |
 | `shadow_popover_dy` | `5.0` | Elevated inspector panel vertical shadow offset (pt) |
 | `shadow_popover_alpha` | `0.24` | Elevated inspector panel shadow opacity (0..1) |
+| `shadow_thumb_blur` | `4.0` | Delicate elevation shadow blur under segmented control and switch thumbs (pt) |
+| `shadow_thumb_dy` | `1.0` | Delicate elevation shadow vertical offset under segmented control and switch thumbs (pt) |
+| `shadow_thumb_alpha` | `0.18` | Delicate elevation shadow opacity under segmented control and switch thumbs (0..1) |
 | `glass_frost_overlay` | `0.65` | Backdrop blur opacity (0..1) for floating Liquid Glass overlays |
 | `glass_rim_w` | `1.0` | Liquid Glass inner specular rim width (pt) |
 | `glass_glow_spread` | `6.0` | Liquid Glass Fresnel inner edge glow reach (pt) |
@@ -210,6 +240,7 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `glass_wash_dark` | `0.022` | Restrained Liquid Glass top-down surface wash in Dark mode |
 | `glass_wash_light` | `0.008` | Restrained Liquid Glass top-down surface wash in Light mode |
 | `opacity_full` | `1.0` | Fully opaque active element |
+| `opacity_zero` | `0.0` | Hidden switch accent layer opacity when unchecked |
 | `opacity_hover` | `0.94` | Subtle hover feedback opacity |
 | `opacity_disabled` | `0.58` | Disabled control opacity |
 | `opacity_term_dim` | `0.58` | SGR dim attribute text opacity inside terminal grid |
@@ -230,4 +261,6 @@ Timings are expressed in milliseconds (`ms`). Motion respects macOS Reduce Motio
 | `poll_active_ms` | `1500` | Background daemon refresh cadence while window is visible |
 | `poll_idle_ms` | `4000` | Background daemon refresh cadence when minimized to menu bar |
 | `toast_ttl_ms` | `4000` | Auto-dismiss duration for transient action confirmations |
+| `tooltip_open_delay_ms` | `450` | Native macOS cold hover delay before showing icon-only hover tooltip |
+| `tooltip_cooldown_ms` | `300` | Warm sweep window across adjacent icon-only controls |
 <!-- TOKENS:MOTION:END -->

@@ -1,0 +1,442 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct ContextMenuState {
+    pub menu: ui.kit.MenuState = ui.kit.MenuState.new(),
+    pub target: ContextMenuTarget = ContextMenuTarget.None,
+    pub click_x: f32 = TOK_SPACE_NONE,
+    pub click_y: f32 = TOK_SPACE_NONE,
+}
+
+pub struct ContextMenuSpec {
+    pub entries: Vec<ui.kit.MenuEntry> = [],
+    pub symbols: Vec<str> = [],
+}
+
+priv fn push_ctx_action(
+    mut spec: ContextMenuSpec,
+    id: str,
+    label: str,
+    symbol: str,
+    disabled: bool,
+    destructive: bool,
+) {
+    spec.entries.push(ui.kit.MenuEntry.Action { id: id.clone(), label: label.clone(), shortcut: "", disabled, destructive })
+    spec.symbols.push(symbol.clone())
+}
+
+priv fn push_ctx_sep(mut spec: ContextMenuSpec) {
+    spec.entries.push(ui.kit.MenuEntry.Separator)
+    spec.symbols.push("")
+}
+
+pub fn build_context_menu_spec(
+    target: ContextMenuTarget,
+    loc: bloodcrate_l10n.Locale,
+) -> ContextMenuSpec {
+    let spec = ContextMenuSpec {}
+    match target {
+        .None => (),
+        .Container { dns_host, running, .. } => {
+            if running {
+                push_ctx_action(mut spec, "term", bloodcrate_l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
+                push_ctx_action(mut spec, "logs", bloodcrate_l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
+                push_ctx_action(mut spec, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
+                push_ctx_action(mut spec, "restart", bloodcrate_l10n.t(loc, "gui.action_restart"), "arrow.clockwise", false, false)
+            } else {
+                push_ctx_action(mut spec, "start", bloodcrate_l10n.t(loc, "gui.action_start"), "play.fill", false, false)
+                push_ctx_action(mut spec, "logs", bloodcrate_l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
+            }
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
+            if !dns_host.is_empty() {
+                push_ctx_action(mut spec, "copy_dns", bloodcrate_l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
+            }
+            push_ctx_action(mut spec, "copy_id", bloodcrate_l10n.t(loc, "gui.ctx_copy_container_id"), "number", false, false)
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+        },
+        .Machine { dns_host, running, .. } => {
+            if running {
+                push_ctx_action(mut spec, "term", bloodcrate_l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
+                push_ctx_action(mut spec, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
+            } else {
+                push_ctx_action(mut spec, "start", bloodcrate_l10n.t(loc, "gui.action_start"), "play.fill", false, false)
+            }
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_ssh", bloodcrate_l10n.t(loc, "gui.ctx_copy_ssh"), "terminal", false, false)
+            if !dns_host.is_empty() {
+                push_ctx_action(mut spec, "copy_dns", bloodcrate_l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
+            }
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", running, true)
+        },
+        .Image { .. } => {
+            push_ctx_action(mut spec, "copy_ref", bloodcrate_l10n.t(loc, "gui.ctx_copy_image_ref"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_id", bloodcrate_l10n.t(loc, "gui.ctx_copy_image_id"), "number", false, false)
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+        },
+        .Volume { .. } => {
+            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_volume_name"), "doc.on.doc", false, false)
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+        },
+        .Snapshot { machine_running, .. } => {
+            push_ctx_action(mut spec, "restore", bloodcrate_l10n.t(loc, "gui.ctx_restore_snapshot"), "arrow.counterclockwise", machine_running, false)
+            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_snapshot_name"), "doc.on.doc", false, false)
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", machine_running, true)
+        },
+    }
+    spec
+}
+
+pub fn resolve_context_menu_action(
+    target: ContextMenuTarget,
+    action_id: str,
+) -> Option<GuiMsg> {
+    match target {
+        .None => Option<GuiMsg>.None,
+        .Container { id, name, dns_host, short_id, .. } => {
+            if action_id == "term" {
+                Option<GuiMsg>.Some(GuiMsg.OpenContainerTerm { id: id.clone(), name: name.clone() })
+            } else if action_id == "logs" {
+                Option<GuiMsg>.Some(GuiMsg.OpenContainerLogs(id.clone()))
+            } else if action_id == "start" {
+                Option<GuiMsg>.Some(GuiMsg.ContainerAct { id: id.clone(), op: ContainerOp.Start })
+            } else if action_id == "stop" {
+                Option<GuiMsg>.Some(GuiMsg.ContainerAct { id: id.clone(), op: ContainerOp.Stop })
+            } else if action_id == "restart" {
+                Option<GuiMsg>.Some(GuiMsg.ContainerAct { id: id.clone(), op: ContainerOp.Restart })
+            } else if action_id == "copy_name" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
+            } else if action_id == "copy_dns" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(dns_host.clone()))
+            } else if action_id == "copy_id" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
+            } else if action_id == "delete" {
+                Option<GuiMsg>.Some(GuiMsg.ContainerAct { id: id.clone(), op: ContainerOp.Delete })
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .Machine { name, dns_host, running } => {
+            if action_id == "term" && running {
+                Option<GuiMsg>.Some(GuiMsg.OpenMachineTerm(name.clone()))
+            } else if action_id == "start" && !running {
+                Option<GuiMsg>.Some(GuiMsg.MachineAct { name: name.clone(), op: MachineOp.Start })
+            } else if action_id == "stop" && running {
+                Option<GuiMsg>.Some(GuiMsg.MachineAct { name: name.clone(), op: MachineOp.Stop })
+            } else if action_id == "copy_name" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
+            } else if action_id == "copy_ssh" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText("bcrate ssh $name"))
+            } else if action_id == "copy_dns" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(dns_host.clone()))
+            } else if action_id == "delete" && !running {
+                Option<GuiMsg>.Some(GuiMsg.MachineAct { name: name.clone(), op: MachineOp.Delete })
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .Image { id, repo_tag, short_id } => {
+            if action_id == "copy_ref" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(repo_tag.clone()))
+            } else if action_id == "copy_id" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
+            } else if action_id == "delete" {
+                Option<GuiMsg>.Some(GuiMsg.DeleteImage(id.clone()))
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .Volume { name } => {
+            if action_id == "copy_name" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
+            } else if action_id == "delete" {
+                Option<GuiMsg>.Some(GuiMsg.DeleteVolume(name.clone()))
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .Snapshot { machine_name, snapshot_name, machine_running } => {
+            if action_id == "restore" && !machine_running {
+                Option<GuiMsg>.Some(GuiMsg.SnapRestore { name: machine_name.clone(), snapshot: snapshot_name.clone() })
+            } else if action_id == "copy_name" {
+                Option<GuiMsg>.Some(GuiMsg.CopyText(snapshot_name.clone()))
+            } else if action_id == "delete" && !machine_running {
+                Option<GuiMsg>.Some(GuiMsg.SnapDelete { name: machine_name.clone(), snapshot: snapshot_name.clone() })
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+    }
+}
+
+pub fn compute_context_menu_pos(
+    click_x: f32,
+    click_y: f32,
+    entries: [ui.kit.MenuEntry],
+    win_w: f32,
+    win_h: f32,
+) -> (f32, f32) {
+    let eff_w = if std.f32.is_finite(win_w) && win_w > TOK_CTX_MENU_W { win_w } else { TOK_WINDOW_DEFAULT_W }
+    let eff_h = if std.f32.is_finite(win_h) && win_h > TOK_CTX_MENU_ROW_H { win_h } else { TOK_WINDOW_DEFAULT_H }
+    let est_h = TOK_SPACE_XS + TOK_SPACE_XS + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+    for i in 0u64..entries.len() {
+        let row_h = match entries[i] {
+            .Separator => TOK_CTX_MENU_SEP_H,
+            _ => TOK_CTX_MENU_ROW_H,
+        }
+        est_h = est_h + row_h
+        if i > 0u64 {
+            est_h = est_h + TOK_SPACE_XXS
+        }
+    }
+    let max_x = eff_w - TOK_CTX_MENU_W - TOK_OVERLAY_MARGIN
+    let ideal_x = if click_x + TOK_CTX_MENU_W + TOK_OVERLAY_MARGIN > eff_w {
+        click_x - TOK_CTX_MENU_W
+    } else {
+        click_x
+    }
+    let mx = if max_x <= TOK_OVERLAY_MARGIN {
+        TOK_OVERLAY_MARGIN
+    } else if ideal_x < TOK_OVERLAY_MARGIN {
+        TOK_OVERLAY_MARGIN
+    } else if ideal_x > max_x {
+        max_x
+    } else {
+        ideal_x
+    }
+    let max_y = eff_h - est_h - TOK_OVERLAY_MARGIN
+    let ideal_y = if click_y + est_h + TOK_OVERLAY_MARGIN > eff_h {
+        click_y - est_h
+    } else {
+        click_y
+    }
+    let my = if max_y <= TOK_OVERLAY_MARGIN {
+        TOK_OVERLAY_MARGIN
+    } else if ideal_y < TOK_OVERLAY_MARGIN {
+        TOK_OVERLAY_MARGIN
+    } else if ideal_y > max_y {
+        max_y
+    } else {
+        ideal_y
+    }
+    (mx, my)
+}
+
+pub fn close_context_menu(mut cm: ContextMenuState) {
+    cm.menu.close()
+    cm.target = ContextMenuTarget.None
+}
+
+pub fn open_context_menu(mut cm: ContextMenuState, move target: ContextMenuTarget, x: i32, y: i32) {
+    cm.target = move target
+    cm.click_x = x.to_f64().to_f32()
+    cm.click_y = y.to_f64().to_f32()
+    cm.menu.reset()
+    cm.menu.set_open(true)
+}
+
+pub fn context_menu_pick_msg(cm: ContextMenuState, loc: bloodcrate_l10n.Locale, idx: u32) -> Option<GuiMsg> {
+    let spec = build_context_menu_spec(cm.target, loc)
+    let i = idx.to_u64()
+    if i >= spec.entries.len() {
+        return Option<GuiMsg>.None
+    }
+    match spec.entries[i] {
+        .Action { id, disabled: false, .. } => resolve_context_menu_action(cm.target, id),
+        _ => Option<GuiMsg>.None,
+    }
+}
+
+pub fn context_menu_nav(mut cm: ContextMenuState, loc: bloodcrate_l10n.Locale, op: u8) {
+    if !cm.menu.open { return }
+    let spec = build_context_menu_spec(cm.target, loc)
+    if op == 0u8 {
+        let _ = cm.menu.move_next(spec.entries.view_of())
+    } else if op == 1u8 {
+        let _ = cm.menu.move_prev(spec.entries.view_of())
+    } else if op == 2u8 {
+        let _ = cm.menu.move_first(spec.entries.view_of())
+    } else {
+        let _ = cm.menu.move_last(spec.entries.view_of())
+    }
+}
+
+pub fn context_menu_activate_highlighted(cm: ContextMenuState, loc: bloodcrate_l10n.Locale) -> Option<GuiMsg> {
+    if !cm.menu.open { return Option<GuiMsg>.None }
+    let spec = build_context_menu_spec(cm.target, loc)
+    let .Some(ix) = cm.menu.select_highlighted(spec.entries.view_of()) else {
+        return Option<GuiMsg>.None
+    }
+    context_menu_pick_msg(cm, loc, ix)
+}
+
+/// Attaches right-click (`ui.Button.Right`) and `Control+Click` context menu opening to the just-closed node.
+pub fn attach_row_context_menu(
+    mut v: ui.View<GuiMsg>,
+    move target: ContextMenuTarget,
+) {
+    let mask = ui.InputMask.of(ui.InputMask.Flag.Down)
+    v.on_input_masked(mask, |move ev| match ev.kind {
+        .Down { button, .. } => {
+            if button == ui.Button.Right || (button == ui.Button.Left && ev.mods.ctrl) {
+                let px = clamp_pt_i32(ev.rect.x + ev.x)
+                let py = clamp_pt_i32(ev.rect.y + ev.y)
+                ui.Reply<GuiMsg>.Send(GuiMsg.OpenContextMenu { target: target.clone(), x: px, y: py })
+            } else {
+                ui.Reply<GuiMsg>.Pass
+            }
+        },
+        _ => ui.Reply<GuiMsg>.Pass,
+    })
+}
+
+/// Renders the anchored frosted neutral Liquid Glass right-click context menu.
+pub fn draw_context_menu_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    if !state.ctx_menu.menu.open {
+        return
+    }
+    let spec = build_context_menu_spec(state.ctx_menu.target, state.locale)
+    if spec.entries.is_empty() {
+        return
+    }
+    let (mx, my) = compute_context_menu_pos(
+        state.ctx_menu.click_x,
+        state.ctx_menu.click_y,
+        spec.entries.view_of(),
+        state.window_w,
+        state.window_h,
+    )
+    let rim = glass_rim_for(state.theme)
+    let modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets.all(TOK_SPACE_XS),
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+        border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+        glass: ui.Glass.Surface,
+        glass_rim: Option<ui.GlassRim>.Some(rim),
+        frost: TOK_GLASS_FROST_OVERLAY,
+        shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+        shadow_dy: TOK_SHADOW_POPOVER_DY,
+        shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+
+    v.stack("ctx_layer", ui.Box { style: modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        // Full-bleed invisible scrim that dismisses immediately on any outside click (left or right).
+        v.rect("ctx_backdrop", ui.Box { style: modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| match ev.kind {
+            .Down { .. } => ui.Reply<GuiMsg>.Send(GuiMsg.CloseContextMenu),
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+
+        v.col("ctx_pos", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("cy", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fixed { pt: my })
+            v.row("cr", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+                v.spacer("cx", ui.Sizing.Fixed { pt: mx }, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+                v.col("ctx_menu", ui.Box { style: panel_st, w: ui.Sizing.Fixed { pt: TOK_CTX_MENU_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                    v.key(ui.KeyIn.Down, ui.Mods {}, GuiMsg.ContextMenuMoveNext)
+                    v.key(ui.KeyIn.Up, ui.Mods {}, GuiMsg.ContextMenuMovePrev)
+                    v.key(ui.KeyIn.Home, ui.Mods {}, GuiMsg.ContextMenuMoveFirst)
+                    v.key(ui.KeyIn.End, ui.Mods {}, GuiMsg.ContextMenuMoveLast)
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.ContextMenuActivateHighlighted)
+                    v.key(ui.KeyIn.Space, ui.Mods {}, GuiMsg.ContextMenuActivateHighlighted)
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CloseContextMenu)
+                    v.describe_label(bloodcrate_l10n.t(state.locale, "gui.a11y_context_menu"))
+                    v.describe(ui.EXPANDED, "")
+                    for i in 0u64..spec.entries.len() {
+                        match spec.entries[i] {
+                            .Separator => {
+                                let sep_pad = ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS)
+                                v.col_ix(i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_CTX_MENU_SEP_H }, pad: sep_pad, justify: ui.Justify.Center }) { mut v =>
+                                    draw_divider(mut v, "sep", pal)
+                                }
+                            },
+                            .Action { label, disabled, destructive, .. } => {
+                                let sym = spec.symbols[i]
+                                let is_hl = !disabled && (state.ctx_menu.menu.highlighted is .Some(h) && h.to_u64() == i)
+                                let fg = if destructive {
+                                    pal.status_danger
+                                } else if disabled {
+                                    pal.text_muted
+                                } else {
+                                    pal.text_primary
+                                }
+                                let ic_c = if destructive {
+                                    pal.status_danger
+                                } else if disabled {
+                                    pal.text_muted
+                                } else {
+                                    pal.text_secondary
+                                }
+                                let hbg = if destructive { pal.bg_menu_danger_hover } else { pal.bg_menu_hover }
+                                let base_bg = if is_hl { hbg } else { ui.Color.clear() }
+                                if disabled {
+                                    let dis_st = v.style(ui.Style {
+                                        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+                                        radius: TOK_RADIUS_XS,
+                                        corners: ui.CornerShape.Squircle,
+                                        opacity: TOK_OPACITY_DISABLED,
+                                    })
+                                    let lbl_st = v.style(ui.Style { color: Option<ui.Color>.Some(fg), font: font_callout(), text_trim: ui.TextTrim.Cap })
+                                    v.row_ix(i, ui.Box { style: dis_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_CTX_MENU_ROW_H }, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                        v.describe_label(label)
+                                        v.describe(ui.DISABLED, "")
+                                        v.system_symbol("ic", sym, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_c })
+                                        v.decorative()
+                                        v.text("lbl", label, lbl_st)
+                                    }
+                                } else {
+                                    let item_id = v.scope_id().index(i)
+                                    if v.is_hovered(item_id) || v.hover_within(item_id) {
+                                        cursor.pointer_hot = true
+                                    }
+                                    let row_st = v.style(ui.Style {
+                                        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+                                        radius: TOK_RADIUS_XS,
+                                        corners: ui.CornerShape.Squircle,
+                                        bg: Option<ui.Color>.Some(base_bg),
+                                        hover_bg: Option<ui.Color>.Some(hbg),
+                                        pressed_bg: Option<ui.Color>.Some(if destructive { pal.danger_pressed_bg } else { pal.bg_menu_pressed }),
+                                        transition: motion_transition(TOK_MOTION_FAST_MS),
+                                    })
+                                    let lbl_st = v.style(ui.Style {
+                                        color: Option<ui.Color>.Some(fg),
+                                        font: if is_hl { ui.Font.sized(TOK_FONT_CALLOUT_PT, ui.FACE_SEMIBOLD) } else { font_callout() },
+                                        text_trim: ui.TextTrim.Cap,
+                                    })
+                                    v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_CTX_MENU_ROW_H }, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                        v.on_click(GuiMsg.ContextMenuPick(i.to_u32()))
+                                        v.describe_label(label)
+                                        v.describe(if is_hl { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                                        v.system_symbol("ic", sym, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_c })
+                                        v.decorative()
+                                        v.text("lbl", label, lbl_st)
+                                    }
+                                }
+                            },
+                            .SectionHeader { .. } => (),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

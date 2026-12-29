@@ -22,15 +22,20 @@ pub struct ThemePalette {
     pub bg_surface_hover: ui.Color,
     pub bg_surface_pressed: ui.Color,
     pub bg_surface_selected: ui.Color,
+    pub bg_sidebar_tint: ui.Color,
     pub bg_nav_hover: ui.Color,
     pub bg_nav_pressed: ui.Color,
-    pub bg_glass_nav_active: ui.Color,
-    pub bg_glass_control: ui.Color,
-    pub bg_glass_control_hover: ui.Color,
-    pub bg_glass_control_pressed: ui.Color,
+    pub bg_nav_active: ui.Color,
     pub bg_glass_overlay: ui.Color,
-    pub glass_rim_nav: ui.Color,
     pub glass_rim_overlay: ui.Color,
+    pub bg_menu_hover: ui.Color,
+    pub bg_menu_pressed: ui.Color,
+    pub bg_menu_danger_hover: ui.Color,
+    pub bg_segment_track: ui.Color,
+    pub bg_segment_thumb: ui.Color,
+    pub border_segment_thumb: ui.Color,
+    pub bg_switch_off: ui.Color,
+    pub bg_switch_thumb: ui.Color,
     pub bg_input: ui.Color,
     pub bg_input_hover: ui.Color,
     pub bg_terminal: ui.Color,
@@ -43,6 +48,7 @@ pub struct ThemePalette {
     pub border_strong: ui.Color,
     pub border_selected: ui.Color,
     pub border_term_subtle: ui.Color,
+    pub border_term_hover: ui.Color,
     pub icon_btn_bg: ui.Color,
     pub icon_btn_hover_bg: ui.Color,
     pub icon_btn_pressed_bg: ui.Color,
@@ -105,28 +111,34 @@ pub fn dark_palette() -> ThemePalette {
         bg_surface_elevated: ui.Color.srgb(36u8, 40u8, 50u8, 1.0),
         bg_surface_hover: ui.Color.srgb(43u8, 48u8, 60u8, 1.0),
         bg_surface_pressed: ui.Color.srgb(50u8, 56u8, 71u8, 1.0),
-        bg_surface_selected: ui.Color.srgb(36u8, 41u8, 53u8, 1.0),
-        bg_nav_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.0706),
-        bg_nav_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.1098),
-        bg_glass_nav_active: ui.Color.srgb(217u8, 56u8, 78u8, 0.1804),
-        bg_glass_control: ui.Color.srgb(42u8, 47u8, 59u8, 0.7216),
-        bg_glass_control_hover: ui.Color.srgb(53u8, 60u8, 75u8, 0.8314),
-        bg_glass_control_pressed: ui.Color.srgb(35u8, 39u8, 50u8, 0.902),
-        bg_glass_overlay: ui.Color.srgb(30u8, 34u8, 44u8, 0.8471),
-        glass_rim_nav: ui.Color.srgb(255u8, 255u8, 255u8, 0.1882),
+        bg_surface_selected: ui.Color.srgb(40u8, 47u8, 63u8, 1.0),
+        bg_sidebar_tint: ui.Color.srgb(11u8, 13u8, 18u8, 0.2706),
+        bg_nav_hover: ui.Color.srgb(63u8, 71u8, 86u8, 0.102),
+        bg_nav_pressed: ui.Color.srgb(75u8, 84u8, 102u8, 0.2196),
+        bg_nav_active: ui.Color.srgb(63u8, 71u8, 86u8, 0.1804),
+        bg_glass_overlay: ui.Color.srgb(30u8, 34u8, 44u8, 0.8784),
         glass_rim_overlay: ui.Color.srgb(255u8, 255u8, 255u8, 0.2196),
+        bg_menu_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.102),
+        bg_menu_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.149),
+        bg_menu_danger_hover: ui.Color.srgb(217u8, 56u8, 78u8, 0.1804),
+        bg_segment_track: ui.Color.srgb(17u8, 19u8, 25u8, 1.0),
+        bg_segment_thumb: ui.Color.srgb(45u8, 51u8, 66u8, 1.0),
+        border_segment_thumb: ui.Color.srgb(255u8, 255u8, 255u8, 0.1412),
+        bg_switch_off: ui.Color.srgb(57u8, 64u8, 80u8, 1.0),
+        bg_switch_thumb: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
         bg_input: ui.Color.srgb(16u8, 18u8, 23u8, 1.0),
         bg_input_hover: ui.Color.srgb(21u8, 24u8, 32u8, 1.0),
         bg_terminal: ui.Color.srgb(12u8, 14u8, 19u8, 1.0),
-        bg_term_btn: ui.Color.srgb(255u8, 255u8, 255u8, 0.0706),
-        bg_term_btn_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1412),
-        bg_term_btn_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.2),
+        bg_term_btn: ui.Color.srgb(0u8, 0u8, 0u8, 0.0),
+        bg_term_btn_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1098),
+        bg_term_btn_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.1804),
         bg_badge_neutral: ui.Color.srgb(255u8, 255u8, 255u8, 0.0706),
         border_subtle: ui.Color.srgb(38u8, 43u8, 54u8, 1.0),
         border_default: ui.Color.srgb(52u8, 59u8, 74u8, 1.0),
         border_strong: ui.Color.srgb(71u8, 80u8, 100u8, 1.0),
-        border_selected: ui.Color.srgb(217u8, 56u8, 78u8, 0.4),
+        border_selected: ui.Color.srgb(217u8, 56u8, 78u8, 0.7216),
         border_term_subtle: ui.Color.srgb(255u8, 255u8, 255u8, 0.1098),
+        border_term_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1412),
         icon_btn_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.0),
         icon_btn_hover_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.0784),
         icon_btn_pressed_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.1294),
@@ -190,28 +202,34 @@ pub fn light_palette() -> ThemePalette {
         bg_surface_elevated: ui.Color.srgb(248u8, 249u8, 251u8, 1.0),
         bg_surface_hover: ui.Color.srgb(238u8, 241u8, 246u8, 1.0),
         bg_surface_pressed: ui.Color.srgb(227u8, 231u8, 240u8, 1.0),
-        bg_surface_selected: ui.Color.srgb(244u8, 246u8, 250u8, 1.0),
-        bg_nav_hover: ui.Color.srgb(0u8, 0u8, 0u8, 0.051),
-        bg_nav_pressed: ui.Color.srgb(0u8, 0u8, 0u8, 0.0902),
-        bg_glass_nav_active: ui.Color.srgb(200u8, 40u8, 62u8, 0.102),
-        bg_glass_control: ui.Color.srgb(247u8, 248u8, 251u8, 0.9098),
-        bg_glass_control_hover: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
-        bg_glass_control_pressed: ui.Color.srgb(236u8, 239u8, 244u8, 0.949),
-        bg_glass_overlay: ui.Color.srgb(249u8, 250u8, 252u8, 0.9294),
-        glass_rim_nav: ui.Color.srgb(200u8, 40u8, 62u8, 0.2),
-        glass_rim_overlay: ui.Color.srgb(0u8, 0u8, 0u8, 0.1098),
+        bg_surface_selected: ui.Color.srgb(236u8, 239u8, 246u8, 1.0),
+        bg_sidebar_tint: ui.Color.srgb(30u8, 41u8, 59u8, 0.0784),
+        bg_nav_hover: ui.Color.srgb(15u8, 23u8, 42u8, 0.0431),
+        bg_nav_pressed: ui.Color.srgb(15u8, 23u8, 42u8, 0.1176),
+        bg_nav_active: ui.Color.srgb(15u8, 23u8, 42u8, 0.0784),
+        bg_glass_overlay: ui.Color.srgb(250u8, 250u8, 252u8, 0.9294),
+        glass_rim_overlay: ui.Color.srgb(0u8, 0u8, 0u8, 0.1412),
+        bg_menu_hover: ui.Color.srgb(0u8, 0u8, 0u8, 0.0627),
+        bg_menu_pressed: ui.Color.srgb(0u8, 0u8, 0u8, 0.102),
+        bg_menu_danger_hover: ui.Color.srgb(200u8, 40u8, 62u8, 0.1098),
+        bg_segment_track: ui.Color.srgb(228u8, 232u8, 240u8, 1.0),
+        bg_segment_thumb: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
+        border_segment_thumb: ui.Color.srgb(0u8, 0u8, 0u8, 0.0784),
+        bg_switch_off: ui.Color.srgb(203u8, 210u8, 222u8, 1.0),
+        bg_switch_thumb: ui.Color.srgb(255u8, 255u8, 255u8, 1.0),
         bg_input: ui.Color.srgb(236u8, 238u8, 242u8, 1.0),
         bg_input_hover: ui.Color.srgb(229u8, 232u8, 238u8, 1.0),
         bg_terminal: ui.Color.srgb(18u8, 21u8, 29u8, 1.0),
-        bg_term_btn: ui.Color.srgb(255u8, 255u8, 255u8, 0.0784),
-        bg_term_btn_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1569),
-        bg_term_btn_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.2196),
+        bg_term_btn: ui.Color.srgb(0u8, 0u8, 0u8, 0.0),
+        bg_term_btn_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1333),
+        bg_term_btn_pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.2039),
         bg_badge_neutral: ui.Color.srgb(0u8, 0u8, 0u8, 0.0392),
         border_subtle: ui.Color.srgb(227u8, 230u8, 237u8, 1.0),
         border_default: ui.Color.srgb(210u8, 215u8, 226u8, 1.0),
         border_strong: ui.Color.srgb(178u8, 186u8, 201u8, 1.0),
-        border_selected: ui.Color.srgb(200u8, 40u8, 62u8, 0.3216),
+        border_selected: ui.Color.srgb(200u8, 40u8, 62u8, 0.7216),
         border_term_subtle: ui.Color.srgb(255u8, 255u8, 255u8, 0.1216),
+        border_term_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.1569),
         icon_btn_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.0),
         icon_btn_hover_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.0549),
         icon_btn_pressed_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.102),
@@ -329,6 +347,8 @@ pub const TOK_RADIUS_PILL: f32 = 999.0
 pub const TOK_BORDER_HAIRLINE: f32 = 1.0
 pub const TOK_SIDEBAR_WIDTH: f32 = 228.0
 pub const TOK_SIDEBAR_TOP_INSET: f32 = 44.0
+pub const TOK_SIDEBAR_FOOTER_H: f32 = 44.0
+pub const TOK_TRAFFIC_LIGHT_CLEARANCE: f32 = 84.0
 pub const TOK_TOPBAR_HEIGHT: f32 = 52.0
 pub const TOK_NAV_ITEM_HEIGHT: f32 = 34.0
 pub const TOK_ROW_HEIGHT: f32 = 56.0
@@ -336,6 +356,25 @@ pub const TOK_ROW_BADGE_SIZE: f32 = 28.0
 pub const TOK_INPUT_HEIGHT: f32 = 36.0
 pub const TOK_BUTTON_HEIGHT_SM: f32 = 28.0
 pub const TOK_BUTTON_HEIGHT_MD: f32 = 34.0
+pub const TOK_SEGMENT_HEIGHT: f32 = 32.0
+pub const TOK_SEGMENT_PAD: f32 = 3.0
+pub const TOK_RADIUS_SEGMENT_TRACK: f32 = 9.0
+pub const TOK_RADIUS_SEGMENT_THUMB: f32 = 6.5
+pub const TOK_SWITCH_ROW_H: f32 = 42.0
+pub const TOK_SWITCH_W: f32 = 42.0
+pub const TOK_SWITCH_H: f32 = 22.0
+pub const TOK_SWITCH_THUMB_W: f32 = 24.0
+pub const TOK_SWITCH_THUMB_INSET: f32 = 2.0
+pub const TOK_METER_HEIGHT: f32 = 6.0
+pub const TOK_SELECT_OPTION_H: f32 = 28.0
+pub const TOK_CTX_MENU_W: f32 = 228.0
+pub const TOK_CTX_MENU_ROW_H: f32 = 28.0
+pub const TOK_CTX_MENU_SEP_H: f32 = 9.0
+pub const TOK_OVERLAY_MARGIN: f32 = 8.0
+pub const TOK_TOOLTIP_GAP: f32 = 6.0
+pub const TOK_TOOLTIP_MIN_W: f32 = 64.0
+pub const TOK_TOOLTIP_EST_H: f32 = 26.0
+pub const TOK_TOOLTIP_CHAR_PT: f32 = 6.4
 pub const TOK_ICON_SIZE_XS: f32 = 12.0
 pub const TOK_ICON_SIZE_SM: f32 = 14.0
 pub const TOK_ICON_SIZE_MD: f32 = 16.0
@@ -372,6 +411,9 @@ pub const TOK_SHADOW_CARD_ALPHA: f32 = 0.14
 pub const TOK_SHADOW_POPOVER_BLUR: f32 = 18.0
 pub const TOK_SHADOW_POPOVER_DY: f32 = 5.0
 pub const TOK_SHADOW_POPOVER_ALPHA: f32 = 0.24
+pub const TOK_SHADOW_THUMB_BLUR: f32 = 4.0
+pub const TOK_SHADOW_THUMB_DY: f32 = 1.0
+pub const TOK_SHADOW_THUMB_ALPHA: f32 = 0.18
 pub const TOK_GLASS_FROST_OVERLAY: f32 = 0.65
 pub const TOK_GLASS_RIM_W: f32 = 1.0
 pub const TOK_GLASS_GLOW_SPREAD: f32 = 6.0
@@ -382,6 +424,7 @@ pub const TOK_GLASS_CORNER: f32 = 0.12
 pub const TOK_GLASS_WASH_DARK: f32 = 0.022
 pub const TOK_GLASS_WASH_LIGHT: f32 = 0.008
 pub const TOK_OPACITY_FULL: f32 = 1.0
+pub const TOK_OPACITY_ZERO: f32 = 0.0
 pub const TOK_OPACITY_HOVER: f32 = 0.94
 pub const TOK_OPACITY_DISABLED: f32 = 0.58
 pub const TOK_OPACITY_TERM_DIM: f32 = 0.58
@@ -394,3 +437,5 @@ pub const TOK_MOTION_NORMAL_MS: u64 = 180u64
 pub const TOK_POLL_ACTIVE_MS: u64 = 1500u64
 pub const TOK_POLL_IDLE_MS: u64 = 4000u64
 pub const TOK_TOAST_TTL_MS: u64 = 4000u64
+pub const TOK_TOOLTIP_OPEN_DELAY_MS: u64 = 450u64
+pub const TOK_TOOLTIP_COOLDOWN_MS: u64 = 300u64

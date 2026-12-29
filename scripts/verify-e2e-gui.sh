@@ -37,8 +37,8 @@ echo "==> [E2E-GUI 2/4] Verifying live Metal desktop window + menu bar smoke (en
 if [ ! -x "$GUI_BIN" ]; then
   blood build --release --opt 3 bloodcrate_gui.main -o "$GUI_BIN"
 fi
-LANG=en_US.UTF-8 "$GUI_BIN" --help | grep -q "BloodCrate Desktop"
-LANG=es_MX.UTF-8 "$GUI_BIN" --help | grep -q "Escritorio BloodCrate"
+LANG=en_US.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Apple Silicon Linux & Containers"
+LANG=es_MX.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Linux y contenedores en Apple Silicon"
 LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --smoke-ms 700
 LANG=es_MX.UTF-8 "$GUI_BIN" --theme light --smoke-ms 700
 echo "    live Metal window + NSStatusItem menu bar smoke passed (en/Dark and es/Light)"

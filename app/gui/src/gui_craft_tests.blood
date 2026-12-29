@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct CraftHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn input_craft(
+    mut sc: ui.Scene<GuiMsg>,
+    mut h: CraftHarness,
+    ev: ui.Input,
+) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+}
+
+priv fn step_craft(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: CraftHarness,
+    ev: ui.Input,
+) {
+    input_craft(mut sc, mut h, ev)
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_craft(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: CraftHarness,
+    x: f32,
+    y: f32,
+) {
+    input_craft(mut sc, mut h, ui.Input.Down { x, y })
+    input_craft(mut sc, mut h, ui.Input.Up { x, y })
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn route_host_click(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: CraftHarness,
+    x: f32,
+    y: f32,
+    mods: u32,
+) {
+    let ev_down = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns: 1000000u64,
+    }
+    let _ = ui.engine.dispatch_host_event_with(
+        ev_down,
+        mut sc,
+        mut h,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let ev_up = ui.engine.HostEvent {
+        kind: ui.engine.EV_UP,
+        mods,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns: 2000000u64,
+    }
+    let _ = ui.engine.dispatch_host_event_with(
+        ev_up,
+        mut sc,
+        mut h,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "collapsible_sidebar_traffic_light_clearance_footer_centering_and_shortcuts" {
+    // 1. Brand title is two-word "Blood Crate" in both en and es catalogs.
+    assert bloodcrate_l10n.t(bloodcrate_l10n.Locale.En, "gui.app_title") == "Blood Crate"
+    assert bloodcrate_l10n.t(bloodcrate_l10n.Locale.Es, "gui.app_title") == "Blood Crate"
+
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = CraftHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 2. Expanded state: Toolbar.Unified uses TOK_SIDEBAR_WIDTH, footer sits pixel-centered in 44 pt bottom band.
+    let spec_open = build_window_spec(h.state)
+    let w_open = match spec_open.kind {
+        .Standard { toolbar: ui.app.Toolbar.Unified { sidebar_w }, .. } => sidebar_w,
+        _ => -1.0,
+    }
+    assert w_open == TOK_SIDEBAR_WIDTH
+    let side = app_root_id().child("sidebar")
+    let .Some(foot_r) = sc.rect_of(side.child("foot_wrap").child("footer")) else { assert false; return }
+    let .Some(conn_r) = sc.rect_of(side.child("foot_wrap").child("footer").child("conn")) else { assert false; return }
+    assert foot_r.h >= TOK_SIDEBAR_FOOTER_H - 0.5 && foot_r.h <= TOK_SIDEBAR_FOOTER_H + 0.5
+    assert (foot_r.y + foot_r.h - TOK_WINDOW_DEFAULT_H).abs() <= 1.0
+    let top_gap = conn_r.y - foot_r.y
+    let bot_gap = (foot_r.y + foot_r.h) - (conn_r.y + conn_r.h)
+    assert (top_gap - bot_gap).abs() <= 1.5
+
+    // 3. Click borderless sidebar.left button -> collapses sidebar, sidebar_w -> 0.0, traffic-light clearance applied, terminal widens!
+    let cols_before = h.state.term_state.cols
+    let sb_btn_id = app_root_id().child("main").child("topbar").child("tb_l").child("sb_tog")
+    let .Some(sb_r) = sc.rect_of(sb_btn_id) else { assert false; return }
+    h.out_cmds.clear()
+    click_craft(mut sc, mut sh, mut h, sb_r.x + sb_r.w / 2.0, sb_r.y + sb_r.h / 2.0)
+    assert !h.state.sidebar_open
+    assert sc.rect_of(side) is .None
+    let spec_closed = build_window_spec(h.state)
+    let w_closed = match spec_closed.kind {
+        .Standard { toolbar: ui.app.Toolbar.Unified { sidebar_w }, .. } => sidebar_w,
+        _ => -1.0,
+    }
+    assert w_closed == 0.0
+    let .Some(sb_r_collapsed) = sc.rect_of(sb_btn_id) else { assert false; return }
+    assert sb_r_collapsed.x >= TOK_TRAFFIC_LIGHT_CLEARANCE - 0.5
+    assert h.state.term_state.cols > cols_before
+    let saw_term_widen = for c in h.out_cmds {
+        if c is .TermResize { cols, .. } { if cols == h.state.term_state.cols { break true } }
+    } else { false }
+    assert saw_term_widen
+
+    // 4. Cmd+1..4 navigation keeps working cleanly while collapsed; Ctrl+Cmd+S re-expands sidebar.
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Storage && !h.state.sidebar_open
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 115u32 }, mods: ui.Mods { ctrl: true, cmd: true } })
+    assert h.state.sidebar_open && sc.rect_of(side) is .Some(_)
+}
+
+test "anchored_delayed_tooltips_icon_only_warm_sweep_cancel_and_clamping" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = CraftHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let stage = ui.Id.root().child("stage")
+    let body = app_root_id().child("main").child("body")
+    let tip_id = stage.child("hud_overlay").child("tip_layer").child("tr").child("hover_tip")
+
+    // 1. Labeled buttons (Linux VM Shell, Terminal, Logs) MUST NEVER trigger a tooltip even after 1000 ms.
+    let .Some(vm_r) = sc.rect_of(body.child("c_hdr").child("c_rhs").child("vm_sh")) else { assert false; return }
+    let .Some(sh_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("acts").child("sh")) else { assert false; return }
+    step_craft(mut sc, mut sh, mut h, ui.Input.Move { x: vm_r.x + vm_r.w / 2.0, y: vm_r.y + vm_r.h / 2.0 })
+    step_craft(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: 1000000000u64 })
+    assert sc.rect_of(tip_id) is .None && !h.state.tooltip.sm.is_visible()
+    step_craft(mut sc, mut sh, mut h, ui.Input.Move { x: sh_r.x + sh_r.w / 2.0, y: sh_r.y + sh_r.h / 2.0 })
+    step_craft(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: 2000000000u64 })
+    assert sc.rect_of(tip_id) is .None
+
+    // 2. Icon-only Stop button waits 450 ms cold delay, then opens anchored directly beneath Stop.
+    let acts0 = body.child("c_list").child("crow").index(0u64).child("acts")
+    let .Some(stop_r) = sc.rect_of(acts0.child("stop")) else { assert false; return }
+    let .Some(rst_r) = sc.rect_of(acts0.child("rst")) else { assert false; return }
+    step_craft(mut sc, mut sh, mut h, ui.Input.Move { x: stop_r.x + stop_r.w / 2.0, y: stop_r.y + stop_r.h / 2.0 })
+    assert h.state.tooltip.sm is .HoverDelay { .. } && sc.rect_of(tip_id) is .None
+    step_craft(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: 2200000000u64 })
+    assert sc.rect_of(tip_id) is .None
+    step_craft(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: 2500000000u64 })
+    let .Some(t1) = sc.rect_of(tip_id) else { assert false; return }
+    assert h.state.tooltip.sm.is_visible()
+    assert t1.y >= stop_r.y + stop_r.h - 1.0 && t1.y <= stop_r.y + stop_r.h + 16.0
+
+    // 3. Warm sweep: leave Stop into Cooldown, hover adjacent Restart within 300 ms -> opens IMMEDIATELY at Restart!
+    step_craft(mut sc, mut sh, mut h, ui.Input.Move { x: 10.0, y: 10.0 })
+    assert h.state.tooltip.sm is .Cooldown { .. } && sc.rect_of(tip_id) is .None
+    step_craft(mut sc, mut sh, mut h, ui.Input.Tick { now_ns: 2600000000u64 })
+    step_craft(mut sc, mut sh, mut h, ui.Input.Move { x: rst_r.x + rst_r.w / 2.0, y: rst_r.y + rst_r.h / 2.0 })
+    let .Some(t2) = sc.rect_of(tip_id) else { assert false; return }
+    assert t2.x > t1.x
+
+    // 4. Clicking cancels tooltip immediately; waiting past 300 ms cooldown returns to cold Hidden state.
+    click_craft(mut sc, mut sh, mut h, rst_r.x + rst_r.w / 2.0, rst_r.y + rst_r.h / 2.0)
+    assert sc.rect_of(tip_id) is .None && !h.state.tooltip.sm.is_visible()
+
+    // 5. Viewport clamping, sidebar-seam clamping, and bottom-edge flip above anchor.
+    let (bx, by) = compute_anchored_tooltip_pos(ui.Rect.new(1140.0, 725.0, 28.0, 28.0), 160.0, 1180.0, 760.0, TOK_OVERLAY_MARGIN)
+    assert bx + 160.0 <= 1180.0 - TOK_OVERLAY_MARGIN + 0.5
+    assert by < 725.0
+    let (sx, _sy) = compute_anchored_tooltip_pos(ui.Rect.new(248.0, 12.0, 28.0, 28.0), 140.0, 1180.0, 760.0, TOK_SIDEBAR_WIDTH + TOK_OVERLAY_MARGIN)
+    assert sx >= TOK_SIDEBAR_WIDTH + TOK_OVERLAY_MARGIN - 0.5
+}
+
+test "right_click_and_control_click_context_menus_keyboard_nav_copy_and_dismiss" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = CraftHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.snap.machines[1u64].snapshot_count = 1u64
+    h.state.snap.machines[1u64].snapshots = [
+        MachineSnapshotItem { name: "snap-clean", logical_bytes: 1048576u64, allocated_bytes: 4096u64 },
+    ]
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let stage = ui.Id.root().child("stage")
+    let body = app_root_id().child("main").child("body")
+    let ctx_menu_id = stage.child("hud_overlay").child("ctx_layer").child("ctx_pos").child("cr").child("ctx_menu")
+    let right_mods: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    let ctrl_mods: u32 = ui.engine.mac_mod_bits(ui.Mods { ctrl: true })
+
+    // 1. Right-click Container row 0 -> frosted context menu opens; keyboard nav + Enter copies DNS hostname!
+    let .Some(c0_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("info")) else { assert false; return }
+    route_host_click(mut sc, mut sh, mut h, c0_r.x + 40.0, c0_r.y + c0_r.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    assert sc.rect_of(ctx_menu_id) is .Some(_)
+
+    // Running container menu items: 0:Open Terminal, 1:View Logs, 2:Stop, 3:Restart, 4:Sep, 5:Copy Name, 6:Copy DNS, 7:Copy ID, 8:Sep, 9:Delete
+    for _step in 0u64..6u64 {
+        input_craft(mut sc, mut h, ui.Input.Key { key: ui.KeyIn.Down })
+    }
+    assert h.state.ctx_menu.menu.highlighted == Option<u32>.Some(6u32)
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert !h.state.ctx_menu.menu.open
+    assert h.state.pending_clipboard_write == Option<str>.Some("web.bloodcrate.local")
+    assert h.state.toast.visible
+
+    // 2. Control+Click Container row 0 -> opens menu, Escape dismisses cleanly!
+    route_host_click(mut sc, mut sh, mut h, c0_r.x + 40.0, c0_r.y + c0_r.h / 2.0, ctrl_mods)
+    assert h.state.ctx_menu.menu.open
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.ctx_menu.menu.open
+
+    // 3. Outside click dismisses context menu without clicking underlying controls.
+    route_host_click(mut sc, mut sh, mut h, c0_r.x + 40.0, c0_r.y + c0_r.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    route_host_click(mut sc, mut sh, mut h, 20.0, 20.0, 0u32)
+    assert !h.state.ctx_menu.menu.open
+
+    // 4. Machines tab: Right-click running machine -> Copy SSH Command ("bcrate ssh dev-alp"), Delete disabled when running.
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 50u32 }, mods: ui.Mods { cmd: true } })
+    let .Some(m0_r) = sc.rect_of(body.child("m_list").child("mrow").index(0u64).child("info")) else { assert false; return }
+    route_host_click(mut sc, mut sh, mut h, m0_r.x + 40.0, m0_r.y + m0_r.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    // Running machine entries: 0:Open Terminal, 1:Stop, 2:Sep, 3:Copy Name, 4:Copy SSH, 5:Copy DNS, 6:Sep, 7:Delete(disabled)
+    let .Some(ssh_item_r) = sc.rect_of(ctx_menu_id.index(4u64)) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, ssh_item_r.x + ssh_item_r.w / 2.0, ssh_item_r.y + ssh_item_r.h / 2.0)
+    assert h.state.pending_clipboard_write == Option<str>.Some("bcrate ssh dev-alp")
+
+    // Select stopped dev-deb and right-click its snapshot row -> Restore Snapshot dispatches!
+    h.state.selected_machine_name = "dev-deb"
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(sn_r) = sc.rect_of(body.child("m_insp").child("slist").child("srow").index(0u64)) else { assert false; return }
+    route_host_click(mut sc, mut sh, mut h, sn_r.x + 24.0, sn_r.y + sn_r.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    h.out_cmds.clear()
+    let .Some(rst_item_r) = sc.rect_of(ctx_menu_id.index(0u64)) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, rst_item_r.x + rst_item_r.w / 2.0, rst_item_r.y + rst_item_r.h / 2.0)
+    let got_snap_rst = for c in h.out_cmds {
+        if c is .MachineSnapshotRestore { name, snapshot } { if name == "dev-deb" && snapshot == "snap-clean" { break true } }
+    } else { false }
+    assert got_snap_rst
+
+    // 5. Storage tab -> Images & Volumes sub-tabs: custom pill tabs + right-click Copy Image Ref & Copy Volume Name!
+    step_craft(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods { cmd: true } })
+    let .Some(img_tab_r) = sc.rect_of(body.child("st_tabs").index(1u64).child("tab")) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, img_tab_r.x + img_tab_r.w / 2.0, img_tab_r.y + img_tab_r.h / 2.0)
+    assert h.state.storage_sub_tab == 1u64
+    let .Some(ir) = sc.rect_of(body.child("st_body").child("irow").index(0u64)) else { assert false; return }
+    route_host_click(mut sc, mut sh, mut h, ir.x + 30.0, ir.y + ir.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    let .Some(cpy_ref_r) = sc.rect_of(ctx_menu_id.index(0u64)) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, cpy_ref_r.x + cpy_ref_r.w / 2.0, cpy_ref_r.y + cpy_ref_r.h / 2.0)
+    assert h.state.pending_clipboard_write == Option<str>.Some("alpine:latest")
+
+    let .Some(vol_tab_r) = sc.rect_of(body.child("st_tabs").index(2u64).child("tab")) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, vol_tab_r.x + vol_tab_r.w / 2.0, vol_tab_r.y + vol_tab_r.h / 2.0)
+    assert h.state.storage_sub_tab == 2u64
+    let .Some(vr) = sc.rect_of(body.child("st_body").child("vrow").index(0u64)) else { assert false; return }
+    route_host_click(mut sc, mut sh, mut h, vr.x + 30.0, vr.y + vr.h / 2.0, right_mods)
+    assert h.state.ctx_menu.menu.open
+    let .Some(cpy_vol_r) = sc.rect_of(ctx_menu_id.index(0u64)) else { assert false; return }
+    click_craft(mut sc, mut sh, mut h, cpy_vol_r.x + cpy_vol_r.w / 2.0, cpy_vol_r.y + cpy_vol_r.h / 2.0)
+    assert h.state.pending_clipboard_write == Option<str>.Some("pgdata")
+
+    // 6. Viewport clamping for bottom-right corner clicks keeps full context menu inside window bounds.
+    let spec = build_context_menu_spec(
+        ContextMenuTarget.Container { id: "c1", name: "web", dns_host: "web.bloodcrate.local", short_id: "c1", running: true },
+        bloodcrate_l10n.Locale.En,
+    )
+    let (cx, cy) = compute_context_menu_pos(1170.0, 750.0, spec.entries.view_of(), 1180.0, 760.0)
+    assert cx + TOK_CTX_MENU_W <= 1180.0 - TOK_OVERLAY_MARGIN + 0.5
+    assert cy >= TOK_OVERLAY_MARGIN && cy < 750.0
+}
+
+priv fn capture_craft_png(
+    out_dir: str,
+    file_name: str,
+    mode: ThemeMode,
+    mut state: AppState,
+) needs { ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+    defer runner.close()
+    runner.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+    runner.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+    runner.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+    runner.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
+    state.theme = mode
+    state.theme_pref = if mode == ThemeMode.Dark { ThemePref.Dark } else { ThemePref.Light }
+    let _ = runner.next(
+        mut state,
+        |s, mut sh| shell_app(s, mut sh),
+        |_id, s, mut v| draw_app(s, mut v),
+        |mut s, move msg, mut cmds| {
+            let out: Vec<BackendCmd> = []
+            update_app(mut s, move msg, mut cmds, mut out)
+        },
+    )
+    let h = runner.window_handle(ui.app.MAIN)
+    let p = "$out_dir/$file_name"
+    let _ = ui.WindowHost.screenshot(h, std.bytes.of_str(p).view_of())
+}
+
+test "headless_metal_renders_collapsed_sidebar_context_menu_tooltip_and_native_controls" {
+    provide { std.sys.Env.Snapshot, ui.WindowHost } {
+        // Verify unified Blood Crimson and distinct Light/Dark selection & control tokens.
+        let dark = palette_for(ThemeMode.Dark)
+        let light = palette_for(ThemeMode.Light)
+        assert dark.bg_sidebar_tint != light.bg_sidebar_tint
+        assert dark.bg_segment_track != dark.bg_segment_thumb
+        assert light.bg_segment_track != light.bg_segment_thumb
+        assert light.bg_surface_selected != light.bg_surface
+        assert dark.bg_surface_selected != dark.bg_surface
+
+        let out_dir = std.sys.Env.var("BLOODCRATE_GUI_SCREENSHOT_DIR") ?? ""
+        if out_dir.is_empty() {
+            return
+        }
+        // 1. Collapsed sidebar (Dark & Light)
+        for mode in [ThemeMode.Dark, ThemeMode.Light] {
+            let tag = if mode == ThemeMode.Dark { "dark" } else { "light" }
+            let st_col = AppState.new(bloodcrate_l10n.Locale.En, mode)
+            st_col.snap = sample_snapshot()
+            st_col.sidebar_open = false
+            st_col.selected_container_id = "abcdef1234567890"
+            capture_craft_png(out_dir, "craft-collapsed-$tag.png", mode, mut st_col)
+
+            // 2. Open frosted right-click context menu on running Container row
+            let st_ctx = AppState.new(bloodcrate_l10n.Locale.En, mode)
+            st_ctx.snap = sample_snapshot()
+            st_ctx.selected_container_id = "abcdef1234567890"
+            open_context_menu(
+                mut st_ctx.ctx_menu,
+                ContextMenuTarget.Container {
+                    id: "abcdef1234567890",
+                    name: "web",
+                    dns_host: "web.bloodcrate.local",
+                    short_id: "abcdef123456",
+                    running: true,
+                },
+                540i32,
+                210i32,
+            )
+            st_ctx.ctx_menu.menu.highlighted = Option<u32>.Some(0u32)
+            capture_craft_png(out_dir, "craft-ctxmenu-$tag.png", mode, mut st_ctx)
+
+            // 3. Visible anchored delayed tooltip directly below topbar sidebar.left icon button
+            let st_tip = AppState.new(bloodcrate_l10n.Locale.En, mode)
+            st_tip.snap = sample_snapshot()
+            st_tip.selected_container_id = "abcdef1234567890"
+            st_tip.tooltip.sm = ui.kit.TooltipState.Visible
+            st_tip.tooltip.text = bloodcrate_l10n.t(bloodcrate_l10n.Locale.En, "gui.tip_hide_sidebar")
+            st_tip.tooltip.anchor = ui.Rect.new(249.0, 12.0, 28.0, 28.0)
+            capture_craft_png(out_dir, "craft-tooltip-$tag.png", mode, mut st_tip)
+        }
+    }
+}

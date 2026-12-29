@@ -5,7 +5,7 @@ namespace bloodcrate_gui
 pub enum ActionVariant {
     Primary,
     Secondary,
-    Glass,
+    ToolbarCapsule,
     Danger,
     Ghost,
     TerminalGhost,
@@ -25,9 +25,10 @@ pub struct IconBtnSpec {
     pub btn: BtnSpec = BtnSpec {},
 }
 
-pub struct HoverTipSink {
-    pub text: str = "",
+@derive(Copy)
+pub struct HoverCursorSink {
     pub pointer_hot: bool = false,
+    pub tip_active_id: ui.Id = ui.Id.none(),
 }
 
 priv struct BtnPalette {
@@ -40,7 +41,7 @@ priv struct BtnPalette {
     pub fg: ui.Color,
     pub hfg: ui.Color,
     pub pfg: ui.Color,
-    pub use_glass: bool,
+    pub capsule: bool,
 }
 
 priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPalette {
@@ -55,7 +56,7 @@ priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPal
             fg: pal.text_on_accent,
             hfg: pal.text_on_accent,
             pfg: pal.text_on_accent,
-            use_glass: false,
+            capsule: false,
         },
         .Secondary => BtnPalette {
             bg: pal.bg_surface_elevated,
@@ -67,19 +68,19 @@ priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPal
             fg: pal.text_primary,
             hfg: pal.text_primary,
             pfg: pal.text_primary,
-            use_glass: false,
+            capsule: false,
         },
-        .Glass => BtnPalette {
-            bg: pal.bg_glass_control,
-            hbg: pal.bg_glass_control_hover,
-            pbg: pal.bg_glass_control_pressed,
-            bdr: pal.glass_rim_overlay,
+        .ToolbarCapsule => BtnPalette {
+            bg: pal.bg_surface_elevated,
+            hbg: pal.bg_surface_hover,
+            pbg: pal.bg_surface_pressed,
+            bdr: pal.border_default,
             hbdr: pal.border_strong,
-            pbdr: pal.border_default,
+            pbdr: pal.border_strong,
             fg: pal.text_primary,
             hfg: pal.text_primary,
             pfg: pal.text_primary,
-            use_glass: true,
+            capsule: true,
         },
         .Danger => BtnPalette {
             bg: pal.danger_rest_bg,
@@ -91,7 +92,7 @@ priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPal
             fg: pal.danger_rest_ink,
             hfg: pal.danger_hover_ink,
             pfg: pal.danger_pressed_ink,
-            use_glass: false,
+            capsule: false,
         },
         .Ghost => BtnPalette {
             bg: pal.icon_btn_bg,
@@ -103,60 +104,57 @@ priv fn resolve_btn_palette(pal: ThemePalette, variant: ActionVariant) -> BtnPal
             fg: pal.icon_btn_ink,
             hfg: pal.icon_btn_hover_ink,
             pfg: pal.icon_btn_hover_ink,
-            use_glass: false,
+            capsule: false,
         },
         .TerminalGhost => BtnPalette {
             bg: pal.bg_term_btn,
             hbg: pal.bg_term_btn_hover,
             pbg: pal.bg_term_btn_pressed,
-            bdr: pal.border_term_subtle,
-            hbdr: pal.border_strong,
-            pbdr: pal.border_strong,
+            bdr: pal.danger_rest_border,
+            hbdr: pal.border_term_hover,
+            pbdr: pal.border_term_hover,
             fg: pal.text_terminal,
             hfg: pal.text_terminal,
             pfg: pal.text_terminal,
-            use_glass: false,
+            capsule: false,
         },
     }
 }
 
-priv fn record_hover_tip(
+priv fn record_pointer_hover(
     mut v: ui.View<GuiMsg>,
     btn_id: ui.Id,
-    tip_text: str,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) -> bool {
     let hov = v.is_hovered(btn_id) || v.hover_within(btn_id)
     if hov {
-        tip.pointer_hot = true
-        if !tip_text.is_empty() && tip.text.is_empty() {
-            tip.text = tip_text.clone()
-        }
+        cursor.pointer_hot = true
     }
     hov
 }
 
+/// Labeled button: never attaches a hover tooltip per Apple HIG Help Tags.
 pub fn draw_action_btn(
     mut v: ui.View<GuiMsg>,
     key: str,
     label: str,
     spec: BtnSpec,
     pal: ThemePalette,
-    mode: ThemeMode,
     move msg: GuiMsg,
-    tip_text: str,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let bp = resolve_btn_palette(pal, spec.variant)
     let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
     let fnt = if spec.compact { font_caption() } else { font_callout() }
     let pad_x = if spec.compact { TOK_SPACE_MD } else { TOK_SPACE_LG }
+    let rad = if bp.capsule { TOK_RADIUS_PILL } else { TOK_RADIUS_SM }
+    let crn = if bp.capsule { ui.CornerShape.Capsule } else { ui.CornerShape.Squircle }
     if spec.disabled {
         let _ = move msg
         let box_st = v.style(ui.Style {
             pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-            radius: TOK_RADIUS_SM,
-            corners: ui.CornerShape.Squircle,
+            radius: rad,
+            corners: crn,
             border_w: TOK_BORDER_HAIRLINE,
             bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
             border: Option<ui.Color>.Some(pal.border_subtle),
@@ -174,13 +172,11 @@ pub fn draw_action_btn(
         return
     }
     let btn_id = v.scope_id().child(key)
-    let _ = record_hover_tip(mut v, btn_id, tip_text, mut tip)
-    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
-    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let _ = record_pointer_hover(mut v, btn_id, mut cursor)
     let st = v.style(ui.Style {
         pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
+        radius: rad,
+        corners: crn,
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(bp.bg),
         hover_bg: Option<ui.Color>.Some(bp.hbg),
@@ -193,8 +189,6 @@ pub fn draw_action_btn(
         pressed_color: Option<ui.Color>.Some(bp.pfg),
         font: fnt,
         text_trim: ui.TextTrim.Cap,
-        glass: glass_mode,
-        glass_rim: rim_opt,
         opacity: TOK_OPACITY_FULL,
         hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
         transition: motion_transition(TOK_MOTION_FAST_MS),
@@ -202,6 +196,7 @@ pub fn draw_action_btn(
     v.button_box(key, label, ui.Sizing.Hug, ui.Sizing.Fixed { pt: h }, st, move msg)
 }
 
+/// Icon+label button: never attaches a hover tooltip per Apple HIG Help Tags.
 pub fn draw_icon_action_btn(
     mut v: ui.View<GuiMsg>,
     key: str,
@@ -209,21 +204,21 @@ pub fn draw_icon_action_btn(
     label: str,
     spec: BtnSpec,
     pal: ThemePalette,
-    mode: ThemeMode,
     move msg: GuiMsg,
-    tip_text: str,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let bp = resolve_btn_palette(pal, spec.variant)
     let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
     let fnt = if spec.compact { font_caption() } else { font_callout() }
     let pad_x = if spec.compact { TOK_SPACE_MD } else { TOK_SPACE_LG }
+    let rad = if bp.capsule { TOK_RADIUS_PILL } else { TOK_RADIUS_SM }
+    let crn = if bp.capsule { ui.CornerShape.Capsule } else { ui.CornerShape.Squircle }
     if spec.disabled {
         let _ = move msg
         let box_st = v.style(ui.Style {
             pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-            radius: TOK_RADIUS_SM,
-            corners: ui.CornerShape.Squircle,
+            radius: rad,
+            corners: crn,
             border_w: TOK_BORDER_HAIRLINE,
             bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
             border: Option<ui.Color>.Some(pal.border_subtle),
@@ -243,13 +238,11 @@ pub fn draw_icon_action_btn(
         return
     }
     let btn_id = v.scope_id().child(key)
-    let hov = record_hover_tip(mut v, btn_id, tip_text, mut tip)
-    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
-    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let hov = record_pointer_hover(mut v, btn_id, mut cursor)
     let st = v.style(ui.Style {
         pad: ui.Insets.xy(pad_x, TOK_SPACE_XS),
-        radius: TOK_RADIUS_SM,
-        corners: ui.CornerShape.Squircle,
+        radius: rad,
+        corners: crn,
         border_w: TOK_BORDER_HAIRLINE,
         bg: Option<ui.Color>.Some(bp.bg),
         hover_bg: Option<ui.Color>.Some(bp.hbg),
@@ -257,8 +250,6 @@ pub fn draw_icon_action_btn(
         border: Option<ui.Color>.Some(bp.bdr),
         hover_border: Option<ui.Color>.Some(bp.hbdr),
         pressed_border: Option<ui.Color>.Some(bp.pbdr),
-        glass: glass_mode,
-        glass_rim: rim_opt,
         opacity: TOK_OPACITY_FULL,
         hover_opacity: Option<f32>.Some(TOK_OPACITY_HOVER),
         transition: motion_transition(TOK_MOTION_FAST_MS),
@@ -280,14 +271,14 @@ pub fn draw_icon_action_btn(
     }
 }
 
+/// Icon-only button: supports anchored delayed Liquid Glass hover tooltips via InputEvent.rect.
 pub fn draw_square_icon_btn(
     mut v: ui.View<GuiMsg>,
     key: str,
     cfg: IconBtnSpec,
     pal: ThemePalette,
-    mode: ThemeMode,
     move msg: GuiMsg,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let bp = resolve_btn_palette(pal, cfg.btn.variant)
     let side = if cfg.btn.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
@@ -317,9 +308,7 @@ pub fn draw_square_icon_btn(
         return
     }
     let btn_id = v.scope_id().child(key)
-    let hov = record_hover_tip(mut v, btn_id, cfg.tooltip, mut tip)
-    let glass_mode = if bp.use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
-    let rim_opt = if bp.use_glass { Option<ui.GlassRim>.Some(glass_rim_for(mode)) } else { Option<ui.GlassRim>.None }
+    let hov = record_pointer_hover(mut v, btn_id, mut cursor)
     let st = v.style(ui.Style {
         radius: TOK_RADIUS_SM,
         corners: ui.CornerShape.Squircle,
@@ -330,8 +319,6 @@ pub fn draw_square_icon_btn(
         border: Option<ui.Color>.Some(bp.bdr),
         hover_border: Option<ui.Color>.Some(bp.hbdr),
         pressed_border: Option<ui.Color>.Some(bp.pbdr),
-        glass: glass_mode,
-        glass_rim: rim_opt,
         transition: motion_transition(TOK_MOTION_FAST_MS),
     })
     let ic_col = if hov { bp.hfg } else { bp.fg }
@@ -348,17 +335,43 @@ pub fn draw_square_icon_btn(
         v.system_symbol("ic", cfg.symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: ic_col })
         v.decorative()
     }
+    if !cfg.tooltip.is_empty() {
+        let is_active = cursor.tip_active_id == btn_id
+        let tip_copy = cfg.tooltip.clone()
+        let mask = ui.InputMask.of(ui.InputMask.Flag.Move).with(ui.InputMask.Flag.Leave)
+        v.on_input_masked(mask, |move ev| match ev.kind {
+            .Move => if is_active {
+                ui.Reply<GuiMsg>.Pass
+            } else {
+                ui.Reply<GuiMsg>.Send(GuiMsg.TooltipEnter {
+                    target_id: btn_id,
+                    text: tip_copy.clone(),
+                    x: clamp_pt_i32(ev.rect.x),
+                    y: clamp_pt_i32(ev.rect.y),
+                    w: clamp_pt_i32(ev.rect.w),
+                    h: clamp_pt_i32(ev.rect.h),
+                })
+            },
+            .Leave => if is_active {
+                ui.Reply<GuiMsg>.Send(GuiMsg.TooltipLeave { target_id: btn_id })
+            } else {
+                ui.Reply<GuiMsg>.Pass
+            },
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+    }
 }
 
 pub fn draw_hud_overlays(
     mut v: ui.View<GuiMsg>,
     state: AppState,
-    tip_text: str,
     pal: ThemePalette,
+    mut cursor: HoverCursorSink,
 ) {
-    let show_tip = !tip_text.is_empty()
+    let show_ctx = state.ctx_menu.menu.open
+    let show_tip = !show_ctx && state.tooltip.sm.is_visible() && !state.tooltip.text.is_empty()
     let show_toast = state.toast.visible
-    if !show_tip && !show_toast {
+    if !show_ctx && !show_tip && !show_toast {
         return
     }
     let hud_st = v.style(ui.Style {
@@ -366,47 +379,12 @@ pub fn draw_hud_overlays(
         blocks_input: false,
     })
     let rim = glass_rim_for(state.theme)
-    v.col("hud_overlay", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-        if show_tip {
-            let tip_bar_pad = ui.Insets {
-                left: TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X,
-                top: TOK_SPACE_NONE,
-                right: TOK_SPACE_WORKSPACE_X,
-                bottom: TOK_SPACE_NONE,
-            }
-            v.row("tip_band", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_TOPBAR_HEIGHT }, align: ui.Align.Center, justify: ui.Justify.End, pad: tip_bar_pad }) { mut v =>
-                let pill_st = v.style(ui.Style {
-                    overlay: true,
-                    blocks_input: false,
-                    pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
-                    radius: TOK_RADIUS_PILL,
-                    corners: ui.CornerShape.Capsule,
-                    border_w: TOK_BORDER_HAIRLINE,
-                    bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
-                    border: Option<ui.Color>.Some(pal.glass_rim_overlay),
-                    glass: ui.Glass.Pill,
-                    glass_rim: Option<ui.GlassRim>.Some(rim),
-                    frost: TOK_GLASS_FROST_OVERLAY,
-                    fade_enter: true,
-                    enter_dy: TOK_TOOLTIP_ENTER_DY,
-                    transition: motion_transition(TOK_MOTION_FAST_MS),
-                })
-                let txt_st = v.style(ui.Style {
-                    color: Option<ui.Color>.Some(pal.text_primary),
-                    font: font_caption(),
-                    text_trim: ui.TextTrim.Cap,
-                })
-                v.row("hover_tip", ui.Box { style: pill_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOOLTIP_MAX_W, align: ui.Align.Center }) { mut v =>
-                    v.describe(0u8, tip_text)
-                    v.text("lbl", tip_text, txt_st)
-                    v.decorative()
-                }
-            }
-        }
-        v.spacer("hud_sp", ui.Sizing.Fill, ui.Sizing.Fill)
+    let left_pad = if state.sidebar_open { TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_WORKSPACE_X }
+
+    v.stack("hud_overlay", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
         if show_toast {
             let toast_pad = ui.Insets {
-                left: TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X,
+                left: left_pad,
                 top: TOK_SPACE_NONE,
                 right: TOK_SPACE_WORKSPACE_X,
                 bottom: TOK_SPACE_WORKSPACE_X,
@@ -426,7 +404,9 @@ pub fn draw_hud_overlays(
                 glass: ui.Glass.Surface,
                 glass_rim: Option<ui.GlassRim>.Some(rim),
                 frost: TOK_GLASS_FROST_OVERLAY,
-                fade_enter: true,
+                shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+                shadow_dy: TOK_SHADOW_POPOVER_DY,
+                shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
                 enter_dy: TOK_TOOLTIP_ENTER_DY,
                 transition: motion_transition(TOK_MOTION_NORMAL_MS),
             })
@@ -434,34 +414,35 @@ pub fn draw_hud_overlays(
                 color: Option<ui.Color>.Some(pal.text_primary),
                 font: font_callout(),
             })
-            let dismiss_st = v.style(ui.Style {
-                radius: TOK_RADIUS_SM,
-                corners: ui.CornerShape.Squircle,
-                bg: Option<ui.Color>.Some(pal.icon_btn_bg),
-                hover_bg: Option<ui.Color>.Some(pal.icon_btn_hover_bg),
-                pressed_bg: Option<ui.Color>.Some(pal.icon_btn_pressed_bg),
-                transition: motion_transition(TOK_MOTION_FAST_MS),
-            })
-            v.row("toast_band", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: ui.Justify.End, pad: toast_pad }) { mut v =>
-                v.row("toast", ui.Box { style: toast_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOAST_MAX_W, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
-                    v.system_symbol("ic", sym, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
-                    v.decorative()
-                    v.text("msg", state.toast.text, txt_st)
-                    let d_cfg = ui.Box {
-                        style: dismiss_st,
-                        w: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM },
-                        h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM },
-                        align: ui.Align.Center,
-                        justify: ui.Justify.Center,
-                    }
-                    v.row("td", d_cfg) { mut v =>
-                        v.on_click(GuiMsg.DismissToast)
-                        v.describe_label(bloodcrate_l10n.t(state.locale, "gui.a11y_dismiss_toast"))
-                        v.system_symbol("x", "xmark", TOK_ICON_SIZE_XS, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            v.col("toast_wrap", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                v.spacer("toast_sp", ui.Sizing.Fill, ui.Sizing.Fill)
+                v.row("toast_band", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, justify: ui.Justify.End, pad: toast_pad }) { mut v =>
+                    v.row("toast", ui.Box { style: toast_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOAST_MAX_W, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                        v.system_symbol("ic", sym, TOK_ICON_SIZE_MD, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: fg })
                         v.decorative()
+                        v.text("msg", state.toast.text, txt_st)
+                        draw_square_icon_btn(
+                            mut v,
+                            "td",
+                            IconBtnSpec {
+                                symbol: "xmark",
+                                a11y: bloodcrate_l10n.t(state.locale, "gui.a11y_dismiss_toast"),
+                                tooltip: bloodcrate_l10n.t(state.locale, "gui.tip_dismiss_toast"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.DismissToast,
+                            mut cursor,
+                        )
                     }
                 }
             }
+        }
+        if show_tip {
+            draw_anchored_tooltip_overlay(mut v, state, pal)
+        }
+        if show_ctx {
+            draw_context_menu_overlay(mut v, state, pal, mut cursor)
         }
     }
 }

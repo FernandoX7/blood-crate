@@ -238,9 +238,8 @@ pub fn draw_terminal_pane(
     ts: TerminalSurfaceState,
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
-    mode: ThemeMode,
     locale: bloodcrate_l10n.Locale,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let shell_pad = if layout.expanded {
         ui.Insets.all(TOK_SPACE_MD)
@@ -310,10 +309,8 @@ pub fn draw_terminal_pane(
                         bloodcrate_l10n.t(locale, "gui.action_jump_bottom"),
                         BtnSpec { variant: ActionVariant.TerminalGhost },
                         pal,
-                        mode,
                         GuiMsg.TermJumpBottom,
-                        bloodcrate_l10n.t(locale, "gui.tip_jump_bottom"),
-                        mut tip,
+                        mut cursor,
                     )
                     v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_jump_bottom"))
                 }
@@ -327,9 +324,8 @@ pub fn draw_terminal_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.TermCopyOutput,
-                    mut tip,
+                    mut cursor,
                 )
                 draw_square_icon_btn(
                     mut v,
@@ -341,9 +337,8 @@ pub fn draw_terminal_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.ToggleDetailExpand,
-                    mut tip,
+                    mut cursor,
                 )
                 draw_square_icon_btn(
                     mut v,
@@ -355,9 +350,8 @@ pub fn draw_terminal_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.CloseDetail,
-                    mut tip,
+                    mut cursor,
                 )
             }
         }

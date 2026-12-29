@@ -89,6 +89,16 @@ pub enum TerminalTarget {
     ContainerShell { id: str, name: str },
 }
 
+@derive(std.Eq, std.Show)
+pub enum ContextMenuTarget {
+    None,
+    Container { id: str, name: str, dns_host: str, short_id: str, running: bool },
+    Machine { name: str, dns_host: str, running: bool },
+    Image { id: str, repo_tag: str, short_id: str },
+    Volume { name: str },
+    Snapshot { machine_name: str, snapshot_name: str, machine_running: bool },
+}
+
 @derive(std.Eq)
 pub struct ContainerItem {
     pub id: str = "",
@@ -242,6 +252,7 @@ pub enum BackendEvent {
 @derive(std.Eq, std.Show)
 pub enum GuiMsg {
     SelectTab(GuiTab),
+    ToggleSidebar,
     SelectContainer(str),
     ContainerSearchInput(str),
     ContainerSearchClear,
@@ -250,6 +261,18 @@ pub enum GuiMsg {
     SetThemePref(ThemePref),
     ToggleLangMenu,
     SetLocalePref(LocalePref),
+    TooltipEnter { target_id: ui.Id, text: str, x: i32, y: i32, w: i32, h: i32 },
+    TooltipLeave { target_id: ui.Id },
+    TooltipTimer { gen: u64 },
+    OpenContextMenu { target: ContextMenuTarget, x: i32, y: i32 },
+    CloseContextMenu,
+    ContextMenuMoveNext,
+    ContextMenuMovePrev,
+    ContextMenuMoveFirst,
+    ContextMenuMoveLast,
+    ContextMenuActivateHighlighted,
+    ContextMenuPick(u32),
+    CopyText(str),
     OpenContainerLogs(str),
     OpenContainerTerm { id: str, name: str },
     OpenMachineTerm(str),

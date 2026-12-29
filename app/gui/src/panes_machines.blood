@@ -16,10 +16,9 @@ priv fn draw_selected_machine_inspector(
     m: MachineItem,
     state: AppState,
     pal: ThemePalette,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let loc = state.locale
-    let mode = state.theme
     let cst = card_style(mut v, pal, false)
     let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_callout(), text_trim: ui.TextTrim.Cap })
@@ -60,10 +59,8 @@ priv fn draw_selected_machine_inspector(
                     bloodcrate_l10n.t(loc, "gui.machine_clone_btn"),
                     BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
                     pal,
-                    mode,
                     GuiMsg.CloneMachineSubmit,
-                    "",
-                    mut tip,
+                    mut cursor,
                 )
             }
             v.row("snp", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
@@ -81,10 +78,8 @@ priv fn draw_selected_machine_inspector(
                     bloodcrate_l10n.t(loc, "gui.machine_snap_btn"),
                     BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
                     pal,
-                    mode,
                     GuiMsg.SnapCreateSubmit,
-                    "",
-                    mut tip,
+                    mut cursor,
                 )
             }
         }
@@ -111,10 +106,8 @@ priv fn draw_selected_machine_inspector(
                                 bloodcrate_l10n.t(loc, "gui.machine_snap_restore_btn"),
                                 BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: m.running },
                                 pal,
-                                mode,
                                 GuiMsg.SnapRestore { name: m.name.clone(), snapshot: sn.name.clone() },
-                                bloodcrate_l10n.t(loc, "gui.tip_snapshot_restore"),
-                                mut tip,
+                                mut cursor,
                             )
                             v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_snapshot_restore", "name", sn.name))
                             draw_square_icon_btn(
@@ -127,12 +120,16 @@ priv fn draw_selected_machine_inspector(
                                     btn: BtnSpec { variant: ActionVariant.Danger, compact: true, disabled: m.running },
                                 },
                                 pal,
-                                mode,
                                 GuiMsg.SnapDelete { name: m.name.clone(), snapshot: sn.name.clone() },
-                                mut tip,
+                                mut cursor,
                             )
                         }
                     }
+                    attach_row_context_menu(mut v, ContextMenuTarget.Snapshot {
+                        machine_name: m.name.clone(),
+                        snapshot_name: sn.name.clone(),
+                        machine_running: m.running,
+                    })
                 }
             }
         }
@@ -143,10 +140,9 @@ pub fn draw_machines_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
     pal: ThemePalette,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let loc = state.locale
-    let mode = state.theme
     let drawer_layout = DrawerLayoutSpec {
         panel_h: effective_detail_panel_h(state),
         expanded: state.detail_expanded,
@@ -154,10 +150,9 @@ pub fn draw_machines_pane(
         dragging: state.detail_dragging,
     }
     if state.detail_expanded && state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, mode, loc, mut tip)
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, mut cursor)
         return
     }
-    let th = ui_theme_for(mode)
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
@@ -178,12 +173,11 @@ pub fn draw_machines_pane(
                 symbol: "arrow.clockwise",
                 a11y: bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"),
                 tooltip: bloodcrate_l10n.t(loc, "gui.tip_refresh"),
-                btn: BtnSpec { variant: ActionVariant.Glass, compact: true },
+                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
             },
             pal,
-            mode,
             GuiMsg.RefreshNow,
-            mut tip,
+            mut cursor,
         )
     }
 
@@ -201,7 +195,7 @@ pub fn draw_machines_pane(
             |move s| GuiMsg.CreateNameInput(move s),
         )
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CreateMachineSubmit)
-        ui.kit.segments(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, th, |ix| GuiMsg.CreateDistroSelect(ix))
+        draw_segmented_control(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, pal, mut cursor, |ix| GuiMsg.CreateDistroSelect(ix))
         draw_icon_action_btn(
             mut v,
             "create_btn",
@@ -209,10 +203,8 @@ pub fn draw_machines_pane(
             bloodcrate_l10n.t(loc, "gui.machine_create_btn"),
             BtnSpec { variant: ActionVariant.Primary, compact: false, disabled: !state.snap.telemetry.connected },
             pal,
-            mode,
             GuiMsg.CreateMachineSubmit,
-            "",
-            mut tip,
+            mut cursor,
         )
     }
 
@@ -273,6 +265,11 @@ pub fn draw_machines_pane(
                         bottom: TOK_SPACE_SM,
                     },
                 }
+                let ctx_target = ContextMenuTarget.Machine {
+                    name: m.name.clone(),
+                    dns_host: m.dns_host.clone(),
+                    running: m.running,
+                }
                 v.row_at("mrow", i, mrow_box) { mut v =>
                     v.row("info", minfo_box) { mut v =>
                         v.on_click(GuiMsg.SelectMachine(m.name.clone()))
@@ -292,6 +289,7 @@ pub fn draw_machines_pane(
                             v.text("meta", meta_line, meta_st)
                         }
                     }
+                    attach_row_context_menu(mut v, ctx_target.clone())
                     v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center, pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM) }) { mut v =>
                         if m.running {
                             draw_icon_action_btn(
@@ -301,10 +299,8 @@ pub fn draw_machines_pane(
                                 bloodcrate_l10n.t(loc, "gui.action_shell"),
                                 BtnSpec { variant: ActionVariant.Secondary },
                                 pal,
-                                mode,
                                 GuiMsg.OpenMachineTerm(m.name.clone()),
-                                bloodcrate_l10n.t(loc, "gui.tip_machine_shell"),
-                                mut tip,
+                                mut cursor,
                             )
                             v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_shell", "name", m.name))
                             draw_square_icon_btn(
@@ -317,9 +313,8 @@ pub fn draw_machines_pane(
                                     btn: BtnSpec { variant: ActionVariant.Ghost },
                                 },
                                 pal,
-                                mode,
                                 GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Stop },
-                                mut tip,
+                                mut cursor,
                             )
                         } else {
                             draw_icon_action_btn(
@@ -329,10 +324,8 @@ pub fn draw_machines_pane(
                                 bloodcrate_l10n.t(loc, "gui.action_start"),
                                 BtnSpec { variant: ActionVariant.Secondary },
                                 pal,
-                                mode,
                                 GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Start },
-                                bloodcrate_l10n.t(loc, "gui.tip_machine_start"),
-                                mut tip,
+                                mut cursor,
                             )
                             v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_machine_start", "name", m.name))
                             draw_square_icon_btn(
@@ -345,25 +338,25 @@ pub fn draw_machines_pane(
                                     btn: BtnSpec { variant: ActionVariant.Danger },
                                 },
                                 pal,
-                                mode,
                                 GuiMsg.MachineAct { name: m.name.clone(), op: MachineOp.Delete },
-                                mut tip,
+                                mut cursor,
                             )
                         }
                     }
                 }
+                attach_row_context_menu(mut v, move ctx_target)
             }
         }
     }
 
     for i in 0u64..state.snap.machines.len() {
         if state.snap.machines[i].name == state.selected_machine_name {
-            draw_selected_machine_inspector(mut v, state.snap.machines[i], state, pal, mut tip)
+            draw_selected_machine_inspector(mut v, state.snap.machines[i], state, pal, mut cursor)
             break
         }
     }
 
     if state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, mode, loc, mut tip)
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, mut cursor)
     }
 }

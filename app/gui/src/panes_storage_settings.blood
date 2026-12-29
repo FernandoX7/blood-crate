@@ -21,11 +21,9 @@ pub fn draw_storage_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
     pal: ThemePalette,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let loc = state.locale
-    let mode = state.theme
-    let th = ui_theme_for(mode)
     let st = state.snap.storage
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
@@ -48,10 +46,8 @@ pub fn draw_storage_pane(
                 cmp_lbl,
                 BtnSpec { variant: ActionVariant.Primary, compact: false, disabled: state.compacting || !state.snap.telemetry.connected },
                 pal,
-                mode,
                 GuiMsg.CompactStorage,
-                bloodcrate_l10n.t(loc, "gui.tip_compact_storage"),
-                mut tip,
+                mut cursor,
             )
             draw_square_icon_btn(
                 mut v,
@@ -60,12 +56,11 @@ pub fn draw_storage_pane(
                     symbol: "arrow.clockwise",
                     a11y: bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"),
                     tooltip: bloodcrate_l10n.t(loc, "gui.tip_refresh"),
-                    btn: BtnSpec { variant: ActionVariant.Glass, compact: true },
+                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                 },
                 pal,
-                mode,
                 GuiMsg.RefreshNow,
-                mut tip,
+                mut cursor,
             )
         }
     }
@@ -118,7 +113,7 @@ pub fn draw_storage_pane(
         bloodcrate_l10n.t(loc, "gui.storage_tab_images"),
         bloodcrate_l10n.t(loc, "gui.storage_tab_volumes"),
     ]
-    ui.kit.tabs(mut v, "st_tabs", tabs.view_of(), state.storage_sub_tab, ui.kit.TabVariant.Pill, th, |ix| GuiMsg.SelectStorageSub(ix))
+    draw_pill_tabs(mut v, "st_tabs", tabs.view_of(), state.storage_sub_tab, pal, mut cursor, |ix| GuiMsg.SelectStorageSub(ix))
 
     v.scroll("st_body", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
         if state.storage_sub_tab == 0u64 {
@@ -183,12 +178,16 @@ pub fn draw_storage_pane(
                                     btn: BtnSpec { variant: ActionVariant.Danger },
                                 },
                                 pal,
-                                mode,
                                 GuiMsg.DeleteImage(img.id.clone()),
-                                mut tip,
+                                mut cursor,
                             )
                         }
                     }
+                    attach_row_context_menu(mut v, ContextMenuTarget.Image {
+                        id: img.id.clone(),
+                        repo_tag: repo_tag.clone(),
+                        short_id: img.short_id.clone(),
+                    })
                 }
             }
         } else {
@@ -216,11 +215,11 @@ pub fn draw_storage_pane(
                                 btn: BtnSpec { variant: ActionVariant.Danger },
                             },
                             pal,
-                            mode,
                             GuiMsg.DeleteVolume(vol.name.clone()),
-                            mut tip,
+                            mut cursor,
                         )
                     }
+                    attach_row_context_menu(mut v, ContextMenuTarget.Volume { name: vol.name.clone() })
                 }
             }
         }
@@ -231,11 +230,10 @@ pub fn draw_settings_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
     pal: ThemePalette,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let loc = state.locale
     let mode = state.theme
-    let th = ui_theme_for(mode)
     let tel = state.snap.telemetry
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
     let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
@@ -256,10 +254,8 @@ pub fn draw_settings_pane(
                     bloodcrate_l10n.t(loc, "gui.action_restart"),
                     BtnSpec { variant: ActionVariant.Secondary, compact: true },
                     pal,
-                    mode,
                     GuiMsg.RestartVm,
-                    bloodcrate_l10n.t(loc, "gui.tip_restart_vm"),
-                    mut tip,
+                    mut cursor,
                 )
                 draw_icon_action_btn(
                     mut v,
@@ -268,10 +264,8 @@ pub fn draw_settings_pane(
                     bloodcrate_l10n.t(loc, "gui.action_stop_runtime"),
                     BtnSpec { variant: ActionVariant.Danger, compact: true },
                     pal,
-                    mode,
                     GuiMsg.StopRuntime,
-                    bloodcrate_l10n.t(loc, "gui.tip_stop_runtime"),
-                    mut tip,
+                    mut cursor,
                 )
             } else {
                 draw_icon_action_btn(
@@ -281,10 +275,8 @@ pub fn draw_settings_pane(
                     bloodcrate_l10n.t(loc, "gui.action_start_runtime"),
                     BtnSpec { variant: ActionVariant.Primary, compact: true, disabled: state.bootstrapping },
                     pal,
-                    mode,
                     GuiMsg.StartRuntime,
-                    bloodcrate_l10n.t(loc, "gui.tip_start_runtime"),
-                    mut tip,
+                    mut cursor,
                 )
             }
         }
@@ -322,7 +314,7 @@ pub fn draw_settings_pane(
             }
             v.row("bal_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("b", bal_line, body_st)
-                ui.kit.meter(mut v, "bal_m", ratio, TOK_METER_WARN_RATIO, TOK_METER_DANGER_RATIO, TOK_METER_WIDTH, th)
+                draw_progress_meter(mut v, "bal_m", ratio, TOK_METER_WARN_RATIO, TOK_METER_DANGER_RATIO, TOK_METER_WIDTH, pal)
             }
             let gm_line = bloodcrate_l10n.t_args(loc, "gui.settings_guest_mem", [
                 bloodcrate_l10n.arg("avail", "${tel.guest_mem_available_mib}"),
@@ -333,26 +325,21 @@ pub fn draw_settings_pane(
             v.text("sk", bloodcrate_l10n.t1(loc, "gui.settings_socket_line", "socket", tel.docker_sock), mono_st)
         }
 
-        // Integrations & Preferences Grouped Card (macOS System Settings rhythm, 20 pt aligned across switches & rows)
-        let row_inset = ui.Insets.xy(TOK_SPACE_LG, TOK_SPACE_NONE)
-        v.col("ctrl_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_LG) }) { mut v =>
-            v.row("chdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
-                v.text("h", bloodcrate_l10n.t(loc, "gui.settings_controls_heading"), head_st)
-            }
-            ui.kit.switch(mut v, "sw_rosetta", bloodcrate_l10n.t(loc, "gui.settings_rosetta_label"), tel.rosetta_configured, GuiMsg.ToggleRosetta, th)
+        // Integrations & Preferences Grouped Card (exact 20 pt alignment across switches & every sibling row)
+        v.col("ctrl_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_LG) }) { mut v =>
+            v.text("h", bloodcrate_l10n.t(loc, "gui.settings_controls_heading"), head_st)
+            draw_switch_row(mut v, "sw_rosetta", bloodcrate_l10n.t(loc, "gui.settings_rosetta_label"), tel.rosetta_configured, pal, mut cursor, GuiMsg.ToggleRosetta)
             if tel.rosetta_restart_required {
-                v.row("ros_rst", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, pad: row_inset }) { mut v =>
+                v.row("ros_rst", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                     draw_info_banner(mut v, "rb", "", bloodcrate_l10n.t(loc, "gui.settings_rosetta_restart_hint"), StatusTone.Warning, pal)
-                    draw_action_btn(mut v, "rbtn", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Primary }, pal, mode, GuiMsg.RestartVm, bloodcrate_l10n.t(loc, "gui.tip_restart_vm"), mut tip)
+                    draw_action_btn(mut v, "rbtn", bloodcrate_l10n.t(loc, "gui.action_restart"), BtnSpec { variant: ActionVariant.Primary }, pal, GuiMsg.RestartVm, mut cursor)
                 }
             }
-            ui.kit.switch(mut v, "sw_clip", bloodcrate_l10n.t(loc, "gui.settings_clipboard_label"), tel.clipboard_enabled, GuiMsg.ToggleClipboard, th)
-            v.row("dw1", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
-                draw_divider(mut v, "d1", pal)
-            }
+            draw_switch_row(mut v, "sw_clip", bloodcrate_l10n.t(loc, "gui.settings_clipboard_label"), tel.clipboard_enabled, pal, mut cursor, GuiMsg.ToggleClipboard)
+            draw_divider(mut v, "d1", pal)
 
             // Local DNS status (SF Symbol + typography, zero dot pill)
-            v.row("dns_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
+            v.row("dns_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
                     v.text("h", bloodcrate_l10n.t(loc, "gui.settings_dns_heading"), sub_st)
                     let dd = bloodcrate_l10n.t_args(loc, "gui.settings_dns_detail", [
@@ -370,12 +357,10 @@ pub fn draw_settings_pane(
                 let dns_tone = if tel.dns_resolver_installed { StatusTone.Running } else { StatusTone.Warning }
                 draw_status_indicator(mut v, "dns_b", dns_sym, dns_lbl, dns_tone, pal, false)
             }
-            v.row("dw2", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
-                draw_divider(mut v, "d2", pal)
-            }
+            draw_divider(mut v, "d2", pal)
 
             // SSH Config & Agent Integration
-            v.row("ssh_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
+            v.row("ssh_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.col("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
                     v.text("h", bloodcrate_l10n.t(loc, "gui.settings_ssh_heading"), sub_st)
                     let ag_lbl = if tel.ssh_agent_configured {
@@ -394,14 +379,12 @@ pub fn draw_settings_pane(
                     }
                     let ssh_tone = if tel.ssh_config_installed { StatusTone.Running } else { StatusTone.Neutral }
                     draw_status_indicator(mut v, "ssh_b", ssh_sym, ssh_lbl, ssh_tone, pal, !tel.ssh_config_installed)
-                    draw_action_btn(mut v, "ssh_btn", bloodcrate_l10n.t(loc, "gui.settings_ssh_setup_btn"), BtnSpec { variant: ActionVariant.Secondary }, pal, mode, GuiMsg.SetupSshConfig, "", mut tip)
+                    draw_action_btn(mut v, "ssh_btn", bloodcrate_l10n.t(loc, "gui.settings_ssh_setup_btn"), BtnSpec { variant: ActionVariant.Secondary }, pal, GuiMsg.SetupSshConfig, mut cursor)
                 }
             }
-            v.row("dw3", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, pad: row_inset }) { mut v =>
-                draw_divider(mut v, "d3", pal)
-            }
+            draw_divider(mut v, "d3", pal)
 
-            // Appearance (3-way System | Light | Dark) & Native Language Dropdown
+            // Appearance (DESIGN.md 3-way System | Light | Dark) & Frosted Liquid Glass Language Dropdown
             let th_labels: Vec<str> = [
                 bloodcrate_l10n.t(loc, "gui.theme_system"),
                 bloodcrate_l10n.t(loc, "gui.theme_light"),
@@ -412,9 +395,13 @@ pub fn draw_settings_pane(
                 .Light => 1u64,
                 .Dark => 2u64,
             }
-            v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
-                v.text("l", bloodcrate_l10n.t(loc, "gui.settings_appearance_label"), body_st)
-                ui.kit.segments(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_SEGMENT_WIDTH_3WAY, th, |ix| {
+            let pref_lbl_st = v.style(ui.Style {
+                color: Option<ui.Color>.Some(pal.text_primary),
+                font: font_body(),
+            })
+            v.row("th_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("l", bloodcrate_l10n.t(loc, "gui.settings_appearance_label"), pref_lbl_st)
+                draw_segmented_control(mut v, "th_seg", th_labels.view_of(), th_ix, TOK_SEGMENT_WIDTH_3WAY, pal, mut cursor, |ix| {
                     if ix == 0u64 {
                         GuiMsg.SetThemePref(ThemePref.System)
                     } else if ix == 1u64 {
@@ -442,20 +429,22 @@ pub fn draw_settings_pane(
             }
             let lg_lbl_st = v.style(ui.Style {
                 pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM),
-                color: Option<ui.Color>.Some(pal.text_secondary),
+                color: Option<ui.Color>.Some(pal.text_primary),
                 font: font_body(),
             })
-            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start, justify: ui.Justify.SpaceBetween, pad: row_inset }) { mut v =>
+            v.row("lg_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start, justify: ui.Justify.SpaceBetween }) { mut v =>
                 v.text("l", bloodcrate_l10n.t(loc, "gui.settings_language_label"), lg_lbl_st)
                 v.col("lg_wrap", ui.Box { w: ui.Sizing.Fixed { pt: TOK_SEGMENT_WIDTH_3WAY }, h: ui.Sizing.Hug }) { mut v =>
-                    ui.kit.select(
+                    draw_select_dropdown(
                         mut v,
                         "lg_sel",
                         bloodcrate_l10n.t(loc, "gui.settings_language_label"),
                         lang_opts.view_of(),
                         Option<u64>.Some(lang_sel),
                         state.lang_menu_open,
-                        th,
+                        pal,
+                        mode,
+                        mut cursor,
                         GuiMsg.ToggleLangMenu,
                         |ix| {
                             if ix == 0u64 {

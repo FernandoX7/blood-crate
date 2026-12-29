@@ -11,6 +11,7 @@ pub struct ToastNotice {
 
 pub struct AppState {
     pub tab: GuiTab = GuiTab.Containers,
+    pub sidebar_open: bool = true,
     pub theme_pref: ThemePref = ThemePref.System,
     pub system_is_dark: bool = true,
     pub theme: ThemeMode = ThemeMode.Dark,
@@ -38,6 +39,8 @@ pub struct AppState {
     pub detail_dragging: bool = false,
     pub splitter_hovered: bool = false,
     pub pointer_hot: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false),
+    pub tooltip: AnchoredTooltipState = AnchoredTooltipState {},
+    pub ctx_menu: ContextMenuState = ContextMenuState {},
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
@@ -102,7 +105,7 @@ priv fn clear_toast(mut s: AppState) {
 
 priv fn sync_terminal_grid_for_state(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
     let panel_h = effective_detail_panel_h(s)
-    let (new_rows, new_cols) = compute_terminal_grid_for_panel(s.window_w, panel_h)
+    let (new_rows, new_cols) = compute_terminal_grid_for_layout(s.window_w, panel_h, s.sidebar_open)
     if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
         s.term_state.resize(new_rows, new_cols)
         if s.term_state.open && (s.term_state.connected || s.term_state.connecting) {
@@ -140,11 +143,21 @@ pub fn update_app(
     mut cmds: ui.Cmds<GuiMsg>,
     mut out_cmds: Vec<BackendCmd>,
 ) {
+    let is_passive = match msg {
+        .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
+        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .WindowResized { .. } => true,
+        _ => false,
+    }
+    if !is_passive {
+        tooltip_on_action(mut s.tooltip)
+    }
     match move msg {
         .SelectTab(t) => {
             let changed = t != s.tab
             s.tab = t
             s.lang_menu_open = false
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
             s.detail_dragging = false
             s.splitter_hovered = false
             if changed && s.detail_expanded {
@@ -155,11 +168,20 @@ pub fn update_app(
                 out_cmds.push(BackendCmd.RefreshAll)
             }
         },
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
         .SelectContainer(cid) => s.selected_container_id = cid,
         .ContainerSearchInput(txt) => s.container_search = txt,
         .ContainerSearchClear => s.container_search = "",
         .SelectMachine(name) => s.selected_machine_name = name,
-        .SelectStorageSub(ix) => s.storage_sub_tab = ix,
+        .SelectStorageSub(ix) => {
+            s.storage_sub_tab = ix
+            close_context_menu(mut s.ctx_menu)
+        },
         .SetThemePref(pref) => {
             s.theme_pref = pref
             let next = resolve_theme_mode(pref, s.system_is_dark)
@@ -176,6 +198,44 @@ pub fn update_app(
             if next != s.locale {
                 s.locale = next
                 s.menubar_dirty = true
+            }
+        },
+        .TooltipEnter { target_id, text, x, y, w, h } => {
+            if !s.ctx_menu.menu.open {
+                let anchor = ui.Rect.new(x.to_f64().to_f32(), y.to_f64().to_f32(), w.to_f64().to_f32(), h.to_f64().to_f32())
+                tooltip_on_enter(mut s.tooltip, target_id, text, anchor, mut cmds)
+            }
+        },
+        .TooltipLeave { target_id } => tooltip_on_leave(mut s.tooltip, target_id, mut cmds),
+        .TooltipTimer { gen } => tooltip_on_timer(mut s.tooltip, gen),
+        .OpenContextMenu { target, x, y } => {
+            s.lang_menu_open = false
+            tooltip_reset(mut s.tooltip)
+            open_context_menu(mut s.ctx_menu, move target, x, y)
+        },
+        .CloseContextMenu => close_context_menu(mut s.ctx_menu),
+        .ContextMenuMoveNext => context_menu_nav(mut s.ctx_menu, s.locale, 0u8),
+        .ContextMenuMovePrev => context_menu_nav(mut s.ctx_menu, s.locale, 1u8),
+        .ContextMenuMoveFirst => context_menu_nav(mut s.ctx_menu, s.locale, 2u8),
+        .ContextMenuMoveLast => context_menu_nav(mut s.ctx_menu, s.locale, 3u8),
+        .ContextMenuActivateHighlighted => {
+            let act_opt = context_menu_activate_highlighted(s.ctx_menu, s.locale)
+            close_context_menu(mut s.ctx_menu)
+            if move act_opt is .Some(act) {
+                update_app(mut s, move act, mut cmds, mut out_cmds)
+            }
+        },
+        .ContextMenuPick(idx) => {
+            let act_opt = context_menu_pick_msg(s.ctx_menu, s.locale, idx)
+            close_context_menu(mut s.ctx_menu)
+            if move act_opt is .Some(act) {
+                update_app(mut s, move act, mut cmds, mut out_cmds)
+            }
+        },
+        .CopyText(txt) => {
+            if !txt.is_empty() {
+                s.pending_clipboard_write = Option<str>.Some(txt)
+                set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_copied"))
             }
         },
         .OpenContainerLogs(cid) => {
@@ -200,7 +260,7 @@ pub fn update_app(
             s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
             s.term_state.rows = rows
             s.term_state.cols = cols
             s.term_state.reset_for(name.clone())
@@ -220,7 +280,7 @@ pub fn update_app(
             s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
             s.term_state.rows = rows
             s.term_state.cols = cols
             s.term_state.reset_for(name.clone())
@@ -240,7 +300,7 @@ pub fn update_app(
             s.splitter_hovered = false
             s.log_stream_id = s.log_stream_id + 1u64
             s.term_session_id = s.term_session_id + 1u64
-            let (rows, cols) = compute_terminal_grid_for_panel(s.window_w, effective_detail_panel_h(s))
+            let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
             s.term_state.rows = rows
             s.term_state.cols = cols
             s.term_state.reset_for("vm")
@@ -313,7 +373,9 @@ pub fn update_app(
             }
         },
         .EscapeKey => {
-            if s.lang_menu_open {
+            if s.ctx_menu.menu.open {
+                close_context_menu(mut s.ctx_menu)
+            } else if s.lang_menu_open {
                 s.lang_menu_open = false
             } else if s.detail_mode != ContainerDetailMode.None && s.detail_expanded {
                 s.detail_expanded = false
@@ -330,19 +392,22 @@ pub fn update_app(
         },
         .WindowResized { w, h } => {
             if w < 100u64 || h < 100u64 { return }
-            s.window_w = w.to_f64().to_f32()
-            s.window_h = h.to_f64().to_f32()
-            if s.detail_custom_h > TOK_SPACE_NONE {
-                s.detail_custom_h = clamp_detail_panel_h(s.detail_custom_h, s.window_h)
+            let next_w = w.to_f64().to_f32()
+            let next_h = h.to_f64().to_f32()
+            let size_changed = (next_w - s.window_w).abs() > 0.5 || (next_h - s.window_h).abs() > 0.5
+            s.window_w = next_w
+            s.window_h = next_h
+            if size_changed {
+                close_context_menu(mut s.ctx_menu)
+                tooltip_reset(mut s.tooltip)
+                if s.detail_custom_h > TOK_SPACE_NONE {
+                    s.detail_custom_h = clamp_detail_panel_h(s.detail_custom_h, s.window_h)
+                }
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
             }
-            sync_terminal_grid_for_state(mut s, mut out_cmds)
         },
-        .ContainerAct { id, op } => {
-            out_cmds.push(BackendCmd.ContainerAction { id, op })
-        },
-        .MachineAct { name, op } => {
-            out_cmds.push(BackendCmd.MachineAction { name, op })
-        },
+        .ContainerAct { id, op } => out_cmds.push(BackendCmd.ContainerAction { id, op }),
+        .MachineAct { name, op } => out_cmds.push(BackendCmd.MachineAction { name, op }),
         .CreateNameInput(txt) => s.create_name_input = txt,
         .CreateDistroSelect(ix) => s.create_distro_idx = ix,
         .CreateMachineSubmit => {
@@ -421,13 +486,7 @@ pub fn update_app(
         .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
         .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
         .BackendWake | .MenuBarWake => (),
-        .WindowCloseReq => {
-            if s.menubar_enabled {
-                s.window_visible = false
-            } else {
-                cmds.quit()
-            }
-        },
+        .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },
         .DismissToast => clear_toast(mut s),
         .SmokeQuit | .QuitApp => cmds.quit(),
     }

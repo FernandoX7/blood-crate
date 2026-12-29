@@ -41,6 +41,8 @@ EM_DASH = "\u2014"
 
 # Exact Docker wire-protocol machine constants that are not localized prose.
 PROTOCOL_LITERALS = {"OK", "", "\n", "\r\n", " ", "_", "-"}
+# Proper-noun brand titles intentionally identical across locales.
+ALLOW_IDENTICAL_KEYS = {"gui.app_title"}
 
 
 def flatten_json(obj: object, prefix: str = "") -> dict[str, str]:
@@ -98,6 +100,8 @@ def audit_catalogs(errors: list[str]) -> set[str]:
                 errors.append(f"pkg/l10n ({lang}): key '{k}' contains forbidden em dash (U+2014)")
 
     for k in sorted(en_keys & es_keys):
+        if k in ALLOW_IDENTICAL_KEYS:
+            continue
         if en[k] == es[k] and ALPHA_RE.search(en[k]):
             errors.append(f"pkg/l10n: key '{k}' appears untranslated (en == es)")
 

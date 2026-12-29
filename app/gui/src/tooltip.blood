@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct AnchoredTooltipState {
+    pub sm: ui.kit.TooltipState = ui.kit.TooltipState.new(),
+    pub target_id: ui.Id = ui.Id.none(),
+    pub text: str = "",
+    pub anchor: ui.Rect = ui.Rect.zero(),
+    pub gen: u64 = 0u64,
+}
+
+pub fn tooltip_config() -> ui.kit.TooltipConfig {
+    ui.kit.TooltipConfig {
+        open_delay_ms: TOK_TOOLTIP_OPEN_DELAY_MS.to_u32(),
+        cooldown_ms: TOK_TOOLTIP_COOLDOWN_MS.to_u32(),
+        max_width: TOK_TOOLTIP_MAX_W,
+        side: ui.kit.PopoverSide.Bottom,
+    }
+}
+
+pub fn tooltip_on_enter(
+    mut t: AnchoredTooltipState,
+    target_id: ui.Id,
+    text: str,
+    anchor: ui.Rect,
+    mut cmds: ui.Cmds<GuiMsg>,
+) {
+    if text.is_empty() || target_id.is_none() {
+        return
+    }
+    let cfg = tooltip_config()
+    let was_visible = t.sm.is_visible()
+    t.target_id = target_id
+    t.text = text.clone()
+    t.anchor = anchor
+    t.gen = t.gen + 1u64
+    if was_visible {
+        return
+    }
+    t.sm.on_enter(cfg)
+    if t.sm is .HoverDelay { .. } {
+        let ns = (cfg.open_delay_ms.to_u64() * 1000000u64).to_i64()
+        cmds.after(std.time.Duration { ns }, GuiMsg.TooltipTimer { gen: t.gen })
+    }
+}
+
+pub fn tooltip_on_leave(
+    mut t: AnchoredTooltipState,
+    target_id: ui.Id,
+    mut cmds: ui.Cmds<GuiMsg>,
+) {
+    if t.target_id != target_id {
+        return
+    }
+    let cfg = tooltip_config()
+    t.target_id = ui.Id.none()
+    t.gen = t.gen + 1u64
+    t.sm.on_leave(cfg)
+    if t.sm is .Cooldown { .. } {
+        let ns = (cfg.cooldown_ms.to_u64() * 1000000u64).to_i64()
+        cmds.after(std.time.Duration { ns }, GuiMsg.TooltipTimer { gen: t.gen })
+    } else {
+        t.text = ""
+    }
+}
+
+pub fn tooltip_on_timer(mut t: AnchoredTooltipState, gen: u64) {
+    if gen != t.gen {
+        return
+    }
+    let cfg = tooltip_config()
+    match t.sm {
+        .HoverDelay { .. } => {
+            let _ = t.sm.tick(cfg.open_delay_ms, cfg)
+        },
+        .Cooldown { .. } => {
+            let _ = t.sm.tick(cfg.cooldown_ms, cfg)
+            if !t.sm.is_visible() {
+                t.text = ""
+            }
+        },
+        .Hidden | .Visible => (),
+    }
+}
+
+/// Suppresses active or pending tooltip on click while keeping target_id until pointer leaves.
+pub fn tooltip_on_action(mut t: AnchoredTooltipState) {
+    t.gen = t.gen + 1u64
+    t.sm.on_pointer_down()
+    t.text = ""
+}
+
+/// Full tooltip reset on navigation, window resize, or context menu open.
+pub fn tooltip_reset(mut t: AnchoredTooltipState) {
+    t.gen = t.gen + 1u64
+    t.sm.reset()
+    t.target_id = ui.Id.none()
+    t.text = ""
+    t.anchor = ui.Rect.zero()
+}
+
+pub fn clamp_pt_i32(val: f32) -> i32 {
+    if !std.f32.is_finite(val) {
+        return 0i32
+    }
+    if val < -16384.0 {
+        -16384i32
+    } else if val > 16384.0 {
+        16384i32
+    } else {
+        val.to_i32()
+    }
+}
+
+pub fn compute_anchored_tooltip_pos(
+    anchor: ui.Rect,
+    tip_w: f32,
+    win_w: f32,
+    win_h: f32,
+    min_x: f32,
+) -> (f32, f32) {
+    let eff_w = if std.f32.is_finite(win_w) && win_w > TOK_OVERLAY_MARGIN { win_w } else { TOK_WINDOW_DEFAULT_W }
+    let eff_h = if std.f32.is_finite(win_h) && win_h > TOK_OVERLAY_MARGIN { win_h } else { TOK_WINDOW_DEFAULT_H }
+    let left_edge = if std.f32.is_finite(min_x) && min_x > TOK_OVERLAY_MARGIN { min_x } else { TOK_OVERLAY_MARGIN }
+    let w_clamped = if tip_w < TOK_TOOLTIP_MIN_W {
+        TOK_TOOLTIP_MIN_W
+    } else if tip_w > TOK_TOOLTIP_MAX_W {
+        TOK_TOOLTIP_MAX_W
+    } else {
+        tip_w
+    }
+    let ideal_x = anchor.x + (anchor.w - w_clamped) * 0.5
+    let max_x = eff_w - w_clamped - TOK_OVERLAY_MARGIN
+    let tx = if max_x <= left_edge {
+        left_edge
+    } else if ideal_x < left_edge {
+        left_edge
+    } else if ideal_x > max_x {
+        max_x
+    } else {
+        ideal_x
+    }
+    let below_y = anchor.y + anchor.h + TOK_TOOLTIP_GAP
+    let max_y = eff_h - TOK_TOOLTIP_EST_H - TOK_OVERLAY_MARGIN
+    let ty = if below_y <= max_y {
+        below_y
+    } else {
+        let above_y = anchor.y - TOK_TOOLTIP_EST_H - TOK_TOOLTIP_GAP
+        if above_y >= TOK_OVERLAY_MARGIN { above_y } else { TOK_OVERLAY_MARGIN }
+    }
+    (tx, ty)
+}
+
+/// Renders the anchored frosted neutral Liquid Glass tooltip for icon-only controls.
+pub fn draw_anchored_tooltip_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+) {
+    if state.ctx_menu.menu.open || !state.tooltip.sm.is_visible() || state.tooltip.text.is_empty() {
+        return
+    }
+    let tip_text = state.tooltip.text
+    let measured = v.measure_text(tip_text, font_caption())
+    let text_w = if std.f32.is_finite(measured) && measured > TOK_SPACE_NONE {
+        measured
+    } else {
+        tip_text.len().to_f64().to_f32() * TOK_TOOLTIP_CHAR_PT
+    }
+    let tip_w = text_w + TOK_SPACE_MD + TOK_SPACE_MD + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+    let min_x = if state.sidebar_open && state.tooltip.anchor.x >= TOK_SIDEBAR_WIDTH {
+        TOK_SIDEBAR_WIDTH + TOK_OVERLAY_MARGIN
+    } else {
+        TOK_OVERLAY_MARGIN
+    }
+    let (tx, ty) = compute_anchored_tooltip_pos(state.tooltip.anchor, tip_w, state.window_w, state.window_h, min_x)
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let rim = glass_rim_for(state.theme)
+    let pill_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+        border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+        glass: ui.Glass.Surface,
+        glass_rim: Option<ui.GlassRim>.Some(rim),
+        frost: TOK_GLASS_FROST_OVERLAY,
+        shadow_blur: TOK_SHADOW_CARD_BLUR,
+        shadow_dy: TOK_SHADOW_CARD_DY,
+        shadow_alpha: TOK_SHADOW_CARD_ALPHA,
+        enter_dy: TOK_TOOLTIP_ENTER_DY,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let txt_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_primary),
+        font: font_caption(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    v.col("tip_layer", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+        v.spacer("ty", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fixed { pt: ty })
+        v.row("tr", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("tx", ui.Sizing.Fixed { pt: tx }, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+            v.row("hover_tip", ui.Box { style: pill_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOOLTIP_MAX_W, align: ui.Align.Center }) { mut v =>
+                v.describe(0u8, tip_text)
+                v.text("lbl", tip_text, txt_st)
+                v.decorative()
+            }
+        }
+    }
+}

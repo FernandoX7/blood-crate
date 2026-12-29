@@ -58,9 +58,8 @@ pub fn draw_log_viewer_pane(
     lv: LogViewerState,
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
-    mode: ThemeMode,
     locale: bloodcrate_l10n.Locale,
-    mut tip: HoverTipSink,
+    mut cursor: HoverCursorSink,
 ) {
     let shell_pad = if layout.expanded {
         ui.Insets.all(TOK_SPACE_MD)
@@ -112,9 +111,8 @@ pub fn draw_log_viewer_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.ClearLogs,
-                    mut tip,
+                    mut cursor,
                 )
                 draw_square_icon_btn(
                     mut v,
@@ -126,9 +124,8 @@ pub fn draw_log_viewer_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.ToggleDetailExpand,
-                    mut tip,
+                    mut cursor,
                 )
                 draw_square_icon_btn(
                     mut v,
@@ -140,9 +137,8 @@ pub fn draw_log_viewer_pane(
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
-                    mode,
                     GuiMsg.CloseDetail,
-                    mut tip,
+                    mut cursor,
                 )
             }
         }

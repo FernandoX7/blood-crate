@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+/// Native DESIGN.md-token-driven recessed segmented picker with elevated sliding thumb.
+pub fn draw_segmented_control(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    labels: [str],
+    choice: u64,
+    width: f32,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+    pick: |u64| -> GuiMsg,
+) {
+    let count = labels.len()
+    let pad2 = TOK_SEGMENT_PAD + TOK_SEGMENT_PAD
+    if count == 0u64 || !std.f32.is_finite(width) || width <= pad2 {
+        return
+    }
+    let item_w = (width - pad2) / count.to_f64().to_f32()
+    let track_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SEGMENT_PAD),
+        radius: TOK_RADIUS_SEGMENT_TRACK,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_segment_track),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+    let thumb_st = v.style(ui.Style {
+        radius: TOK_RADIUS_SEGMENT_THUMB,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_segment_thumb),
+        border: Option<ui.Color>.Some(pal.border_segment_thumb),
+        shadow_blur: TOK_SHADOW_THUMB_BLUR,
+        shadow_dy: TOK_SHADOW_THUMB_DY,
+        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+        transition: ui.Transition.Curve(motion.SNAP.enter),
+    })
+    let seg_id = v.scope_id().child(key)
+    if v.is_hovered(seg_id) || v.hover_within(seg_id) {
+        cursor.pointer_hot = true
+    }
+    v.stack(key, ui.Box { style: track_st, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TOK_SEGMENT_HEIGHT } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                let offset = choice.to_f64().to_f32() * item_w
+                v.spacer("left", ui.Sizing.Fixed { pt: offset }, ui.Sizing.Fill)
+                v.rect("choice", ui.Box { style: thumb_st, w: ui.Sizing.Fixed { pt: item_w }, h: ui.Sizing.Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0u64..count {
+                let selected = i == choice
+                let lbl = labels[i]
+                let item_id = v.scope_id().child(lbl)
+                let fnt = ui.Font.aligned(TOK_FONT_CAPTION_PT, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, ui.TextAlign.Center)
+                let item_st = v.style(ui.Style {
+                    font: fnt,
+                    text_trim: ui.TextTrim.Cap,
+                    focus_for: item_id,
+                    radius: TOK_RADIUS_SEGMENT_THUMB,
+                    corners: ui.CornerShape.Squircle,
+                    bg: Option<ui.Color>.Some(ui.Color.clear()),
+                    color: Option<ui.Color>.Some(if selected { pal.text_primary } else { pal.text_secondary }),
+                    hover_color: Option<ui.Color>.Some(pal.text_primary),
+                })
+                v.button_box(lbl, lbl, ui.Sizing.Fixed { pt: item_w }, ui.Sizing.Fill, item_st, pick(i))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// Recessed neutral track with elevated active pill for Storage sub-tabs.
+pub fn draw_pill_tabs(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    labels: [str],
+    active: u64,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+    pick: |u64| -> GuiMsg,
+) {
+    let count = labels.len()
+    if count == 0u64 {
+        return
+    }
+    let track_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SEGMENT_PAD),
+        radius: TOK_RADIUS_SEGMENT_TRACK,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_segment_track),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+    let tabs_id = v.scope_id().child(key)
+    if v.is_hovered(tabs_id) || v.hover_within(tabs_id) {
+        cursor.pointer_hot = true
+    }
+    v.row(key, ui.Box { style: track_st, w: ui.Sizing.Hug, h: ui.Sizing.Fixed { pt: TOK_SEGMENT_HEIGHT }, gap: TOK_SPACE_XXS, align: ui.Align.Center }) { mut v =>
+        for i in 0u64..count {
+            let selected = i == active
+            v.col_ix(i, ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Fill }) { mut v =>
+                let owner = v.scope_id().child("tab")
+                let fnt = ui.Font.sized(TOK_FONT_CALLOUT_PT, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                let st = if selected {
+                    v.style(ui.Style {
+                        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+                        radius: TOK_RADIUS_SEGMENT_THUMB,
+                        corners: ui.CornerShape.Squircle,
+                        border_w: TOK_BORDER_HAIRLINE,
+                        bg: Option<ui.Color>.Some(pal.bg_segment_thumb),
+                        border: Option<ui.Color>.Some(pal.border_segment_thumb),
+                        color: Option<ui.Color>.Some(pal.text_primary),
+                        shadow_blur: TOK_SHADOW_THUMB_BLUR,
+                        shadow_dy: TOK_SHADOW_THUMB_DY,
+                        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+                        font: fnt,
+                        text_trim: ui.TextTrim.Cap,
+                        focus_for: owner,
+                        transition: ui.Transition.Curve(motion.SNAP.enter),
+                    })
+                } else {
+                    v.style(ui.Style {
+                        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+                        radius: TOK_RADIUS_SEGMENT_THUMB,
+                        corners: ui.CornerShape.Squircle,
+                        bg: Option<ui.Color>.Some(ui.Color.clear()),
+                        hover_bg: Option<ui.Color>.Some(pal.icon_btn_hover_bg),
+                        pressed_bg: Option<ui.Color>.Some(pal.icon_btn_pressed_bg),
+                        color: Option<ui.Color>.Some(pal.text_secondary),
+                        hover_color: Option<ui.Color>.Some(pal.text_primary),
+                        font: fnt,
+                        text_trim: ui.TextTrim.Cap,
+                        focus_for: owner,
+                        transition: motion_transition(TOK_MOTION_FAST_MS),
+                    })
+                }
+                v.button_box("tab", labels[i], ui.Sizing.Hug, ui.Sizing.Fill, st, pick(i))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}
+
+/// Native DESIGN.md-token-driven Settings toggle switch using unified Blood Crimson accent.
+pub fn draw_switch_row(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    checked: bool,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+    move msg: GuiMsg,
+) {
+    let row_id = v.scope_id().child(key)
+    if v.is_hovered(row_id) || v.hover_within(row_id) {
+        cursor.pointer_hot = true
+    }
+    let inset2 = TOK_SWITCH_THUMB_INSET + TOK_SWITCH_THUMB_INSET
+    let thumb_h = TOK_SWITCH_H - inset2
+    let travel = TOK_SWITCH_W - inset2 - TOK_SWITCH_THUMB_W
+    let knob_x = TOK_SWITCH_THUMB_INSET + if checked { travel } else { TOK_SPACE_NONE }
+    let right_gap = TOK_SWITCH_W - TOK_SWITCH_THUMB_W - knob_x
+
+    v.stack(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_SWITCH_ROW_H } }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets {
+                left: TOK_SPACE_NONE,
+                top: TOK_SPACE_SM,
+                right: TOK_SWITCH_W + TOK_SPACE_LG,
+                bottom: TOK_SPACE_SM,
+            },
+            bg: Option<ui.Color>.Some(ui.Color.clear()),
+            color: Option<ui.Color>.Some(pal.text_primary),
+            font: font_body(),
+            text_trim: ui.TextTrim.Cap,
+        })
+        v.button_box("action", label, ui.Sizing.Fill, ui.Sizing.Fill, action_st, move msg)
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
+            v.decorative()
+            v.spacer("lead", ui.Sizing.Fill, ui.Sizing.Fill)
+            let track_st = v.style(ui.Style {
+                corners: ui.CornerShape.Capsule,
+                bg: Option<ui.Color>.Some(pal.bg_switch_off),
+                focus_for: owner,
+            })
+            v.stack("track", ui.Box { style: track_st, w: ui.Sizing.Fixed { pt: TOK_SWITCH_W }, h: ui.Sizing.Fixed { pt: TOK_SWITCH_H } }) { mut v =>
+                let accent_st = v.style(ui.Style {
+                    corners: ui.CornerShape.Capsule,
+                    bg: Option<ui.Color>.Some(pal.accent_primary),
+                    opacity: if checked { TOK_OPACITY_FULL } else { TOK_OPACITY_ZERO },
+                    transition: ui.Transition.Curve(motion.SNAP.enter),
+                })
+                v.col("accent", ui.Box { style: accent_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v => () }
+                let rail_st = v.style(ui.Style {
+                    pad: ui.Insets {
+                        left: knob_x,
+                        top: TOK_SWITCH_THUMB_INSET,
+                        right: right_gap,
+                        bottom: TOK_SWITCH_THUMB_INSET,
+                    },
+                })
+                v.col("rail", ui.Box { style: rail_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+                    let thumb_st = v.style(ui.Style {
+                        corners: ui.CornerShape.Capsule,
+                        bg: Option<ui.Color>.Some(pal.bg_switch_thumb),
+                        shadow_blur: TOK_SHADOW_THUMB_BLUR,
+                        shadow_dy: TOK_SHADOW_THUMB_DY,
+                        shadow_alpha: TOK_SHADOW_THUMB_ALPHA,
+                        transition: ui.Transition.Curve(motion.SNAP.enter),
+                    })
+                    v.col("thumb", ui.Box { style: thumb_st, w: ui.Sizing.Fixed { pt: TOK_SWITCH_THUMB_W }, h: ui.Sizing.Fixed { pt: thumb_h } }) { mut _v => () }
+                }
+            }
+        }
+    }
+}
+
+/// DESIGN.md-token-driven dropdown select with frosted neutral Liquid Glass option menu.
+pub fn draw_select_dropdown(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    placeholder: str,
+    options: [str],
+    selected: Option<u64>,
+    open: bool,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    mut cursor: HoverCursorSink,
+    move on_toggle: GuiMsg,
+    pick: |u64| -> GuiMsg,
+) {
+    let sel_id = v.scope_id().child(key)
+    if v.is_hovered(sel_id) || v.hover_within(sel_id) {
+        cursor.pointer_hot = true
+    }
+    let has_sel = selected is .Some(ix) && ix < options.len()
+    let rim = glass_rim_for(mode)
+
+    v.col(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+        v.stack("trigger", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_MD } }) { mut v =>
+            let action_id = v.scope_id().child("action")
+            let fg = if has_sel { pal.text_primary } else { pal.text_muted }
+            let action_st = v.style(ui.Style {
+                pad: ui.Insets {
+                    left: TOK_SPACE_MD,
+                    top: TOK_SPACE_SM,
+                    right: TOK_ROW_BADGE_SIZE,
+                    bottom: TOK_SPACE_SM,
+                },
+                radius: TOK_RADIUS_SM,
+                corners: ui.CornerShape.Squircle,
+                border_w: TOK_BORDER_HAIRLINE,
+                bg: Option<ui.Color>.Some(pal.bg_surface_elevated),
+                hover_bg: Option<ui.Color>.Some(pal.bg_surface_hover),
+                pressed_bg: Option<ui.Color>.Some(pal.bg_surface_pressed),
+                border: Option<ui.Color>.Some(pal.border_default),
+                hover_border: Option<ui.Color>.Some(pal.border_strong),
+                color: Option<ui.Color>.Some(fg),
+                font: font_callout(),
+                text_trim: ui.TextTrim.Cap,
+                focus_for: action_id,
+                transition: motion_transition(TOK_MOTION_FAST_MS),
+            })
+            if selected is .Some(ix) && ix < options.len() {
+                v.button_box("action", options[ix], ui.Sizing.Fill, ui.Sizing.Fill, action_st, move on_toggle)
+            } else {
+                v.button_box("action", placeholder, ui.Sizing.Fill, ui.Sizing.Fill, action_st, move on_toggle)
+            }
+            v.describe(if open && !options.is_empty() { ui.EXPANDED } else { 0u8 }, "")
+            let orn_st = v.style(ui.Style {
+                pad: ui.Insets { left: TOK_SPACE_NONE, top: TOK_SPACE_NONE, right: TOK_SPACE_SM, bottom: TOK_SPACE_NONE },
+            })
+            v.row("ornament", ui.Box { style: orn_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
+                v.decorative()
+                v.spacer("lead", ui.Sizing.Fill, ui.Sizing.Fill)
+                let chev = if open && !options.is_empty() { "chevron.up" } else { "chevron.down" }
+                v.system_symbol("chev", chev, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            }
+        }
+        if open && !options.is_empty() {
+            let menu_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: false,
+                pad: ui.Insets.all(TOK_SPACE_XS),
+                radius: TOK_RADIUS_MD,
+                corners: ui.CornerShape.Squircle,
+                border_w: TOK_BORDER_HAIRLINE,
+                bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+                border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+                glass: ui.Glass.Surface,
+                glass_rim: Option<ui.GlassRim>.Some(rim),
+                frost: TOK_GLASS_FROST_OVERLAY,
+                shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+                shadow_dy: TOK_SHADOW_POPOVER_DY,
+                shadow_alpha: TOK_SHADOW_POPOVER_ALPHA,
+                transition: motion_transition(TOK_MOTION_FAST_MS),
+            })
+            v.col("menu", ui.Box { style: menu_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                for i in 0u64..options.len() {
+                    let is_sel = selected is .Some(ix) && ix == i
+                    let face = if is_sel { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+                    v.stack_ix(i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_SELECT_OPTION_H } }) { mut v =>
+                        let id = v.scope_id().child("item")
+                        let item_st = v.style(ui.Style {
+                            font: ui.Font.sized(TOK_FONT_CALLOUT_PT, face),
+                            text_trim: ui.TextTrim.Cap,
+                            pad: ui.Insets {
+                                left: TOK_SPACE_SM,
+                                top: TOK_SPACE_XS,
+                                right: TOK_ROW_BADGE_SIZE,
+                                bottom: TOK_SPACE_XS,
+                            },
+                            radius: TOK_RADIUS_XS,
+                            corners: ui.CornerShape.Squircle,
+                            bg: Option<ui.Color>.Some(if is_sel { pal.bg_menu_hover } else { ui.Color.clear() }),
+                            hover_bg: Option<ui.Color>.Some(pal.bg_menu_hover),
+                            pressed_bg: Option<ui.Color>.Some(pal.bg_menu_pressed),
+                            color: Option<ui.Color>.Some(pal.text_primary),
+                            focus_for: id,
+                        })
+                        v.button_box("item", options[i], ui.Sizing.Fill, ui.Sizing.Fill, item_st, pick(i))
+                        v.describe(if is_sel { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                        if is_sel {
+                            let ck_st = v.style(ui.Style {
+                                pad: ui.Insets { left: TOK_SPACE_NONE, top: TOK_SPACE_NONE, right: TOK_SPACE_SM, bottom: TOK_SPACE_NONE },
+                            })
+                            v.row("ck_row", ui.Box { style: ck_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, align: ui.Align.Center }) { mut v =>
+                                v.decorative()
+                                v.spacer("sp", ui.Sizing.Fill, ui.Sizing.Fill)
+                                v.system_symbol("ck", "checkmark", TOK_ICON_SIZE_XS, TOK_ICON_SIZE_XS, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: pal.accent_primary })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// DESIGN.md-token-driven capsule progress meter with semantic warning/danger thresholds.
+pub fn draw_progress_meter(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    value: f32,
+    warn_at: f32,
+    danger_at: f32,
+    width: f32,
+    pal: ThemePalette,
+) {
+    let clamped = ui.clamp01(value)
+    let fill_color = if std.f32.is_finite(danger_at) && clamped >= danger_at {
+        pal.status_danger
+    } else if std.f32.is_finite(warn_at) && clamped >= warn_at {
+        pal.status_warning
+    } else {
+        pal.status_running
+    }
+    let fill_w = width * clamped
+    let track_st = v.style(ui.Style {
+        corners: ui.CornerShape.Capsule,
+        bg: Option<ui.Color>.Some(pal.bg_segment_track),
+        clip_children: true,
+    })
+    let fill_st = v.style(ui.Style {
+        corners: ui.CornerShape.Capsule,
+        bg: Option<ui.Color>.Some(fill_color),
+        transition: motion_transition(TOK_MOTION_NORMAL_MS),
+    })
+    v.row(key, ui.Box { style: track_st, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: TOK_METER_HEIGHT } }) { mut v =>
+        v.decorative()
+        if fill_w > TOK_SPACE_NONE {
+            v.rect("fill", ui.Box { style: fill_st, w: ui.Sizing.Fixed { pt: fill_w }, h: ui.Sizing.Fill })
+        }
+    }
+}

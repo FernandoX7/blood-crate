@@ -48,7 +48,7 @@ test "catalog_audit_strict_clean_en_and_es" {
         check_extra_keys: true,
         check_untranslated: true,
         check_plural_branches: true,
-        allow_identical_keys: [],
+        allow_identical_keys: ["gui.app_title"],
     })
     let report = audit.verify(cat)
     assert report.checked_locales == 2u64

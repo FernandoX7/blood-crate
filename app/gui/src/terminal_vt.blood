@@ -72,11 +72,12 @@ pub fn effective_detail_panel_h(state: AppState) -> f32 {
     }
 }
 
-pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
-    let h_chrome = TOK_SIDEBAR_WIDTH
+pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: bool) -> (u16, u16) {
+    let side_w = if sidebar_open { TOK_SIDEBAR_WIDTH + TOK_BORDER_HAIRLINE } else { TOK_SPACE_NONE }
+    let h_chrome = side_w
         + TOK_SPACE_WORKSPACE_X + TOK_SPACE_WORKSPACE_X
         + TOK_SPACE_MD + TOK_SPACE_MD
-        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
     let eff_w = if std.f32.is_finite(win_w) && win_w > h_chrome {
         win_w - h_chrome
     } else {
@@ -110,6 +111,10 @@ pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
         raw_rows
     }
     (rows.to_u16(), cols.to_u16())
+}
+
+pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
+    compute_terminal_grid_for_layout(win_w, panel_h, true)
 }
 
 pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
