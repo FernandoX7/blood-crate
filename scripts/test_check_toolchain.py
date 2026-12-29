@@ -21,9 +21,33 @@ MOD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MOD)
 
 
-def make_fixture(root: Path, pin: str = "0.0.26", minos: str = "15.0", cask_macos: str = "sequoia") -> None:
+def make_fixture(
+    root: Path,
+    pin: str = "0.0.26",
+    minos: str = "15.0",
+    cask_macos: str = "sequoia",
+    app_ver: str = "0.1.0",
+) -> None:
     (root / "workspace.blood").write_text(
-        f'Workspace {{\n  members: ["pkg/core"]\n  toolchain: "{pin}"\n}}\n',
+        f'Workspace {{\n  members: ["pkg/core", "app/cli"]\n  toolchain: "{pin}"\n}}\n',
+        encoding="utf-8",
+    )
+    (root / "pkg" / "core" / "src").mkdir(parents=True)
+    (root / "pkg" / "core" / "package.blood").write_text(
+        f'Package {{\n    name: "bloodcrate_core"\n    version: "{app_ver}"\n}}\n',
+        encoding="utf-8",
+    )
+    (root / "pkg" / "core" / "src" / "core.blood").write_text(
+        f'namespace bloodcrate_core\npub const VERSION: str = "{app_ver}"\n',
+        encoding="utf-8",
+    )
+    (root / "app" / "cli" / "src").mkdir(parents=True)
+    (root / "app" / "cli" / "package.blood").write_text(
+        f'Package {{\n    name: "bloodcrate_cli"\n    version: "{app_ver}"\n}}\n',
+        encoding="utf-8",
+    )
+    (root / "app" / "cli" / "src" / "main.blood").write_text(
+        f'@cli.Command(name: "bcrate", version: "{app_ver}", about: "CLI")\npub enum BcrateCmd {{}}\n',
         encoding="utf-8",
     )
     (root / "package.lock").write_text(
@@ -74,7 +98,7 @@ def make_fixture(root: Path, pin: str = "0.0.26", minos: str = "15.0", cask_maco
     )
     (root / "packaging" / "homebrew").mkdir(parents=True)
     (root / "packaging" / "homebrew" / "bloodcrate.rb").write_text(
-        f'cask "bloodcrate" do\n  depends_on macos: :{cask_macos}\nend\n',
+        f'cask "bloodcrate" do\n  version "{app_ver}"\n  depends_on macos: :{cask_macos}\nend\n',
         encoding="utf-8",
     )
 
@@ -171,6 +195,28 @@ class TestCheckToolchain(unittest.TestCase):
             )
             self.assertEqual(strict_warnings, [])
             self.assertGreaterEqual(len(strict_errors), 2)
+
+    def test_rejects_app_version_parity_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, app_ver="0.1.0")
+            (root / "app" / "cli" / "package.blood").write_text(
+                'Package {\n    name: "bloodcrate_cli"\n    version: "0.2.0"\n}\n',
+                encoding="utf-8",
+            )
+            (root / "app" / "cli" / "src" / "main.blood").write_text(
+                '@cli.Command(name: "bcrate", version: "0.2.0", about: "CLI")\npub enum BcrateCmd {}\n',
+                encoding="utf-8",
+            )
+            (root / "packaging" / "homebrew" / "bloodcrate.rb").write_text(
+                'cask "bloodcrate" do\n  version "0.2.0"\n  depends_on macos: :sequoia\nend\n',
+                encoding="utf-8",
+            )
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner())
+            joined = "\n".join(errors)
+            self.assertIn("app/cli/package.blood", joined)
+            self.assertIn("app/cli/src/main.blood", joined)
+            self.assertIn("packaging/homebrew/bloodcrate.rb", joined)
 
     def test_offline_skips_upstream_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

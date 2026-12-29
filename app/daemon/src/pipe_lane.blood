@@ -34,12 +34,144 @@ pub fn close_pipe_job(move job: PipeJob) needs { std.sys.Net } {
     close_pipe_pending_req(move req)
 }
 
+/// Pure state machine backing `DockerPipeTable` (flight registration/take, cancel/refill
+/// precedence, FIFO action delivery, and bounded queues).
+pub struct PipeTableState {
+    priv next_id: u64 = 1u64,
+    priv pending_reqs: Vec<(u64, PipePendingReq)> = [],
+    priv done_actions: Vec<http.PipeAction> = [],
+    priv cancelled: Vec<http.ConnId> = [],
+    priv refills: Vec<http.ConnId> = [],
+}
+
+pub fn PipeTableState.new() -> PipeTableState {
+    PipeTableState {}
+}
+
+pub fn PipeTableState.register_req_with_timeout(
+    mut st: PipeTableState,
+    move req_wire: Vec<u8>,
+    head_timeout_ns: u64,
+) -> Option<http.FlightId> {
+    if st.pending_reqs.len() >= 128u64 {
+        return Option<http.FlightId>.None
+    }
+    let fid = st.next_id
+    st.next_id = st.next_id + 1u64
+    st.pending_reqs.push((fid, PipePendingReq.Fresh { req_wire: move req_wire, head_timeout_ns }))
+    Option<http.FlightId>.Some(http.FlightId.new(fid))
+}
+
+pub fn PipeTableState.take_req(mut st: PipeTableState, flight: http.FlightId) -> Option<PipePendingReq> {
+    let fid = flight.raw()
+    let found: Option<PipePendingReq> = Option<PipePendingReq>.None
+    let kept: Vec<(u64, PipePendingReq)> = []
+    let prev = std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.pending_reqs, [])
+    for pair in move prev {
+        if found is .None && pair.0 == fid {
+            found = Option<PipePendingReq>.Some(move pair.1)
+        } else {
+            kept.push(move pair)
+        }
+    }
+    st.pending_reqs = move kept
+    found
+}
+
+pub fn PipeTableState.mark_cancelled(mut st: PipeTableState, conn: http.ConnId) {
+    let _ = remove_conn_from_vec(mut st.refills, conn)
+    let already = for c in st.cancelled {
+        if c == conn { break true }
+    } else {
+        false
+    }
+    if !already {
+        if st.cancelled.len() >= 256u64 {
+            let trimmed: Vec<http.ConnId> = []
+            for i in 128u64..st.cancelled.len() {
+                trimmed.push(st.cancelled[i])
+            }
+            st.cancelled = move trimmed
+        }
+        st.cancelled.push(conn)
+    }
+}
+
+pub fn PipeTableState.clear_cancelled(mut st: PipeTableState, conn: http.ConnId) {
+    let _ = remove_conn_from_vec(mut st.cancelled, conn)
+    let _ = remove_conn_from_vec(mut st.refills, conn)
+}
+
+pub fn PipeTableState.is_cancelled(st: PipeTableState, conn: http.ConnId) -> bool {
+    for c in st.cancelled {
+        if c == conn {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PipeTableState.grant_refills(mut st: PipeTableState, conns: [http.ConnId]) -> bool {
+    let did_add = false
+    for conn in conns {
+        let skip = for c in st.cancelled {
+            if c == conn { break true }
+        } else {
+            false
+        }
+        if !skip {
+            skip = for act in st.done_actions {
+                if pipe_action_conn(act) == conn { break true }
+            } else {
+                false
+            }
+        }
+        if !skip {
+            skip = for r in st.refills {
+                if r == conn { break true }
+            } else {
+                false
+            }
+        }
+        if !skip {
+            if st.refills.len() >= 256u64 {
+                let trimmed: Vec<http.ConnId> = []
+                for i in 128u64..st.refills.len() {
+                    trimmed.push(st.refills[i])
+                }
+                st.refills = move trimmed
+            }
+            st.refills.push(conn)
+            did_add = true
+        }
+    }
+    did_add
+}
+
+pub fn PipeTableState.take_refill(mut st: PipeTableState, conn: http.ConnId) -> bool {
+    remove_conn_from_vec(mut st.refills, conn)
+}
+
+pub fn PipeTableState.push_action(mut st: PipeTableState, move action: http.PipeAction) {
+    if action is .OpenedHead { conn, .. } {
+        let _ = remove_conn_from_vec(mut st.refills, conn)
+    }
+    st.done_actions.push(move action)
+}
+
+pub fn PipeTableState.has_done(st: PipeTableState) -> bool {
+    !st.done_actions.is_empty()
+}
+
+pub fn PipeTableState.drain_actions(mut st: PipeTableState, mut out: Vec<http.PipeAction>) {
+    let taken = std.mem.replace<Vec<http.PipeAction>>(mut st.done_actions, [])
+    for act in move taken {
+        out.push(move act)
+    }
+}
+
 priv struct PipeTableInner {
-    next_id: u64 = 1u64,
-    pending_reqs: Vec<(u64, PipePendingReq)> = [],
-    done_actions: Vec<http.PipeAction> = [],
-    cancelled: Vec<http.ConnId> = [],
-    refills: Vec<http.ConnId> = [],
+    core: PipeTableState = PipeTableState {},
     waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
 }
 
@@ -74,7 +206,7 @@ pub struct DockerPipeTable {
 
 pub fn DockerPipeTable.new() -> DockerPipeTable {
     DockerPipeTable {
-        state: std.sync.Shared.new_mutex<PipeTableInner>(PipeTableInner {}),
+        state: std.sync.Shared.new_mutex<PipeTableInner>(PipeTableInner { core: PipeTableState.new() }),
     }
 }
 
@@ -140,13 +272,7 @@ pub fn DockerPipeTable.register_req_with_timeout(
     head_timeout_ns: u64,
 ) -> Option<http.FlightId> {
     std.sync.Shared.with_mutex(t.state, |mut st| {
-        if st.pending_reqs.len() >= 128u64 {
-            return Option<http.FlightId>.None
-        }
-        let fid = st.next_id
-        st.next_id = st.next_id + 1u64
-        st.pending_reqs.push((fid, PipePendingReq.Fresh { req_wire: move req_wire, head_timeout_ns }))
-        Option<http.FlightId>.Some(http.FlightId.new(fid))
+        st.core.register_req_with_timeout(move req_wire, head_timeout_ns)
     })
 }
 
@@ -159,12 +285,12 @@ pub fn DockerPipeTable.register_preopened(
     let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
     let raw_fd = std.os.into_raw(move vsock_fd)
     let id_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
-        if st.pending_reqs.len() >= 128u64 {
+        if st.core.pending_reqs.len() >= 128u64 {
             return Option<u64>.None
         }
-        let fid = st.next_id
-        st.next_id = st.next_id + 1u64
-        st.pending_reqs.push((fid, PipePendingReq.Preopened { raw_fd, head: head.clone(), trailing: move trailing }))
+        let fid = st.core.next_id
+        st.core.next_id = st.core.next_id + 1u64
+        st.core.pending_reqs.push((fid, PipePendingReq.Preopened { raw_fd, head: head.clone(), trailing: move trailing }))
         Option<u64>.Some(fid)
     })
     match id_opt {
@@ -179,26 +305,12 @@ pub fn DockerPipeTable.register_preopened(
 }
 
 pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Option<PipePendingReq> {
-    let fid = flight.raw()
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        let found: Option<PipePendingReq> = Option<PipePendingReq>.None
-        let kept: Vec<(u64, PipePendingReq)> = []
-        let prev = std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.pending_reqs, [])
-        for pair in move prev {
-            if found is .None && pair.0 == fid {
-                found = Option<PipePendingReq>.Some(move pair.1)
-            } else {
-                kept.push(move pair)
-            }
-        }
-        st.pending_reqs = move kept
-        found
-    })
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.take_req(flight))
 }
 
 pub fn DockerPipeTable.close_all(t: DockerPipeTable) needs { std.sys.Net } {
     let drained = std.sync.Shared.with_mutex(t.state, |mut st| {
-        std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.pending_reqs, [])
+        std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.core.pending_reqs, [])
     })
     for pair in move drained {
         close_pipe_pending_req(move pair.1)
@@ -207,22 +319,7 @@ pub fn DockerPipeTable.close_all(t: DockerPipeTable) needs { std.sys.Net } {
 
 pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
     let w_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
-        let _ = remove_conn_from_vec(mut st.refills, conn)
-        let already = for c in st.cancelled {
-            if c == conn { break true }
-        } else {
-            false
-        }
-        if !already {
-            if st.cancelled.len() >= 256u64 {
-                let trimmed: Vec<http.ConnId> = []
-                for i in 128u64..st.cancelled.len() {
-                    trimmed.push(st.cancelled[i])
-                }
-                st.cancelled = move trimmed
-            }
-            st.cancelled.push(conn)
-        }
+        st.core.mark_cancelled(conn)
         if st.waker is .Some(w) {
             Option<std.sys.Waker>.Some(w.share())
         } else {
@@ -239,21 +336,11 @@ pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
 }
 
 pub fn DockerPipeTable.clear_cancelled(t: DockerPipeTable, conn: http.ConnId) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        let _ = remove_conn_from_vec(mut st.cancelled, conn)
-        let _ = remove_conn_from_vec(mut st.refills, conn)
-    })
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.clear_cancelled(conn))
 }
 
 pub fn DockerPipeTable.is_cancelled(t: DockerPipeTable, conn: http.ConnId) -> bool {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        for c in st.cancelled {
-            if c == conn {
-                return true
-            }
-        }
-        false
-    })
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.is_cancelled(conn))
 }
 
 pub fn DockerPipeTable.grant_refills(t: DockerPipeTable, conns: [http.ConnId]) -> bool {
@@ -261,39 +348,7 @@ pub fn DockerPipeTable.grant_refills(t: DockerPipeTable, conns: [http.ConnId]) -
         return false
     }
     let (added, w_opt) = std.sync.Shared.with_mutex(t.state, |mut st| {
-        let did_add = false
-        for conn in conns {
-            let skip = for c in st.cancelled {
-                if c == conn { break true }
-            } else {
-                false
-            }
-            if !skip {
-                skip = for act in st.done_actions {
-                    if pipe_action_conn(act) == conn { break true }
-                } else {
-                    false
-                }
-            }
-            if !skip {
-                skip = for r in st.refills {
-                    if r == conn { break true }
-                } else {
-                    false
-                }
-            }
-            if !skip {
-                if st.refills.len() >= 256u64 {
-                    let trimmed: Vec<http.ConnId> = []
-                    for i in 128u64..st.refills.len() {
-                        trimmed.push(st.refills[i])
-                    }
-                    st.refills = move trimmed
-                }
-                st.refills.push(conn)
-                did_add = true
-            }
-        }
+        let did_add = st.core.grant_refills(conns)
         let wk = if did_add && st.waker is .Some(w) {
             Option<std.sys.Waker>.Some(w.share())
         } else {
@@ -312,25 +367,22 @@ pub fn DockerPipeTable.grant_refills(t: DockerPipeTable, conns: [http.ConnId]) -
 }
 
 pub fn DockerPipeTable.take_refill(t: DockerPipeTable, conn: http.ConnId) -> bool {
-    std.sync.Shared.with_mutex(t.state, |mut st| remove_conn_from_vec(mut st.refills, conn))
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.take_refill(conn))
 }
 
 pub fn DockerPipeTable.push_action(t: DockerPipeTable, move action: http.PipeAction) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        if action is .OpenedHead { conn, .. } {
-            let _ = remove_conn_from_vec(mut st.refills, conn)
-        }
-        st.done_actions.push(move action)
-    })
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.push_action(move action))
 }
 
 pub fn DockerPipeTable.has_done(t: DockerPipeTable) -> bool {
-    std.sync.Shared.with_mutex(t.state, |mut st| !st.done_actions.is_empty())
+    std.sync.Shared.with_mutex(t.state, |mut st| st.core.has_done())
 }
 
 pub fn DockerPipeTable.drain_actions(t: DockerPipeTable, mut out: Vec<http.PipeAction>) {
     let taken: Vec<http.PipeAction> = std.sync.Shared.with_mutex(t.state, |mut st| {
-        std.mem.replace<Vec<http.PipeAction>>(mut st.done_actions, [])
+        let tmp: Vec<http.PipeAction> = []
+        st.core.drain_actions(mut tmp)
+        move tmp
     })
     for act in move taken {
         out.push(move act)

@@ -143,7 +143,7 @@ priv fn set_toast(mut s: AppState, is_err: bool, text: str) {
         visible: true,
         is_err,
         text: text.clone(),
-        expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
+        expire_ns: 0u64,
         deadline_armed: false,
     }
 }
@@ -240,10 +240,6 @@ pub fn update_app(
     mut cmds: ui.Cmds<GuiMsg>,
     mut out_cmds: Vec<BackendCmd>,
 ) {
-    if s.toast.visible && !s.toast.deadline_armed && s.toast.expire_ns > 0u64 && std.perf.now_ns() >= s.toast.expire_ns {
-        s.toast.visible = false
-        s.toast.expire_ns = 0u64
-    }
     match move msg {
         .SelectTab(t) => {
             let changed = t != s.tab

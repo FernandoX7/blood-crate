@@ -181,15 +181,60 @@ priv fn trim_http_ows(raw: [u8]) -> str {
     std.text.from_utf8_lossy(raw[lo..hi])
 }
 
-priv fn should_forward_req_header(name: str, val: str, keep_upgrade: bool) -> bool {
+priv fn collect_connection_tokens(val: str, mut tokens: Vec<str>) {
+    let n = val.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n && val.byte(pos) != 44u8 {
+            pos = pos + 1u64
+        }
+        let tok = val[start..pos].trim()
+        if !tok.is_empty() {
+            let dup = for existing in tokens {
+                if existing.eq_ignore_ascii_case(tok) { break true }
+            } else {
+                false
+            }
+            if !dup && tokens.len() < 64u64 {
+                tokens.push(tok.clone())
+            }
+        }
+        if pos < n {
+            pos = pos + 1u64
+        }
+    }
+}
+
+priv fn header_in_list(name: str, list: [str]) -> bool {
+    for tok in list {
+        if name.eq_ignore_ascii_case(tok) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_fixed_hop_by_hop(name: str) -> bool {
+    name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+}
+
+priv fn should_forward_req_header(name: str, val: str, keep_upgrade: bool, conn_nominated: [str]) -> bool {
     if !http.is_valid_request_header(name, val) {
         return false
     }
     if name.eq_ignore_ascii_case("expect") {
         return false
     }
-    if !keep_upgrade && (name.eq_ignore_ascii_case("connection") || name.eq_ignore_ascii_case("upgrade")) {
-        return false
+    if !keep_upgrade {
+        if is_fixed_hop_by_hop(name) || name.eq_ignore_ascii_case("upgrade") || header_in_list(name, conn_nominated) {
+            return false
+        }
     }
     true
 }
@@ -216,9 +261,28 @@ pub fn build_upstream_http_request(
     }
     out.push_str(" HTTP/1.1\r\nHost: localhost\r\n")
 
+    // Collect RFC 9110 Section 7.6.1 Connection-nominated hop-by-hop header names when not upgrading.
+    let conn_nominated: Vec<str> = []
+    let n = raw_headers.len()
+    if !keep_upgrade {
+        let scan: u64 = 0u64
+        while scan < n {
+            let eol = find_crlf(raw_headers, scan) ?? n
+            if eol > scan {
+                let colon = std.bytes.find_byte(raw_headers, scan, eol, 58u8)
+                if colon > scan && colon < eol {
+                    let hname = std.text.from_utf8_lossy(raw_headers[scan..colon])
+                    if hname.eq_ignore_ascii_case("connection") {
+                        collect_connection_tokens(trim_http_ows(raw_headers[(colon + 1u64)..eol]), mut conn_nominated)
+                    }
+                }
+            }
+            scan = if eol + 2u64 <= n { eol + 2u64 } else { n }
+        }
+    }
+
     let saw_conn = false
     let pos: u64 = 0u64
-    let n = raw_headers.len()
     while pos < n {
         let eol = find_crlf(raw_headers, pos) ?? n
         if eol > pos {
@@ -226,7 +290,7 @@ pub fn build_upstream_http_request(
             if colon > pos && colon < eol {
                 let hname = std.text.from_utf8_lossy(raw_headers[pos..colon])
                 let hval = trim_http_ows(raw_headers[(colon + 1u64)..eol])
-                if should_forward_req_header(hname, hval, keep_upgrade) {
+                if should_forward_req_header(hname, hval, keep_upgrade, conn_nominated.view_of()) {
                     if hname.eq_ignore_ascii_case("connection") {
                         saw_conn = true
                     }
@@ -271,6 +335,8 @@ pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
     }
 
     let head = UpstreamHead { status: code_u64.to_u16() }
+    let nominated: Vec<str> = []
+    let raw_kept: Vec<(str, str)> = []
     let pos = first_eol + 2u64
     while pos < raw.len() {
         let eol = find_crlf(raw, pos) ?? raw.len()
@@ -279,7 +345,9 @@ pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
             if colon > pos && colon < eol {
                 let name = std.text.from_utf8_lossy(raw[pos..colon]).trim()
                 let val = std.text.from_utf8_lossy(raw[(colon + 1u64)..eol]).trim()
-                if name.eq_ignore_ascii_case("content-type") {
+                if name.eq_ignore_ascii_case("connection") {
+                    collect_connection_tokens(val, mut nominated)
+                } else if name.eq_ignore_ascii_case("content-type") {
                     head.content_type = val.clone()
                 } else if name.eq_ignore_ascii_case("upgrade") {
                     head.upgrade_proto = val.clone()
@@ -291,18 +359,24 @@ pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
                     if (try std.num.parse_u64(val)).ok() is .Some(cl) {
                         head.content_length = Option<u64>.Some(cl)
                     }
-                } else if !name.eq_ignore_ascii_case("connection")
-                    && !name.eq_ignore_ascii_case("keep-alive")
-                    && !name.eq_ignore_ascii_case("proxy-authenticate")
-                    && !name.eq_ignore_ascii_case("proxy-authorization")
-                    && !name.eq_ignore_ascii_case("te")
-                    && !name.eq_ignore_ascii_case("trailer")
-                {
-                    head.headers.push((name, val))
+                } else if !is_fixed_hop_by_hop(name) {
+                    raw_kept.push((name, val))
                 }
             }
         }
         pos = if eol + 2u64 <= raw.len() { eol + 2u64 } else { raw.len() }
+    }
+
+    // RFC 9110 Section 7.6.1: remove Connection-nominated custom hop-by-hop headers
+    // (preserving Upgrade on 101 Switching Protocols).
+    let nom_v = nominated.view_of()
+    if head.status != 101u16 && header_in_list("upgrade", nom_v) {
+        head.upgrade_proto = ""
+    }
+    for pair in move raw_kept {
+        if !header_in_list(pair.0, nom_v) {
+            head.headers.push(move pair)
+        }
     }
     Result<UpstreamHead, str>.Ok(move head)
 }

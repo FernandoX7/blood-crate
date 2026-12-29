@@ -26,6 +26,11 @@ PLIST_MINOS_RE = re.compile(
     r"<key>\s*LSMinimumSystemVersion\s*</key>\s*<string>\s*([0-9]+(?:\.[0-9]+)*)\s*</string>"
 )
 CASK_MACOS_RE = re.compile(r"depends_on\s+macos:\s*:([a-z0-9_]+)")
+CASK_VER_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.MULTILINE)
+CORE_VERSION_RE = re.compile(r'^pub\s+const\s+VERSION\s*:\s*str\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
+PKG_VERSION_RE = re.compile(r'^\s*version\s*:\s*"([^"]+)"\s*$', re.MULTILINE)
+CLI_VERSION_RE = re.compile(r'@cli\.Command\([^\n]*\bversion\s*:\s*"([^"]+)"')
+WORKSPACE_MEMBERS_RE = re.compile(r'\bmembers\s*:\s*\[([^\]]*)\]', re.DOTALL)
 WORKFLOW_BLOOD_VER_RE = re.compile(r'^\s*BLOOD_VERSION\s*:\s*["\']?(\d+\.\d+\.\d+)["\']?\s*$', re.MULTILINE)
 BLOOD_CLI_VER_RE = re.compile(r"\bblood\s+(\d+\.\d+\.\d+)\b")
 DEFAULT_TC_RE = re.compile(r"^\s*\*?\s*(\d+\.\d+\.\d+)\s+\(default\)\s*$", re.MULTILINE)
@@ -184,6 +189,56 @@ def check_macos_deployment_target(root: Path, errors: list[str]) -> str | None:
     return minos
 
 
+def check_app_version_parity(root: Path, errors: list[str]) -> str | None:
+    core_path = root / "pkg" / "core" / "src" / "core.blood"
+    if not core_path.is_file():
+        errors.append("pkg/core/src/core.blood: missing core version source")
+        return None
+    m_core = CORE_VERSION_RE.search(core_path.read_text(encoding="utf-8"))
+    if not m_core:
+        errors.append("pkg/core/src/core.blood: missing `pub const VERSION: str = \"...\"`")
+        return None
+    ver = m_core.group(1)
+
+    ws_path = root / "workspace.blood"
+    members: list[str] = []
+    if ws_path.is_file():
+        m_mem = WORKSPACE_MEMBERS_RE.search(ws_path.read_text(encoding="utf-8"))
+        if m_mem:
+            members = re.findall(r'"([^"]+)"', m_mem.group(1))
+    if not members:
+        errors.append("workspace.blood: missing `members: [...]` list for VERSION parity check")
+    for member in members:
+        pkg_path = root / member / "package.blood"
+        if not pkg_path.is_file():
+            errors.append(f"{member}/package.blood: missing package manifest")
+            continue
+        m_pkg = PKG_VERSION_RE.search(pkg_path.read_text(encoding="utf-8"))
+        if not m_pkg:
+            errors.append(f"{member}/package.blood: missing `version: \"...\"` field")
+        elif m_pkg.group(1) != ver:
+            errors.append(f"{member}/package.blood: version `{m_pkg.group(1)}` != pkg/core VERSION `{ver}`")
+
+    cli_main = root / "app" / "cli" / "src" / "main.blood"
+    if not cli_main.is_file():
+        errors.append("app/cli/src/main.blood: missing CLI entrypoint")
+    else:
+        m_cli = CLI_VERSION_RE.search(cli_main.read_text(encoding="utf-8"))
+        if not m_cli:
+            errors.append("app/cli/src/main.blood: missing `@cli.Command(..., version: \"...\")`")
+        elif m_cli.group(1) != ver:
+            errors.append(f"app/cli/src/main.blood: @cli.Command version `{m_cli.group(1)}` != pkg/core VERSION `{ver}`")
+
+    cask_path = root / "packaging" / "homebrew" / "bloodcrate.rb"
+    if cask_path.is_file():
+        m_cask = CASK_VER_RE.search(cask_path.read_text(encoding="utf-8"))
+        if not m_cask:
+            errors.append("packaging/homebrew/bloodcrate.rb: missing `version \"...\"` declaration")
+        elif m_cask.group(1) != ver:
+            errors.append(f"packaging/homebrew/bloodcrate.rb: version `{m_cask.group(1)}` != pkg/core VERSION `{ver}`")
+    return ver
+
+
 def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
 
@@ -284,6 +339,7 @@ def run_checks(
     warnings: list[str] = []
     pin = read_workspace_pin(root, errors)
     minos = check_macos_deployment_target(root, errors)
+    check_app_version_parity(root, errors)
     check_parametric_prompts(root, errors)
     if pin is not None:
         check_package_lock(root, pin, errors)

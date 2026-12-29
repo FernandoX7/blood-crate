@@ -23,7 +23,7 @@ INITRD="$OUT_DIR/initramfs.cpio.gz"
 echo "[guest-initramfs] cross-compiling app/guest_init -> aarch64-unknown-linux-musl"
 (
   cd "$ROOT"
-  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z \
+  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto thin \
     bloodcrate_guest_init.main \
     --target aarch64-unknown-linux-musl \
     -o "$GUEST_BIN"

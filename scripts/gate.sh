@@ -60,17 +60,17 @@ cc -std=c11 -Wall -Wextra -Werror -Ipkg/vz_mac/mac -c pkg/vz_mac/stub/vz_stub.c 
 cc -std=c11 -Wall -Wextra -Werror -Ipkg/sys_darwin/csrc -c pkg/sys_darwin/stub/sys_darwin_stub.c -o "$STUB_TMP/sys_darwin_stub.o"
 cc -std=c11 -Wall -Wextra -Werror -Ipkg/sys_linux/csrc -c pkg/sys_linux/stub/sys_linux_stub.c -o "$STUB_TMP/sys_linux_stub.o"
 mkdir -p dist
-blood build --release --opt 3 bloodcrate_vmm.main -o dist/bloodcrate-vmm
+blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o dist/bloodcrate-vmm
 ./scripts/codesign-vmm.sh dist/bloodcrate-vmm
 ./dist/bloodcrate-vmm --help >/dev/null
-blood build --release --opt 3 bloodcrate_daemon.main -o dist/bloodcrate-daemon
+blood build --release --opt 3 --lto thin bloodcrate_daemon.main -o dist/bloodcrate-daemon
 ./dist/bloodcrate-daemon --help >/dev/null
-blood build --release --opt 3 bloodcrate_cli.main -o dist/bcrate
+blood build --release --opt 3 --lto thin bloodcrate_cli.main -o dist/bcrate
 ln -sf bcrate dist/bcr
 ./dist/bcrate --help >/dev/null
 LANG=en_US.UTF-8 ./dist/bcrate version >/dev/null
 LANG=es_MX.UTF-8 ./dist/bcr version >/dev/null
-blood build --release --opt 3 bloodcrate_gui.main -o dist/bloodcrate-gui
+blood build --release --opt 3 --lto thin bloodcrate_gui.main -o dist/bloodcrate-gui
 LANG=en_US.UTF-8 ./dist/bloodcrate-gui --help >/dev/null
 LANG=es_MX.UTF-8 ./dist/bloodcrate-gui --help >/dev/null
 

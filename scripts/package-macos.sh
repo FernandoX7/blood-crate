@@ -109,15 +109,15 @@ trap cleanup EXIT
 echo "==> [Package 1/6] Building release Apple Silicon host binaries & static ARM64 guest_init (version=${VERSION})"
 mkdir -p "$ROOT/dist" "$OUT_DIR"
 if [ "$SKIP_BUILD" = "0" ]; then
-  blood build --release --opt 3 bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
-  blood build --release --opt 3 bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
-  blood build --release --opt 3 bloodcrate_cli.main -o "$ROOT/dist/bcrate"
+  blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
+  blood build --release --opt 3 --lto thin bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
+  blood build --release --opt 3 --lto thin bloodcrate_cli.main -o "$ROOT/dist/bcrate"
   ln -sf bcrate "$ROOT/dist/bcr"
-  blood build --release --opt 3 bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
+  blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
 
   "$ROOT/scripts/vm/setup-musl-sysroot.sh"
   SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
-  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z \
+  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto thin \
     bloodcrate_guest_init.main \
     --target aarch64-unknown-linux-musl \
     -o "$ROOT/dist/guest_init"

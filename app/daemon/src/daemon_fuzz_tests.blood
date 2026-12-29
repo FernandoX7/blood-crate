@@ -213,3 +213,221 @@ test "regression_utf8_container_id_deep_json_and_oversized_chunk_line" {
     dec.feed(junk.view_of(), mut out)
     assert dec.failed
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_find_header_end_and_chunk_feed(
+    mut dec: ChunkDecoder,
+    mut out: std.bytes.Bytes,
+    raw_head: [u8],
+    chunk_wire: [u8],
+) -> Option<u64> {
+    let end_opt = find_header_end(raw_head)
+    dec.feed(chunk_wire, mut out)
+    end_opt
+}
+
+test "budget_zero_alloc_find_header_end_and_chunk_decoder_feed" {
+    let dec = ChunkDecoder.new()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    // Warm up internal buffer capacity with first chunk, then verify zero heap allocs on subsequent feeds.
+    dec.feed(b"10\r\n0123456789abcdef\r\n", mut out)
+    assert !dec.done && !dec.failed && out.len() == 16u64
+
+    let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"
+    let end_opt = zero_alloc_find_header_end_and_chunk_feed(mut dec, mut out, head, b"5\r\nhello\r\n0\r\n\r\n")
+    assert end_opt == Option<u64>.Some(47u64)
+    assert dec.done && !dec.failed
+    assert std.text.from_utf8_lossy(out.view_of()) == "0123456789abcdefhello"
+}
+
+priv fn make_safe_token(mut t: std.Tape) -> str {
+    let n = 1u64 + t.pick(10u64)
+    let b = std.bytes.Bytes.with_capacity(n + 2u64)
+    b.push_str("X-")
+    for _i in 0u64..n {
+        let ch = (97u64 + t.pick(26u64)).to_u8()
+        b.push_byte(ch)
+    }
+    (try b.to_str()).ok() ?? "X-Hop"
+}
+
+@tag("fuzz")
+test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut t: std.Tape) {
+    let hop1 = make_safe_token(mut t)
+    let hop2 = make_safe_token(mut t)
+    let keep_hdr = "X-Docker-Api-Version"
+    let is_101 = t.bool()
+    let conn_before = t.bool()
+    let status_s = if is_101 { "101 Switching Protocols" } else { "200 OK" }
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("HTTP/1.1 $status_s\r\n")
+    if conn_before {
+        raw.push_str("Connection: keep-alive, $hop1,  $hop2 , Upgrade\r\n")
+    }
+    raw.push_str("$hop1: secret-hop-1\r\n")
+    raw.push_str("$keep_hdr: 1.47\r\n")
+    raw.push_str("Upgrade: tcp\r\n")
+    raw.push_str("Keep-Alive: timeout=5\r\n")
+    raw.push_str("TE: trailers\r\n")
+    raw.push_str("$hop2: secret-hop-2\r\n")
+    if !conn_before {
+        raw.push_str("Connection: $hop1, $hop2, Upgrade\r\n")
+    }
+    raw.push_str("Content-Type: application/json\r\n")
+
+    let res = parse_upstream_head(raw.view_of())
+    assert res is .Ok(_)
+    let .Ok(head) = move res else { return }
+
+    // RFC 9110 Section 7.6.1 invariants: nominated and fixed hop-by-hop headers are stripped; safe header survives.
+    let saw_keep = false
+    for pair in head.headers {
+        assert !pair.0.eq_ignore_ascii_case(hop1)
+        assert !pair.0.eq_ignore_ascii_case(hop2)
+        assert !pair.0.eq_ignore_ascii_case("connection")
+        assert !pair.0.eq_ignore_ascii_case("keep-alive")
+        assert !pair.0.eq_ignore_ascii_case("te")
+        if pair.0.eq_ignore_ascii_case(keep_hdr) && pair.1 == "1.47" {
+            saw_keep = true
+        }
+    }
+    assert saw_keep
+    if is_101 {
+        assert head.status == 101u16 && head.upgrade_proto == "tcp"
+    } else {
+        assert head.status == 200u16 && head.upgrade_proto.is_empty()
+    }
+
+    // Request builder strips Connection-nominated headers when keep_upgrade=false and rejects invalid CRLF/control headers.
+    let req_hdrs = std.bytes.Bytes.new()
+    req_hdrs.push_str("Connection: $hop1, Upgrade\r\n")
+    req_hdrs.push_str("$hop1: dropme\r\n")
+    req_hdrs.push_str("Upgrade: h2c\r\n")
+    req_hdrs.push_str("Expect: 100-continue\r\n")
+    req_hdrs.push_str("X-Safe: ok\r\n")
+    req_hdrs.push_str("Bad\x00Name: val\r\n")
+    req_hdrs.push_bytes(t.bytes(48u64).view_of())
+    let wire = build_upstream_http_request(http.Method.Get, b"/version", b"", req_hdrs.view_of(), b"", false)
+    let wire_s = std.text.from_utf8_lossy(wire.view_of())
+    assert wire_s.contains("X-Safe: ok\r\n")
+    assert !wire_s.contains("$hop1: dropme")
+    assert !wire_s.contains("Expect: 100-continue")
+    assert !wire_s.contains("Upgrade: h2c")
+    assert wire_s.contains("Connection: close\r\n")
+}
+
+@tag("fuzz")
+test "fuzz_docker_pipe_table_state_machine_transitions" (_seed: u64, mut t: std.Tape) {
+    let tbl = PipeTableState.new()
+
+    // Reference model for 6 concurrent connections (ConnId 1..=6) and registered flights.
+    let cancelled: Vec<bool> = [false, false, false, false, false, false]
+    let refills: Vec<bool> = [false, false, false, false, false, false]
+    let has_pending_act: Vec<bool> = [false, false, false, false, false, false]
+    let flights: Vec<http.FlightId> = []
+    let queued_conns: Vec<u64> = []
+
+    let steps = 4u64 + t.pick(28u64)
+    for _step in 0u64..steps {
+        let op = t.pick(7u64)
+        let ci = t.pick(6u64)
+        let cid = http.ConnId { slot: ci.to_u32(), gen: 1u32 }
+
+        if op == 0u64 {
+            // register_req_with_timeout
+            let payload = t.bytes(16u64)
+            let fid_opt = tbl.register_req_with_timeout(move payload, PIPE_HEAD_TIMEOUT_NS)
+            assert fid_opt is .Some(_)
+            if fid_opt is .Some(fid) {
+                flights.push(fid)
+            }
+        } else if op == 1u64 {
+            // take_req (once-only delivery)
+            if !flights.is_empty() {
+                let idx = t.pick(flights.len())
+                let fid = flights[idx]
+                let next_f: Vec<http.FlightId> = []
+                for k in 0u64..flights.len() {
+                    if k != idx { next_f.push(flights[k]) }
+                }
+                flights = move next_f
+                assert tbl.take_req(fid) is .Some(_)
+                assert tbl.take_req(fid) is .None
+            }
+        } else if op == 2u64 {
+            // grant_refills (deduplicated, skipped if cancelled or has pending action)
+            let batch: Vec<http.ConnId> = [cid]
+            let expect_add = !cancelled[ci] && !has_pending_act[ci] && !refills[ci]
+            let added = tbl.grant_refills(batch.view_of())
+            assert added == expect_add
+            if expect_add { refills[ci] = true }
+            // Duplicate grant is always a no-op
+            assert !tbl.grant_refills(batch.view_of())
+        } else if op == 3u64 {
+            // take_refill
+            let got = tbl.take_refill(cid)
+            assert got == refills[ci]
+            refills[ci] = false
+        } else if op == 4u64 {
+            // push_action (OpenedHead clears stale refill; Abort/Chunk queue in FIFO order)
+            if t.bool() {
+                tbl.push_action(http.PipeAction.OpenedHead {
+                    conn: cid,
+                    meta: http.RequestMeta {},
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    head_only: false,
+                    minor: 1u8,
+                    has_body: true,
+                })
+                refills[ci] = false
+            } else {
+                tbl.push_action(http.PipeAction.Abort { conn: cid })
+            }
+            has_pending_act[ci] = true
+            queued_conns.push(cid.raw())
+            assert tbl.has_done()
+        } else if op == 5u64 {
+            // drain_actions preserves exact FIFO order
+            let drained: Vec<http.PipeAction> = []
+            tbl.drain_actions(mut drained)
+            assert drained.len() == queued_conns.len()
+            for k in 0u64..drained.len() {
+                let got_c = match drained[k] {
+                    .OpenedHead { conn, .. } => conn.raw(),
+                    .OpenFailed { conn, .. } => conn.raw(),
+                    .Chunk { conn, .. } => conn.raw(),
+                    .Abort { conn } => conn.raw(),
+                }
+                assert got_c == queued_conns[k]
+            }
+            queued_conns.clear()
+            for k in 0u64..6u64 { has_pending_act[k] = false }
+            assert !tbl.has_done()
+        } else {
+            // mark_cancelled / clear_cancelled
+            if t.bool() {
+                tbl.mark_cancelled(cid)
+                cancelled[ci] = true
+                refills[ci] = false
+                assert tbl.is_cancelled(cid)
+                assert !tbl.take_refill(cid)
+            } else {
+                tbl.clear_cancelled(cid)
+                cancelled[ci] = false
+                refills[ci] = false
+                assert !tbl.is_cancelled(cid)
+            }
+        }
+    }
+
+    // Drain any remaining actions and flights unconditionally and assert model parity.
+    let final_acts: Vec<http.PipeAction> = []
+    tbl.drain_actions(mut final_acts)
+    assert final_acts.len() == queued_conns.len()
+    assert !tbl.has_done()
+    for fid in flights {
+        let _ = tbl.take_req(fid)
+    }
+}
