@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Offline unit tests for scripts/check-toolchain.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.dont_write_bytecode = True
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "check-toolchain.py"
+SPEC = importlib.util.spec_from_file_location("check_toolchain", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+MOD = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(MOD)
+
+
+def make_fixture(root: Path, pin: str = "0.0.26", minos: str = "15.0", cask_macos: str = "sequoia") -> None:
+    (root / "workspace.blood").write_text(
+        f'Workspace {{\n  members: ["pkg/core"]\n  toolchain: "{pin}"\n}}\n',
+        encoding="utf-8",
+    )
+    (root / "package.lock").write_text(
+        f'''Lock {{
+  deps: [
+    LockedDep {{
+      name: "http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v{pin}"
+    }}
+    LockedDep {{
+      name: "i18n"
+      url: "https://github.com/example/blood-i18n.git"
+      version: "0.2.2"
+      ref: "refs/tags/v0.2.2"
+    }}
+  ]
+}}
+''',
+        encoding="utf-8",
+    )
+    wf = root / ".github" / "workflows"
+    wf.mkdir(parents=True)
+    for name in ("ci.yml", "release.yml"):
+        (wf / name).write_text(
+            f'name: Test\non: [workflow_dispatch]\nenv:\n  BLOOD_VERSION: "{pin}"\n',
+            encoding="utf-8",
+        )
+    (root / "README.md").write_text(f"# Demo\nBuilt in **Blood {pin}**.\n", encoding="utf-8")
+    (root / "docs").mkdir(parents=True)
+    (root / "docs" / "release.md").write_text(
+        f"- macOS 15 (Sequoia) or newer.\n- Blood `{pin}` toolchain.\n",
+        encoding="utf-8",
+    )
+    (root / "AGENTS.md").write_text("# Agents\nPinned in workspace.blood.\n", encoding="utf-8")
+    (root / ".agents" / "roles").mkdir(parents=True)
+    (root / ".agents" / "roles" / "qa.md").write_text("# Role\nUse pinned toolchain.\n", encoding="utf-8")
+    (root / ".agents" / "skills" / "blood-ground-truth").mkdir(parents=True)
+    (root / ".agents" / "skills" / "blood-ground-truth" / "SKILL.md").write_text(
+        "# Skill\nQuery ~/.blood/toolchains/v<PIN>/share/skill/.\n",
+        encoding="utf-8",
+    )
+    (root / "packaging" / "macos").mkdir(parents=True)
+    (root / "packaging" / "macos" / "Info.plist.in").write_text(
+        f"<plist><dict><key>LSMinimumSystemVersion</key><string>{minos}</string></dict></plist>\n",
+        encoding="utf-8",
+    )
+    (root / "packaging" / "homebrew").mkdir(parents=True)
+    (root / "packaging" / "homebrew" / "bloodcrate.rb").write_text(
+        f'cask "bloodcrate" do\n  depends_on macos: :{cask_macos}\nend\n',
+        encoding="utf-8",
+    )
+
+
+def fake_runner(active: str = "0.0.26", default: str = "0.0.26", update_code: int = 0, update_out: str = "up to date"):
+    def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["blood", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"blood {active} (#abc)\n", stderr="")
+        if cmd[:3] == ["blood", "toolchain", "list"]:
+            payload = {"ok": True, "verb": "toolchain", "code": 0, "output": f"  0.0.25\n* {default} (default)\n"}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        if cmd[:2] == ["blood", "update"]:
+            payload = {"ok": update_code == 0, "verb": "update", "code": update_code, "output": update_out}
+            return subprocess.CompletedProcess(cmd, update_code, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+    return _run
+
+
+class TestCheckToolchain(unittest.TestCase):
+    def test_clean_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            errors, warnings, pin, minos = MOD.run_checks(
+                root=root, check_upstream=True, offline=False, strict=True, runner=fake_runner()
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+            self.assertEqual(pin, "0.0.26")
+            self.assertEqual(minos, "15.0")
+
+    def test_rejects_lock_workflow_and_doc_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            (root / "package.lock").write_text(
+                (root / "package.lock").read_text(encoding="utf-8").replace("v0.0.26", "v0.0.25"),
+                encoding="utf-8",
+            )
+            (root / ".github" / "workflows" / "release.yml").write_text(
+                'name: Rel\non: [workflow_dispatch]\nenv:\n  BLOOD_VERSION: "0.0.25"\n',
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text("# Demo\nBuilt in Blood 0.0.25.\n", encoding="utf-8")
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner())
+            joined = "\n".join(errors)
+            self.assertIn("package.lock", joined)
+            self.assertIn("release.yml", joined)
+            self.assertIn("README.md", joined)
+
+    def test_rejects_hardcoded_blood_version_in_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            (root / ".agents" / "skills" / "blood-ground-truth" / "SKILL.md").write_text(
+                "# Blood 0.0.26 Ground Truth\n",
+                encoding="utf-8",
+            )
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner())
+            self.assertTrue(any("hardcoded Blood version" in e for e in errors))
+
+    def test_rejects_macos_deployment_target_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, minos="15.0", cask_macos="ventura")
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner())
+            self.assertTrue(any("depends_on macos" in e for e in errors))
+
+    def test_warns_or_fails_strict_on_newer_host_and_upstream(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, pin="0.0.26")
+            runner = fake_runner(active="0.0.27", default="0.0.27", update_code=1, update_out="0.0.28 available")
+            errors, warnings, _, _ = MOD.run_checks(root=root, check_upstream=True, offline=False, strict=False, runner=runner)
+            self.assertEqual(errors, [])
+            self.assertGreaterEqual(len(warnings), 2)
+            strict_errors, strict_warnings, _, _ = MOD.run_checks(
+                root=root, check_upstream=True, offline=False, strict=True, runner=runner
+            )
+            self.assertEqual(strict_warnings, [])
+            self.assertGreaterEqual(len(strict_errors), 2)
+
+    def test_offline_skips_upstream_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, pin="0.0.26")
+            runner = fake_runner(active="0.0.26", default="0.0.26", update_code=1, update_out="0.0.27 available")
+            errors, warnings, _, _ = MOD.run_checks(
+                root=root, check_upstream=True, offline=True, strict=True, runner=runner
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,19 +26,19 @@ gate_commands:
   - ./scripts/vm/build-guest-initramfs.sh
   - ./scripts/gate.sh
 handoff_contract:
-  - 'Cross-compile app/guest_init cleanly with BLOOD_MUSL_SYSROOT to static aarch64-unknown-linux-musl ELF.'
-  - 'Never commit binary kernels, initramfs archives, rootfs images, or musl sysroots; pin SHA-256 checksums in scripts/vm/.'
+  - 'Cross-compile app/guest_init cleanly with BLOOD_MUSL_SYSROOT and ld.lld to static aarch64-unknown-linux-musl ELF.'
+  - 'Never commit binary kernels, initramfs archives, rootfs images, or musl sysroots; pin SHA-256 checksums for all 21 boot modules and sysroot APKs in scripts/vm/.'
   - 'Keep Linux syscalls isolated in pkg/sys_linux/ with a clean macOS stub so workspace tests stay green on macOS.'
-  - 'Keep every non-allowlisted code/script file <= 500 soft / <= 650 hard lines.'
+  - 'Keep every code/script file <= 500 soft / <= 650 hard lines.'
 ---
 
 # Role: Guest Kernel & Init Engineer
 
 ## Mission
-Own BloodCrate's Linux guest PID 1 (`app/guest_init/`), Linux syscall leaf FFI (`pkg/sys_linux/`), and reproducible pinned-checksum VM/sysroot scripts (`scripts/vm/`). Deliver sub-200 ms ARM64 Linux boot, kernel module loading, VirtioFS mounting, `AF_VSOCK` non-blocking RPC over `std.sys.Poll`, and guest-side balloon memory testing.
+Own BloodCrate's Linux guest PID 1 (`app/guest_init/`), Linux syscall leaf FFI (`pkg/sys_linux/`), and reproducible pinned-checksum VM/sysroot scripts (`scripts/vm/`). Deliver sub-200 ms ARM64 Linux boot, 21-module loading, `switch_root`, VirtioFS/VirtioNet/Rosetta setup, `AF_VSOCK` non-blocking RPC over `std.sys.Poll`, and guest-side balloon memory reclaim.
 
 ## Operating Rules
-1. Query the live Blood `0.0.25` toolchain via `.agents/skills/blood-ground-truth/SKILL.md` before writing `.blood` code.
-2. Pin exact SHA-256 checksums for every downloaded Alpine APK or kernel artifact under `scripts/vm/`.
+1. Follow `.agents/skills/blood-ground-truth/SKILL.md` (Step 0 toolchain check + live `blood` queries against the pinned toolchain in `workspace.blood`) before writing `.blood` code.
+2. Pin exact SHA-256 checksums for every downloaded Alpine APK or kernel artifact under `scripts/vm/` and never bundle GPL `.ko` or kernel images inside `BloodCrate.app`.
 3. Keep `app/guest_init` lean and static (`--release --opt z`) with zero HTTP/DNS dependencies.
 4. Always preserve `init_on_alloc=0` compatibility and explicit `madvise(MADV_DONTNEED)` on guest memory reclaim paths.

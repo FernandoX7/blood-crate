@@ -3,3 +3,11 @@
 on: [push]
 on: [pull_request]
 Proprietary Software License
+blood daemon
+BLOOD_DAEMON
+std.bytes.Writer
+ui.app.Size
+vt.PackedColor
+ui.FieldSelection
+Blood 0.0.25
+Blood `0.0.25`

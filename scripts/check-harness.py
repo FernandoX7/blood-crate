@@ -61,7 +61,8 @@ FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".d
 EM_DASH = "\u2014"
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
 PRIVATE_KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
-UNAUDITED_TLS_RE = re.compile(r"\b(std\.crypto|tls)\b")
+UNAUDITED_CRYPTO_DEPS = ('"tls"', '"tls.io"', '"tls.openssl"', '"http.tls"', '"crypto"', '"crypto.openssl"', '"bls"', '"jwt"', '"kzg"', '"merkle"', '"secp256k1"')
+UNAUDITED_CRYPTO_RE = re.compile(r"\b(std\.crypto|std\.hash\.(?:BLAKE3|Blake3|blake3)\w*|crypto|tls|bls|jwt|kzg|merkle|secp256k1)\b")
 EXTERN_SERVICE_RE = re.compile(r"\bextern\s+service\b")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
@@ -360,15 +361,15 @@ def check_package_isolation(repo_files: list[str], errors: list[str], root: Path
             mtext = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if not rel.startswith(NATIVE_FFI_PREFIXES) and re.search(r"\bffi\s*:", mtext):
                 errors.append(f"{rel}: `ffi:` block forbidden outside quarantined leaf FFI packages")
-            for tls_dep in ('"tls"', '"tls.io"', '"http.tls"'):
-                if tls_dep in mtext:
-                    errors.append(f"{rel}: direct unaudited Blood TLS dependency {tls_dep} forbidden")
+            for dep in UNAUDITED_CRYPTO_DEPS:
+                if dep in mtext:
+                    errors.append(f"{rel}: direct unaudited Blood crypto/TLS dependency {dep} forbidden")
         elif rel.endswith(".blood") and p.name != "workspace.blood":
             src = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if not rel.startswith(NATIVE_FFI_PREFIXES) and EXTERN_SERVICE_RE.search(src):
                 errors.append(f"{rel}: `extern service` forbidden outside quarantined leaf FFI packages")
-            if UNAUDITED_TLS_RE.search(src):
-                errors.append(f"{rel}: unaudited Blood tls/std.crypto usage forbidden")
+            if UNAUDITED_CRYPTO_RE.search(src):
+                errors.append(f"{rel}: unaudited Blood crypto/TLS/BLAKE3 usage forbidden")
 
 
 def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) -> None:
@@ -404,10 +405,8 @@ def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) 
             if not ok_dispatch:
                 errors.append(f"{rel}: `on:` must be `workflow_dispatch` ONLY while private")
             ci_ver = (data.get("env") or {}).get("BLOOD_VERSION") if isinstance(data.get("env"), dict) else None
-            if m_ws and ci_ver is not None and ci_ver != m_ws.group(1):
+            if m_ws and (ci_ver is not None or rel in (".github/workflows/ci.yml", ".github/workflows/release.yml")) and ci_ver != m_ws.group(1):
                 errors.append(f"{rel}: BLOOD_VERSION ({ci_ver}) != workspace.blood ({m_ws.group(1)})")
-            if rel == ".github/workflows/ci.yml" and m_ws and ci_ver != m_ws.group(1):
-                errors.append(f"{rel}: missing or mismatched BLOOD_VERSION ({ci_ver})")
 
 
 def check_stale_claims(repo_files: list[str], errors: list[str], root: Path) -> None:

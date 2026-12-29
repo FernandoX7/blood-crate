@@ -24,12 +24,13 @@ required_skills:
 gate_commands:
   - blood check
   - blood test pkg/wire/ pkg/core/ app/daemon/
+  - python3 scripts/check-toolchain.py --offline
   - ./scripts/gate.sh
 handoff_contract:
   - 'Keep pkg/wire and pkg/core strictly at caps: [] with zero FFI.'
-  - 'Drive all Unix-socket HTTP 101 upgrades and stream relays on non-blocking std.sys.Poll reactors without blocking PoolTasks.'
-  - 'Never use unaudited Blood pkg/tls or std.crypto for public internet container registry pulls.'
-  - 'Keep every non-allowlisted code file <= 500 soft / <= 650 hard lines.'
+  - 'Drive all Unix-socket HTTP 101 upgrades and stream relays on non-blocking std.sys.Poll reactors without blocking PoolTasks, sanitizing forwarded headers via http.is_valid_request_header.'
+  - 'Never use unaudited Blood crypto, TLS, or BLAKE3 (std.crypto, std.hash BLAKE3, crypto, tls, bls, jwt, kzg, merkle, secp256k1) for public registry pulls or security primitives.'
+  - 'Keep every code file <= 500 soft / <= 650 hard lines.'
 ---
 
 # Role: Daemon, Networking & Docker Engine Engineer
@@ -38,7 +39,7 @@ handoff_contract:
 Own BloodCrate's pure wire protocol (`pkg/wire/`), core VM/runtime config invariants (`pkg/core/`), host daemon (`app/daemon/`), and workspace dependency graph (`workspace.blood`, `package.lock`). Deliver Docker-compatible Unix-socket HTTP/1.1 APIs, `Outcome.Upgrade` (`101 Switching Protocols`) hijack handoffs (`DetachedConn`), and non-blocking `std.sys.Poll` bidirectional tunnels.
 
 ## Operating Rules
-1. Query the live Blood `0.0.25` toolchain via `.agents/skills/blood-ground-truth/SKILL.md` before writing `.blood` code.
-2. Guard all untrusted frame/header lengths with overflow-safe bounds checks (`MAX_FRAME_BYTES`).
+1. Follow `.agents/skills/blood-ground-truth/SKILL.md` (Step 0 toolchain check + live `blood` queries against the pinned toolchain in `workspace.blood`) before writing `.blood` code.
+2. Guard all untrusted frame/header lengths with overflow-safe bounds checks (`MAX_FRAME_BYTES`) and validate forwarded request headers via `http.is_valid_request_header`.
 3. Keep `pkg/wire` and `pkg/core` strictly pure (`caps: []`, zero FFI) and unit-tested across boundary inputs.
-4. Keep `workspace.blood` pinned at `"0.0.25"` and maintain minimal capability grants.
+4. Keep `workspace.blood` `toolchain:` synchronized with `package.lock` and maintain minimal capability grants (Ask First before bumping the pin or adding capabilities).

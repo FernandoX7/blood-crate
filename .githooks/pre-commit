@@ -136,9 +136,10 @@ if [ -f scripts/audit-l10n.py ]; then
     python3 scripts/audit-l10n.py --check
 fi
 
-# 5. Run full AI harness, role ownership, AGENTS.md budget, and package isolation checks.
-echo "[pre-commit] Running scripts/check-harness.py..."
+# 5. Run full AI harness, toolchain parity, role ownership, AGENTS.md budget, and package isolation checks.
+echo "[pre-commit] Running scripts/check-harness.py and scripts/check-toolchain.py..."
 python3 scripts/check-harness.py
+python3 scripts/check-toolchain.py --offline
 
 # 6. Verify hook & script shell syntax.
 for h in .githooks/*; do

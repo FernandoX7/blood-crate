@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""BloodCrate toolchain pin, deployment target, and version-parametric prompt sensor."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent.parent
+
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+TOOLCHAIN_PIN_RE = re.compile(r'\btoolchain\s*:\s*"(\d+\.\d+\.\d+)"')
+BLOOD_DOC_VER_RE = re.compile(r"\bBlood\s+`?(\d+\.\d+\.\d+)`?")
+HARDCODED_BLOOD_VER_RE = re.compile(r"\b0\.0\.\d+\b")
+PLIST_MINOS_RE = re.compile(
+    r"<key>\s*LSMinimumSystemVersion\s*</key>\s*<string>\s*([0-9]+(?:\.[0-9]+)*)\s*</string>"
+)
+CASK_MACOS_RE = re.compile(r"depends_on\s+macos:\s*:([a-z0-9_]+)")
+WORKFLOW_BLOOD_VER_RE = re.compile(r'^\s*BLOOD_VERSION\s*:\s*["\']?(\d+\.\d+\.\d+)["\']?\s*$', re.MULTILINE)
+BLOOD_CLI_VER_RE = re.compile(r"\bblood\s+(\d+\.\d+\.\d+)\b")
+DEFAULT_TC_RE = re.compile(r"^\s*\*?\s*(\d+\.\d+\.\d+)\s+\(default\)\s*$", re.MULTILINE)
+
+MACOS_CODENAMES: dict[int, tuple[str, str]] = {
+    13: ("ventura", "Ventura"),
+    14: ("sonoma", "Sonoma"),
+    15: ("sequoia", "Sequoia"),
+    26: ("tahoe", "Tahoe"),
+}
+MIN_REQUIRED_MACOS_MAJOR = 15
+
+
+def parse_semver(ver: str) -> tuple[int, int, int] | None:
+    m = SEMVER_RE.match(ver.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def read_workspace_pin(root: Path, errors: list[str]) -> str | None:
+    ws = root / "workspace.blood"
+    if not ws.is_file():
+        errors.append("workspace.blood: missing workspace manifest")
+        return None
+    m = TOOLCHAIN_PIN_RE.search(ws.read_text(encoding="utf-8"))
+    if not m:
+        errors.append("workspace.blood: missing valid `toolchain: \"X.Y.Z\"` pin")
+        return None
+    return m.group(1)
+
+
+def check_package_lock(root: Path, pin: str, errors: list[str]) -> None:
+    lock_path = root / "package.lock"
+    if not lock_path.is_file():
+        errors.append("package.lock: missing lockfile")
+        return
+    text = lock_path.read_text(encoding="utf-8")
+    blocks = text.split("LockedDep {")[1:]
+    expected_ref = f"refs/tags/v{pin}"
+    blood_ref_count = 0
+    for block in blocks:
+        body = block.split("}", 1)[0]
+        if 'url: "https://github.com/anomalyco/blood.git"' not in body:
+            continue
+        m_name = re.search(r'name\s*:\s*"([^"]+)"', body)
+        dep_name = m_name.group(1) if m_name else "<unknown>"
+        m_ref = re.search(r'ref\s*:\s*"([^"]+)"', body)
+        if m_ref:
+            blood_ref_count += 1
+            if m_ref.group(1) != expected_ref:
+                errors.append(
+                    f"package.lock: Blood dep `{dep_name}` ref `{m_ref.group(1)}` != `{expected_ref}`"
+                )
+    if blood_ref_count == 0:
+        errors.append("package.lock: found zero pinned Blood dependency `ref:` entries")
+
+
+def check_workflows(root: Path, pin: str, errors: list[str]) -> None:
+    for rel in (".github/workflows/ci.yml", ".github/workflows/release.yml"):
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"{rel}: missing workflow file")
+            continue
+        m = WORKFLOW_BLOOD_VER_RE.search(p.read_text(encoding="utf-8"))
+        if not m:
+            errors.append(f"{rel}: missing `BLOOD_VERSION` env pin")
+        elif m.group(1) != pin:
+            errors.append(f"{rel}: BLOOD_VERSION `{m.group(1)}` != workspace.blood `{pin}`")
+
+
+def check_versioned_docs(root: Path, pin: str, errors: list[str]) -> None:
+    for rel in ("README.md", "docs/release.md"):
+        p = root / rel
+        if not p.is_file():
+            errors.append(f"{rel}: missing documentation file")
+            continue
+        matches = BLOOD_DOC_VER_RE.findall(p.read_text(encoding="utf-8"))
+        if not matches:
+            errors.append(f"{rel}: missing Blood toolchain version reference matching `{pin}`")
+            continue
+        for found in matches:
+            if found != pin:
+                errors.append(f"{rel}: Blood version `{found}` != workspace.blood `{pin}`")
+
+
+def check_parametric_prompts(root: Path, errors: list[str]) -> None:
+    prompt_files: list[Path] = []
+    for p in sorted(root.rglob("AGENTS.md")):
+        if ".blood" in p.parts or "dist" in p.parts or ".git" in p.parts:
+            continue
+        prompt_files.append(p)
+    roles_dir = root / ".agents" / "roles"
+    if roles_dir.is_dir():
+        prompt_files.extend(sorted(roles_dir.glob("*.md")))
+    skills_dir = root / ".agents" / "skills"
+    if skills_dir.is_dir():
+        prompt_files.extend(sorted(skills_dir.glob("*/SKILL.md")))
+
+    seen: set[Path] = set()
+    for path in prompt_files:
+        res = path.resolve()
+        if res in seen or not path.is_file():
+            continue
+        seen.add(res)
+        rel = path.relative_to(root)
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            m = HARDCODED_BLOOD_VER_RE.search(line)
+            if m:
+                errors.append(
+                    f"{rel}:{lineno}: hardcoded Blood version `{m.group(0)}` forbidden in AI prompt/skill (keep version-parametric)"
+                )
+
+
+def check_macos_deployment_target(root: Path, errors: list[str]) -> str | None:
+    plist_path = root / "packaging" / "macos" / "Info.plist.in"
+    cask_path = root / "packaging" / "homebrew" / "bloodcrate.rb"
+    release_doc = root / "docs" / "release.md"
+    if not plist_path.is_file():
+        errors.append("packaging/macos/Info.plist.in: missing Info.plist template")
+        return None
+    m_plist = PLIST_MINOS_RE.search(plist_path.read_text(encoding="utf-8"))
+    if not m_plist:
+        errors.append("packaging/macos/Info.plist.in: missing LSMinimumSystemVersion")
+        return None
+    minos = m_plist.group(1)
+    major = int(minos.split(".")[0])
+    if major < MIN_REQUIRED_MACOS_MAJOR:
+        errors.append(
+            f"packaging/macos/Info.plist.in: LSMinimumSystemVersion `{minos}` < required `{MIN_REQUIRED_MACOS_MAJOR}.0`"
+        )
+    codename_pair = MACOS_CODENAMES.get(major)
+    if not codename_pair:
+        errors.append(f"packaging/macos/Info.plist.in: unrecognized macOS major `{major}` for LSMinimumSystemVersion `{minos}`")
+        return minos
+    cask_sym, display_name = codename_pair
+
+    if not cask_path.is_file():
+        errors.append("packaging/homebrew/bloodcrate.rb: missing Homebrew Cask")
+    else:
+        m_cask = CASK_MACOS_RE.search(cask_path.read_text(encoding="utf-8"))
+        if not m_cask:
+            errors.append("packaging/homebrew/bloodcrate.rb: missing `depends_on macos:` declaration")
+        elif m_cask.group(1) != cask_sym:
+            errors.append(
+                f"packaging/homebrew/bloodcrate.rb: `depends_on macos: :{m_cask.group(1)}` != `:{cask_sym}` (Info.plist {minos})"
+            )
+
+    if release_doc.is_file():
+        expected_phrase = f"macOS {major} ({display_name})"
+        rel_text = release_doc.read_text(encoding="utf-8")
+        if expected_phrase not in rel_text:
+            errors.append(
+                f"docs/release.md: expected `{expected_phrase}` matching Info.plist LSMinimumSystemVersion `{minos}`"
+            )
+    return minos
+
+
+def run_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
+
+
+def check_host_and_upstream(
+    root: Path,
+    pin: str,
+    check_upstream: bool,
+    offline: bool,
+    warnings: list[str],
+    errors: list[str],
+    runner=run_cmd,
+) -> tuple[str | None, str | None]:
+    pin_tuple = parse_semver(pin)
+    if pin_tuple is None:
+        return None, None
+    if runner is run_cmd and not shutil.which("blood"):
+        warnings.append("host `blood` binary not found in PATH; skipped local toolchain drift check")
+        return None, None
+
+    host_ver: str | None = None
+    default_ver: str | None = None
+
+    ver_res = runner(["blood", "--version"], root)
+    ver_out = (ver_res.stdout or "") + "\n" + (ver_res.stderr or "")
+    m_ver = BLOOD_CLI_VER_RE.search(ver_out)
+    if ver_res.returncode == 0 and m_ver:
+        host_ver = m_ver.group(1)
+        hv_tuple = parse_semver(host_ver)
+        if hv_tuple and hv_tuple > pin_tuple:
+            warnings.append(
+                f"host active `blood` ({host_ver}) is newer than workspace.blood pin ({pin})"
+            )
+        elif hv_tuple and hv_tuple < pin_tuple:
+            errors.append(
+                f"host active `blood` ({host_ver}) is older than workspace.blood pin ({pin})"
+            )
+    else:
+        warnings.append(f"could not determine host `blood --version` (exit {ver_res.returncode})")
+
+    tc_res = runner(["blood", "toolchain", "list", "--json"], root)
+    if tc_res.returncode == 0:
+        tc_text = tc_res.stdout or ""
+        try:
+            payload = json.loads(tc_text)
+            if isinstance(payload, dict) and isinstance(payload.get("output"), str):
+                tc_text = payload["output"]
+        except json.JSONDecodeError:
+            pass
+        m_def = DEFAULT_TC_RE.search(tc_text)
+        if m_def:
+            default_ver = m_def.group(1)
+            dv_tuple = parse_semver(default_ver)
+            if dv_tuple and dv_tuple > pin_tuple:
+                warnings.append(
+                    f"host default Blood toolchain ({default_ver}) is newer than workspace.blood pin ({pin}); "
+                    "note: `blood update --check` inspects host default, not workspace.blood"
+                )
+
+    if check_upstream and not offline:
+        up_res = runner(["blood", "update", "--check", "--json"], root)
+        up_code = up_res.returncode
+        up_msg = ((up_res.stdout or "") + " " + (up_res.stderr or "")).strip()
+        try:
+            up_json = json.loads(up_res.stdout or "")
+            if isinstance(up_json, dict):
+                if isinstance(up_json.get("code"), int):
+                    up_code = up_json["code"]
+                if isinstance(up_json.get("output"), str) and up_json["output"].strip():
+                    up_msg = up_json["output"].strip()
+        except json.JSONDecodeError:
+            pass
+        if up_code == 1:
+            warnings.append(
+                f"upstream Blood update available ({up_msg or 'exit 1'}); inspect UPGRADE.md and api-diff.txt before bumping workspace.blood"
+            )
+        elif up_code != 0:
+            warnings.append(f"upstream `blood update --check` unavailable (exit {up_code}): {up_msg}")
+
+    return host_ver, default_ver
+
+
+def run_checks(
+    root: Path = ROOT,
+    check_upstream: bool = False,
+    offline: bool = False,
+    strict: bool = False,
+    runner=run_cmd,
+) -> tuple[list[str], list[str], str | None, str | None]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    pin = read_workspace_pin(root, errors)
+    minos = check_macos_deployment_target(root, errors)
+    check_parametric_prompts(root, errors)
+    if pin is not None:
+        check_package_lock(root, pin, errors)
+        check_workflows(root, pin, errors)
+        check_versioned_docs(root, pin, errors)
+        check_host_and_upstream(root, pin, check_upstream, offline, warnings, errors, runner=runner)
+    if strict and warnings:
+        errors.extend(f"(strict) {w}" for w in warnings)
+        warnings = []
+    return errors, warnings, pin, minos
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify BloodCrate toolchain pin parity, macOS minos parity, and version-parametric AI prompts."
+    )
+    parser.add_argument("--root", type=Path, default=ROOT, help="Repository root directory")
+    parser.add_argument("--check-upstream", action="store_true", help="Run `blood update --check --json` when online")
+    parser.add_argument("--offline", action="store_true", help="Skip upstream network checks")
+    parser.add_argument("--strict", action="store_true", help="Fail on host/upstream drift warnings")
+    args = parser.parse_args(argv)
+
+    offline = args.offline or os.environ.get("BLOOD_OFFLINE") == "1"
+    errors, warnings, pin, minos = run_checks(
+        root=args.root,
+        check_upstream=args.check_upstream,
+        offline=offline,
+        strict=args.strict,
+    )
+    for w in warnings:
+        print(f"[check-toolchain] warn: {w}")
+    if errors:
+        for e in errors:
+            print(f"[check-toolchain] error: {e}", file=sys.stderr)
+        return 1
+    mode = "upstream" if (args.check_upstream and not offline) else "offline"
+    print(
+        f"[check-toolchain] ok (pin={pin}, minos={minos}, mode={mode}, "
+        "workspace/lock/CI/docs parity, 0 hardcoded versions in prompts/skills)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -34,7 +34,7 @@ GUI_3ARG_SINK_RE = re.compile(
     r'\b(?:draw_action_btn|draw_status_badge|ui\.kit\.switch)\s*\(\s*mut\s+v\s*,\s*"[^"]*"\s*,\s*"([^"]+)"'
 )
 GUI_LABEL_SINK_RE = re.compile(
-    r'\bv\.(?:label|label_styled)\s*\(\s*"([^"]+)"'
+    r'\bv\.(?:label|label_styled|describe_label|describe_click_label)\s*\(\s*"([^"]+)"'
 )
 ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
 EM_DASH = "\u2014"
