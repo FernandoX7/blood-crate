@@ -261,3 +261,11 @@ int32_t bc_darwin_menubar_activate_app(void) {
 
 void bc_darwin_menubar_shutdown(void) {
 }
+
+int32_t bc_darwin_system_is_dark(void) {
+    return 1;
+}
+
+int32_t bc_darwin_prefers_reduced_motion(void) {
+    return 0;
+}

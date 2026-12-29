@@ -96,8 +96,8 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
         assert wp_opt is .Some(_)
         let .Some(wp) = wp_opt else { return }
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
-        let twp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
-        defer bloodcrate_sys_darwin.close_wake_pipe(twp)
+        let term_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move term_wake)
 
         let cfg = BackendConfig {
             root_dir: "/tmp",
@@ -148,9 +148,11 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
                 run_daemon_worker(cfg.clone(), cmd_ch, es, win_vis, act_tab, stop_bg)
             }
             let t_t = fork {
+                let tw = term_wake.share()
+                defer GuiWakeSlot.release(move tw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, twp.read_fd, es, stop_bg)
+                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_bg)
             }
 
             let csink = cmd_ch.sink()
@@ -161,7 +163,7 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
             let _ = tsink.try_send(TermWorkerCmd.Open { session_id: 1u64, target: TerminalTarget.VmShell, rows: 14u16, cols: 96u16 })
             let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 20u16, cols: 110u16 })
             let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 28u16, cols: 140u16 })
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            term_wake.wake()
 
             let saw_err_toast = false
             let dl = std.perf.now_ns() + 2500000000u64
@@ -185,7 +187,7 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
                 cols: 96u16,
             })
             let _ = tsink.try_send(TermWorkerCmd.Resize { rows: 28u16, cols: 140u16 })
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            term_wake.wake()
 
             let dl2 = std.perf.now_ns() + 2500000000u64
             while std.perf.now_ns() < dl2 && !saw_exec_resize.load(std.sync.Ordering.Acquire) {
@@ -196,7 +198,7 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
             std.sync.Sink.release(move tsink)
             stop_bg.store(true, std.sync.Ordering.Release)
             stop_srv.store(true, std.sync.Ordering.Release)
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            term_wake.wake()
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(term_ch)
             std.tasks.Task.join_ok(move d_t)

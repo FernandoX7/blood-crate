@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const MIN_TERM_ROWS: u64 = 6u64
+priv const MAX_TERM_ROWS: u64 = 60u64
+priv const MIN_TERM_COLS: u64 = 40u64
+priv const MAX_TERM_COLS: u64 = 240u64
+
+pub fn compute_detail_panel_h(win_h: f32) -> f32 {
+    if !std.f32.is_finite(win_h) || win_h <= TOK_WINDOW_MIN_H {
+        return TOK_DETAIL_PANEL_H
+    }
+    let scaled = win_h * TOK_TERM_HEIGHT_RATIO
+    if scaled > TOK_DETAIL_PANEL_H { scaled } else { TOK_DETAIL_PANEL_H }
+}
+
+pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
+    let h_chrome = TOK_SIDEBAR_WIDTH
+        + TOK_SPACE_LG + TOK_SPACE_LG
+        + TOK_SPACE_MD + TOK_SPACE_MD
+        + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
+    let eff_w = if std.f32.is_finite(win_w) && win_w > h_chrome {
+        win_w - h_chrome
+    } else {
+        TOK_WINDOW_MIN_W - h_chrome
+    }
+    let raw_cols = (eff_w / TOK_TERM_CHAR_ADVANCE_PT).to_u64()
+    let cols = if raw_cols < MIN_TERM_COLS {
+        MIN_TERM_COLS
+    } else if raw_cols > MAX_TERM_COLS {
+        MAX_TERM_COLS
+    } else {
+        raw_cols
+    }
+
+    let panel_h = compute_detail_panel_h(win_h)
+    let usable_h = if panel_h > TOK_TERM_CHROME_OVERHEAD_PT {
+        panel_h - TOK_TERM_CHROME_OVERHEAD_PT
+    } else {
+        TOK_LINE_HEIGHT_TERMINAL_PT
+    }
+    let raw_rows = (usable_h / TOK_LINE_HEIGHT_TERMINAL_PT).to_u64()
+    let rows = if raw_rows < MIN_TERM_ROWS {
+        MIN_TERM_ROWS
+    } else if raw_rows > MAX_TERM_ROWS {
+        MAX_TERM_ROWS
+    } else {
+        raw_rows
+    }
+    (rows.to_u16(), cols.to_u16())
+}
+
+priv fn ui_mods_to_vt(m: ui.Mods) -> vt.KeyMods {
+    let bits: u8 = 0u8
+    if m.shift { bits = bits | ui.tokens.MOD_SHIFT }
+    if m.opt { bits = bits | ui.tokens.MOD_ALT }
+    if m.ctrl { bits = bits | ui.tokens.MOD_CTRL }
+    if m.cmd { bits = bits | ui.tokens.MOD_SUPER }
+    vt.KeyMods.from_ui_bits(bits)
+}
+
+pub fn encode_ui_input_for_vt(term: vt.Terminal, ev: ui.InputEvent) -> Option<Vec<u8>> {
+    match ev.kind {
+        .Text { text } => {
+            if text.is_empty() {
+                Option<Vec<u8>>.None
+            } else {
+                Option<Vec<u8>>.Some(std.bytes.of_str(text))
+            }
+        },
+        .Key { key, .. } => {
+            if ev.mods.cmd {
+                return Option<Vec<u8>>.None
+            }
+            let vt_key_opt = match key {
+                .Enter => Option<vt.Key>.Some(vt.Key.Enter),
+                .Tab => Option<vt.Key>.Some(vt.Key.Tab),
+                .Backspace => Option<vt.Key>.Some(vt.Key.Backspace),
+                .Escape => Option<vt.Key>.Some(vt.Key.Escape),
+                .Space => Option<vt.Key>.Some(vt.Key.Char(32u32)),
+                .Insert => Option<vt.Key>.Some(vt.Key.Insert),
+                .Delete => Option<vt.Key>.Some(vt.Key.Delete),
+                .Home => Option<vt.Key>.Some(vt.Key.Home),
+                .End => Option<vt.Key>.Some(vt.Key.End),
+                .PageUp => Option<vt.Key>.Some(vt.Key.PageUp),
+                .PageDown => Option<vt.Key>.Some(vt.Key.PageDown),
+                .Left => Option<vt.Key>.Some(vt.Key.Left),
+                .Right => Option<vt.Key>.Some(vt.Key.Right),
+                .Up => Option<vt.Key>.Some(vt.Key.Up),
+                .Down => Option<vt.Key>.Some(vt.Key.Down),
+                .F { n } => Option<vt.Key>.Some(vt.Key.F(n)),
+                .Char { ch } => {
+                    if ev.mods.ctrl || ev.mods.opt {
+                        Option<vt.Key>.Some(vt.Key.Char(ch))
+                    } else {
+                        Option<vt.Key>.None
+                    }
+                },
+                .Hotkey { .. } => Option<vt.Key>.None,
+            }
+            let .Some(vk) = vt_key_opt else { return Option<Vec<u8>>.None }
+            let ke = vt.KeyEvent {
+                key: vk,
+                mods: ui_mods_to_vt(ev.mods),
+                action: vt.KeyAction.Press,
+                text: "",
+            }
+            let encoded = term.encode_key(ke, vt.OptionAsAlt.Both)
+            if encoded.is_empty() {
+                Option<Vec<u8>>.None
+            } else {
+                Option<Vec<u8>>.Some(std.bytes.Bytes.into_vec(move encoded))
+            }
+        },
+        _ => Option<Vec<u8>>.None,
+    }
+}
+
+pub fn resolve_vt_color(
+    term: vt.Terminal,
+    c: vt.Color,
+    fallback: ui.Color,
+    pal: ThemePalette,
+) -> ui.Color {
+    match c {
+        .Default => fallback,
+        .Indexed(idx) => {
+            if idx < 16u8 {
+                ansi16_color(pal, idx)
+            } else {
+                let rgb = term.palette_color(vt.ColorTarget.Palette(idx))
+                dynamic_srgb_color(rgb.r, rgb.g, rgb.b, TOK_OPACITY_FULL)
+            }
+        },
+        .Rgb { r, g, b } => dynamic_srgb_color(r, g, b, TOK_OPACITY_FULL),
+    }
+}
+
+@derive(Copy)
+pub struct ResolvedRunStyle {
+    pub fg: ui.Color,
+    pub bg_opt: Option<ui.Color>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub hidden: bool,
+}
+
+pub fn resolve_run_style(term: vt.Terminal, st: vt.Style, pal: ThemePalette) -> ResolvedRunStyle {
+    let bold = st.has_attr(vt.ATTR_BOLD)
+    let dim = st.has_attr(vt.ATTR_DIM)
+    let italic = st.has_attr(vt.ATTR_ITALIC)
+    let rev = st.has_attr(vt.ATTR_REVERSE)
+    let hidden = st.has_attr(vt.ATTR_HIDDEN)
+    let strike = st.has_attr(vt.ATTR_STRIKE)
+    let underline = st.underline() != vt.Underline.None
+
+    let raw_fg = st.fg()
+    let eff_fg_c = match raw_fg {
+        .Indexed(i) => if bold && i < 8u8 { vt.Color.Indexed(i + 8u8) } else { raw_fg },
+        _ => raw_fg,
+    }
+    let fg = resolve_vt_color(term, eff_fg_c, pal.text_terminal, pal)
+    let bg_opt = match st.bg() {
+        .Default => Option<ui.Color>.None,
+        other => Option<ui.Color>.Some(resolve_vt_color(term, other, pal.bg_terminal, pal)),
+    }
+    if rev {
+        let next_bg = fg
+        fg = bg_opt ?? pal.bg_terminal
+        bg_opt = Option<ui.Color>.Some(next_bg)
+    }
+    if dim {
+        fg = ui.Color.with_alpha(fg, TOK_OPACITY_TERM_DIM)
+    }
+    ResolvedRunStyle { fg, bg_opt, bold, italic, underline, strike, hidden }
+}
+
+pub fn split_run_at_col(run: vt.CellRun, cur_c: u64) -> (str, str, str) {
+    if cur_c < run.start_col || cur_c >= run.end_col || run.text.is_empty() {
+        return (run.text.clone(), "", "")
+    }
+    let col = run.start_col
+    let byte_off: u64 = 0u64
+    let n = run.text.len()
+    let mid_start = n
+    let mid_end = n
+    while byte_off < n {
+        let cl = std.text.cluster_bounded(run.text, byte_off, n)
+        let next_off = if cl.end > byte_off { cl.end } else { byte_off + 1u64 }
+        let cw = if cl.width == 0u64 { 1u64 } else { cl.width }
+        if cur_c >= col && cur_c < col + cw && mid_start == n {
+            mid_start = byte_off
+            mid_end = if next_off <= n { next_off } else { n }
+            break
+        }
+        col = col + cw
+        byte_off = next_off
+    }
+    if mid_start < n {
+        let b = run.text[0u64..mid_start].clone()
+        let m = run.text[mid_start..mid_end].clone()
+        let a = if mid_end < n { run.text[mid_end..n].clone() } else { "" }
+        (b, m, a)
+    } else {
+        (run.text.clone(), "", "")
+    }
+}

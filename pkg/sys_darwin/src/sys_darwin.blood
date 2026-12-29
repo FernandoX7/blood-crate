@@ -44,6 +44,8 @@ pub shareable extern service DarwinNative {
     fn menubar_poll_action(mut out_buf: [u8]) -> i32 = "bc_darwin_menubar_poll_action"
     fn menubar_activate_app() -> i32 = "bc_darwin_menubar_activate_app"
     fn menubar_shutdown() = "bc_darwin_menubar_shutdown"
+    fn system_is_dark() -> i32 = "bc_darwin_system_is_dark"
+    fn prefers_reduced_motion() -> i32 = "bc_darwin_prefers_reduced_motion"
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -448,4 +450,12 @@ pub fn menubar_activate_app() -> i32 needs { DarwinNative } {
 
 pub fn menubar_shutdown() needs { DarwinNative } {
     DarwinNative.menubar_shutdown()
+}
+
+pub fn system_is_dark() -> bool needs { DarwinNative } {
+    DarwinNative.system_is_dark() != 0i32
+}
+
+pub fn prefers_reduced_motion() -> bool needs { DarwinNative } {
+    DarwinNative.prefers_reduced_motion() != 0i32
 }

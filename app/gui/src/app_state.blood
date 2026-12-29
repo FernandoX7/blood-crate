@@ -6,11 +6,13 @@ pub struct ToastNotice {
     pub is_err: bool = false,
     pub text: str = "",
     pub expire_ns: u64 = 0u64,
+    pub deadline_armed: bool = false,
 }
 
 pub struct AppState {
     pub tab: GuiTab = GuiTab.Containers,
     pub theme: ThemeMode = ThemeMode.Dark,
+    pub reduced_motion: bool = false,
     pub locale: bloodcrate_l10n.Locale = bloodcrate_l10n.Locale.En,
     pub window_visible: bool = true,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
@@ -22,6 +24,7 @@ pub struct AppState {
     pub smoke_armed: bool = false,
     pub snap: DashboardSnapshot = DashboardSnapshot {},
     pub selected_container_id: str = "",
+    pub container_search: str = "",
     pub selected_machine_name: str = "",
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
     pub log_stream_id: u64 = 0u64,
@@ -37,16 +40,51 @@ pub struct AppState {
     pub bootstrapping: bool = false,
     pub bootstrap_stage_key: str = "",
     pub toast: ToastNotice = ToastNotice {},
+    pub pending_clipboard_write: Option<str> = Option<str>.None,
+    pub pending_clipboard_paste: bool = false,
     pub last_menubar_bytes: Vec<u8> = [],
     pub menubar_dirty: bool = true,
 }
 
 pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppState {
+    let ts = TerminalSurfaceState.new()
+    ts.sync_theme(theme)
     AppState {
         locale,
         theme,
-        term_state: TerminalSurfaceState.new(),
+        term_state: move ts,
     }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn > hn { return false }
+    let limit = hn - nn
+    for i in 0u64..=limit {
+        let matched = for j in 0u64..nn {
+            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else { true }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return true }
+    contains_ignore_ascii_case(c.name, q)
+        || contains_ignore_ascii_case(c.image, q)
+        || contains_ignore_ascii_case(c.state, q)
+        || contains_ignore_ascii_case(c.dns_host, q)
+        || contains_ignore_ascii_case(c.short_id, q)
 }
 
 priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str {
@@ -100,6 +138,22 @@ priv fn selected_machine_is_running(s: AppState) -> bool {
     machine_is_running(s, s.selected_machine_name)
 }
 
+priv fn set_toast(mut s: AppState, is_err: bool, text: str) {
+    s.toast = ToastNotice {
+        visible: true,
+        is_err,
+        text: text.clone(),
+        expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
+        deadline_armed: false,
+    }
+}
+
+priv fn clear_toast(mut s: AppState) {
+    s.toast.visible = false
+    s.toast.expire_ns = 0u64
+    s.toast.deadline_armed = false
+}
+
 pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
     let loc = s.locale
     match ev {
@@ -118,12 +172,7 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             } else {
                 bloodcrate_l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, detail))
             }
-            s.toast = ToastNotice {
-                visible: true,
-                is_err,
-                text: txt,
-                expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
-            }
+            set_toast(mut s, is_err, txt)
         },
         .CompactDone { ok, reclaimed_bytes, err_detail } => {
             s.compacting = false
@@ -133,12 +182,7 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             } else {
                 bloodcrate_l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, err_detail))
             }
-            s.toast = ToastNotice {
-                visible: true,
-                is_err: !ok,
-                text: txt,
-                expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
-            }
+            set_toast(mut s, !ok, txt)
         },
         .LogChunk { stream_id, container_id, reset, text } => {
             if stream_id == s.log_stream_id && container_id == s.logs.container_id {
@@ -153,8 +197,15 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             if session_id == s.term_session_id && s.detail_mode == ContainerDetailMode.Terminal {
                 if reset {
                     s.term_state.term = vt.Terminal.new(s.term_state.rows.to_u64(), s.term_state.cols.to_u64())
+                    s.term_state.sync_theme(s.theme)
+                    s.term_state.snap = vt.Snapshot.empty()
+                    s.term_state.feed_chunks = 0u64
                 }
-                s.term_state.feed_bytes(bytes.view_of())
+                if bytes.is_empty() {
+                    if reset { s.term_state.sync_snapshot() }
+                } else {
+                    s.term_state.feed_bytes(bytes.view_of())
+                }
             }
         },
         .TermStatus { session_id, open, connected, label } => {
@@ -189,8 +240,9 @@ pub fn update_app(
     mut cmds: ui.Cmds<GuiMsg>,
     mut out_cmds: Vec<BackendCmd>,
 ) {
-    if s.toast.visible && s.toast.expire_ns > 0u64 && std.perf.now_ns() >= s.toast.expire_ns {
+    if s.toast.visible && !s.toast.deadline_armed && s.toast.expire_ns > 0u64 && std.perf.now_ns() >= s.toast.expire_ns {
         s.toast.visible = false
+        s.toast.expire_ns = 0u64
     }
     match move msg {
         .SelectTab(t) => {
@@ -201,12 +253,18 @@ pub fn update_app(
             }
         },
         .SelectContainer(cid) => s.selected_container_id = cid,
+        .ContainerSearchInput(txt) => s.container_search = txt,
+        .ContainerSearchClear => s.container_search = "",
         .SelectMachine(name) => s.selected_machine_name = name,
         .SelectStorageSub(ix) => s.storage_sub_tab = ix,
         .ToggleTheme => {
             s.theme = if s.theme == ThemeMode.Dark { ThemeMode.Light } else { ThemeMode.Dark }
+            s.term_state.sync_theme(s.theme)
         },
-        .SetTheme(mode) => s.theme = mode,
+        .SetTheme(mode) => {
+            s.theme = mode
+            s.term_state.sync_theme(mode)
+        },
         .SetLocale(loc) => {
             s.locale = loc
             s.menubar_dirty = true
@@ -285,6 +343,19 @@ pub fn update_app(
                 out_cmds.push(BackendCmd.TermInput { data: move bytes })
             }
         },
+        .TermScroll(delta) => s.term_state.scroll_viewport(vt.ScrollTarget.Delta(delta)),
+        .TermPageUp => s.term_state.scroll_viewport(vt.ScrollTarget.PageUp),
+        .TermPageDown => s.term_state.scroll_viewport(vt.ScrollTarget.PageDown),
+        .TermJumpBottom => s.term_state.scroll_viewport(vt.ScrollTarget.Bottom),
+        .TermCopyOutput => {
+            s.pending_clipboard_write = Option<str>.Some(s.term_state.plain_output())
+            set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_term_copied"))
+        },
+        .TermPaste => {
+            if s.term_state.connected {
+                s.pending_clipboard_paste = true
+            }
+        },
         .TermCmdInput(txt) => s.term_state.cmd_input = txt,
         .TermCmdSubmit => {
             if s.term_state.connected {
@@ -293,6 +364,22 @@ pub fn update_app(
                 raw.push_byte(13u8)
                 s.term_state.cmd_input = ""
                 out_cmds.push(BackendCmd.TermInput { data: std.bytes.Bytes.into_vec(move raw) })
+            }
+        },
+        .EscapeKey => {
+            if s.detail_mode != ContainerDetailMode.None {
+                s.detail_mode = ContainerDetailMode.None
+                s.log_stream_id = s.log_stream_id + 1u64
+                s.term_session_id = s.term_session_id + 1u64
+                s.term_state.open = false
+                s.term_state.connecting = false
+                s.term_state.connected = false
+                out_cmds.push(BackendCmd.LogsStop)
+                out_cmds.push(BackendCmd.TermClose)
+            } else if s.toast.visible {
+                clear_toast(mut s)
+            } else if !s.container_search.is_empty() {
+                s.container_search = ""
             }
         },
         .WindowResized { w, h } => {
@@ -321,12 +408,7 @@ pub fn update_app(
             if !s.snap.telemetry.connected { return }
             let clean = s.create_name_input.trim()
             if clean.is_empty() {
-                s.toast = ToastNotice {
-                    visible: true,
-                    is_err: true,
-                    text: bloodcrate_l10n.t(s.locale, "gui.toast_name_required"),
-                    expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
-                }
+                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
             } else {
                 let distro = distro_from_index(s.create_distro_idx)
                 s.create_name_input = ""
@@ -338,12 +420,7 @@ pub fn update_app(
             if selected_machine_is_running(s) { return }
             let clean = s.clone_target_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
-                s.toast = ToastNotice {
-                    visible: true,
-                    is_err: true,
-                    text: bloodcrate_l10n.t(s.locale, "gui.toast_name_required"),
-                    expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
-                }
+                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
             } else {
                 s.clone_target_input = ""
                 out_cmds.push(BackendCmd.MachineClone { source: s.selected_machine_name.clone(), target: clean })
@@ -354,12 +431,7 @@ pub fn update_app(
             if selected_machine_is_running(s) { return }
             let clean = s.snap_name_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
-                s.toast = ToastNotice {
-                    visible: true,
-                    is_err: true,
-                    text: bloodcrate_l10n.t(s.locale, "gui.toast_name_required"),
-                    expire_ns: std.perf.now_ns() + TOK_TOAST_TTL_MS * 1000000u64,
-                }
+                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
             } else {
                 s.snap_name_input = ""
                 out_cmds.push(BackendCmd.MachineSnapshotCreate { name: s.selected_machine_name.clone(), snapshot: clean })
@@ -415,7 +487,7 @@ pub fn update_app(
                 cmds.quit()
             }
         },
-        .DismissToast => s.toast.visible = false,
+        .DismissToast => clear_toast(mut s),
         .SmokeQuit | .QuitApp => cmds.quit(),
     }
 }

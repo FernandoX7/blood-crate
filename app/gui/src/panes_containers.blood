@@ -28,11 +28,20 @@ pub fn draw_containers_pane(
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title() })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let in_st = input_style(mut v, pal)
+    let query = state.container_search.trim()
+    let total_ctrs = state.snap.containers.len()
+    let filtered_ix: Vec<u64> = []
+    for i in 0u64..total_ctrs {
+        if container_matches_filter(state.snap.containers[i], query) {
+            filtered_ix.push(i)
+        }
+    }
 
     v.row("c_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.row("c_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
             v.text("t", bloodcrate_l10n.t(loc, "gui.containers_title"), title_st)
-            let cnt_lbl = bloodcrate_l10n.format_count(loc, "gui.containers_count", state.snap.containers.len())
+            let cnt_lbl = bloodcrate_l10n.format_count(loc, "gui.containers_count", total_ctrs)
             draw_status_badge(mut v, "cnt", cnt_lbl, StatusTone.Info, pal)
         }
         v.row("c_rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
@@ -57,7 +66,29 @@ pub fn draw_containers_pane(
         }
     }
 
-    if state.snap.containers.is_empty() {
+    if total_ctrs > 0u64 || !query.is_empty() {
+        v.row("c_filter", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.field(
+                "c_search",
+                bloodcrate_l10n.t(loc, "gui.containers_search_placeholder"),
+                state.container_search,
+                ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+                |move s| GuiMsg.ContainerSearchInput(move s),
+            )
+            v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_container_search"))
+            if !query.is_empty() {
+                let filt_lbl = bloodcrate_l10n.t_args(loc, "gui.containers_filter_count", [
+                    bloodcrate_l10n.arg("shown", "${filtered_ix.len()}"),
+                    bloodcrate_l10n.arg("total", "$total_ctrs"),
+                ])
+                draw_chip(mut v, "f_cnt", filt_lbl, pal)
+                draw_action_btn(mut v, "clr", bloodcrate_l10n.t(loc, "gui.action_clear"), BtnSpec { variant: ActionVariant.Ghost }, pal, GuiMsg.ContainerSearchClear)
+                v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_clear_search"))
+            }
+        }
+    }
+
+    if total_ctrs == 0u64 {
         draw_empty_card(
             mut v,
             "c_empty",
@@ -68,9 +99,21 @@ pub fn draw_containers_pane(
             },
             pal,
         )
+    } else if filtered_ix.is_empty() {
+        draw_empty_card(
+            mut v,
+            "c_fempty",
+            EmptyCardSpec {
+                symbol: "magnifyingglass",
+                title: bloodcrate_l10n.t(loc, "gui.containers_filter_empty_title"),
+                detail: bloodcrate_l10n.t(loc, "gui.containers_filter_empty_detail"),
+            },
+            pal,
+        )
     } else {
         v.scroll("c_list", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
-            for i in 0u64..state.snap.containers.len() {
+            for k in 0u64..filtered_ix.len() {
+                let i = filtered_ix[k]
                 let c = state.snap.containers[i]
                 let selected = c.id == state.selected_container_id
                 let is_run = c.state == "running"
@@ -110,7 +153,7 @@ pub fn draw_containers_pane(
                         bottom: TOK_SPACE_SM,
                     },
                 }
-                v.row_at("crow", i, row_box) { mut v =>
+                v.row_at("crow", k, row_box) { mut v =>
                     v.col("info", info_box) { mut v =>
                         v.on_click(GuiMsg.SelectContainer(c.id.clone()))
                         if selected {

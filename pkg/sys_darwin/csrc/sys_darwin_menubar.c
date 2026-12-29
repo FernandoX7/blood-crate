@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "sys_darwin.h"
@@ -374,44 +375,26 @@ int32_t bc_darwin_menubar_wake_fd(void) {
 }
 
 int32_t bc_darwin_menubar_set_menu(const uint8_t *items_nul, size_t items_len) {
-    if (objc_getClass("NSStatusBar") == Nil) {
-        return -ENOTSUP;
-    }
-    if (items_nul == NULL || items_len == 0) {
-        return 0;
-    }
+    if (objc_getClass("NSStatusBar") == Nil) return -ENOTSUP;
+    if (items_nul == NULL || items_len == 0) return 0;
     if (pthread_main_np() != 0) {
         bc_apply_menu_main(items_nul, items_len);
     } else {
         uint8_t *copy = (uint8_t *)malloc(items_len);
-        if (copy == NULL) {
-            return -ENOMEM;
-        }
+        if (copy == NULL) return -ENOMEM;
         memcpy(copy, items_nul, items_len);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            bc_apply_menu_main(copy, items_len);
-            free(copy);
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ bc_apply_menu_main(copy, items_len); free(copy); });
     }
     return 0;
 }
 
 int32_t bc_darwin_menubar_poll_action(uint8_t *out_buf, size_t out_cap) {
-    if (out_buf == NULL || out_cap == 0) {
-        return 0;
-    }
+    if (out_buf == NULL || out_cap == 0) return 0;
     pthread_mutex_lock(&g_mb_mu);
-    if (g_mb_wake_rfd >= 0) {
-        bc_darwin_wake_pipe_drain((int32_t)g_mb_wake_rfd);
-    }
-    if (g_mb_q_count == 0) {
-        pthread_mutex_unlock(&g_mb_mu);
-        return 0;
-    }
+    if (g_mb_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_mb_wake_rfd);
+    if (g_mb_q_count == 0) { pthread_mutex_unlock(&g_mb_mu); return 0; }
     size_t len = strlen(g_mb_queue[g_mb_q_head]);
-    if (len > out_cap) {
-        len = out_cap;
-    }
+    if (len > out_cap) len = out_cap;
     memcpy(out_buf, g_mb_queue[g_mb_q_head], len);
     g_mb_q_head = (g_mb_q_head + 1) % BC_MB_QUEUE_CAP;
     g_mb_q_count--;
@@ -470,16 +453,40 @@ void bc_darwin_menubar_shutdown(void) {
     }
     pthread_mutex_lock(&g_mb_mu);
     int wfd = atomic_exchange_explicit(&g_mb_wake_wfd, -1, memory_order_acq_rel);
-    if (wfd >= 0) {
-        close(wfd);
-    }
-    if (g_mb_wake_rfd >= 0) {
-        close(g_mb_wake_rfd);
-        g_mb_wake_rfd = -1;
-    }
-    g_mb_q_head = 0;
-    g_mb_q_tail = 0;
-    g_mb_q_count = 0;
-    g_mb_initialized = 0;
+    if (wfd >= 0) close(wfd);
+    if (g_mb_wake_rfd >= 0) { close(g_mb_wake_rfd); g_mb_wake_rfd = -1; }
+    g_mb_q_head = 0; g_mb_q_tail = 0; g_mb_q_count = 0; g_mb_initialized = 0;
     pthread_mutex_unlock(&g_mb_mu);
+}
+
+int32_t bc_darwin_system_is_dark(void) {
+    Class ud_cls = objc_getClass("NSUserDefaults");
+    if (ud_cls == Nil) return 1;
+    void *pool = objc_autoreleasePoolPush();
+    int32_t dark = 0;
+    id ud = ((id (*)(Class, SEL))objc_msgSend)(ud_cls, sel_registerName("standardUserDefaults"));
+    if (ud != nil) {
+        id key = bc_nsstring("AppleInterfaceStyle");
+        id val = key != nil ? ((id (*)(id, SEL, id))objc_msgSend)(ud, sel_registerName("stringForKey:"), key) : nil;
+        if (val != nil) {
+            const char *s = ((const char *(*)(id, SEL))objc_msgSend)(val, sel_registerName("UTF8String"));
+            if (s != NULL && strcasecmp(s, "Dark") == 0) dark = 1;
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return dark;
+}
+
+int32_t bc_darwin_prefers_reduced_motion(void) {
+    Class ws_cls = objc_getClass("NSWorkspace");
+    if (ws_cls == Nil) return 0;
+    void *pool = objc_autoreleasePoolPush();
+    int32_t reduced = 0;
+    id ws = ((id (*)(Class, SEL))objc_msgSend)(ws_cls, sel_registerName("sharedWorkspace"));
+    SEL sel = sel_registerName("accessibilityDisplayShouldReduceMotion");
+    if (ws != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(ws, sel_registerName("respondsToSelector:"), sel)) {
+        reduced = ((BOOL (*)(id, SEL))objc_msgSend)(ws, sel) ? 1 : 0;
+    }
+    objc_autoreleasePoolPop(pool);
+    return reduced;
 }

@@ -1,8 +1,53 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-pub const STRM_TOK_WAKE: u64 = 1u64
 pub const STRM_TOK_SOCK: u64 = 2u64
+
+/// Thread-safe, lockdep-clean zero-FD `std.sys.Waker` holder for GUI background workers.
+pub struct GuiWakeSlot {
+    priv state: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+}
+
+pub fn GuiWakeSlot.new() -> GuiWakeSlot {
+    GuiWakeSlot {
+        state: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(Option<std.sys.Waker>.None),
+    }
+}
+
+pub fn GuiWakeSlot.share(s: GuiWakeSlot) -> GuiWakeSlot {
+    GuiWakeSlot { state: s.state.share() }
+}
+
+pub fn GuiWakeSlot.release(move s: GuiWakeSlot) {
+    let GuiWakeSlot { state } = move s
+    std.sync.Shared.release_mutex_with(move state, |move opt| {
+        if move opt is .Some(w) { w.release() }
+    })
+}
+
+pub fn GuiWakeSlot.set(s: GuiWakeSlot, move w: std.sys.Waker) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.Some(move w))
+    })
+    if move prev is .Some(old) { old.release() }
+}
+
+pub fn GuiWakeSlot.clear(s: GuiWakeSlot) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.None)
+    })
+    if move prev is .Some(old) { old.release() }
+}
+
+pub fn GuiWakeSlot.wake(s: GuiWakeSlot) {
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        if slot is .Some(w) { Option<std.sys.Waker>.Some(w.share()) } else { Option<std.sys.Waker>.None }
+    })
+    if move w_opt is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
 
 @derive(Copy, std.Eq)
 pub enum StreamWant {
@@ -116,18 +161,16 @@ priv fn process_log_bytes(
     finished
 }
 
-/// Dedicated persistent-`Poller` worker streaming container logs (`follow=1`) off the UI thread.
-/// Uses stateful `GuiChunkDecoder` and `DockerLogDemuxer` to handle arbitrary chunk sizes and
-/// split 8-byte Docker log frames without deadlocking or leaking binary headers.
+/// Dedicated persistent-`Poller` worker streaming container logs (`follow=1`) off the UI thread
+/// with zero-FD `std.sys.Waker` wakeups and zero idle polling when closed.
 pub fn run_log_streamer(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<LogWorkerCmd>,
-    cmd_wake_rx: i32,
+    cmd_wake: GuiWakeSlot,
     ev_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
-    let wake_reg = Option<std.sys.Interest>.None
     let active_reg = Option<std.sys.Interest>.None
     let active_fd: i32 = -1i32
     let active_stream_id: u64 = 0u64
@@ -142,98 +185,97 @@ pub fn run_log_streamer(
 
     defer {
         close_stream_sock(mut poller, mut active_fd, mut active_reg)
-        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.None)
+        cmd_wake.clear()
         close_poller_quiet(mut poller)
     }
-    if cmd_wake_rx >= 0i32 {
-        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.Read)
+    let has_waker = false
+    let w_opt = try { Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?) } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    if move w_opt is .Some(w) {
+        cmd_wake.set(move w)
+        has_waker = true
     }
 
+    let pending: Vec<LogWorkerCmd> = []
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let ch_closed = false
         while true {
             match cmd_ch.try_recv() {
-                .Ok(cmd) => match cmd {
-                    .Stop => {
-                        close_stream_sock(mut poller, mut active_fd, mut active_reg)
-                        active_stream_id = 0u64
-                        active_cid = ""
-                        chunk_dec.reset()
-                        demux.reset()
-                    },
-                    .Start { stream_id, container_id } => {
-                        close_stream_sock(mut poller, mut active_fd, mut active_reg)
-                        chunk_dec.reset()
-                        demux.reset()
-                        active_stream_id = stream_id
-                        active_cid = container_id.clone()
-                        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
-                            stream_id: active_stream_id,
-                            container_id: active_cid.clone(),
-                            reset: true,
-                            text: "",
-                        })
-                        let target = "/containers/$active_cid/logs?stdout=1&stderr=1&tail=200&follow=1"
-                        match gui_open_stream(cfg.docker_sock, "GET", target, b"", false, "", 5000u64) {
-                            .Ok(sc) => {
-                                let GuiStreamConn { fd, is_chunked: chkd, trailing } = move sc
-                                active_fd = std.os.into_raw(move fd)
-                                is_chunked = chkd
-                                if !trailing.is_empty() {
-                                    let done = process_log_bytes(
-                                        trailing.view_of(),
-                                        is_chunked,
-                                        mut chunk_dec,
-                                        mut demux,
-                                        mut decoded,
-                                        mut demuxed,
-                                        active_stream_id,
-                                        active_cid,
-                                        cfg,
-                                        ev_sink,
-                                    )
-                                    if done {
-                                        close_stream_sock(mut poller, mut active_fd, mut active_reg)
-                                    }
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    },
-                },
+                .Ok(c) => pending.push(c.clone()),
                 .Err(.Empty) => break,
                 .Err(.Closed) => { ch_closed = true; break },
             }
         }
-        if ch_closed { break }
-
-        if active_fd >= 0i32 {
-            if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, StreamWant.Read) {
-                close_stream_sock(mut poller, mut active_fd, mut active_reg)
+        for i in 0u64..pending.len() {
+            match pending[i] {
+                .Stop => {
+                    close_stream_sock(mut poller, mut active_fd, mut active_reg)
+                    active_stream_id = 0u64
+                    active_cid = ""
+                    chunk_dec.reset()
+                    demux.reset()
+                },
+                .Start { stream_id, container_id } => {
+                    close_stream_sock(mut poller, mut active_fd, mut active_reg)
+                    chunk_dec.reset()
+                    demux.reset()
+                    active_stream_id = stream_id
+                    active_cid = container_id.clone()
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
+                        stream_id: active_stream_id,
+                        container_id: active_cid.clone(),
+                        reset: true,
+                        text: "",
+                    })
+                    let target = "/containers/$active_cid/logs?stdout=1&stderr=1&tail=200&follow=1"
+                    match gui_open_stream(cfg.docker_sock, "GET", target, b"", false, "", 5000u64) {
+                        .Ok(sc) => {
+                            let GuiStreamConn { fd, is_chunked: chkd, trailing } = move sc
+                            active_fd = std.os.into_raw(move fd)
+                            is_chunked = chkd
+                            if !trailing.is_empty() {
+                                let done = process_log_bytes(
+                                    trailing.view_of(), is_chunked, mut chunk_dec, mut demux,
+                                    mut decoded, mut demuxed, active_stream_id, active_cid, cfg, ev_sink,
+                                )
+                                if done { close_stream_sock(mut poller, mut active_fd, mut active_reg) }
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                },
             }
         }
-        let wait_ns: u64 = if active_fd < 0i32 && cmd_wake_rx >= 0i32 {
-            1000000000u64
-        } else if cmd_wake_rx >= 0i32 {
-            100000000u64
-        } else {
-            25000000u64
+        pending.clear()
+        if ch_closed || stop_flag.load(std.sync.Ordering.Acquire) { break }
+
+        if active_fd < 0i32 {
+            let ok = try {
+                pending.push(cmd_ch.recv()?)
+                true
+            } catch {
+                std.sync.ChannelClosed => false
+            }
+            if !ok { break }
+            continue
         }
+
+        if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, StreamWant.Read) {
+            close_stream_sock(mut poller, mut active_fd, mut active_reg)
+            continue
+        }
+        let wait_opt = if has_waker { Option<u64>.None } else { Option<u64>.Some(25000000u64) }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+            std.sys.Poll.wait(mut poller, mut events, wait_opt)?
         } catch {
             std.sys.IoError { .. } => break
         }
         if n_ev == 0u64 { continue }
 
-        let sock_ready = false
-        for ev in events {
-            if ev.token.raw == STRM_TOK_WAKE {
-                bloodcrate_sys_darwin.drain_wake_pipe(cmd_wake_rx)
-            } else if ev.token.raw == STRM_TOK_SOCK {
-                sock_ready = true
-            }
-        }
+        let sock_ready = for ev in events {
+            if ev.token.raw == STRM_TOK_SOCK { break true }
+        } else { false }
         if !sock_ready || active_fd < 0i32 { continue }
 
         let fd = std.os.from_raw(active_fd)

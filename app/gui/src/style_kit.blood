@@ -18,6 +18,7 @@ pub enum ActionVariant {
     Secondary,
     Danger,
     Ghost,
+    TerminalGhost,
 }
 
 @derive(Copy, std.Eq)
@@ -87,8 +88,27 @@ pub fn font_mono() -> ui.Font {
     ui.Font.sized(TOK_FONT_MONO_PT, ui.FACE_TABULAR_MONO)
 }
 
+pub const FACE_TERM_REGULAR: u8 = ui.FACE_USER
+pub const FACE_TERM_BOLD: u8 = ui.FACE_USER + 1u8
+pub const FACE_TERM_ITALIC: u8 = ui.FACE_USER + 2u8
+pub const FACE_TERM_BOLD_ITALIC: u8 = ui.FACE_USER + 3u8
+
 pub fn font_terminal() -> ui.Font {
-    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, ui.FACE_TABULAR_MONO)
+    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, FACE_TERM_REGULAR)
+    ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
+}
+
+priv fn font_terminal_styled(bold: bool, italic: bool) -> ui.Font {
+    let face = if bold && italic {
+        FACE_TERM_BOLD_ITALIC
+    } else if bold {
+        FACE_TERM_BOLD
+    } else if italic {
+        FACE_TERM_ITALIC
+    } else {
+        FACE_TERM_REGULAR
+    }
+    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, face)
     ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
 }
 
@@ -207,6 +227,7 @@ pub fn draw_action_btn(
         .Secondary => (pal.bg_surface_elevated, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_primary, pal.border_default),
         .Danger => (pal.status_danger_bg, pal.accent_subtle, pal.accent_pressed, pal.status_danger, pal.status_danger),
         .Ghost => (pal.bg_badge_neutral, pal.bg_surface_hover, pal.bg_surface_selected, pal.text_secondary, pal.border_subtle),
+        .TerminalGhost => (pal.term_ansi_0, pal.term_ansi_8, pal.accent_primary, pal.text_terminal, pal.term_ansi_8),
     }
     let h = if spec.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
     let fnt = if spec.compact { font_caption() } else { font_callout() }

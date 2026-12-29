@@ -51,6 +51,24 @@ pub struct ThemePalette {
     pub status_danger_bg: ui.Color,
     pub status_info: ui.Color,
     pub status_info_bg: ui.Color,
+    pub term_cursor_bg: ui.Color,
+    pub term_cursor_fg: ui.Color,
+    pub term_ansi_0: ui.Color,
+    pub term_ansi_1: ui.Color,
+    pub term_ansi_2: ui.Color,
+    pub term_ansi_3: ui.Color,
+    pub term_ansi_4: ui.Color,
+    pub term_ansi_5: ui.Color,
+    pub term_ansi_6: ui.Color,
+    pub term_ansi_7: ui.Color,
+    pub term_ansi_8: ui.Color,
+    pub term_ansi_9: ui.Color,
+    pub term_ansi_10: ui.Color,
+    pub term_ansi_11: ui.Color,
+    pub term_ansi_12: ui.Color,
+    pub term_ansi_13: ui.Color,
+    pub term_ansi_14: ui.Color,
+    pub term_ansi_15: ui.Color,
 }
 
 pub fn dark_palette() -> ThemePalette {
@@ -90,6 +108,24 @@ pub fn dark_palette() -> ThemePalette {
         status_danger_bg: ui.Color.srgb(61u8, 26u8, 30u8, 1.0),
         status_info: ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
         status_info_bg: ui.Color.srgb(19u8, 46u8, 61u8, 1.0),
+        term_cursor_bg: ui.Color.srgb(231u8, 236u8, 245u8, 1.0),
+        term_cursor_fg: ui.Color.srgb(12u8, 14u8, 18u8, 1.0),
+        term_ansi_0: ui.Color.srgb(46u8, 52u8, 64u8, 1.0),
+        term_ansi_1: ui.Color.srgb(248u8, 113u8, 113u8, 1.0),
+        term_ansi_2: ui.Color.srgb(52u8, 211u8, 153u8, 1.0),
+        term_ansi_3: ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
+        term_ansi_4: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
+        term_ansi_5: ui.Color.srgb(192u8, 132u8, 252u8, 1.0),
+        term_ansi_6: ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
+        term_ansi_7: ui.Color.srgb(216u8, 222u8, 233u8, 1.0),
+        term_ansi_8: ui.Color.srgb(100u8, 116u8, 139u8, 1.0),
+        term_ansi_9: ui.Color.srgb(252u8, 165u8, 165u8, 1.0),
+        term_ansi_10: ui.Color.srgb(110u8, 231u8, 183u8, 1.0),
+        term_ansi_11: ui.Color.srgb(253u8, 230u8, 138u8, 1.0),
+        term_ansi_12: ui.Color.srgb(147u8, 197u8, 253u8, 1.0),
+        term_ansi_13: ui.Color.srgb(216u8, 180u8, 254u8, 1.0),
+        term_ansi_14: ui.Color.srgb(125u8, 211u8, 252u8, 1.0),
+        term_ansi_15: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
     }
 }
 
@@ -130,6 +166,24 @@ pub fn light_palette() -> ThemePalette {
         status_danger_bg: ui.Color.srgb(253u8, 232u8, 234u8, 1.0),
         status_info: ui.Color.srgb(11u8, 109u8, 163u8, 1.0),
         status_info_bg: ui.Color.srgb(227u8, 244u8, 253u8, 1.0),
+        term_cursor_bg: ui.Color.srgb(231u8, 236u8, 245u8, 1.0),
+        term_cursor_fg: ui.Color.srgb(20u8, 23u8, 31u8, 1.0),
+        term_ansi_0: ui.Color.srgb(46u8, 52u8, 64u8, 1.0),
+        term_ansi_1: ui.Color.srgb(248u8, 113u8, 113u8, 1.0),
+        term_ansi_2: ui.Color.srgb(52u8, 211u8, 153u8, 1.0),
+        term_ansi_3: ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
+        term_ansi_4: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
+        term_ansi_5: ui.Color.srgb(192u8, 132u8, 252u8, 1.0),
+        term_ansi_6: ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
+        term_ansi_7: ui.Color.srgb(216u8, 222u8, 233u8, 1.0),
+        term_ansi_8: ui.Color.srgb(100u8, 116u8, 139u8, 1.0),
+        term_ansi_9: ui.Color.srgb(252u8, 165u8, 165u8, 1.0),
+        term_ansi_10: ui.Color.srgb(110u8, 231u8, 183u8, 1.0),
+        term_ansi_11: ui.Color.srgb(253u8, 230u8, 138u8, 1.0),
+        term_ansi_12: ui.Color.srgb(147u8, 197u8, 253u8, 1.0),
+        term_ansi_13: ui.Color.srgb(216u8, 180u8, 254u8, 1.0),
+        term_ansi_14: ui.Color.srgb(125u8, 211u8, 252u8, 1.0),
+        term_ansi_15: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
     }
 }
 
@@ -137,6 +191,31 @@ pub fn palette_for(mode: ThemeMode) -> ThemePalette {
     match mode {
         ThemeMode.Dark => dark_palette(),
         ThemeMode.Light => light_palette(),
+    }
+}
+
+pub fn dynamic_srgb_color(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub fn ansi16_color(pal: ThemePalette, idx: u8) -> ui.Color {
+    match idx {
+        0u8 => pal.term_ansi_0,
+        1u8 => pal.term_ansi_1,
+        2u8 => pal.term_ansi_2,
+        3u8 => pal.term_ansi_3,
+        4u8 => pal.term_ansi_4,
+        5u8 => pal.term_ansi_5,
+        6u8 => pal.term_ansi_6,
+        7u8 => pal.term_ansi_7,
+        8u8 => pal.term_ansi_8,
+        9u8 => pal.term_ansi_9,
+        10u8 => pal.term_ansi_10,
+        11u8 => pal.term_ansi_11,
+        12u8 => pal.term_ansi_12,
+        13u8 => pal.term_ansi_13,
+        14u8 => pal.term_ansi_14,
+        _ => pal.term_ansi_15,
     }
 }
 
@@ -191,6 +270,8 @@ pub const TOK_METRIC_CARD_MIN_H: f32 = 96.0
 pub const TOK_TERM_CHAR_ADVANCE_PT: f32 = 7.2
 pub const TOK_TERM_CHROME_OVERHEAD_PT: f32 = 132.0
 pub const TOK_TERM_HEIGHT_RATIO: f32 = 0.38
+pub const TOK_TERM_UNDERLINE_H: f32 = 1.0
+pub const TOK_TERM_CURSOR_BAR_W: f32 = 2.0
 pub const TOK_SNAP_LIST_MAX_H: f32 = 148.0
 pub const TOK_SHADOW_CARD_BLUR: f32 = 10.0
 pub const TOK_SHADOW_CARD_DY: f32 = 2.0
@@ -201,6 +282,7 @@ pub const TOK_SHADOW_POPOVER_ALPHA: f32 = 0.3
 pub const TOK_OPACITY_FULL: f32 = 1.0
 pub const TOK_OPACITY_HOVER: f32 = 0.92
 pub const TOK_OPACITY_DISABLED: f32 = 0.62
+pub const TOK_OPACITY_TERM_DIM: f32 = 0.58
 pub const TOK_METER_WARN_RATIO: f32 = 0.7
 pub const TOK_METER_DANGER_RATIO: f32 = 0.9
 

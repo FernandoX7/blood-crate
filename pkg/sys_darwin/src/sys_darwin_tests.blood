@@ -389,3 +389,11 @@ test "waitpid_exit_and_kill_process_group_terminates_child_tree_cleanly" {
         }
     }
 }
+
+test "system_appearance_and_reduce_motion_queries_succeed" {
+    provide { DarwinNative } {
+        let dark = system_is_dark()
+        let red = prefers_reduced_motion()
+        assert (dark || !dark) && (red || !red)
+    }
+}

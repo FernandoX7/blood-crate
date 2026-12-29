@@ -357,6 +357,18 @@ pub const CATALOG_ES_JSON: str = r#"{
     "a11y_close_terminal": "Cerrar panel de terminal",
     "a11y_send_command": "Enviar comando a la terminal",
     "a11y_clear_logs": "Limpiar registros del contenedor",
-    "a11y_close_logs": "Cerrar panel de registros"
+    "a11y_close_logs": "Cerrar panel de registros",
+    "action_copy_output": "Copiar salida",
+    "action_jump_bottom": "Ir al final",
+    "a11y_copy_terminal": "Copiar salida de terminal al portapapeles",
+    "a11y_jump_bottom": "Ir al final de la salida de terminal",
+    "a11y_container_search": "Filtrar contenedores por nombre, imagen, estado o DNS",
+    "a11y_clear_search": "Limpiar filtro de busqueda de contenedores",
+    "toast_term_copied": "Salida de terminal copiada al portapapeles",
+    "term_scrollback_pos": "{$lines} lineas arriba del final",
+    "containers_search_placeholder": "Filtrar contenedores (nombre, imagen, estado, DNS)...",
+    "containers_filter_count": "{$shown} de {$total} mostrados",
+    "containers_filter_empty_title": "Sin contenedores coincidentes",
+    "containers_filter_empty_detail": "Ajusta o limpia la busqueda para ver todos los contenedores."
   }
 }"#

@@ -48,5 +48,7 @@ int32_t bc_darwin_menubar_set_menu(const uint8_t *items_nul, size_t items_len);
 int32_t bc_darwin_menubar_poll_action(uint8_t *out_buf, size_t out_cap);
 int32_t bc_darwin_menubar_activate_app(void);
 void bc_darwin_menubar_shutdown(void);
+int32_t bc_darwin_system_is_dark(void);
+int32_t bc_darwin_prefers_reduced_motion(void);
 
 #endif

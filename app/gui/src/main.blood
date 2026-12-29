@@ -5,6 +5,7 @@ pub struct GuiOpts {
     pub data_dir: str = "",
     pub locale_override: Option<bloodcrate_l10n.Locale> = Option<bloodcrate_l10n.Locale>.None,
     pub theme: ThemeMode = ThemeMode.Dark,
+    pub theme_explicit: bool = false,
     pub initial_tab: GuiTab = GuiTab.Containers,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
     pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
@@ -36,6 +37,7 @@ pub fn parse_gui_args(args: Vec<str>) -> GuiOpts {
                 opts.locale_override = Option<bloodcrate_l10n.Locale>.Some(bloodcrate_l10n.negotiate_locale(v))
             } else if a == "--theme" {
                 opts.theme = if v == "light" { ThemeMode.Light } else { ThemeMode.Dark }
+                opts.theme_explicit = true
             } else if a == "--tab" {
                 if v == "machines" {
                     opts.initial_tab = GuiTab.Machines
@@ -80,7 +82,7 @@ priv fn detect_gui_locale(override_opt: Option<bloodcrate_l10n.Locale>) -> blood
     )
 }
 
-priv fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
+pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
         kind: ui.app.WindowKind.Standard {
             initial_size: ui.Size.new(state.window_w, state.window_h),
@@ -91,7 +93,7 @@ priv fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
             tabbed: false,
         },
         theme: ui_theme_for(state.theme),
-        motion: ui.MotionPref.Full,
+        motion: if state.reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full },
         capacity: 512u64,
     }
 }
@@ -112,9 +114,22 @@ pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
     if state.menubar_wake_fd >= 0i32 {
         sh.fd(state.menubar_wake_fd, GuiMsg.MenuBarWake)
     }
+    if state.toast.visible && state.toast.deadline_armed && state.toast.expire_ns > 0u64 {
+        sh.at("toast_expire", state.toast.expire_ns, GuiMsg.DismissToast)
+    }
     if state.smoke_ms > 0u64 {
         let dur_ns = (state.smoke_ms * 1000000u64).to_i64()
         sh.every("smoke_exit", std.time.Duration { ns: dur_ns }, GuiMsg.SmokeQuit)
+    }
+}
+
+priv fn sync_toast_deadline(mut s: AppState) needs { ui.WindowHost } {
+    if s.toast.visible && !s.toast.deadline_armed {
+        let now_h = ui.WindowHost.now_ns()
+        if now_h > 0u64 {
+            s.toast.expire_ns = now_h + TOK_TOAST_TTL_MS * 1000000u64
+            s.toast.deadline_armed = true
+        }
     }
 }
 
@@ -190,40 +205,70 @@ priv fn drain_backend_events(
 priv fn flush_backend_cmds(
     cmd_sink: std.sync.Sink<BackendCmd>,
     log_sink: std.sync.Sink<LogWorkerCmd>,
-    log_wake_wfd: i32,
+    log_wake: GuiWakeSlot,
     term_sink: std.sync.Sink<TermWorkerCmd>,
-    term_wake_wfd: i32,
+    term_wake: GuiWakeSlot,
     move out_cmds: Vec<BackendCmd>,
-) needs { bloodcrate_sys_darwin.DarwinNative } {
+) {
     for c in move out_cmds {
         match move c {
             .LogsStart { stream_id, container_id } => {
                 let _ = log_sink.try_send(LogWorkerCmd.Start { stream_id, container_id })
-                bloodcrate_sys_darwin.signal_wake_pipe(log_wake_wfd)
+                log_wake.wake()
             },
             .LogsStop => {
                 let _ = log_sink.try_send(LogWorkerCmd.Stop)
-                bloodcrate_sys_darwin.signal_wake_pipe(log_wake_wfd)
+                log_wake.wake()
             },
             .TermOpen { session_id, target, rows, cols } => {
                 let _ = term_sink.try_send(TermWorkerCmd.Open { session_id, target, rows, cols })
-                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+                term_wake.wake()
             },
             .TermInput { data } => {
                 let _ = term_sink.try_send(TermWorkerCmd.Input { data })
-                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+                term_wake.wake()
             },
             .TermResize { rows, cols } => {
                 let _ = term_sink.try_send(TermWorkerCmd.Resize { rows, cols })
-                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+                term_wake.wake()
             },
             .TermClose => {
                 let _ = term_sink.try_send(TermWorkerCmd.Close)
-                bloodcrate_sys_darwin.signal_wake_pipe(term_wake_wfd)
+                term_wake.wake()
             },
             other => {
                 let _ = cmd_sink.try_send(move other)
             },
+        }
+    }
+}
+
+priv fn flush_clipboard_io(
+    runner: ui.app.Runner<ui.app.Main, GuiMsg>,
+    mut state: AppState,
+    term_sink: std.sync.Sink<TermWorkerCmd>,
+    term_wake: GuiWakeSlot,
+) needs { ui.WindowHost } {
+    let host = runner.window_handle(ui.app.MAIN)
+    if state.pending_clipboard_write is .Some(txt) {
+        let payload = txt.clone()
+        state.pending_clipboard_write = Option<str>.None
+        if host != 0u64 {
+            let _ = ui.engine.host_clipboard_write(host, payload)
+        }
+    }
+    if state.pending_clipboard_paste {
+        state.pending_clipboard_paste = false
+        if host != 0u64 && state.term_state.connected {
+            if ui.engine.host_clipboard_read(host) is .Some(clip_txt) {
+                if !clip_txt.is_empty() {
+                    let bytes = state.term_state.encode_paste_bytes(clip_txt)
+                    if !bytes.is_empty() {
+                        let _ = term_sink.try_send(TermWorkerCmd.Input { data: move bytes })
+                        term_wake.wake()
+                    }
+                }
+            }
         }
     }
 }
@@ -250,10 +295,10 @@ pub fn main() -> u8 {
 
         let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
-        let log_wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
-        defer bloodcrate_sys_darwin.close_wake_pipe(log_wp)
-        let term_wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
-        defer bloodcrate_sys_darwin.close_wake_pipe(term_wp)
+        let log_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move log_wake)
+        let term_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move term_wake)
 
         let cfg = BackendConfig {
             root_dir: paths.root_dir.clone(),
@@ -286,7 +331,15 @@ pub fn main() -> u8 {
         let term_sink = term_ch.sink()
         defer std.sync.Sink.release(move term_sink)
 
-        let state = AppState.new(locale, opts.theme)
+        let init_theme = if opts.theme_explicit {
+            opts.theme
+        } else if bloodcrate_sys_darwin.system_is_dark() {
+            ThemeMode.Dark
+        } else {
+            ThemeMode.Light
+        }
+        let state = AppState.new(locale, init_theme)
+        state.reduced_motion = bloodcrate_sys_darwin.prefers_reduced_motion()
         state.tab = opts.initial_tab
         state.window_w = opts.window_w
         state.window_h = opts.window_h
@@ -300,14 +353,18 @@ pub fn main() -> u8 {
                 run_daemon_worker(cfg.clone(), cmd_ch, es, win_visible, active_tab, stop_flag)
             }
             let log_task = fork {
+                let lw = log_wake.share()
+                defer GuiWakeSlot.release(move lw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, log_wp.read_fd, es, stop_flag)
+                run_log_streamer(cfg.clone(), log_ch, lw, es, stop_flag)
             }
             let term_task = fork {
+                let tw = term_wake.share()
+                defer GuiWakeSlot.release(move tw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, term_wp.read_fd, es, stop_flag)
+                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_flag)
             }
 
             // Register menubar_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
@@ -318,6 +375,10 @@ pub fn main() -> u8 {
             }
             let runner = ui.app.Runner.open<ui.app.Main, GuiMsg>()
             defer runner.close()
+            runner.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+            runner.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+            runner.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+            runner.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
             if opts.enable_menubar && opts.smoke_ms == 0u64 {
                 runner.set_quit_policy(ui.app.QuitPolicy.Explicit)
             } else {
@@ -349,6 +410,7 @@ pub fn main() -> u8 {
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
                     drain_backend_events(mut s, ev_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
+                    sync_toast_deadline(mut s)
                     win_visible.store(s.window_visible, std.sync.Ordering.Release)
                     let tab_ix: u64 = match s.tab {
                         .Containers => 0u64,
@@ -357,18 +419,20 @@ pub fn main() -> u8 {
                         .Settings => 3u64,
                     }
                     active_tab.store(tab_ix, std.sync.Ordering.Release)
-                    flush_backend_cmds(cmd_sink, log_sink, log_wp.write_fd, term_sink, term_wp.write_fd, move out_cmds)
+                    flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
                     sync_menubar_if_needed(mut s)
                 },
             ) {
                 drain_backend_events(mut state, ev_ch)
+                sync_toast_deadline(mut state)
+                flush_clipboard_io(runner, mut state, term_sink, term_wake)
                 sync_menubar_if_needed(mut state)
             }
 
             stop_flag.store(true, std.sync.Ordering.Release)
             let _ = cmd_sink.try_send(BackendCmd.Shutdown)
-            bloodcrate_sys_darwin.signal_wake_pipe(log_wp.write_fd)
-            bloodcrate_sys_darwin.signal_wake_pipe(term_wp.write_fd)
+            log_wake.wake()
+            term_wake.wake()
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)

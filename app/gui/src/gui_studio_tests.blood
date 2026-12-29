@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct StudioSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+    pub quit_called: bool = false,
+}
+
+priv fn step_studio_scene(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: StudioSceneHarness,
+    ev: ui.Input,
+) {
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            if !cmds.is_empty() {
+                hh.quit_called = true
+            }
+            move cmds
+        },
+    )
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "vt_snapshot_ansi_16_256_truecolor_attributes_scroll_copy_and_bracketed_paste" {
+    let dark = palette_for(ThemeMode.Dark)
+    let light = palette_for(ThemeMode.Light)
+    let ts = TerminalSurfaceState.new()
+    ts.resize(12u16, 80u16)
+    ts.reset_for("web")
+    ts.connected = true
+    ts.connecting = false
+
+    // Feed ANSI 16, 256-color, 24-bit TrueColor, bold/dim/italic/underline/inverse + UTF-8.
+    let seq = "\x1b[1;32mBOLD16\x1b[0m \x1b[38;5;208mC256\x1b[0m \x1b[38;2;45;212;191;48;2;30;41;59mTRUECOL\x1b[0m \x1b[2;3;4;7mATTRS\x1b[0m caf\u{00E9}\r\n"
+    ts.feed_bytes(std.bytes.of_str(seq).view_of())
+    assert ts.snap.rows.len() == 12u64
+    let r0 = ts.snap.rows[0u64]
+    assert r0.runs.len() >= 4u64
+    assert r0.bg_spans.len() >= 1u64
+
+    // Verify resolved styles cover ANSI 16, 256, TrueColor, bold, dim, italic, underline, reverse.
+    let saw_bold = false
+    let saw_italic = false
+    let saw_underline = false
+    let saw_reverse = false
+    let saw_rgb_fg = false
+    for run in r0.runs {
+        let rs = resolve_run_style(ts.term, run.style, dark)
+        if rs.bold { saw_bold = true }
+        if rs.italic { saw_italic = true }
+        if rs.underline { saw_underline = true }
+        if run.style.has_attr(vt.ATTR_REVERSE) && rs.bg_opt is .Some(_) { saw_reverse = true }
+        if run.style.fg() is .Rgb { r: 45u8, g: 212u8, b: 191u8 } {
+            saw_rgb_fg = true
+            assert rs.fg != dark.text_terminal
+        }
+    }
+    assert saw_bold && saw_italic && saw_underline && saw_reverse && saw_rgb_fg
+
+    // Verify UTF-8 cluster-safe split around cursor on multi-byte accented text.
+    let fake_run = vt.CellRun { start_col: 0u64, end_col: 4u64, text: "caf\u{00E9}", style: vt.Style.default(), pinned: true }
+    let (b0, m0, a0) = split_run_at_col(fake_run, 3u64)
+    assert b0 == "caf" && m0 == "\u{00E9}" && a0.is_empty()
+
+    // Theme sync updates vt.ColorScheme and ANSI 16 normal vs bright colors are distinct.
+    assert ansi16_color(dark, 4u8) != ansi16_color(dark, 12u8)
+    assert dark.bg_terminal != light.bg_terminal
+    ts.sync_theme(ThemeMode.Light)
+    assert ts.color_scheme == vt.ColorScheme.Light
+
+    // Scrollback generation, wheel/page scroll, compress_cold_scrollback, and Copy Output.
+    for i in 0u64..40u64 {
+        let line = "scroll-line-$i\r\n"
+        ts.feed_bytes(std.bytes.of_str(line).view_of())
+    }
+    assert ts.snap.scroll.scrollback_len > 0u64
+    assert ts.snap.scroll.viewport_offset == 0u64
+    ts.scroll_viewport(vt.ScrollTarget.PageUp)
+    assert ts.snap.scroll.viewport_offset > 0u64
+    ts.scroll_viewport(vt.ScrollTarget.Bottom)
+    assert ts.snap.scroll.viewport_offset == 0u64
+    let plain = ts.plain_output()
+    assert plain.contains("scroll-line-0") && plain.contains("scroll-line-39")
+
+    // Bracketed paste mode (?2004h) wraps encode_paste output cleanly.
+    let plain_paste = std.text.from_utf8_lossy(ts.encode_paste_bytes("echo hi").view_of())
+    assert plain_paste == "echo hi"
+    ts.feed_bytes(b"\x1b[?2004h")
+    let br_paste = std.text.from_utf8_lossy(ts.encode_paste_bytes("echo hi").view_of())
+    assert br_paste == "\x1b[200~echo hi\x1b[201~"
+}
+
+test "scene_container_search_filter_shortcuts_terminal_wheel_paste_and_reduced_motion" {
+    // 1. Reduced motion wires WindowSpec.motion cleanly; parse_gui_args tracks explicit --theme.
+    let opts_auto = parse_gui_args(["--locale", "en"])
+    assert !opts_auto.theme_explicit
+    let opts_exp = parse_gui_args(["--theme", "light"])
+    assert opts_exp.theme_explicit && opts_exp.theme == ThemeMode.Light
+
+    let st_rm = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    assert build_window_spec(st_rm).motion == ui.MotionPref.Full
+    st_rm.reduced_motion = true
+    assert build_window_spec(st_rm).motion == ui.MotionPref.Reduced
+
+    // 2. Shell.at("toast_expire") is armed ONLY when toast is visible & deadline_armed.
+    let sh_probe = ui.app.Shell.new<ui.app.Main, GuiMsg>()
+    shell_app(st_rm, mut sh_probe)
+    assert sh_probe.len() == 1u64
+    assert sh_probe.ats.is_empty()
+    sh_probe.clear()
+    st_rm.toast = ToastNotice { visible: true, is_err: false, text: "Copied", expire_ns: 999999u64, deadline_armed: true }
+    shell_app(st_rm, mut sh_probe)
+    assert sh_probe.ats.len() == 1u64
+
+    // 3. Container search filter & case-insensitive matching across name, image, state, dns_host, short_id.
+    let snap = sample_snapshot()
+    assert container_matches_filter(snap.containers[0u64], "WEB")
+    assert container_matches_filter(snap.containers[0u64], "nginx")
+    assert !container_matches_filter(snap.containers[0u64], "batch")
+    assert container_matches_filter(snap.containers[1u64], "exited")
+
+    // 4. Scene interactive verification: search field, keyboard shortcuts, Escape cascade, wheel scroll & Cmd+V paste.
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = StudioSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // Filter containers by clicking & typing into c_search ("nginx"), then "zzz", then Escape clears search.
+    let body = ui.Id.root().child("root").child("main").child("body")
+    let .Some(srch_r) = sc.rect_of(body.child("c_filter").child("c_search")) else { assert false; return }
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: srch_r.x + srch_r.w / 2.0, y: srch_r.y + srch_r.h / 2.0 })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Up { x: srch_r.x + srch_r.w / 2.0, y: srch_r.y + srch_r.h / 2.0 })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Commit { text: "nginx" })
+    assert h.state.container_search == "nginx"
+    assert sc.rect_of(body.child("c_list").child("crow").index(0u64)) is .Some(_)
+    assert sc.rect_of(body.child("c_list").child("crow").index(1u64)) is .None
+    assert sc.rect_of(body.child("c_filter").child("clr")) is .Some(_)
+
+    h.state.container_search = "no-such-container"
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    assert sc.rect_of(body.child("c_fempty")) is .Some(_)
+
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.container_search.is_empty()
+
+    // Cmd+2 -> Machines, Cmd+3 -> Storage, Cmd+4 -> Settings, Cmd+1 -> Containers, Cmd+, -> Settings, Cmd+R -> RefreshNow.
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 50u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Machines
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 51u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Storage
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 52u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Settings
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 49u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Containers
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 44u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.tab == GuiTab.Settings
+    h.out_cmds.clear()
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 114u32 }, mods: ui.Mods { cmd: true } })
+    assert h.out_cmds.len() == 1u64
+    let is_ref = match h.out_cmds[0u64] { .RefreshAll => true, _ => false }
+    assert is_ref
+
+    // Open terminal with scrollback: wheel scroll + Cmd+V paste + Copy Output button + Escape closes drawer.
+    h.state.tab = GuiTab.Containers
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connecting = false
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+    for i in 0u64..30u64 {
+        h.state.term_state.feed_bytes(std.bytes.of_str("\x1b[36mline-$i\x1b[0m\r\n").view_of())
+    }
+    sc.invalidate()
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(wr) = sc.rect_of(body.child("term_drawer").child("screen_wrap")) else { assert false; return }
+    let (cx, cy) = (wr.x + wr.w / 2.0, wr.y + wr.h / 2.0)
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: cx, y: cy })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Up { x: cx, y: cy })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dx: 0.0, dy: -24.0 })
+    assert h.state.term_state.snap.scroll.viewport_offset > 0u64
+
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 118u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.pending_clipboard_paste
+
+    let .Some(cpy_r) = sc.rect_of(body.child("term_drawer").child("hdr").child("rhs").child("cpy")) else { assert false; return }
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Down { x: cpy_r.x + cpy_r.w / 2.0, y: cpy_r.y + cpy_r.h / 2.0 })
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Up { x: cpy_r.x + cpy_r.w / 2.0, y: cpy_r.y + cpy_r.h / 2.0 })
+    assert h.state.pending_clipboard_write is .Some(_) && h.state.toast.visible
+
+    // Escape closes detail drawer first, next Escape dismisses toast.
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.detail_mode == ContainerDetailMode.None
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.toast.visible
+
+    // Cmd+W closes/quits cleanly when menubar is disabled.
+    assert !h.quit_called
+    step_studio_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 119u32 }, mods: ui.Mods { cmd: true } })
+    assert h.quit_called
+}
+
+test "headless_metal_renders_ansi_truecolor_terminal_and_container_filter" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let out_dir = std.sys.Env.var("BLOODCRATE_GUI_SCREENSHOT_DIR") ?? ""
+        let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+        defer runner.close()
+        runner.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+        runner.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+        runner.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+        runner.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
+
+        let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        state.snap = sample_snapshot()
+        state.selected_container_id = "abcdef1234567890"
+        state.container_search = "web"
+        state.detail_mode = ContainerDetailMode.Terminal
+        state.term_session_id = 1u64
+        state.term_state.open = true
+        state.term_state.connecting = false
+        state.term_state.connected = true
+        state.term_state.label = "web"
+        let ansi_demo = std.bytes.Bytes.new()
+        ansi_demo.push_str("\x1b[1;32mbloodcrate@web\x1b[0m:\x1b[1;34m~/app\x1b[0m$ docker ps\r\n")
+        ansi_demo.push_str("\x1b[38;5;208mANSI-256\x1b[0m  \x1b[38;2;45;212;191;48;2;30;41;59m TrueColor 24-bit \x1b[0m  ")
+        ansi_demo.push_str("\x1b[1mBold\x1b[0m \x1b[2mDim\x1b[0m \x1b[3mItalic\x1b[0m \x1b[4mUnderline\x1b[0m \x1b[7mInverse\x1b[0m\r\n")
+        ansi_demo.push_str("\x1b[31mRED\x1b[0m \x1b[32mGRN\x1b[0m \x1b[33mYLW\x1b[0m \x1b[34mBLU\x1b[0m \x1b[35mMAG\x1b[0m \x1b[36mCYN\x1b[0m  caf\u{00E9} \x1b[1;37mready\x1b[0m > ")
+        state.term_state.feed_bytes(ansi_demo.view_of())
+
+        let _ = runner.next(
+            mut state,
+            |s, mut sh| shell_app(s, mut sh),
+            |_id, s, mut v| draw_app(s, mut v),
+            |mut s, move msg, mut cmds| {
+                let out: Vec<BackendCmd> = []
+                update_app(mut s, move msg, mut cmds, mut out)
+            },
+        )
+        let host = runner.window_handle(ui.app.MAIN)
+        assert host != 0u64
+        if !out_dir.is_empty() {
+            let p1 = "$out_dir/ansi-dark-en.png"
+            let _ = ui.WindowHost.screenshot(host, std.bytes.of_str(p1).view_of())
+        }
+
+        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetTheme(ThemeMode.Light), |mut s, move msg, mut cmds| {
+            let out: Vec<BackendCmd> = []
+            update_app(mut s, move msg, mut cmds, mut out)
+        })
+        let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.SetLocale(bloodcrate_l10n.Locale.Es), |mut s, move msg, mut cmds| {
+            let out: Vec<BackendCmd> = []
+            update_app(mut s, move msg, mut cmds, mut out)
+        })
+        let _ = runner.next(
+            mut state,
+            |s, mut sh| shell_app(s, mut sh),
+            |_id, s, mut v| draw_app(s, mut v),
+            |mut s, move msg, mut cmds| {
+                let out: Vec<BackendCmd> = []
+                update_app(mut s, move msg, mut cmds, mut out)
+            },
+        )
+
+        if !out_dir.is_empty() {
+            let r_light = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+            defer r_light.close()
+            r_light.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+            r_light.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+            r_light.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+            r_light.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
+            let _ = r_light.next(
+                mut state,
+                |s, mut sh| shell_app(s, mut sh),
+                |_id, s, mut v| draw_app(s, mut v),
+                |mut s, move msg, mut cmds| {
+                    let out: Vec<BackendCmd> = []
+                    update_app(mut s, move msg, mut cmds, mut out)
+                },
+            )
+            let hl = r_light.window_handle(ui.app.MAIN)
+            let p2 = "$out_dir/ansi-light-es.png"
+            let _ = ui.WindowHost.screenshot(hl, std.bytes.of_str(p2).view_of())
+        }
+    }
+}

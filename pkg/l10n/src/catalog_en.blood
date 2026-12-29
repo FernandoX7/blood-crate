@@ -357,6 +357,18 @@ pub const CATALOG_EN_JSON: str = r#"{
     "a11y_close_terminal": "Close terminal drawer",
     "a11y_send_command": "Send command to terminal",
     "a11y_clear_logs": "Clear container logs",
-    "a11y_close_logs": "Close logs drawer"
+    "a11y_close_logs": "Close logs drawer",
+    "action_copy_output": "Copy Output",
+    "action_jump_bottom": "Jump to Bottom",
+    "a11y_copy_terminal": "Copy terminal output to clipboard",
+    "a11y_jump_bottom": "Jump to bottom of terminal output",
+    "a11y_container_search": "Filter containers by name, image, state, or DNS",
+    "a11y_clear_search": "Clear container search filter",
+    "toast_term_copied": "Terminal output copied to clipboard",
+    "term_scrollback_pos": "{$lines} lines above bottom",
+    "containers_search_placeholder": "Filter containers (name, image, state, DNS)...",
+    "containers_filter_count": "{$shown} of {$total} shown",
+    "containers_filter_empty_title": "No matching containers",
+    "containers_filter_empty_detail": "Adjust or clear the search query to see all containers."
   }
 }"#

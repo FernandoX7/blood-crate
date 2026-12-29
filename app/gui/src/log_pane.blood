@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const MAX_LOG_LINES: u64 = 400u64
+priv const MAX_LOG_PARTIAL_BYTES: u64 = 4096u64
+
+pub struct LogViewerState {
+    pub container_id: str = "",
+    pub container_name: str = "",
+    pub lines: Vec<str> = [],
+    pub partial: str = "",
+}
+
+pub fn LogViewerState.reset(mut lv: LogViewerState, cid: str, name: str) {
+    lv.container_id = cid.clone()
+    lv.container_name = name.clone()
+    lv.lines.clear()
+    lv.partial = ""
+}
+
+pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
+    if text.is_empty() { return }
+    let combined = "${lv.partial}$text"
+    lv.partial = ""
+    let start: u64 = 0u64
+    let n = combined.len()
+    for i in 0u64..n {
+        if combined.byte(i) == 10u8 {
+            let end = if i > start && combined.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            lv.lines.push(combined[start..end].clone())
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let rem = n - start
+        if rem > MAX_LOG_PARTIAL_BYTES {
+            let keep_start = n - MAX_LOG_PARTIAL_BYTES
+            while keep_start < n && (combined.byte(keep_start) & 0xC0u8) == 0x80u8 {
+                keep_start = keep_start + 1u64
+            }
+            lv.partial = combined[keep_start..n].clone()
+        } else {
+            lv.partial = combined[start..n].clone()
+        }
+    }
+    if lv.lines.len() > MAX_LOG_LINES {
+        let drop_n = lv.lines.len() - MAX_LOG_LINES
+        let kept: Vec<str> = Vec.with_capacity<str>(MAX_LOG_LINES)
+        for i in drop_n..lv.lines.len() {
+            kept.push(lv.lines[i].clone())
+        }
+        lv.lines = move kept
+    }
+}
+
+pub fn draw_log_viewer_pane(
+    mut v: ui.View<GuiMsg>,
+    lv: LogViewerState,
+    panel_h: f32,
+    pal: ThemePalette,
+    locale: bloodcrate_l10n.Locale,
+) {
+    let shell_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SPACE_MD),
+        radius: TOK_RADIUS_LG,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_terminal),
+        border: Option<ui.Color>.Some(pal.border_strong),
+        clip_children: true,
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout() })
+    let muted_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_caption() })
+    let row_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_terminal() })
+    let heading = bloodcrate_l10n.t1(locale, "gui.logs_title", "name", lv.container_name)
+
+    v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: panel_h }, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("ttl", heading, title_st)
+            v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                draw_action_btn(mut v, "clr", bloodcrate_l10n.t(locale, "gui.action_clear"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.ClearLogs)
+                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_clear_logs"))
+                draw_action_btn(mut v, "cls", bloodcrate_l10n.t(locale, "gui.action_close"), BtnSpec { variant: ActionVariant.TerminalGhost }, pal, GuiMsg.CloseDetail)
+                v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_close_logs"))
+            }
+        }
+        v.scroll("lines", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            if lv.lines.is_empty() && lv.partial.is_empty() {
+                v.text("empty", bloodcrate_l10n.t(locale, "gui.logs_empty"), muted_st)
+            } else {
+                for i in 0u64..lv.lines.len() {
+                    v.item_styled(i, lv.lines[i], row_st)
+                }
+                if !lv.partial.is_empty() {
+                    v.item_styled(lv.lines.len(), lv.partial, row_st)
+                }
+            }
+        }
+    }
+}

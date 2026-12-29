@@ -240,13 +240,13 @@ test "compact_error_resets_flag_stale_streams_ignored_and_rosetta_persists" {
     apply_backend_event(mut state, BackendEvent.TermChunk { session_id: sid1, reset: false, bytes: std.bytes.of_str("STALE_BYTES") })
     assert state.detail_mode == ContainerDetailMode.Terminal
     assert state.term_state.label == "dev-alp"
-    assert !state.term_state.visible_lines()[0u64].contains("STALE_BYTES")
+    assert !state.term_state.term.row_text(0u64).contains("STALE_BYTES")
 
     // Active session status & chunk apply cleanly.
     apply_backend_event(mut state, BackendEvent.TermStatus { session_id: sid2, open: true, connected: true, label: "dev-alp" })
     apply_backend_event(mut state, BackendEvent.TermChunk { session_id: sid2, reset: true, bytes: std.bytes.of_str("FRESH_OK") })
     assert !state.term_state.connecting && state.term_state.connected
-    assert state.term_state.visible_lines()[0u64].trim() == "FRESH_OK"
+    assert state.term_state.term.row_text(0u64).trim() == "FRESH_OK"
 
     // 3. Stale log stream chunks from a previous stream_id on the SAME container are dropped.
     update_app(mut state, GuiMsg.OpenContainerLogs("abcdef1234567890"), mut cmds, mut out)

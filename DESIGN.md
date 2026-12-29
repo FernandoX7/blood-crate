@@ -58,6 +58,24 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `status_danger_bg` | `#3D1A1EFF` | `#FDE8EAFF` | Error banner and destructive tint background |
 | `status_info` | `#38BDF8FF` | `#0B6DA3FF` | DNS, SSH, and informational badge ink |
 | `status_info_bg` | `#132E3DFF` | `#E3F4FDFF` | Informational banner background |
+| `term_cursor_bg` | `#E7ECF5FF` | `#E7ECF5FF` | High-contrast terminal cell cursor fill |
+| `term_cursor_fg` | `#0C0E12FF` | `#14171FFF` | Text glyph ink inside active terminal cursor cell |
+| `term_ansi_0` | `#2E3440FF` | `#2E3440FF` | ANSI 0 terminal black |
+| `term_ansi_1` | `#F87171FF` | `#F87171FF` | ANSI 1 terminal red |
+| `term_ansi_2` | `#34D399FF` | `#34D399FF` | ANSI 2 terminal green |
+| `term_ansi_3` | `#FBBF24FF` | `#FBBF24FF` | ANSI 3 terminal yellow |
+| `term_ansi_4` | `#60A5FAFF` | `#60A5FAFF` | ANSI 4 terminal blue |
+| `term_ansi_5` | `#C084FCFF` | `#C084FCFF` | ANSI 5 terminal magenta |
+| `term_ansi_6` | `#38BDF8FF` | `#38BDF8FF` | ANSI 6 terminal cyan |
+| `term_ansi_7` | `#D8DEE9FF` | `#D8DEE9FF` | ANSI 7 terminal white |
+| `term_ansi_8` | `#64748BFF` | `#64748BFF` | ANSI 8 terminal bright black |
+| `term_ansi_9` | `#FCA5A5FF` | `#FCA5A5FF` | ANSI 9 terminal bright red |
+| `term_ansi_10` | `#6EE7B7FF` | `#6EE7B7FF` | ANSI 10 terminal bright green |
+| `term_ansi_11` | `#FDE68AFF` | `#FDE68AFF` | ANSI 11 terminal bright yellow |
+| `term_ansi_12` | `#93C5FDFF` | `#93C5FDFF` | ANSI 12 terminal bright blue |
+| `term_ansi_13` | `#D8B4FEFF` | `#D8B4FEFF` | ANSI 13 terminal bright magenta |
+| `term_ansi_14` | `#7DD3FCFF` | `#7DD3FCFF` | ANSI 14 terminal bright cyan |
+| `term_ansi_15` | `#F8FAFCFF` | `#F8FAFCFF` | ANSI 15 terminal bright white |
 <!-- TOKENS:COLORS:END -->
 
 ## Typography Scale
@@ -127,6 +145,8 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `term_char_advance_pt` | `7.2` | Monospace terminal glyph advance width at 12 pt (`SF Mono`) |
 | `term_chrome_overhead_pt` | `132.0` | Combined terminal drawer header, hint, command bar, padding, and gaps |
 | `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
+| `term_underline_h` | `1.0` | Underline and strikethrough stroke height inside terminal grid |
+| `term_cursor_bar_w` | `2.0` | Bar and underline cursor stroke thickness inside terminal grid |
 | `snap_list_max_h` | `148.0` | Maximum vertical height of inline machine snapshot list before scrolling |
 <!-- TOKENS:METRICS:END -->
 
@@ -144,6 +164,7 @@ All spatial dimensions follow a 4 pt base grid in logical points (`pt`).
 | `opacity_full` | `1.0` | Fully opaque active element |
 | `opacity_hover` | `0.92` | Subtle hover feedback opacity |
 | `opacity_disabled` | `0.62` | Disabled control opacity |
+| `opacity_term_dim` | `0.58` | SGR dim attribute text opacity inside terminal grid |
 | `meter_warn_ratio` | `0.70` | Telemetry progress meter warning threshold ratio (0..1) |
 | `meter_danger_ratio` | `0.90` | Telemetry progress meter danger threshold ratio (0..1) |
 <!-- TOKENS:ELEVATION:END -->

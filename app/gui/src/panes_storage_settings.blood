@@ -1,6 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
+priv fn storage_cards_rev(state: AppState) -> u64 {
+    let st = state.snap.storage
+    let h = 14695981039346656037u64
+    h = rev_mix(h, if state.theme == ThemeMode.Dark { 1u64 } else { 2u64 })
+    h = rev_mix(h, if state.locale == bloodcrate_l10n.Locale.En { 1u64 } else { 2u64 })
+    h = rev_mix(h, st.total_allocated_bytes)
+    h = rev_mix(h, st.total_logical_bytes)
+    h = rev_mix(h, st.images_size)
+    h = rev_mix(h, st.containers_size)
+    h = rev_mix(h, st.volumes_size)
+    h = rev_mix(h, st.buildcache_size)
+    h = rev_mix(h, st.images_count)
+    h = rev_mix(h, st.containers_count)
+    rev_mix(h, st.volumes_count)
+}
+
 pub fn draw_storage_pane(
     mut v: ui.View<GuiMsg>,
     state: AppState,
@@ -35,12 +51,13 @@ pub fn draw_storage_pane(
         }
     }
 
-    let d_args: Vec<bloodcrate_l10n.L10nArg> = [
-        bloodcrate_l10n.arg("imgs", "${st.images_count}"),
-        bloodcrate_l10n.arg("ctrs", "${st.containers_count}"),
-        bloodcrate_l10n.arg("vols", "${st.volumes_count}"),
-    ]
-    v.row("cards", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+    let cards_rev = storage_cards_rev(state)
+    v.row_rev("cards", cards_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+        let d_args: Vec<bloodcrate_l10n.L10nArg> = [
+            bloodcrate_l10n.arg("imgs", "${st.images_count}"),
+            bloodcrate_l10n.arg("ctrs", "${st.containers_count}"),
+            bloodcrate_l10n.arg("vols", "${st.volumes_count}"),
+        ]
         draw_metric_card(
             mut v,
             "c_apfs",

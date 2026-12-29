@@ -173,9 +173,8 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
     let ts = TerminalSurfaceState.new()
     ts.reset_for("dev-alp")
     ts.feed_bytes(b"\x1b[32mREADY_VT\x1b[0m\r\nsecond")
-    let rows = ts.visible_lines()
-    assert rows[0u64].trim() == "READY_VT"
-    assert rows[1u64].trim() == "second"
+    assert ts.term.row_text(0u64).trim() == "READY_VT"
+    assert ts.term.row_text(1u64).trim() == "second"
 
     let zero_r = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let enter_ev = ui.InputEvent {
@@ -318,10 +317,10 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
         assert wp_opt is .Some(_)
         let .Some(wp) = wp_opt else { return }
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
-        let lwp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
-        defer bloodcrate_sys_darwin.close_wake_pipe(lwp)
-        let twp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
-        defer bloodcrate_sys_darwin.close_wake_pipe(twp)
+        let log_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move log_wake)
+        let term_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move term_wake)
 
         let cfg = BackendConfig {
             root_dir: "/tmp",
@@ -366,14 +365,18 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
                 run_daemon_worker(cfg.clone(), cmd_ch, es, win_vis, act_tab, stop_bg)
             }
             let l_t = fork {
+                let lw = log_wake.share()
+                defer GuiWakeSlot.release(move lw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, lwp.read_fd, es, stop_bg)
+                run_log_streamer(cfg.clone(), log_ch, lw, es, stop_bg)
             }
             let t_t = fork {
+                let tw = term_wake.share()
+                defer GuiWakeSlot.release(move tw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, twp.read_fd, es, stop_bg)
+                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_bg)
             }
 
             let csink = cmd_ch.sink()
@@ -381,9 +384,9 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             let tsink = term_ch.sink()
             let _ = csink.try_send(BackendCmd.SetClipboard { enabled: false })
             let _ = lsink.try_send(LogWorkerCmd.Start { stream_id: 1u64, container_id: "c10000000000" })
-            bloodcrate_sys_darwin.signal_wake_pipe(lwp.write_fd)
+            log_wake.wake()
             let _ = tsink.try_send(TermWorkerCmd.Open { session_id: 1u64, target: TerminalTarget.VmShell, rows: 14u16, cols: 80u16 })
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            term_wake.wake()
 
             let state = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
             state.log_stream_id = 1u64
@@ -419,7 +422,7 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
                 rows: 14u16,
                 cols: 96u16,
             })
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            term_wake.wake()
             let saw_ctr_exec = false
             let dl2 = std.perf.now_ns() + 3000000000u64
             while std.perf.now_ns() < dl2 && !saw_ctr_exec {
@@ -444,8 +447,8 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
 
             stop_bg.store(true, std.sync.Ordering.Release)
             stop_srv.store(true, std.sync.Ordering.Release)
-            bloodcrate_sys_darwin.signal_wake_pipe(lwp.write_fd)
-            bloodcrate_sys_darwin.signal_wake_pipe(twp.write_fd)
+            log_wake.wake()
+            term_wake.wake()
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
@@ -454,13 +457,9 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             std.tasks.Task.join_ok(move t_t)
             std.tasks.Task.join_ok(move srv_t)
 
-            assert saw_snap
-            assert saw_toast
-            assert saw_log
-            assert saw_term
-            assert saw_ctr_exec
+            assert saw_snap && saw_toast && saw_log && saw_term && saw_ctr_exec
             assert state.logs.lines.len() >= 1u64 && state.logs.lines[0u64] == "STREAM_OK_1"
-            assert state.term_state.visible_lines()[0u64].trim() == "CTR_EXEC_READY"
+            assert state.term_state.term.row_text(0u64).trim() == "CTR_EXEC_READY"
         }
     }
 }

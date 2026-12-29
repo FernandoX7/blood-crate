@@ -52,16 +52,15 @@ priv fn open_container_exec_stream(
 }
 
 /// Dedicated persistent-`Poller` worker driving interactive VM, Linux machine, and
-/// Docker container PTY sessions over `101 Switching Protocols` completely off the UI thread.
+/// Docker container PTY sessions over `101 Switching Protocols` with zero-FD `std.sys.Waker`.
 pub fn run_term_streamer(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<TermWorkerCmd>,
-    cmd_wake_rx: i32,
+    cmd_wake: GuiWakeSlot,
     ev_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
-    let wake_reg = Option<std.sys.Interest>.None
     let active_reg = Option<std.sys.Interest>.None
     let active_fd: i32 = -1i32
     let active_session_id: u64 = 0u64
@@ -74,19 +73,31 @@ pub fn run_term_streamer(
 
     defer {
         close_stream_sock(mut poller, mut active_fd, mut active_reg)
-        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.None)
+        cmd_wake.clear()
         close_poller_quiet(mut poller)
     }
-    if cmd_wake_rx >= 0i32 {
-        let _ = sync_stream_fd_interest(mut poller, cmd_wake_rx, STRM_TOK_WAKE, mut wake_reg, StreamWant.Read)
+    let has_waker = false
+    let w_opt = try { Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?) } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    if move w_opt is .Some(w) {
+        cmd_wake.set(move w)
+        has_waker = true
     }
 
+    let pending: Vec<TermWorkerCmd> = []
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let ch_closed = false
         let pending_resize = Option<(u16, u16)>.None
         while true {
             match cmd_ch.try_recv() {
-                .Ok(cmd) => match cmd.clone() {
+                .Ok(c) => pending.push(c.clone()),
+                .Err(.Empty) => break,
+                .Err(.Closed) => { ch_closed = true; break },
+            }
+        }
+        for i in 0u64..pending.len() {
+            match pending[i].clone() {
                     .Close => {
                         pending_resize = Option<(u16, u16)>.None
                         close_stream_sock(mut poller, mut active_fd, mut active_reg)
@@ -176,12 +187,10 @@ pub fn run_term_streamer(
                             },
                         }
                     },
-                },
-                .Err(.Empty) => break,
-                .Err(.Closed) => { ch_closed = true; break },
             }
         }
-        if ch_closed { break }
+        pending.clear()
+        if ch_closed || stop_flag.load(std.sync.Ordering.Acquire) { break }
 
         if pending_resize is .Some((rz_rows, rz_cols)) {
             if active_fd >= 0i32 {
@@ -193,29 +202,32 @@ pub fn run_term_streamer(
             }
         }
 
-        if active_fd >= 0i32 {
-            let mode = if !tx_buf.is_empty() { StreamWant.ReadWrite } else { StreamWant.Read }
-            if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, mode) {
-                close_stream_sock(mut poller, mut active_fd, mut active_reg)
-                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
-                    session_id: active_session_id,
-                    open: true,
-                    connected: false,
-                    label: active_label.clone(),
-                })
-                continue
+        if active_fd < 0i32 {
+            let ok = try {
+                pending.push(cmd_ch.recv()?)
+                true
+            } catch {
+                std.sync.ChannelClosed => false
             }
+            if !ok { break }
+            continue
         }
 
-        let wait_ns: u64 = if active_fd < 0i32 && cmd_wake_rx >= 0i32 {
-            1000000000u64
-        } else if cmd_wake_rx >= 0i32 {
-            100000000u64
-        } else {
-            20000000u64
+        let mode = if !tx_buf.is_empty() { StreamWant.ReadWrite } else { StreamWant.Read }
+        if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, mode) {
+            close_stream_sock(mut poller, mut active_fd, mut active_reg)
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                session_id: active_session_id,
+                open: true,
+                connected: false,
+                label: active_label.clone(),
+            })
+            continue
         }
+
+        let wait_opt = if has_waker { Option<u64>.None } else { Option<u64>.Some(20000000u64) }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+            std.sys.Poll.wait(mut poller, mut events, wait_opt)?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -224,9 +236,7 @@ pub fn run_term_streamer(
         let sock_r = false
         let sock_w = false
         for ev in events {
-            if ev.token.raw == STRM_TOK_WAKE {
-                bloodcrate_sys_darwin.drain_wake_pipe(cmd_wake_rx)
-            } else if ev.token.raw == STRM_TOK_SOCK {
+            if ev.token.raw == STRM_TOK_SOCK {
                 if ev.readable || ev.hangup || ev.error { sock_r = true }
                 if ev.writable { sock_w = true }
             }
