@@ -9,6 +9,7 @@ priv struct DnsStoreInner {
     guest_ipv4_be: u32 = bloodcrate_core.IPV4_LOOPBACK_BE,
     containers: Vec<bloodcrate_core.DnsContainerRecord> = [],
     machines: Vec<bloodcrate_core.DnsContainerRecord> = [],
+    waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
 }
 
 pub struct DnsZoneStore {
@@ -27,7 +28,50 @@ pub fn DnsZoneStore.share(s: DnsZoneStore) -> DnsZoneStore {
 
 pub fn DnsZoneStore.release(move s: DnsZoneStore) {
     let DnsZoneStore { state } = move s
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move state, |move st| {
+        let DnsStoreInner { waker, .. } = move st
+        match move waker {
+            .Some(w) => w.release(),
+            .None => (),
+        }
+    })
+}
+
+pub fn DnsZoneStore.set_waker(s: DnsZoneStore, move w: std.sys.Waker) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.waker, Option<std.sys.Waker>.Some(move w))
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn DnsZoneStore.clear_waker(s: DnsZoneStore) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.waker, Option<std.sys.Waker>.None)
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn DnsZoneStore.wake_shutdown(s: DnsZoneStore) {
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut st| {
+        if st.waker is .Some(w) {
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
+        }
+    })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
 }
 
 pub fn DnsZoneStore.set_port(s: DnsZoneStore, port: u16) {
@@ -169,6 +213,16 @@ pub fn run_dns_server(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let waker_opt = try {
+        Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    match move waker_opt {
+        .Some(w) => store.set_waker(move w),
+        .None => (),
+    }
+    defer store.clear_waker()
     let reg = try {
         std.sys.Poll.register_fd(mut poller, udp_fd.borrow(), std.sys.Token { raw: DNS_TOKEN }, std.sys.Interest.of(.Readable))?
         true
@@ -185,11 +239,19 @@ pub fn run_dns_server(
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(100000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.None)?
         } catch {
             std.sys.IoError { .. } => break
         }
-        if n_ev == 0u64 {
+        if n_ev == 0u64 || stop_flag.load(std.sync.Ordering.Acquire) {
+            continue
+        }
+        let dns_ready = for ev in events {
+            if ev.token.raw == DNS_TOKEN { break true }
+        } else {
+            false
+        }
+        if !dns_ready {
             continue
         }
         while !stop_flag.load(std.sync.Ordering.Acquire) {

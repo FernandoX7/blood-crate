@@ -66,7 +66,7 @@ test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
         let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(8u64)
         defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
         let pipe_ch = std.sync.Channel.new<PipeJob>(16u64)
-        defer std.sync.Channel.close_drain(move pipe_ch) { move _j => () }
+        defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
         let tty_cache = ContainerTtyCache.new()
@@ -92,12 +92,14 @@ test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
             let actor_t = fork { run_multi_stalled_actor(vmm_ch, host_fds) }
             let srv_t = fork {
                 let c = vmm_cli.share()
+                let hw = WakeSlot.new()
                 let pt = pipe_tbl.share()
                 let tc = tty_cache.share()
                 defer c.release()
+                defer hw.release()
                 defer pt.release()
                 defer tc.release()
-                run_unix_docker_server(sock_path, c, hs_ch, pipe_ch, pt, tc, ready_ch)
+                run_unix_docker_server(sock_path, c, hs_ch, hw, pipe_ch, pt, tc, ready_ch)
             }
             let fast_peer_t = fork {
                 let fp = std.os.from_raw(fast_peer_raw)
@@ -154,6 +156,7 @@ test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
                     }
                     handle.shutdown()
                     std.sync.Channel.close(pipe_ch)
+                    pipe_tbl.wake_reactor()
                     std.tasks.Task.join_ok(move pipe_t)
                     handle.release()
                     io_ok
@@ -350,6 +353,7 @@ test "hostsvc_bridge_forwards_ssh_agent_frames_over_unix_socket" {
             std.sys.Net.close_quiet(move tun_guest)
             stop.store(true, std.sync.Ordering.Release)
             std.sync.Channel.close(ch)
+            cfg.wake_bridge()
             std.tasks.Task.join_ok(move bridge_t)
             std.tasks.Task.join_ok(move agent_srv)
             assert ok

@@ -149,6 +149,7 @@ pub fn attach_hostsvc_tunnel_for_sup(
     sup: VmmSupervisor,
     vm_key: str,
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+    hostsvc_cfg: HostSvcConfig,
 ) -> bool needs {
     std.sys.Fs,
     std.sys.Net,
@@ -161,7 +162,10 @@ pub fn attach_hostsvc_tunnel_for_sup(
         .Ok(fd) => {
             let job = HostSvcTunnelJob { vm_key: vm_key.clone(), vsock_fd: move fd }
             match hostsvc_sink.try_send(move job) {
-                .Ok(()) => true,
+                .Ok(()) => {
+                    hostsvc_cfg.wake_bridge()
+                    true
+                },
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
                     close_hostsvc_tunnel_job(move item)
                     false

@@ -6,6 +6,67 @@ priv const MAX_RELAY_BUF: u64 = 65536u64
 priv const MAX_MUX_SESSIONS: u64 = 128u64
 priv const MUX_TOKEN_BASE: u64 = 100u64
 
+pub struct WakeSlot {
+    priv state: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+}
+
+pub fn WakeSlot.new() -> WakeSlot {
+    WakeSlot {
+        state: std.sync.Shared.new_mutex<Option<std.sys.Waker>>(Option<std.sys.Waker>.None),
+    }
+}
+
+pub fn WakeSlot.share(s: WakeSlot) -> WakeSlot {
+    WakeSlot { state: s.state.share() }
+}
+
+pub fn WakeSlot.release(move s: WakeSlot) {
+    let WakeSlot { state } = move s
+    std.sync.Shared.release_mutex_with(move state, |move opt| {
+        match move opt {
+            .Some(w) => w.release(),
+            .None => (),
+        }
+    })
+}
+
+pub fn WakeSlot.set(s: WakeSlot, move w: std.sys.Waker) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.Some(move w))
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn WakeSlot.clear(s: WakeSlot) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        std.mem.replace<Option<std.sys.Waker>>(mut slot, Option<std.sys.Waker>.None)
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn WakeSlot.wake(s: WakeSlot) {
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut slot| {
+        if slot is .Some(w) {
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
+        }
+    })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
+}
+
 pub linear struct MuxSession {
     pub left_fd: std.os.Fd,
     pub left_init: Vec<u8>,
@@ -233,15 +294,84 @@ priv fn step_mux_slot(
     }
 }
 
-/// Multiplexes up to 64 concurrent upgraded HTTP/1.1 hijack sessions (`attach`, `exec`, `session`, `grpc`, `shell`)
-/// on a single non-blocking `std.sys.Poll` reactor without blocking `PoolTasks` workers.
-pub fn run_relay_mux(ch: std.sync.Channel<MuxSession>) needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+priv fn admit_mux_session(
+    move sess: MuxSession,
+    mut slots: Vec<MuxSlot>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    let MuxSession { left_fd, left_init, right_fd, right_init } = move sess
+    let lraw = std.os.into_raw(move left_fd)
+    let rraw = std.os.into_raw(move right_fd)
+    if lraw < 0i32 || rraw < 0i32 {
+        if lraw >= 0i32 {
+            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
+        }
+        if rraw >= 0i32 {
+            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
+        }
+        return
+    }
+    let ltmp = std.os.from_raw(lraw)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(ltmp)
+    let _ = std.os.into_raw(move ltmp)
+    let rtmp = std.os.from_raw(rraw)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(rtmp)
+    let _ = std.os.into_raw(move rtmp)
+    let placed = for i in 0u64..slots.len() {
+        if !slots[i].active {
+            slots[i].active = true
+            slots[i].left_fd = lraw
+            slots[i].right_fd = rraw
+            slots[i].l2r.clear()
+            slots[i].r2l.clear()
+            if !left_init.is_empty() {
+                slots[i].l2r.push_bytes(left_init.view_of())
+            }
+            if !right_init.is_empty() {
+                slots[i].r2l.push_bytes(right_init.view_of())
+            }
+            slots[i].l_reg = Option<std.sys.Interest>.None
+            slots[i].r_reg = Option<std.sys.Interest>.None
+            slots[i].l_eof = false
+            slots[i].r_eof = false
+            slots[i].l_wclosed = false
+            slots[i].r_wclosed = false
+            break true
+        }
+    } else {
+        false
+    }
+    if !placed {
+        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
+        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
+    }
+}
+
+/// Multiplexes up to 128 concurrent upgraded HTTP/1.1 hijack sessions (`attach`, `exec`, `session`, `grpc`, `shell`)
+/// on a single non-blocking `std.sys.Poll` reactor using zero-FD `std.sys.Waker` with zero idle polling.
+pub fn run_relay_mux(
+    ch: std.sync.Channel<MuxSession>,
+    wake: WakeSlot,
+) needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return
     }
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
+    let w_res = try {
+        Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    match move w_res {
+        .Some(w) => {
+            wake.set(move w)
+            has_waker = true
+        },
+        .None => (),
+    }
+    defer wake.clear()
 
     let slots: Vec<MuxSlot> = Vec.with_capacity<MuxSlot>(MAX_MUX_SESSIONS)
     for _i in 0u64..MAX_MUX_SESSIONS {
@@ -254,54 +384,7 @@ pub fn run_relay_mux(ch: std.sync.Channel<MuxSession>) needs { std.sys.Net, std.
     while true {
         while !ch_closed {
             match ch.try_recv() {
-                .Ok(sess) => {
-                    let MuxSession { left_fd, left_init, right_fd, right_init } = move sess
-                    let lraw = std.os.into_raw(move left_fd)
-                    let rraw = std.os.into_raw(move right_fd)
-                    if lraw < 0i32 || rraw < 0i32 {
-                        if lraw >= 0i32 {
-                            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
-                        }
-                        if rraw >= 0i32 {
-                            bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
-                        }
-                        continue
-                    }
-                    let ltmp = std.os.from_raw(lraw)
-                    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(ltmp)
-                    let _ = std.os.into_raw(move ltmp)
-                    let rtmp = std.os.from_raw(rraw)
-                    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(rtmp)
-                    let _ = std.os.into_raw(move rtmp)
-                    let placed = for i in 0u64..slots.len() {
-                        if !slots[i].active {
-                            slots[i].active = true
-                            slots[i].left_fd = lraw
-                            slots[i].right_fd = rraw
-                            slots[i].l2r.clear()
-                            slots[i].r2l.clear()
-                            if !left_init.is_empty() {
-                                slots[i].l2r.push_bytes(left_init.view_of())
-                            }
-                            if !right_init.is_empty() {
-                                slots[i].r2l.push_bytes(right_init.view_of())
-                            }
-                            slots[i].l_reg = Option<std.sys.Interest>.None
-                            slots[i].r_reg = Option<std.sys.Interest>.None
-                            slots[i].l_eof = false
-                            slots[i].r_eof = false
-                            slots[i].l_wclosed = false
-                            slots[i].r_wclosed = false
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if !placed {
-                        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(lraw))
-                        bloodcrate_sys_darwin.close_owned_fd(std.os.from_raw(rraw))
-                    }
-                },
+                .Ok(sess) => admit_mux_session(move sess, mut slots),
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     ch_closed = true
@@ -349,10 +432,22 @@ pub fn run_relay_mux(ch: std.sync.Channel<MuxSession>) needs { std.sys.Net, std.
         if ch_closed && active_count == 0u64 {
             break
         }
+        if active_count == 0u64 {
+            let next_sess = try { Option<MuxSession>.Some(ch.recv()?) } catch {
+                std.sync.ChannelClosed => {
+                    ch_closed = true
+                    Option<MuxSession>.None
+                }
+            }
+            if move next_sess is .Some(sess) {
+                admit_mux_session(move sess, mut slots)
+            }
+            continue
+        }
 
-        let wait_ns: u64 = if active_count == 0u64 { 20000000u64 } else { 15000000u64 }
+        let wait_opt = if has_waker { Option<u64>.None } else { Option<u64>.Some(15000000u64) }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+            std.sys.Poll.wait(mut poller, mut events, wait_opt)?
         } catch {
             std.sys.IoError { .. } => break
         }

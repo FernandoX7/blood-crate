@@ -125,6 +125,8 @@ test "relay_mux_handles_large_1mb_backpressure" {
         }
         std.sync.Channel.close(mux_ch)
 
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
         scope {
             let t_left = fork {
                 pump_fd_duplex(raw_left_app, 0x3Au8, 0xC5u8, payload_bytes)
@@ -132,7 +134,7 @@ test "relay_mux_handles_large_1mb_backpressure" {
             let t_right = fork {
                 pump_fd_duplex(raw_right_app, 0xC5u8, 0x3Au8, payload_bytes)
             }
-            run_relay_mux(mux_ch)
+            run_relay_mux(mux_ch, mux_wake)
             let ok_left = std.tasks.Task.join_ok(move t_left)
             let ok_right = std.tasks.Task.join_ok(move t_right)
             assert ok_left
@@ -238,8 +240,10 @@ test "relay_mux_epipe_and_half_close_do_not_spin" {
             },
         }
         std.sync.Channel.close(ch1)
+        let w1 = WakeSlot.new()
+        defer w1.release()
         let t0 = std.perf.now_ns()
-        run_relay_mux(ch1)
+        run_relay_mux(ch1, w1)
         let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
         std.sys.Net.close_quiet(move left_peer)
         assert elapsed_ms < 250u64
@@ -271,10 +275,12 @@ test "relay_mux_epipe_and_half_close_do_not_spin" {
             },
         }
         std.sync.Channel.close(ch2)
+        let w2 = WakeSlot.new()
+        defer w2.release()
         scope {
             let right_task = fork { run_hc_right(raw_hc_right) }
             let left_task = fork { run_hc_left(raw_hc_left) }
-            run_relay_mux(ch2)
+            run_relay_mux(ch2, w2)
             let rok = std.tasks.Task.join_ok(move right_task)
             let lok = std.tasks.Task.join_ok(move left_task)
             assert rok
@@ -301,8 +307,10 @@ test "relay_mux_drops_invalid_fd_immediately" {
             },
         }
         std.sync.Channel.close(ch)
+        let w3 = WakeSlot.new()
+        defer w3.release()
         let t0 = std.perf.now_ns()
-        run_relay_mux(ch)
+        run_relay_mux(ch, w3)
         let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
         assert elapsed_ms < 250u64
     }

@@ -440,8 +440,15 @@ pub fn run_guest_reactor(
         sync_exec_slots(mut poller, mut exec_slots)
         sync_hostsvc(mut poller, mut hs)
 
+        let fast_pty = for i in 0u64..relays.len() {
+            if relays[i].active && relays[i].relay_kind == RELAY_PTY && relays[i].l_eof && !relays[i].r_wclosed { break true }
+        } else { false }
+        let fast_exec = !fast_pty && for i in 0u64..exec_slots.len() {
+            if exec_slots[i].active && exec_slots[i].started && !exec_slots[i].child_exited && exec_slots[i].out_eof && exec_slots[i].err_eof { break true }
+        } else { false }
+        let poll_wait_ns: u64 = if fast_pty || fast_exec { 20000000u64 } else { 500000000u64 }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(poll_wait_ns))?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -486,14 +493,8 @@ pub fn run_guest_reactor(
     }
 
     close_hostsvc_tunnel(mut poller, mut hs)
-    for i in 0u64..exec_slots.len() {
-        close_exec_slot(mut poller, mut exec_slots[i])
-    }
-    for i in 0u64..rpc_slots.len() {
-        close_rpc_slot(mut poller, mut rpc_slots[i])
-    }
-    for i in 0u64..relays.len() {
-        close_relay_slot(mut poller, mut relays[i])
-    }
+    for i in 0u64..exec_slots.len() { close_exec_slot(mut poller, mut exec_slots[i]) }
+    for i in 0u64..rpc_slots.len() { close_rpc_slot(mut poller, mut rpc_slots[i]) }
+    for i in 0u64..relays.len() { close_relay_slot(mut poller, mut relays[i]) }
     0u8
 }

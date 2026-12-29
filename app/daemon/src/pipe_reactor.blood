@@ -3,30 +3,7 @@ namespace bloodcrate_daemon
 
 priv const MAX_PIPE_SLOTS: u64 = 64u64
 priv const PIPE_TOKEN_BASE: u64 = 900u64
-priv const PIPE_TIMEOUT_NS: u64 = 60000000000u64
 priv const PIPE_CHUNK_LIMIT: u64 = 16384u64
-priv const PIPE_IDLE_WAIT_NS: u64 = 50000000u64
-
-priv fn upstream_headers_to_client_headers(head: UpstreamHead) -> http.ClientHeaders {
-    let h = http.ClientHeaders.new()
-    if !head.content_type.is_empty() {
-        let _ = try { h.set("Content-Type", head.content_type)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    for pair in head.headers {
-        let _ = try { h.append(pair.0, pair.1)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    move h
-}
 
 priv struct PipeSlot {
     active: bool = false,
@@ -51,39 +28,19 @@ priv struct PipeSlot {
 }
 
 priv fn close_pipe_slot(mut poller: std.sys.Poller, mut s: PipeSlot, pipe_tbl: DockerPipeTable) needs { std.sys.Net, std.sys.Poll } {
-    if !s.active {
-        return
-    }
-    if s.conn is .Some(cid) {
-        pipe_tbl.clear_cancelled(cid)
-    }
+    if !s.active { return }
+    if s.conn is .Some(cid) { pipe_tbl.clear_cancelled(cid) }
     let _ = sync_raw_fd_interest(mut poller, s.vsock_fd, 0u64, mut s.reg, false, false)
-    if s.vsock_fd >= 0i32 {
-        std.sys.Net.close_quiet(std.os.from_raw(s.vsock_fd))
-    }
-    s.active = false
-    s.conn = Option<http.ConnId>.None
-    s.meta = Option<http.RequestMeta>.None
-    s.vsock_fd = -1i32
-    s.phase = 0u8
-    s.head_sent = false
-    s.credit = false
-    s.upstream_eof = false
-    s.body_decoded_bytes = 0u64
-    s.tx.clear()
-    s.rx.clear()
-    s.body.clear()
-    s.head = UpstreamHead {}
-    s.dec = ChunkDecoder.new()
-    s.deadline_ns = 0u64
+    if s.vsock_fd >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(s.vsock_fd)) }
+    s.active = false; s.conn = Option<http.ConnId>.None; s.meta = Option<http.RequestMeta>.None
+    s.vsock_fd = -1i32; s.phase = 0u8; s.head_sent = false; s.credit = false
+    s.upstream_eof = false; s.body_decoded_bytes = 0u64; s.deadline_ns = 0u64
+    s.tx.clear(); s.rx.clear(); s.body.clear()
+    s.head = UpstreamHead {}; s.dec = ChunkDecoder.new()
 }
 
 priv fn fail_pipe_slot(
-    mut poller: std.sys.Poller,
-    mut s: PipeSlot,
-    status: u16,
-    pipe_tbl: DockerPipeTable,
-    handle: http.ServerHandle,
+    mut poller: std.sys.Poller, mut s: PipeSlot, status: u16, pipe_tbl: DockerPipeTable, handle: http.ServerHandle,
 ) needs { std.sys.Net, std.sys.Poll } {
     if s.conn is .Some(cid) {
         if !pipe_tbl.is_cancelled(cid) {
@@ -91,12 +48,7 @@ priv fn fail_pipe_slot(
                 pipe_tbl.push_action(http.PipeAction.Abort { conn: cid })
                 handle.wake()
             } else if s.meta is .Some(m) {
-                pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                    conn: cid,
-                    meta: m,
-                    status,
-                    head_only: s.head_only,
-                })
+                pipe_tbl.push_action(http.PipeAction.OpenFailed { conn: cid, meta: m, status, head_only: s.head_only })
                 handle.wake()
             }
         }
@@ -110,13 +62,8 @@ priv fn open_pipe_head(mut s: PipeSlot, has_body: bool, pipe_tbl: DockerPipeTabl
             if s.meta is .Some(m) {
                 let headers = upstream_headers_to_client_headers(s.head)
                 pipe_tbl.push_action(http.PipeAction.OpenedHead {
-                    conn: cid,
-                    meta: m,
-                    status: s.head.status,
-                    headers: move headers,
-                    head_only: s.head_only,
-                    minor: s.minor,
-                    has_body,
+                    conn: cid, meta: m, status: s.head.status, headers: move headers,
+                    head_only: s.head_only, minor: s.minor, has_body,
                 })
                 s.head_sent = true
                 handle.wake()
@@ -131,12 +78,7 @@ priv fn emit_pipe_vec(mut s: PipeSlot, move chunk: Vec<u8>, done: bool, pipe_tbl
         if !pipe_tbl.is_cancelled(cid) {
             if s.meta is .Some(m) {
                 pipe_tbl.push_action(http.PipeAction.Chunk {
-                    conn: cid,
-                    meta: m,
-                    flight: s.flight,
-                    chunk: move chunk,
-                    done,
-                    minor: s.minor,
+                    conn: cid, meta: m, flight: s.flight, chunk: move chunk, done, minor: s.minor,
                 })
                 handle.wake()
             }
@@ -240,6 +182,14 @@ priv fn recv_pipe_once(vsock_fd: i32, mut tmp: std.bytes.Bytes, max_bytes: u64) 
     res
 }
 
+priv fn pipe_head_has_body(head: UpstreamHead, head_only: bool) -> bool {
+    !head_only
+        && head.status != 204u16
+        && head.status != 304u16
+        && !(head.status >= 100u16 && head.status < 200u16)
+        && !(head.content_length is .Some(0u64))
+}
+
 priv fn step_pipe_slot(
     ev: std.sys.PollEvent,
     mut poller: std.sys.Poller,
@@ -293,16 +243,9 @@ priv fn step_pipe_slot(
                     return
                 }
                 s.head = move up_head
-                let has_body = !s.head_only
-                    && s.head.status != 204u16
-                    && s.head.status != 304u16
-                    && !(s.head.status >= 100u16 && s.head.status < 200u16)
-                    && !(s.head.content_length is .Some(0u64))
+                let has_body = pipe_head_has_body(s.head, s.head_only)
                 open_pipe_head(mut s, has_body, pipe_tbl, handle)
-                if !has_body {
-                    close_pipe_slot(mut poller, mut s, pipe_tbl)
-                    return
-                }
+                if !has_body { close_pipe_slot(mut poller, mut s, pipe_tbl); return }
                 s.phase = 1u8
                 s.credit = false
                 return
@@ -332,14 +275,16 @@ priv fn step_pipe_slot(
 }
 
 priv fn admit_pipe_job(
-    job: PipeJob,
+    move job: PipeJob,
+    mut poller: std.sys.Poller,
     vmm_cli: VmmClient,
     pipe_tbl: DockerPipeTable,
     handle: http.ServerHandle,
     mut slots: Vec<PipeSlot>,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Poll } {
     if pipe_tbl.is_cancelled(job.conn) {
         pipe_tbl.clear_cancelled(job.conn)
+        close_pipe_job(move job)
         return
     }
     let free_idx: u64 = slots.len()
@@ -356,51 +301,69 @@ priv fn admit_pipe_job(
             status: 503u16,
             head_only: job.head_only,
         })
+        close_pipe_job(move job)
         handle.wake()
         return
     }
-    let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT)
-    let .Ok(vsock_fd) = move vsock_res else {
-        if !pipe_tbl.is_cancelled(job.conn) {
-            pipe_tbl.push_action(http.PipeAction.OpenFailed {
-                conn: job.conn,
-                meta: job.meta,
-                status: 503u16,
-                head_only: job.head_only,
-            })
-            handle.wake()
-        } else {
-            pipe_tbl.clear_cancelled(job.conn)
-        }
-        return
-    }
-    let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let PipeJob { conn, meta, flight, head_only, minor, req } = move job
     slots[free_idx].active = true
-    slots[free_idx].conn = Option<http.ConnId>.Some(job.conn)
-    slots[free_idx].meta = Option<http.RequestMeta>.Some(job.meta)
-    slots[free_idx].flight = job.flight
-    slots[free_idx].head_only = job.head_only
-    slots[free_idx].minor = job.minor
-    slots[free_idx].vsock_fd = std.os.into_raw(move vsock_fd)
-    slots[free_idx].phase = 0u8
+    slots[free_idx].conn = Option<http.ConnId>.Some(conn)
+    slots[free_idx].meta = Option<http.RequestMeta>.Some(meta)
+    slots[free_idx].flight = flight
+    slots[free_idx].head_only = head_only
+    slots[free_idx].minor = minor
     slots[free_idx].head_sent = false
     slots[free_idx].credit = false
     slots[free_idx].upstream_eof = false
     slots[free_idx].body_decoded_bytes = 0u64
     slots[free_idx].tx.clear()
-    slots[free_idx].tx.push_bytes(job.req_wire.view_of())
     slots[free_idx].rx.clear()
     slots[free_idx].body.clear()
     slots[free_idx].head = UpstreamHead {}
     slots[free_idx].dec = ChunkDecoder.new()
     slots[free_idx].reg = Option<std.sys.Interest>.None
-    slots[free_idx].deadline_ns = std.perf.now_ns() + PIPE_TIMEOUT_NS
-    let _ = flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx)
+
+    match move req {
+        .Fresh { req_wire, head_timeout_ns } => {
+            let vsock_res = vmm_cli.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT)
+            let .Ok(vsock_fd) = move vsock_res else {
+                slots[free_idx].active = false
+                slots[free_idx].conn = Option<http.ConnId>.None
+                slots[free_idx].meta = Option<http.RequestMeta>.None
+                if !pipe_tbl.is_cancelled(conn) {
+                    pipe_tbl.push_action(http.PipeAction.OpenFailed { conn, meta, status: 503u16, head_only })
+                    handle.wake()
+                } else {
+                    pipe_tbl.clear_cancelled(conn)
+                }
+                return
+            }
+            let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+            slots[free_idx].vsock_fd = std.os.into_raw(move vsock_fd)
+            slots[free_idx].phase = 0u8
+            slots[free_idx].tx.push_bytes(req_wire.view_of())
+            let timeout = if head_timeout_ns > 0u64 { head_timeout_ns } else { PIPE_HEAD_TIMEOUT_NS }
+            slots[free_idx].deadline_ns = std.perf.now_ns() + timeout
+            if !flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx) {
+                fail_pipe_slot(mut poller, mut slots[free_idx], 502u16, pipe_tbl, handle)
+            }
+        },
+        .Preopened { raw_fd, head, trailing } => {
+            slots[free_idx].vsock_fd = raw_fd
+            slots[free_idx].head = move head
+            if !trailing.is_empty() { slots[free_idx].rx.push_bytes(trailing.view_of()) }
+            let has_body = pipe_head_has_body(slots[free_idx].head, head_only)
+            open_pipe_head(mut slots[free_idx], has_body, pipe_tbl, handle)
+            if !has_body { close_pipe_slot(mut poller, mut slots[free_idx], pipe_tbl); return }
+            slots[free_idx].phase = 1u8
+            slots[free_idx].deadline_ns = 0u64
+        },
+    }
 }
 
 /// Single non-blocking `std.sys.Poll` reactor multiplexing up to 64 concurrent `Outcome.Pipe`
-/// streams (`/containers/{id}/logs`, `/events`, `POST /exec/{id}/start` `Detach: true`) with
-/// downstream-driven `PipeLane.refill` backpressure and instant `std.sys.Waker` wakeups.
+/// streams (`/images/create`, `/build`, `/containers/{id}/logs`, `/events`, `POST /exec/{id}/start`,
+/// and chunked responses) with downstream-driven `PipeLane.refill` backpressure and zero-FD `Waker`.
 pub fn run_pipe_reactor(
     ch: std.sync.Channel<PipeJob>,
     vmm_cli: VmmClient,
@@ -433,14 +396,16 @@ pub fn run_pipe_reactor(
 
     while true {
         while !ch_closed {
-            match ch.try_recv() {
-                .Ok(job) => admit_pipe_job(job, vmm_cli, pipe_tbl, handle, mut slots),
+            let next_try = ch.try_recv()
+            match move next_try {
+                .Ok(job) => admit_pipe_job(move job, mut poller, vmm_cli, pipe_tbl, handle, mut slots),
                 .Err(.Empty) => break,
                 .Err(.Closed) => { ch_closed = true; break },
             }
         }
         let now = std.perf.now_ns()
         let active_count: u64 = 0u64
+        let next_head_dl = Option<u64>.None
         for i in 0u64..slots.len() {
             if !slots[i].active {
                 continue
@@ -473,13 +438,39 @@ pub fn run_pipe_reactor(
                 fail_pipe_slot(mut poller, mut slots[i], 502u16, pipe_tbl, handle)
                 continue
             }
+            if !slots[i].head_sent {
+                let dl = slots[i].deadline_ns
+                next_head_dl = match next_head_dl {
+                    .None => Option<u64>.Some(dl),
+                    .Some(prev) => Option<u64>.Some(if dl < prev { dl } else { prev }),
+                }
+            }
             active_count = active_count + 1u64
         }
         if ch_closed && active_count == 0u64 {
             break
         }
+        if active_count == 0u64 {
+            let next_job = try { Option<PipeJob>.Some(ch.recv()?) } catch {
+                std.sync.ChannelClosed => {
+                    ch_closed = true
+                    Option<PipeJob>.None
+                }
+            }
+            if move next_job is .Some(job) {
+                admit_pipe_job(move job, mut poller, vmm_cli, pipe_tbl, handle, mut slots)
+            }
+            continue
+        }
+        let wait_timeout = match next_head_dl {
+            .None => Option<u64>.None,
+            .Some(dl) => {
+                let now2 = std.perf.now_ns()
+                Option<u64>.Some(if dl <= now2 { 0u64 } else { dl - now2 })
+            },
+        }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(PIPE_IDLE_WAIT_NS))?
+            std.sys.Poll.wait(mut poller, mut events, wait_timeout)?
         } catch {
             std.sys.IoError { .. } => break
         }

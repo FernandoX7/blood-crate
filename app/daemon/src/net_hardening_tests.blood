@@ -107,6 +107,7 @@ test "port_forwarder_recovers_automatically_when_conflict_clears" {
             }
 
             stop.store(true, std.sync.Ordering.Release)
+            store.notify_shutdown()
             std.sync.Channel.close(fwd_ch)
             std.tasks.Task.join_ok(move fwd_t)
             assert saw_conflict && recovered
@@ -147,8 +148,12 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(16u64)
         defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let hs_wake = WakeSlot.new()
+        defer hs_wake.release()
         let mux_ch = std.sync.Channel.new<MuxSession>(16u64)
         defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
         let vmm_ch = std.sync.Channel.new<VmmActorReq>(16u64)
         defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
         let tty_cache = ContainerTtyCache.new()
@@ -173,15 +178,23 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
                 let mch = std.sync.Channel.new<MachineActorReq>(1u64)
                 let mc = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
+                let hw = hs_wake.share()
+                let mw = mux_wake.share()
                 let tc = tty_cache.share()
                 defer c.release()
                 defer mc.release()
                 defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
+                defer hw.release()
+                defer mw.release()
                 defer tc.release()
-                run_upgrade_handshaker(hs_ch, c, mc, ms, tc)
+                run_upgrade_handshaker(hs_ch, c, mc, ms, hw, mw, tc)
             }
-            let mux_t = fork { run_relay_mux(mux_ch) }
+            let mux_t = fork {
+                let mw = mux_wake.share()
+                defer mw.release()
+                run_relay_mux(mux_ch, mw)
+            }
 
             let hs_sink = hs_ch.sink()
             defer std.sync.Sink.release(move hs_sink)
@@ -203,7 +216,7 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
                         req_wire: std.bytes.of_str("POST /exec/x/start HTTP/1.1\r\nHost: localhost\r\nUpgrade: tcp\r\n\r\n"),
                     }
                     match hs_sink.try_send(move job) {
-                        .Ok(()) => (),
+                        .Ok(()) => hs_wake.wake(),
                         .Err(.Full { item }) | .Err(.Closed { item }) => close_upgrade_handshake_job(move item),
                     }
                 }
@@ -222,7 +235,7 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
                     req_wire: [],
                 }
                 match hs_sink.try_send(move sh_job) {
-                    .Ok(()) => (),
+                    .Ok(()) => hs_wake.wake(),
                     .Err(.Full { item }) | .Err(.Closed { item }) => close_upgrade_handshake_job(move item),
                 }
 
@@ -252,13 +265,172 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
             }
 
             std.sync.Channel.close(hs_ch)
+            hs_wake.wake()
             vmm_cli.close_sink()
             std.sync.Channel.close(vmm_ch)
             std.sync.Channel.close(mux_ch)
+            mux_wake.wake()
             std.tasks.Task.join_ok(move hs_t)
             std.tasks.Task.join_ok(move mux_t)
             std.tasks.Task.join_ok(move actor_t)
             assert ok
         }
+    }
+}
+
+priv fn serve_mock_pipe_upstream(raw_peer: i32, reply: str) needs { std.sys.Net, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let fd = std.os.from_raw(raw_peer)
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = poll_read_exact(fd, 16u64, 2500u64)
+    let _ = try { send_all_blocking(fd, reply)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "worker_pipe_unified_streams_images_build_and_chunked_catchall" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 913u64) % 1000000u64
+        let sock_path = "/tmp/bc-upipe-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(sock_path)
+        defer { let _ = remove_sock_quiet(sock_path) }
+
+        let fds: Vec<i32> = []
+        let peers: Vec<i32> = []
+        for _i in 0u64..3u64 {
+            let (h, p) = std.sys.Unix.pair_nonblocking()?
+            fds.push(std.os.into_raw(move h))
+            peers.push(std.os.into_raw(move p))
+        }
+        let p1 = peers[0u64]
+        let p2 = peers[1u64]
+        let p3 = peers[2u64]
+
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(8u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, vmm_ch.sink())
+        defer vmm_cli.release()
+        let machine_ch = std.sync.Channel.new<MachineActorReq>(4u64)
+        defer std.sync.Channel.close_drain(move machine_ch) { move r => close_machine_actor_req(move r) }
+        let machines_cli = MachineClient.new(machine_ch.sink())
+        defer machines_cli.release()
+        let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(4u64)
+        defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let hs_wake = WakeSlot.new()
+        defer hs_wake.release()
+        let pipe_ch = std.sync.Channel.new<PipeJob>(16u64)
+        defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
+        let pipe_tbl = DockerPipeTable.new()
+        defer pipe_tbl.release()
+        let upgrades = PendingUpgradeTable.new()
+        defer upgrades.release()
+        let tty_cache = ContainerTtyCache.new()
+        defer tty_cache.release()
+        let ports_store = PortForwardStore.new()
+        defer ports_store.release()
+        let dns_store = DnsZoneStore.new()
+        defer dns_store.release()
+        let hostsvc_cfg = HostSvcConfig.new("", false)
+        defer hostsvc_cfg.release()
+        let wpool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64 },
+            workers: 2u64,
+            max_response_bytes: 1048576u64,
+        })?
+        defer wpool.release()
+        let (server, handle) = http.BoundServer.bind_unix(sock_path, http.ServerConfig {})?
+        defer handle.release()
+
+        let cli_w = vmm_cli.share()
+        let mac_w = machines_cli.share()
+        let pt_w = pipe_tbl.share()
+        let tc_w = tty_cache.share()
+        let ps_w = ports_store.share()
+        let ds_w = dns_store.share()
+        let hsc_w = hostsvc_cfg.share()
+        let h_w = handle.share()
+        let h_ex = handle.share()
+        let hs_sink = hs_ch.sink()
+        defer std.sync.Sink.release(move hs_sink)
+        let pipe_sink = pipe_ch.sink()
+        defer std.sync.Sink.release(move pipe_sink)
+
+        provide {
+            DockerWorkerHandler(cli_w, mac_w, pt_w, tc_w, ps_w, ds_w, hsc_w, h_w, bloodcrate_l10n.Locale.En),
+            http.SseHub.None,
+        } {
+            scope {
+                let actor_t = fork { run_multi_stalled_actor(vmm_ch, fds) }
+                let w_t = fork { let wp = wpool.share(); defer wp.release(); wp.run() }
+                let pipe_t = fork {
+                    let c = vmm_cli.share()
+                    let pt = pipe_tbl.share()
+                    let h = handle.share()
+                    defer c.release(); defer pt.release(); defer h.release()
+                    run_pipe_reactor(pipe_ch, c, pt, h)
+                }
+                let p1_t = fork { serve_mock_pipe_upstream(p1, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nPULL_OK_1\r\n0\r\n\r\n") }
+                let p2_t = fork { serve_mock_pipe_upstream(p2, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nA\r\nBUILD_OK_2\r\n0\r\n\r\n") }
+                let p3_t = fork { serve_mock_pipe_upstream(p3, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nA\r\nSTATS_OK_3\r\n0\r\n\r\n") }
+                let cli_t = fork {
+                    let h_cli = handle.share()
+                    defer h_cli.release()
+                    let res = try {
+                        let c1 = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move c1)
+                        send_all_blocking(c1, "POST /v1.45/images/create?fromImage=alpine HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+                        let r1 = std.text.from_utf8_lossy(recv_until_eof_or_len(c1, 4096u64)?.view_of())
+
+                        let c2 = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move c2)
+                        send_all_blocking(c2, "POST /v1.45/build?t=demo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 4\r\n\r\nTAR0")?
+                        let r2 = std.text.from_utf8_lossy(recv_until_eof_or_len(c2, 4096u64)?.view_of())
+
+                        let c3 = std.sys.Unix.connect(sock_path)?
+                        defer std.sys.Net.close_quiet(move c3)
+                        send_all_blocking(c3, "GET /v1.45/containers/c1/stats?stream=0 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                        let r3 = std.text.from_utf8_lossy(recv_until_eof_or_len(c3, 4096u64)?.view_of())
+
+                        r1.contains("200 OK") && r1.contains("PULL_OK_1")
+                            && r2.contains("200 OK") && r2.contains("BUILD_OK_2")
+                            && r3.contains("200 OK") && r3.contains("STATS_OK_3")
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    h_cli.shutdown()
+                    res
+                }
+                provide {
+                    DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, bloodcrate_l10n.Locale.En),
+                    http.Ticker.None,
+                    http.WorkerLane.FromPool(wpool),
+                    DockerPipeLane(pipe_tbl, pipe_sink),
+                } {
+                    let _ = try { server.run_unix()?; true } catch {
+                        std.sys.IoError { .. } => false,
+                        http.RouteConflict.Duplicate { .. }
+                        | http.RouteConflict.AmbiguousParam { .. }
+                        | http.RouteConflict.AmbiguousAffix { .. }
+                        | http.RouteConflict.DuplicateRouteId { .. }
+                        | http.RouteConflict.InvalidPattern { .. }
+                        | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+                    }
+                }
+                let ok = std.tasks.Task.join_ok(move cli_t)
+                wpool.close()
+                std.sync.Channel.close(pipe_ch)
+                pipe_tbl.wake_reactor()
+                vmm_cli.close_sink()
+                std.sync.Channel.close(vmm_ch)
+                std.tasks.Task.join_ok(move w_t)
+                std.tasks.Task.join_ok(move pipe_t)
+                std.tasks.Task.join_ok(move p1_t)
+                std.tasks.Task.join_ok(move p2_t)
+                std.tasks.Task.join_ok(move p3_t)
+                std.tasks.Task.join_ok(move actor_t)
+                assert ok
+            }
+        }
+        h_ex.release(); cli_w.release(); mac_w.release(); pt_w.release(); tc_w.release()
+        ps_w.release(); ds_w.release(); hsc_w.release(); h_w.release()
+        pipe_tbl.close_all()
     }
 }

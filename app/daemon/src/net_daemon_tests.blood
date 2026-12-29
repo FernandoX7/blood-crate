@@ -95,6 +95,7 @@ test "dns_udp_responder_resolves_bloodcrate_local_live" {
             }
 
             stop.store(true, std.sync.Ordering.Release)
+            store.wake_shutdown()
             std.tasks.Task.join_ok(move dns_task)
             assert ok
         }
@@ -149,6 +150,8 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
         defer std.sync.Channel.close_drain(move fwd_ch) { move j => close_fwd_accept_job(move j) }
         let mux_ch = std.sync.Channel.new<MuxSession>(8u64)
         defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
         let vmm_ch = std.sync.Channel.new<VmmActorReq>(8u64)
         defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
         let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, vmm_ch.sink())
@@ -176,11 +179,17 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
             let conn_t = fork {
                 let c = vmm_cli.share()
                 let ms = mux_ch.sink()
+                let mw = mux_wake.share()
                 defer c.release()
                 defer std.sync.Sink.release(move ms)
-                run_fwd_connector(fwd_ch, c, ms)
+                defer mw.release()
+                run_fwd_connector(fwd_ch, c, ms, mw)
             }
-            let mux_t = fork { run_relay_mux(mux_ch) }
+            let mux_t = fork {
+                let mw = mux_wake.share()
+                defer mw.release()
+                run_relay_mux(mux_ch, mw)
+            }
 
             let all_ok = try {
                 let bound_ok = false
@@ -237,10 +246,12 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
             }
 
             stop.store(true, std.sync.Ordering.Release)
+            store.notify_shutdown()
             std.sync.Channel.close(fwd_ch)
             vmm_cli.close_sink()
             std.sync.Channel.close(vmm_ch)
             std.sync.Channel.close(mux_ch)
+            mux_wake.wake()
             std.tasks.Task.join_ok(move fwd_t)
             std.tasks.Task.join_ok(move conn_t)
             std.tasks.Task.join_ok(move mux_t)
@@ -289,10 +300,16 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
 
         let mux_ch = std.sync.Channel.new<MuxSession>(8u64)
         defer std.sync.Channel.close_drain(move mux_ch) { move s => close_mux_session(move s) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
         let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(8u64)
         defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let hs_wake = WakeSlot.new()
+        defer hs_wake.release()
+        let mux_wake2 = WakeSlot.new()
+        defer mux_wake2.release()
         let pipe_ch = std.sync.Channel.new<PipeJob>(8u64)
-        defer std.sync.Channel.close_drain(move pipe_ch) { move _j => () }
+        defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
         let tty_cache = ContainerTtyCache.new()
@@ -325,25 +342,31 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
             let actor_t = fork { run_slow_mock_vmm_actor(vmm_ch, raw_up1, raw_up2) }
             let srv_t = fork {
                 let c = vmm_cli.share()
+                let hw = hs_wake.share()
                 let pt = pipe_tbl.share()
                 let tc = tty_cache.share()
                 defer c.release()
+                defer hw.release()
                 defer pt.release()
                 defer tc.release()
-                run_unix_docker_server(sock_path, c, hs_ch, pipe_ch, pt, tc, ready_ch)
+                run_unix_docker_server(sock_path, c, hs_ch, hw, pipe_ch, pt, tc, ready_ch)
             }
             let hs_t = fork {
                 let c = vmm_cli.share()
                 let mch = std.sync.Channel.new<MachineActorReq>(1u64)
                 let mc = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
+                let hw = hs_wake.share()
+                let mw = mux_wake2.share()
                 let tc = tty_cache.share()
                 defer c.release()
                 defer mc.release()
                 defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
+                defer hw.release()
+                defer mw.release()
                 defer tc.release()
-                run_upgrade_handshaker(hs_ch, c, mc, ms, tc)
+                run_upgrade_handshaker(hs_ch, c, mc, ms, hw, mw, tc)
             }
             let peer2_t = fork {
                 let p2 = std.os.from_raw(raw_peer2)
@@ -352,7 +375,11 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
                 poll_sleep_ms(250u64)
                 let _ = try { send_all_blocking(p2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?; true } catch { std.sys.IoError { .. } => false }
             }
-            let mux_t = fork { run_relay_mux(mux_ch) }
+            let mux_t = fork {
+                let mw = mux_wake2.share()
+                defer mw.release()
+                run_relay_mux(mux_ch, mw)
+            }
 
             let handle_opt = try { Option<http.ServerHandle>.Some(ready_ch.recv()?) } catch { std.sync.ChannelClosed => Option<http.ServerHandle>.None }
             let all_ok = match move handle_opt {
@@ -394,6 +421,7 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
                     }
                     handle.shutdown()
                     std.sync.Channel.close(pipe_ch)
+                    pipe_tbl.wake_reactor()
                     std.tasks.Task.join_ok(move pipe_t)
                     handle.release()
                     io_ok
@@ -402,10 +430,13 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
 
             std.sys.Net.close_quiet(std.os.from_raw(raw_peer1))
             std.sync.Channel.close(hs_ch)
+            hs_wake.wake()
             std.sync.Channel.close(pipe_ch)
+            pipe_tbl.wake_reactor()
             vmm_cli.close_sink()
             std.sync.Channel.close(vmm_ch)
             std.sync.Channel.close(mux_ch)
+            mux_wake2.wake()
             std.tasks.Task.join_ok(move peer2_t)
             std.tasks.Task.join_ok(move hs_t)
             std.tasks.Task.join_ok(move mux_t)

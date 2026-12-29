@@ -75,6 +75,7 @@ priv fn finish_hs_head(
     mut s: HandshakeSlot,
     end_idx: u64,
     mux_sink: std.sync.Sink<MuxSession>,
+    mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
     let head_res = parse_upstream_head(s.rx.view_range(0u64, end_idx))
@@ -107,7 +108,7 @@ priv fn finish_hs_head(
         right_init: std.bytes.Bytes.into_vec(move trailing),
     }
     match mux_sink.try_send(move sess) {
-        .Ok(()) => (),
+        .Ok(()) => mux_wake.wake(),
         .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
     }
 }
@@ -146,6 +147,7 @@ priv fn step_hs_slot(
     mut poller: std.sys.Poller,
     mut s: HandshakeSlot,
     mux_sink: std.sync.Sink<MuxSession>,
+    mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
     if !s.active {
@@ -191,7 +193,7 @@ priv fn step_hs_slot(
         }
         let _ = std.os.into_raw(move fd)
         if find_header_end(s.rx.view_of()) is .Some(end_idx) {
-            finish_hs_head(mut poller, mut s, end_idx, mux_sink, tty_cache)
+            finish_hs_head(mut poller, mut s, end_idx, mux_sink, mux_wake, tty_cache)
             return
         }
         if eof || failed || s.rx.len() >= HS_MAX_HEAD_BYTES {
@@ -209,6 +211,7 @@ priv fn admit_hs_job(
     vmm_cli: VmmClient,
     machines: MachineClient,
     mux_sink: std.sync.Sink<MuxSession>,
+    mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
     mut slots: Vec<HandshakeSlot>,
 ) needs { std.sys.Net } {
@@ -247,7 +250,7 @@ priv fn admit_hs_job(
             right_init: [],
         }
         match mux_sink.try_send(move sess) {
-            .Ok(()) => (),
+            .Ok(()) => mux_wake.wake(),
             .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
         }
         return
@@ -278,13 +281,15 @@ priv fn admit_hs_job(
     }
 }
 
-/// Non-blocking `std.sys.Poll` upgrade handshaker off the HTTP Exchange loop: multiplexes up to
-/// 64 concurrent upstream HTTP 101 handshakes so stalled guest handshakes never block new upgrades or `bcrate shell`.
+/// Event-driven upgrade handshaker off the HTTP Exchange loop: multiplexes up to 64 concurrent
+/// upstream HTTP 101 handshakes using zero-FD `std.sys.Waker` with zero idle polling.
 pub fn run_upgrade_handshaker(
     ch: std.sync.Channel<UpgradeHandshakeJob>,
     vmm_cli: VmmClient,
     machines: MachineClient,
     mux_sink: std.sync.Sink<MuxSession>,
+    hs_wake: WakeSlot,
+    mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
     let poller = try { std.sys.Poll.open()? } catch {
@@ -293,6 +298,20 @@ pub fn run_upgrade_handshaker(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let has_waker = false
+    let w_res = try {
+        Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    match move w_res {
+        .Some(w) => {
+            hs_wake.set(move w)
+            has_waker = true
+        },
+        .None => (),
+    }
+    defer hs_wake.clear()
     let slots: Vec<HandshakeSlot> = Vec.with_capacity<HandshakeSlot>(MAX_HANDSHAKE_SLOTS)
     for _i in 0u64..MAX_HANDSHAKE_SLOTS {
         slots.push(HandshakeSlot {})
@@ -303,7 +322,7 @@ pub fn run_upgrade_handshaker(
     while true {
         while !ch_closed {
             match ch.try_recv() {
-                .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, tty_cache, mut slots),
+                .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, mux_wake, tty_cache, mut slots),
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     ch_closed = true
@@ -314,6 +333,7 @@ pub fn run_upgrade_handshaker(
 
         let now = std.perf.now_ns()
         let active_count: u64 = 0u64
+        let earliest_dl = Option<u64>.None
         for i in 0u64..slots.len() {
             if !slots[i].active {
                 continue
@@ -327,6 +347,11 @@ pub fn run_upgrade_handshaker(
                 close_hs_slot(mut poller, mut slots[i], tty_cache)
                 continue
             }
+            let dl = slots[i].deadline_ns
+            earliest_dl = match earliest_dl {
+                .None => Option<u64>.Some(dl),
+                .Some(prev) => Option<u64>.Some(if dl < prev { dl } else { prev }),
+            }
             active_count = active_count + 1u64
         }
 
@@ -334,16 +359,31 @@ pub fn run_upgrade_handshaker(
             break
         }
         if active_count == 0u64 {
-            match ch.recv_timeout(50000000u64) {
-                .Ok(job) => admit_hs_job(move job, vmm_cli, machines, mux_sink, tty_cache, mut slots),
-                .Err(.Timeout) => (),
-                .Err(.Closed) => ch_closed = true,
+            let next_job = try { Option<UpgradeHandshakeJob>.Some(ch.recv()?) } catch {
+                std.sync.ChannelClosed => {
+                    ch_closed = true
+                    Option<UpgradeHandshakeJob>.None
+                }
+            }
+            if move next_job is .Some(job) {
+                admit_hs_job(move job, vmm_cli, machines, mux_sink, mux_wake, tty_cache, mut slots)
             }
             continue
         }
 
+        let wait_timeout = if has_waker {
+            match earliest_dl {
+                .None => Option<u64>.None,
+                .Some(dl) => {
+                    let now2 = std.perf.now_ns()
+                    Option<u64>.Some(if dl <= now2 { 0u64 } else { dl - now2 })
+                },
+            }
+        } else {
+            Option<u64>.Some(10000000u64)
+        }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(10000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, wait_timeout)?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -354,7 +394,7 @@ pub fn run_upgrade_handshaker(
             let tok = ev.token.raw
             if tok >= HS_TOKEN_BASE && tok < HS_TOKEN_BASE + MAX_HANDSHAKE_SLOTS {
                 let idx = tok - HS_TOKEN_BASE
-                step_hs_slot(ev, mut poller, mut slots[idx], mux_sink, tty_cache)
+                step_hs_slot(ev, mut poller, mut slots[idx], mux_sink, mux_wake, tty_cache)
             }
         }
     }

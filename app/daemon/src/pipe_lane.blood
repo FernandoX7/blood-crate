@@ -1,18 +1,42 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-pub struct PipeJob {
+pub const PIPE_HEAD_TIMEOUT_NS: u64 = 60000000000u64
+pub const PIPE_LONG_HEAD_TIMEOUT_NS: u64 = 300000000000u64
+
+pub enum PipePendingReq {
+    Fresh { req_wire: Vec<u8>, head_timeout_ns: u64 },
+    Preopened { raw_fd: i32, head: UpstreamHead, trailing: Vec<u8> },
+}
+
+pub linear struct PipeJob {
     pub conn: http.ConnId,
     pub meta: http.RequestMeta,
     pub flight: http.FlightId,
     pub head_only: bool,
     pub minor: u8,
-    pub req_wire: Vec<u8>,
+    pub req: PipePendingReq,
+}
+
+pub fn close_pipe_pending_req(move req: PipePendingReq) needs { std.sys.Net } {
+    match move req {
+        .Fresh { .. } => (),
+        .Preopened { raw_fd, .. } => {
+            if raw_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            }
+        },
+    }
+}
+
+pub fn close_pipe_job(move job: PipeJob) needs { std.sys.Net } {
+    let PipeJob { req, .. } = move job
+    close_pipe_pending_req(move req)
 }
 
 priv struct PipeTableInner {
     next_id: u64 = 1u64,
-    pending_reqs: Vec<(u64, Vec<u8>)> = [],
+    pending_reqs: Vec<(u64, PipePendingReq)> = [],
     done_actions: Vec<http.PipeAction> = [],
     cancelled: Vec<http.ConnId> = [],
     refills: Vec<http.ConnId> = [],
@@ -90,34 +114,79 @@ pub fn DockerPipeTable.clear_waker(t: DockerPipeTable) {
 }
 
 pub fn DockerPipeTable.wake_reactor(t: DockerPipeTable) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
+    let w_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
         if st.waker is .Some(w) {
-            w.wake()
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
         }
     })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
 }
 
 pub fn DockerPipeTable.register_req(t: DockerPipeTable, move req_wire: Vec<u8>) -> Option<http.FlightId> {
+    t.register_req_with_timeout(move req_wire, PIPE_HEAD_TIMEOUT_NS)
+}
+
+pub fn DockerPipeTable.register_req_with_timeout(
+    t: DockerPipeTable,
+    move req_wire: Vec<u8>,
+    head_timeout_ns: u64,
+) -> Option<http.FlightId> {
     std.sync.Shared.with_mutex(t.state, |mut st| {
         if st.pending_reqs.len() >= 128u64 {
             return Option<http.FlightId>.None
         }
         let fid = st.next_id
         st.next_id = st.next_id + 1u64
-        st.pending_reqs.push((fid, move req_wire))
+        st.pending_reqs.push((fid, PipePendingReq.Fresh { req_wire: move req_wire, head_timeout_ns }))
         Option<http.FlightId>.Some(http.FlightId.new(fid))
     })
 }
 
-pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Option<Vec<u8>> {
+pub fn DockerPipeTable.register_preopened(
+    t: DockerPipeTable,
+    move vsock_fd: std.os.Fd,
+    head: UpstreamHead,
+    move trailing: Vec<u8>,
+) -> Option<http.FlightId> needs { std.sys.Net } {
+    let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let raw_fd = std.os.into_raw(move vsock_fd)
+    let id_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
+        if st.pending_reqs.len() >= 128u64 {
+            return Option<u64>.None
+        }
+        let fid = st.next_id
+        st.next_id = st.next_id + 1u64
+        st.pending_reqs.push((fid, PipePendingReq.Preopened { raw_fd, head: head.clone(), trailing: move trailing }))
+        Option<u64>.Some(fid)
+    })
+    match id_opt {
+        .Some(fid) => Option<http.FlightId>.Some(http.FlightId.new(fid)),
+        .None => {
+            if raw_fd >= 0i32 {
+                std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+            }
+            Option<http.FlightId>.None
+        },
+    }
+}
+
+pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Option<PipePendingReq> {
     let fid = flight.raw()
     std.sync.Shared.with_mutex(t.state, |mut st| {
-        let found: Option<Vec<u8>> = Option<Vec<u8>>.None
-        let kept: Vec<(u64, Vec<u8>)> = []
-        let prev = std.mem.replace<Vec<(u64, Vec<u8>)>>(mut st.pending_reqs, [])
+        let found: Option<PipePendingReq> = Option<PipePendingReq>.None
+        let kept: Vec<(u64, PipePendingReq)> = []
+        let prev = std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.pending_reqs, [])
         for pair in move prev {
             if found is .None && pair.0 == fid {
-                found = Option<Vec<u8>>.Some(move pair.1)
+                found = Option<PipePendingReq>.Some(move pair.1)
             } else {
                 kept.push(move pair)
             }
@@ -127,8 +196,17 @@ pub fn DockerPipeTable.take_req(t: DockerPipeTable, flight: http.FlightId) -> Op
     })
 }
 
+pub fn DockerPipeTable.close_all(t: DockerPipeTable) needs { std.sys.Net } {
+    let drained = std.sync.Shared.with_mutex(t.state, |mut st| {
+        std.mem.replace<Vec<(u64, PipePendingReq)>>(mut st.pending_reqs, [])
+    })
+    for pair in move drained {
+        close_pipe_pending_req(move pair.1)
+    }
+}
+
 pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
-    std.sync.Shared.with_mutex(t.state, |mut st| {
+    let w_opt = std.sync.Shared.with_mutex(t.state, |mut st| {
         let _ = remove_conn_from_vec(mut st.refills, conn)
         let already = for c in st.cancelled {
             if c == conn { break true }
@@ -146,9 +224,18 @@ pub fn DockerPipeTable.mark_cancelled(t: DockerPipeTable, conn: http.ConnId) {
             st.cancelled.push(conn)
         }
         if st.waker is .Some(w) {
-            w.wake()
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
         }
     })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
 }
 
 pub fn DockerPipeTable.clear_cancelled(t: DockerPipeTable, conn: http.ConnId) {
@@ -173,8 +260,8 @@ pub fn DockerPipeTable.grant_refills(t: DockerPipeTable, conns: [http.ConnId]) -
     if conns.is_empty() {
         return false
     }
-    std.sync.Shared.with_mutex(t.state, |mut st| {
-        let added = false
+    let (added, w_opt) = std.sync.Shared.with_mutex(t.state, |mut st| {
+        let did_add = false
         for conn in conns {
             let skip = for c in st.cancelled {
                 if c == conn { break true }
@@ -204,14 +291,24 @@ pub fn DockerPipeTable.grant_refills(t: DockerPipeTable, conns: [http.ConnId]) -
                     st.refills = move trimmed
                 }
                 st.refills.push(conn)
-                added = true
+                did_add = true
             }
         }
-        if added && st.waker is .Some(w) {
-            w.wake()
+        let wk = if did_add && st.waker is .Some(w) {
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
         }
-        added
+        (did_add, move wk)
     })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
+    added
 }
 
 pub fn DockerPipeTable.take_refill(t: DockerPipeTable, conn: http.ConnId) -> bool {
@@ -240,12 +337,33 @@ pub fn DockerPipeTable.drain_actions(t: DockerPipeTable, mut out: Vec<http.PipeA
     }
 }
 
+pub fn upstream_headers_to_client_headers(head: UpstreamHead) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    if !head.content_type.is_empty() {
+        let _ = try { h.set("Content-Type", head.content_type)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false
+        }
+    }
+    for pair in head.headers {
+        let _ = try { h.append(pair.0, pair.1)?; true } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => false
+        }
+    }
+    move h
+}
+
 /// Reactor-facing `http.PipeLane` implementation delivering off-loop `PipeJob` completions cleanly
 /// with downstream-driven `refill` backpressure.
 pub layer DockerPipeLane(
     pipe_tbl: DockerPipeTable,
     pipe_sink: std.sync.Sink<PipeJob>,
-): http.PipeLane {
+): http.PipeLane needs { std.sys.Net } {
     fn is_active() -> bool { true }
     fn claim_reactor(_reactor_id: u64) -> bool { true }
     fn release_reactor(_reactor_id: u64, mut _poll: std.sys.Poller) {}
@@ -261,14 +379,17 @@ pub layer DockerPipeLane(
         head_only: bool,
         minor: u8,
     ) -> bool {
-        let .Some(req_wire) = pipe_tbl.take_req(flight) else { return false }
-        let job = PipeJob { conn, meta, flight, head_only, minor, req_wire: move req_wire }
+        let .Some(req) = pipe_tbl.take_req(flight) else { return false }
+        let job = PipeJob { conn, meta, flight, head_only, minor, req: move req }
         match pipe_sink.try_send(move job) {
             .Ok(()) => {
                 pipe_tbl.wake_reactor()
                 true
             },
-            .Err(.Full { .. }) | .Err(.Closed { .. }) => false,
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                close_pipe_job(move item)
+                false
+            },
         }
     }
     fn cancel(_reactor_id: u64, conn: http.ConnId) {

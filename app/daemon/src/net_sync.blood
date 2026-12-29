@@ -234,8 +234,10 @@ pub fn sync_network_once(
     dns_store.update_zone(guest_ip_be, move parsed.dns_records)
 }
 
-/// Periodically reconciles guest listening ports + container DNS names every 500 ms
-/// (or immediately when `PortForwardStore.trigger_sync()` fires on container lifecycle calls).
+priv const NET_SYNC_FALLBACK_NS: u64 = 2000000000u64
+
+/// Event-driven network reconciler woken immediately via `std.sync.WaitFlag` on
+/// `PortForwardStore.trigger_sync()` and daemon shutdown, with a 2000 ms idle fallback cadence.
 pub fn run_net_sync_loop(
     vmm_cli: VmmClient,
     ports_store: PortForwardStore,
@@ -248,7 +250,9 @@ pub fn run_net_sync_loop(
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let now = std.perf.now_ns()
         let cur_gen = ports_store.sync_generation()
-        let due = last_sync_ns == 0u64 || cur_gen != last_gen || (now >= last_sync_ns && (now - last_sync_ns) >= 500000000u64)
+        let due = last_sync_ns == 0u64
+            || cur_gen != last_gen
+            || (now >= last_sync_ns && (now - last_sync_ns) >= NET_SYNC_FALLBACK_NS)
         if due {
             let cur_ip = dns_store.guest_ipv4_be()
             let missing_ip = cur_ip == 0u32 || cur_ip == bloodcrate_core.IPV4_LOOPBACK_BE
@@ -260,6 +264,14 @@ pub fn run_net_sync_loop(
             }
             sync_network_once(vmm_cli, ports_store, dns_store, need_ip)
         }
-        poll_sleep_ms(50u64)
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        let after = std.perf.now_ns()
+        let next_due = last_sync_ns + NET_SYNC_FALLBACK_NS
+        let rem_ns = if after >= next_due { 0u64 } else { next_due - after }
+        if rem_ns > 0u64 {
+            ports_store.wait_sync_or_timeout(last_gen, rem_ns)
+        }
     }
 }

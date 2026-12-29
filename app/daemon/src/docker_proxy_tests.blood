@@ -61,6 +61,8 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let ch = std.sync.Channel.new<MuxSession>(8u64)
         defer std.sync.Channel.close_drain(move ch) { move s => close_mux_session(move s) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
         let sink = ch.sink()
         defer std.sync.Sink.release(move sink)
 
@@ -80,7 +82,9 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
 
         scope {
             let mux_task = fork {
-                run_relay_mux(ch)
+                let mw = mux_wake.share()
+                defer mw.release()
+                run_relay_mux(ch, mw)
             }
 
             let init_a = std.bytes.Bytes.new()
@@ -101,14 +105,14 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
             }
             let ok_send = true
             match sink.try_send(move s_a) {
-                .Ok(()) => (),
+                .Ok(()) => mux_wake.wake(),
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
                     close_mux_session(move item)
                     ok_send = false
                 },
             }
             match sink.try_send(move s_b) {
-                .Ok(()) => (),
+                .Ok(()) => mux_wake.wake(),
                 .Err(.Full { item }) | .Err(.Closed { item }) => {
                     close_mux_session(move item)
                     ok_send = false
@@ -142,6 +146,7 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
             }
 
             std.sync.Channel.close(ch)
+            mux_wake.wake()
             std.tasks.Task.join_ok(move mux_task)
             assert ok_send
             assert io_ok
@@ -202,34 +207,75 @@ test "pending_upgrade_table_reaps_abandoned_slots_without_exhaustion" {
     tbl.close_all()
 }
 
-test "pull_stream_cancel_on_close_reclaims_slot_and_closes_fd" {
+test "pipe_preopened_cancel_reclaims_slot_and_closes_fd" {
     provide { std.sys.Host } {
-        let pulls = PullStreamTable.new()
-        defer pulls.release()
+        let pipe_tbl = DockerPipeTable.new()
+        defer pipe_tbl.release()
         let first_flight = Option<http.FlightId>.None
-        for i in 1u64..=64u64 {
+        for i in 1u64..=128u64 {
             let (a, b) = std.sys.Unix.pair_nonblocking()?
             std.sys.Net.close_quiet(move b)
             let head = UpstreamHead { status: 200u16, is_chunked: true }
-            let reg = pulls.register(i, move a, head, std.bytes.Bytes.new())
+            let reg = pipe_tbl.register_preopened(move a, head, [])
             assert reg is .Some(_)
             if i == 1u64 {
                 first_flight = reg
             }
         }
-        // Table is now saturated; cancelling all 64 requests + draining reclaims every slot.
-        for i in 1u64..=64u64 {
-            pulls.cancel_request(i)
-        }
+        // Table is now saturated at 128 pending reqs; extra registration fails and closes fd cleanly.
+        let (extra_a, extra_b) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move extra_b)
+        assert pipe_tbl.register_preopened(move extra_a, UpstreamHead { status: 200u16, is_chunked: true }, []) is .None
         let .Some(flight) = first_flight else { assert false }
-        let out = std.bytes.Bytes.new()
-        assert pulls.step_pull(flight, mut out) == http.PullStep.Done
-        pulls.close_all()
+        let taken = pipe_tbl.take_req(flight)
+        assert taken is .Some(_)
+        if move taken is .Some(req) {
+            close_pipe_pending_req(move req)
+        }
+        pipe_tbl.close_all()
         let (a_next, b_next) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move b_next)
-        let reg_next = pulls.register(999u64, move a_next, UpstreamHead { status: 200u16, is_chunked: true }, std.bytes.Bytes.new())
+        let reg_next = pipe_tbl.register_preopened(move a_next, UpstreamHead { status: 200u16, is_chunked: true }, [])
         assert reg_next is .Some(_)
-        pulls.close_all()
+        pipe_tbl.close_all()
+    }
+}
+
+test "port_forward_store_wait_flag_wakes_immediately_on_trigger_and_shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let store = PortForwardStore.new()
+        defer store.release()
+        let g0 = store.sync_generation()
+        let t0 = std.perf.now_ns()
+        scope {
+            let waker_t = fork {
+                let s = store.share()
+                defer s.release()
+                poll_sleep_ms(15u64)
+                s.trigger_sync()
+            }
+            store.wait_sync_or_timeout(g0, 5000000000u64)
+            std.tasks.Task.join_ok(move waker_t)
+        }
+        let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+        assert store.sync_generation() == g0 + 1u64
+        assert dt_ms < 500u64
+
+        // Second wait on new generation wakes promptly on notify_shutdown().
+        let g1 = store.sync_generation()
+        let t1 = std.perf.now_ns()
+        scope {
+            let shut_t = fork {
+                let s = store.share()
+                defer s.release()
+                poll_sleep_ms(15u64)
+                s.notify_shutdown()
+            }
+            store.wait_sync_or_timeout(g1, 5000000000u64)
+            std.tasks.Task.join_ok(move shut_t)
+        }
+        let dt2_ms = (std.perf.now_ns() - t1) / 1000000u64
+        assert dt2_ms < 500u64
     }
 }
 

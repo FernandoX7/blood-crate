@@ -5,7 +5,6 @@ priv const MAX_HS_TUNNELS: u64 = 16u64
 priv const MAX_HS_CLIENTS: u64 = 32u64
 priv const HS_TUN_TOKEN_BASE: u64 = 1100u64
 priv const HS_CLI_TOKEN_BASE: u64 = 1200u64
-priv const HS_CLIP_WAKE_TOKEN: u64 = 1300u64
 priv const MAX_HS_BUF: u64 = 131072u64
 priv const CLIP_SET_TIMEOUT_NS: u64 = 10000000000u64
 
@@ -306,60 +305,52 @@ pub fn run_hostsvc_bridge(
     let clip_req_sink = clip_req_ch.sink()
     defer std.sync.Sink.release(move clip_req_sink)
 
-    let wake_rx_raw: i32 = -1i32
-    let wake_tx_raw: i32 = -1i32
-    let pair_opt = try { Option<(std.os.Fd, std.os.Fd)>.Some(std.sys.Unix.pair_nonblocking()?) } catch {
-        std.sys.IoError { .. } => Option<(std.os.Fd, std.os.Fd)>.None,
-    }
-    if move pair_opt is .Some((wrx, wtx)) {
-        wake_rx_raw = std.os.into_raw(move wrx)
-        wake_tx_raw = std.os.into_raw(move wtx)
-    }
-    defer {
-        if wake_rx_raw >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(wake_rx_raw)) }
-        if wake_tx_raw >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(wake_tx_raw)) }
-    }
-
     scope {
         let clip_task = fork {
             let c_cfg = cfg.share()
             let r_sink = clip_resp_ch.sink()
             defer c_cfg.release()
             defer std.sync.Sink.release(move r_sink)
-            run_clipboard_worker(clip_req_ch, r_sink, wake_tx_raw, c_cfg, stop_flag)
+            run_clipboard_worker(clip_req_ch, r_sink, c_cfg, stop_flag)
         }
-        run_hostsvc_poll_loop(ch, cfg, clip_req_sink, clip_resp_ch, wake_rx_raw, stop_flag)
+        run_hostsvc_poll_loop(ch, cfg, clip_req_sink, clip_resp_ch, stop_flag)
         std.sync.Channel.close(clip_req_ch)
         std.tasks.Task.join_ok(move clip_task)
     }
 }
 
-priv fn drain_clip_responses(
-    clip_resp_ch: std.sync.Channel<ClipWorkerResp>,
+priv fn admit_host_tunnel_job(
+    move job: HostSvcTunnelJob,
     mut poller: std.sys.Poller,
     mut tunnels: Vec<HostTunnelSlot>,
     mut clients: Vec<HostClientSlot>,
+    mut next_gen: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    while true {
-        match clip_resp_ch.try_recv() {
-            .Ok(resp) => {
-                if resp.tun_idx < tunnels.len()
-                    && tunnels[resp.tun_idx].active
-                    && tunnels[resp.tun_idx].gen == resp.tun_gen
-                {
-                    if resp.data is .Some(bytes) {
-                        if !bytes.is_empty() {
-                            bloodcrate_wire.encode_hostsvc_data(resp.conn_id, bytes.view_of(), mut tunnels[resp.tun_idx].tx)
-                        }
-                    }
-                    bloodcrate_wire.encode_hostsvc_close(resp.conn_id, mut tunnels[resp.tun_idx].tx)
-                    if !flush_hs_tx(tunnels[resp.tun_idx].fd, mut tunnels[resp.tun_idx].tx) {
-                        close_host_tunnel(mut poller, resp.tun_idx, mut tunnels, mut clients)
-                    }
-                }
-            },
-            .Err(.Empty) | .Err(.Closed) => break,
+    let HostSvcTunnelJob { vm_key, vsock_fd } = move job
+    for i in 0u64..tunnels.len() {
+        if tunnels[i].active && tunnels[i].vm_key == vm_key {
+            close_host_tunnel(mut poller, i, mut tunnels, mut clients)
         }
+    }
+    let free_idx: u64 = tunnels.len()
+    for i in 0u64..tunnels.len() {
+        if !tunnels[i].active {
+            free_idx = i
+            break
+        }
+    }
+    if free_idx < tunnels.len() {
+        let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        tunnels[free_idx].active = true
+        tunnels[free_idx].gen = next_gen
+        next_gen = next_gen + 1u64
+        tunnels[free_idx].vm_key = vm_key
+        tunnels[free_idx].fd = std.os.into_raw(move vsock_fd)
+        tunnels[free_idx].rx.clear()
+        tunnels[free_idx].tx.clear()
+        tunnels[free_idx].reg = Option<std.sys.Interest>.None
+    } else {
+        std.sys.Net.close_quiet(move vsock_fd)
     }
 }
 
@@ -368,30 +359,29 @@ priv fn run_hostsvc_poll_loop(
     cfg: HostSvcConfig,
     clip_req_sink: std.sync.Sink<ClipWorkerReq>,
     clip_resp_ch: std.sync.Channel<ClipWorkerResp>,
-    wake_rx_raw: i32,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return
     }
-    let wake_reg = Option<std.sys.Interest>.None
     defer {
-        if wake_rx_raw >= 0i32 {
-            let _ = sync_raw_fd_interest(mut poller, wake_rx_raw, HS_CLIP_WAKE_TOKEN, mut wake_reg, false, false)
-        }
         let _ = close_poller_quiet(mut poller)
     }
-    if wake_rx_raw >= 0i32 {
-        let _ = sync_raw_fd_interest(mut poller, wake_rx_raw, HS_CLIP_WAKE_TOKEN, mut wake_reg, true, false)
+    let waker_opt = try {
+        Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
     }
+    match move waker_opt {
+        .Some(w) => cfg.set_bridge_waker(move w),
+        .None => (),
+    }
+    defer cfg.clear_bridge_waker()
+
     let tunnels: Vec<HostTunnelSlot> = Vec.with_capacity<HostTunnelSlot>(MAX_HS_TUNNELS)
-    for _i in 0u64..MAX_HS_TUNNELS {
-        tunnels.push(HostTunnelSlot {})
-    }
+    for _i in 0u64..MAX_HS_TUNNELS { tunnels.push(HostTunnelSlot {}) }
     let clients: Vec<HostClientSlot> = Vec.with_capacity<HostClientSlot>(MAX_HS_CLIENTS)
-    for _i in 0u64..MAX_HS_CLIENTS {
-        clients.push(HostClientSlot {})
-    }
+    for _i in 0u64..MAX_HS_CLIENTS { clients.push(HostClientSlot {}) }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
     let ch_closed = false
     let next_gen: u64 = 1u64
@@ -400,47 +390,25 @@ priv fn run_hostsvc_poll_loop(
         drain_clip_responses(clip_resp_ch, mut poller, mut tunnels, mut clients)
         while !ch_closed {
             match ch.try_recv() {
-                .Ok(job) => {
-                    let HostSvcTunnelJob { vm_key, vsock_fd } = move job
-                    for i in 0u64..tunnels.len() {
-                        if tunnels[i].active && tunnels[i].vm_key == vm_key {
-                            close_host_tunnel(mut poller, i, mut tunnels, mut clients)
-                        }
-                    }
-                    let free_idx: u64 = tunnels.len()
-                    for i in 0u64..tunnels.len() {
-                        if !tunnels[i].active {
-                            free_idx = i
-                            break
-                        }
-                    }
-                    if free_idx < tunnels.len() {
-                        let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
-                        tunnels[free_idx].active = true
-                        tunnels[free_idx].gen = next_gen
-                        next_gen = next_gen + 1u64
-                        tunnels[free_idx].vm_key = vm_key
-                        tunnels[free_idx].fd = std.os.into_raw(move vsock_fd)
-                        tunnels[free_idx].rx.clear()
-                        tunnels[free_idx].tx.clear()
-                        tunnels[free_idx].reg = Option<std.sys.Interest>.None
-                    } else {
-                        std.sys.Net.close_quiet(move vsock_fd)
-                    }
-                },
+                .Ok(job) => admit_host_tunnel_job(move job, mut poller, mut tunnels, mut clients, mut next_gen),
                 .Err(.Empty) => break,
                 .Err(.Closed) => { ch_closed = true; break },
             }
         }
 
         let now_ns = std.perf.now_ns()
+        let next_clip_deadline = Option<u64>.None
         for i in 0u64..clients.len() {
-            if !clients[i].active {
-                continue
-            }
+            if !clients[i].active { continue }
             if clients[i].is_clip_set {
-                if now_ns >= clients[i].created_ns && (now_ns - clients[i].created_ns) >= CLIP_SET_TIMEOUT_NS {
+                let dl = clients[i].created_ns + CLIP_SET_TIMEOUT_NS
+                if now_ns >= dl {
                     close_host_client(mut poller, mut clients[i], mut tunnels, true)
+                } else {
+                    next_clip_deadline = match next_clip_deadline {
+                        .None => Option<u64>.Some(dl),
+                        .Some(prev) => Option<u64>.Some(if dl < prev { dl } else { prev }),
+                    }
                 }
                 continue
             }
@@ -458,9 +426,7 @@ priv fn run_hostsvc_poll_loop(
         }
         let active_t: u64 = 0u64
         for i in 0u64..tunnels.len() {
-            if !tunnels[i].active {
-                continue
-            }
+            if !tunnels[i].active { continue }
             let tw = !tunnels[i].tx.is_empty()
             if !sync_raw_fd_interest(mut poller, tunnels[i].fd, HS_TUN_TOKEN_BASE + i, mut tunnels[i].reg, true, tw) {
                 close_host_tunnel(mut poller, i, mut tunnels, mut clients)
@@ -471,9 +437,27 @@ priv fn run_hostsvc_poll_loop(
         if ch_closed && active_t == 0u64 {
             break
         }
-        let wait_ns: u64 = if active_t == 0u64 { 50000000u64 } else { 20000000u64 }
+        if active_t == 0u64 {
+            let next_job = try { Option<HostSvcTunnelJob>.Some(ch.recv()?) } catch {
+                std.sync.ChannelClosed => {
+                    ch_closed = true
+                    Option<HostSvcTunnelJob>.None
+                }
+            }
+            if move next_job is .Some(job) {
+                admit_host_tunnel_job(move job, mut poller, mut tunnels, mut clients, mut next_gen)
+            }
+            continue
+        }
+        let wait_timeout = match next_clip_deadline {
+            .None => Option<u64>.None,
+            .Some(dl) => {
+                let now2 = std.perf.now_ns()
+                Option<u64>.Some(if dl <= now2 { 0u64 } else { dl - now2 })
+            },
+        }
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+            std.sys.Poll.wait(mut poller, mut events, wait_timeout)?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -482,8 +466,7 @@ priv fn run_hostsvc_poll_loop(
         }
         for ev in events {
             let tok = ev.token.raw
-            if tok == HS_CLIP_WAKE_TOKEN {
-                drain_raw_wake(wake_rx_raw)
+            if tok == std.sys.WAKE_TOKEN.raw {
                 drain_clip_responses(clip_resp_ch, mut poller, mut tunnels, mut clients)
             } else if tok >= HS_TUN_TOKEN_BASE && tok < HS_TUN_TOKEN_BASE + MAX_HS_TUNNELS {
                 step_host_tunnel(ev, tok - HS_TUN_TOKEN_BASE, mut poller, cfg, clip_req_sink, mut tunnels, mut clients)

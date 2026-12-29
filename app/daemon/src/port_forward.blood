@@ -23,50 +23,168 @@ pub fn close_fwd_accept_job(move job: FwdAcceptJob) needs { std.sys.Net } {
 
 priv struct PortForwardInner {
     desired: Vec<bloodcrate_core.PortTarget> = [],
+    desired_gen: u64 = 0u64,
     active_ports: Vec<u16> = [],
     conflict_ports: Vec<u16> = [],
+    sync_gen: u64 = 0u64,
+    shutdown: bool = false,
+    sync_flag: std.sync.Shared<std.sync.WaitFlag>,
+    fwd_waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
+}
+
+priv fn targets_equal(a: [bloodcrate_core.PortTarget], b: [bloodcrate_core.PortTarget]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i].host_port != b[i].host_port
+            || a[i].guest_ipv4_be != b[i].guest_ipv4_be
+            || a[i].guest_port != b[i].guest_port
+            || a[i].ipv6_loopback != b[i].ipv6_loopback
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn release_wait_flag_shared(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move f, |move wf| wf.close())
 }
 
 pub struct PortForwardStore {
     priv state: std.sync.Shared<std.sync.Mutex<PortForwardInner>>,
-    priv sync_gen: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub fn PortForwardStore.new() -> PortForwardStore {
+    let wf = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     PortForwardStore {
-        state: std.sync.Shared.new_mutex<PortForwardInner>(PortForwardInner {}),
-        sync_gen: std.sync.Shared.new<std.sync.Atomic<u64>>(std.sync.Atomic.new<u64>(0u64)),
+        state: std.sync.Shared.new_mutex<PortForwardInner>(PortForwardInner {
+            sync_flag: move wf,
+        }),
     }
 }
 
 pub fn PortForwardStore.share(s: PortForwardStore) -> PortForwardStore {
-    PortForwardStore {
-        state: s.state.share(),
-        sync_gen: s.sync_gen.share(),
-    }
+    PortForwardStore { state: s.state.share() }
 }
 
 pub fn PortForwardStore.release(move s: PortForwardStore) {
-    let PortForwardStore { state, sync_gen } = move s
-    std.sync.Shared.release_mutex(move state)
-    sync_gen.release()
+    let PortForwardStore { state } = move s
+    std.sync.Shared.release_mutex_with(move state, |move st| {
+        let PortForwardInner { sync_flag, fwd_waker, .. } = move st
+        release_wait_flag_shared(move sync_flag)
+        if move fwd_waker is .Some(w) { w.release() }
+    })
+}
+
+pub fn PortForwardStore.set_fwd_waker(s: PortForwardStore, move w: std.sys.Waker) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.fwd_waker, Option<std.sys.Waker>.Some(move w))
+    })
+    if move prev is .Some(old) { old.release() }
+}
+
+pub fn PortForwardStore.clear_fwd_waker(s: PortForwardStore) {
+    let prev = std.sync.Shared.with_mutex(s.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.fwd_waker, Option<std.sys.Waker>.None)
+    })
+    if move prev is .Some(old) { old.release() }
 }
 
 pub fn PortForwardStore.trigger_sync(s: PortForwardStore) {
-    std.sync.Shared.with(s.sync_gen, |a| {
-        let cur = a.load(std.sync.Ordering.Acquire)
-        a.store(cur + 1u64, std.sync.Ordering.Release)
+    let flag = std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.sync_gen = st.sync_gen + 1u64
+        st.sync_flag.share()
     })
+    std.sync.Shared.with(flag, |wf| wf.notify_all())
+    release_wait_flag_shared(move flag)
+}
+
+pub fn PortForwardStore.notify_shutdown(s: PortForwardStore) {
+    let (flag, w_opt) = std.sync.Shared.with_mutex(s.state, |mut st| {
+        st.shutdown = true
+        let w = if st.fwd_waker is .Some(wk) {
+            Option<std.sys.Waker>.Some(wk.share())
+        } else {
+            Option<std.sys.Waker>.None
+        }
+        (st.sync_flag.share(), move w)
+    })
+    std.sync.Shared.with(flag, |wf| wf.notify_all())
+    release_wait_flag_shared(move flag)
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
+}
+
+pub fn PortForwardStore.wait_sync_or_timeout(s: PortForwardStore, seen_gen: u64, timeout_ns: u64) {
+    if timeout_ns == 0u64 {
+        return
+    }
+    let (wait_opt, old_opt) = std.sync.Shared.with_mutex(s.state, |mut st| {
+        if st.shutdown || st.sync_gen != seen_gen {
+            return (
+                Option<std.sync.Shared<std.sync.WaitFlag>>.None,
+                Option<std.sync.Shared<std.sync.WaitFlag>>.None,
+            )
+        }
+        let already_set = std.sync.Shared.with(st.sync_flag, |wf| wf.is_set())
+        let replaced = if already_set {
+            let fresh = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            Option<std.sync.Shared<std.sync.WaitFlag>>.Some(
+                std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(mut st.sync_flag, move fresh)
+            )
+        } else {
+            Option<std.sync.Shared<std.sync.WaitFlag>>.None
+        }
+        (Option<std.sync.Shared<std.sync.WaitFlag>>.Some(st.sync_flag.share()), move replaced)
+    })
+    match move old_opt {
+        .Some(old) => release_wait_flag_shared(move old),
+        .None => (),
+    }
+    match move wait_opt {
+        .Some(wf_sh) => {
+            let _ = std.sync.Shared.with(wf_sh, |wf| wf.wait_timeout(timeout_ns))
+            release_wait_flag_shared(move wf_sh)
+        },
+        .None => (),
+    }
 }
 
 pub fn PortForwardStore.sync_generation(s: PortForwardStore) -> u64 {
-    std.sync.Shared.with(s.sync_gen, |a| a.load(std.sync.Ordering.Acquire))
+    std.sync.Shared.with_mutex(s.state, |mut st| st.sync_gen)
+}
+
+pub fn PortForwardStore.desired_generation(s: PortForwardStore) -> u64 {
+    std.sync.Shared.with_mutex(s.state, |mut st| st.desired_gen)
 }
 
 pub fn PortForwardStore.set_desired(s: PortForwardStore, move targets: Vec<bloodcrate_core.PortTarget>) {
-    std.sync.Shared.with_mutex(s.state, |mut st| {
+    let w_opt = std.sync.Shared.with_mutex(s.state, |mut st| {
+        if targets_equal(st.desired.view_of(), targets.view_of()) {
+            return Option<std.sys.Waker>.None
+        }
         st.desired = move targets
+        st.desired_gen = st.desired_gen + 1u64
+        if st.fwd_waker is .Some(wk) {
+            Option<std.sys.Waker>.Some(wk.share())
+        } else {
+            Option<std.sys.Waker>.None
+        }
     })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
 }
 
 pub fn PortForwardStore.desired_snapshot(s: PortForwardStore) -> Vec<bloodcrate_core.PortTarget> {
@@ -156,6 +274,7 @@ pub fn run_fwd_connector(
     ch: std.sync.Channel<FwdAcceptJob>,
     vmm_cli: VmmClient,
     mux_sink: std.sync.Sink<MuxSession>,
+    mux_wake: WakeSlot,
 ) needs { std.sys.Net } {
     while true {
         let job = try { ch.recv()? } catch { std.sync.ChannelClosed => break }
@@ -180,7 +299,7 @@ pub fn run_fwd_connector(
                     right_init: [],
                 }
                 match mux_sink.try_send(move sess) {
-                    .Ok(()) => (),
+                    .Ok(()) => mux_wake.wake(),
                     .Err(.Full { item }) | .Err(.Closed { item }) => close_mux_session(move item),
                 }
             },
@@ -189,8 +308,8 @@ pub fn run_fwd_connector(
     }
 }
 
-/// Manages macOS `127.0.0.1:<port>` TCP forward listeners on one `std.sys.Poll` reactor:
-/// dynamically binds new targets, cleanly unbinds stopped targets, and tracks macOS port conflicts.
+/// Manages macOS `127.0.0.1:<port>` TCP forward listeners on one event-driven `std.sys.Poll` reactor:
+/// dynamically binds new targets, cleanly unbinds stopped targets, and wakes via zero-FD `std.sys.Waker`.
 pub fn run_port_forwarder(
     store: PortForwardStore,
     accept_sink: std.sync.Sink<FwdAcceptJob>,
@@ -204,6 +323,16 @@ pub fn run_port_forwarder(
     defer {
         let _ = close_poller_quiet(mut poller)
     }
+    let waker_opt = try {
+        Option<std.sys.Waker>.Some(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        std.sys.IoError { .. } => Option<std.sys.Waker>.None,
+    }
+    match move waker_opt {
+        .Some(w) => store.set_fwd_waker(move w),
+        .None => (),
+    }
+    defer store.clear_fwd_waker()
 
     let slots: Vec<BoundListenerSlot> = Vec.with_capacity<BoundListenerSlot>(MAX_FWD_LISTENERS)
     for _i in 0u64..MAX_FWD_LISTENERS {
@@ -211,118 +340,123 @@ pub fn run_port_forwarder(
     }
     let conflicts: Vec<ConflictEntry> = []
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(32u64)
+    let initialized = false
+    let last_desired_gen: u64 = 0u64
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let now_ns = std.perf.now_ns()
-        let desired = store.desired_snapshot()
-
-        // 1. Unbind listeners whose host_port disappeared, or refresh updated guest target metadata.
-        for i in 0u64..slots.len() {
-            if !slots[i].active {
-                continue
-            }
-            match find_target_by_host_port(desired.view_of(), slots[i].target.host_port) {
-                .Some(next_t) => slots[i].target = next_t,
-                .None => close_listener_slot(mut poller, mut slots[i]),
-            }
+        let cur_gen = store.desired_generation()
+        let conflict_due = for cp in conflicts {
+            if now_ns >= cp.next_retry_ns { break true }
+        } else {
+            false
         }
 
-        // 2. Drop conflicts for ports no longer requested so future containers can retry cleanly.
-        let next_conflicts: Vec<ConflictEntry> = []
-        for cp in conflicts {
-            if find_target_by_host_port(desired.view_of(), cp.port) is .Some(_) {
-                next_conflicts.push(cp)
-            }
-        }
-        conflicts = move next_conflicts
+        if !initialized || cur_gen != last_desired_gen || conflict_due {
+            let desired = store.desired_snapshot()
+            last_desired_gen = cur_gen
+            initialized = true
 
-        // 3. Bind newly requested ports and retry previously conflicted ports once backoff expires.
-        for t in desired {
-            let already = for i in 0u64..slots.len() {
-                if slots[i].active && slots[i].target.host_port == t.host_port {
-                    break true
-                }
-            } else {
-                false
-            }
-            if already {
-                continue
-            }
-            let conf_idx = find_conflict_idx(conflicts.view_of(), t.host_port)
-            if conf_idx is .Some(ci) {
-                if now_ns < conflicts[ci].next_retry_ns {
-                    continue
-                }
-            }
-            let free_idx: u64 = slots.len()
+            // 1. Unbind listeners whose host_port disappeared, or refresh updated guest target metadata.
             for i in 0u64..slots.len() {
-                if !slots[i].active {
-                    free_idx = i
-                    break
+                if !slots[i].active { continue }
+                match find_target_by_host_port(desired.view_of(), slots[i].target.host_port) {
+                    .Some(next_t) => slots[i].target = next_t,
+                    .None => close_listener_slot(mut poller, mut slots[i]),
                 }
             }
-            if free_idx == slots.len() {
-                break
+
+            // 2. Drop conflicts for ports no longer requested so future containers can retry cleanly.
+            let next_conflicts: Vec<ConflictEntry> = []
+            for cp in conflicts {
+                if find_target_by_host_port(desired.view_of(), cp.port) is .Some(_) {
+                    next_conflicts.push(cp)
+                }
             }
-            let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
-            let bind_res = try {
-                Result<std.os.Fd, u8>.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(t.host_port), opts)?)
-            } catch {
-                std.sys.IoError { .. } => Result<std.os.Fd, u8>.Err(1u8)
-            }
-            match move bind_res {
-                .Ok(lfd) => {
-                    let _ = try { std.sys.Net.set_nonblocking(lfd, true)?; true } catch { std.sys.IoError { .. } => false }
-                    let tok = FWD_TOKEN_BASE + free_idx
-                    let reg = try {
-                        std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false
-                    }
-                    if reg {
-                        slots[free_idx].active = true
-                        slots[free_idx].fd = std.os.into_raw(move lfd)
-                        slots[free_idx].target = t
-                        if conf_idx is .Some(_) {
-                            remove_conflict_port(mut conflicts, t.host_port)
+            conflicts = move next_conflicts
+
+            // 3. Bind newly requested ports and retry previously conflicted ports once backoff expires.
+            for t in desired {
+                let already = for i in 0u64..slots.len() {
+                    if slots[i].active && slots[i].target.host_port == t.host_port { break true }
+                } else {
+                    false
+                }
+                if already { continue }
+                let conf_idx = find_conflict_idx(conflicts.view_of(), t.host_port)
+                if conf_idx is .Some(ci) {
+                    if now_ns < conflicts[ci].next_retry_ns { continue }
+                }
+                let free_idx: u64 = slots.len()
+                for i in 0u64..slots.len() {
+                    if !slots[i].active { free_idx = i; break }
+                }
+                if free_idx == slots.len() { break }
+                let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
+                let bind_res = try {
+                    Result<std.os.Fd, u8>.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(t.host_port), opts)?)
+                } catch {
+                    std.sys.IoError { .. } => Result<std.os.Fd, u8>.Err(1u8)
+                }
+                match move bind_res {
+                    .Ok(lfd) => {
+                        let _ = try { std.sys.Net.set_nonblocking(lfd, true)?; true } catch { std.sys.IoError { .. } => false }
+                        let tok = FWD_TOKEN_BASE + free_idx
+                        let reg = try {
+                            std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
                         }
-                    } else {
-                        std.sys.Net.close_quiet(move lfd)
-                    }
-                },
-                .Err(_) => {
-                    if conf_idx is .Some(ci) {
-                        conflicts[ci].next_retry_ns = now_ns + CONFLICT_RETRY_INTERVAL_NS
-                    } else {
-                        conflicts.push(ConflictEntry {
-                            port: t.host_port,
-                            next_retry_ns: now_ns + CONFLICT_RETRY_INTERVAL_NS,
-                        })
-                        if log_conflicts {
-                            let p = t.host_port
-                            write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                        if reg {
+                            slots[free_idx].active = true
+                            slots[free_idx].fd = std.os.into_raw(move lfd)
+                            slots[free_idx].target = t
+                            if conf_idx is .Some(_) { remove_conflict_port(mut conflicts, t.host_port) }
+                        } else {
+                            std.sys.Net.close_quiet(move lfd)
                         }
-                    }
-                },
+                    },
+                    .Err(_) => {
+                        if conf_idx is .Some(ci) {
+                            conflicts[ci].next_retry_ns = now_ns + CONFLICT_RETRY_INTERVAL_NS
+                        } else {
+                            conflicts.push(ConflictEntry { port: t.host_port, next_retry_ns: now_ns + CONFLICT_RETRY_INTERVAL_NS })
+                            if log_conflicts {
+                                let p = t.host_port
+                                write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                            }
+                        }
+                    },
+                }
             }
+
+            // Publish active + conflict snapshot for status queries.
+            let active_out: Vec<u16> = []
+            for i in 0u64..slots.len() {
+                if slots[i].active { active_out.push(slots[i].target.host_port) }
+            }
+            let conflict_out: Vec<u16> = []
+            for cp in conflicts { conflict_out.push(cp.port) }
+            store.set_bound_state(move active_out, move conflict_out)
         }
 
-        // Publish active + conflict snapshot for status queries.
-        let active_out: Vec<u16> = []
-        for i in 0u64..slots.len() {
-            if slots[i].active {
-                active_out.push(slots[i].target.host_port)
+        let wait_timeout: Option<u64> = if conflicts.is_empty() {
+            Option<u64>.None
+        } else {
+            let earliest: u64 = conflicts[0u64].next_retry_ns
+            for i in 1u64..conflicts.len() {
+                if conflicts[i].next_retry_ns < earliest {
+                    earliest = conflicts[i].next_retry_ns
+                }
             }
+            let now2 = std.perf.now_ns()
+            let rem = if earliest <= now2 { 0u64 } else { earliest - now2 }
+            Option<u64>.Some(rem)
         }
-        let conflict_out: Vec<u16> = []
-        for cp in conflicts {
-            conflict_out.push(cp.port)
-        }
-        store.set_bound_state(move active_out, move conflict_out)
 
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, wait_timeout)?
         } catch {
             std.sys.IoError { .. } => break
         }
@@ -333,9 +467,7 @@ pub fn run_port_forwarder(
             let tok = ev.token.raw
             if tok >= FWD_TOKEN_BASE && tok < FWD_TOKEN_BASE + MAX_FWD_LISTENERS {
                 let idx = tok - FWD_TOKEN_BASE
-                if !slots[idx].active || slots[idx].fd < 0i32 {
-                    continue
-                }
+                if !slots[idx].active || slots[idx].fd < 0i32 { continue }
                 let ltmp = std.os.from_raw(slots[idx].fd)
                 while true {
                     let acc = try {
@@ -344,10 +476,7 @@ pub fn run_port_forwarder(
                         std.sys.IoError { .. } => Option<std.os.Fd>.None
                     }
                     let .Some(cli_fd) = move acc else { break }
-                    let job = FwdAcceptJob {
-                        client_fd: move cli_fd,
-                        target: slots[idx].target,
-                    }
+                    let job = FwdAcceptJob { client_fd: move cli_fd, target: slots[idx].target }
                     match accept_sink.try_send(move job) {
                         .Ok(()) => (),
                         .Err(.Full { item }) | .Err(.Closed { item }) => close_fwd_accept_job(move item),

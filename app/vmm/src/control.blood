@@ -456,7 +456,7 @@ pub fn serve_vmm_control_loop(
 
     while !console_eof {
         let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(250000000u64))?
+            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(2000000000u64))?
         } catch {
             std.sys.IoError { .. } => break
         }

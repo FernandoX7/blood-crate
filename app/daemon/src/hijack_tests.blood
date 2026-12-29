@@ -129,6 +129,7 @@ priv fn run_unix_docker_server(
     sock_path: str,
     vmm_cli: VmmClient,
     hs_ch: std.sync.Channel<UpgradeHandshakeJob>,
+    hs_wake: WakeSlot,
     pipe_ch: std.sync.Channel<PipeJob>,
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
@@ -138,8 +139,6 @@ priv fn run_unix_docker_server(
     defer std.sync.Sink.release(move hs_sink)
     let pipe_sink = pipe_ch.sink()
     defer std.sync.Sink.release(move pipe_sink)
-    let pulls = PullStreamTable.new()
-    defer pulls.release()
     let upgrades = PendingUpgradeTable.new()
     defer upgrades.release()
     let ports_store = PortForwardStore.new()
@@ -169,7 +168,7 @@ priv fn run_unix_docker_server(
     }
     defer handle.release()
     provide {
-        DockerExchange(vmm_cli, machines_cli, pulls, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, h_ex, bloodcrate_l10n.Locale.En),
+        DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, bloodcrate_l10n.Locale.En),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,
@@ -196,7 +195,7 @@ priv fn run_unix_docker_server(
     }
     h_ex.release()
     upgrades.close_all()
-    pulls.close_all()
+    pipe_tbl.close_all()
 }
 
 test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
@@ -214,7 +213,11 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
         let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(4u64)
         defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
         let pipe_ch = std.sync.Channel.new<PipeJob>(4u64)
-        defer std.sync.Channel.close_drain(move pipe_ch) { move _j => () }
+        defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
+        let mux_wake = WakeSlot.new()
+        defer mux_wake.release()
+        let hs_wake = WakeSlot.new()
+        defer hs_wake.release()
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
         let tty_cache = ContainerTtyCache.new()
@@ -237,31 +240,39 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
             }
             let srv_task = fork {
                 let cli_s = vmm_cli.share()
+                let hw_s = hs_wake.share()
                 let pt_s = pipe_tbl.share()
                 let tc_s = tty_cache.share()
                 defer cli_s.release()
+                defer hw_s.release()
                 defer pt_s.release()
                 defer tc_s.release()
-                run_unix_docker_server(sock_path, cli_s, hs_ch, pipe_ch, pt_s, tc_s, ready_ch)
+                run_unix_docker_server(sock_path, cli_s, hs_ch, hw_s, pipe_ch, pt_s, tc_s, ready_ch)
             }
             let hs_task = fork {
                 let cli_h = vmm_cli.share()
                 let mch = std.sync.Channel.new<MachineActorReq>(1u64)
                 let mc_h = MachineClient.new(mch.sink())
                 let ms = mux_ch.sink()
+                let hw_h = hs_wake.share()
+                let mw_h = mux_wake.share()
                 let tc_h = tty_cache.share()
                 defer cli_h.release()
                 defer mc_h.release()
                 defer std.sync.Channel.close_drain(move mch) { move r => close_machine_actor_req(move r) }
                 defer std.sync.Sink.release(move ms)
+                defer hw_h.release()
+                defer mw_h.release()
                 defer tc_h.release()
-                run_upgrade_handshaker(hs_ch, cli_h, mc_h, ms, tc_h)
+                run_upgrade_handshaker(hs_ch, cli_h, mc_h, ms, hw_h, mw_h, tc_h)
             }
             let guest_task = fork {
                 run_guest_echo(raw_guest)
             }
             let mux_task = fork {
-                run_relay_mux(mux_ch)
+                let mw = mux_wake.share()
+                defer mw.release()
+                run_relay_mux(mux_ch, mw)
             }
 
             let client_ok = try {
@@ -312,10 +323,13 @@ test "unix_socket_http_101_hijack_and_bidirectional_poll_tunnel" {
             }
 
             std.sync.Channel.close(hs_ch)
+            hs_wake.wake()
             std.sync.Channel.close(pipe_ch)
+            pipe_tbl.wake_reactor()
             vmm_cli.close_sink()
             std.sync.Channel.close(vmm_ch)
             std.sync.Channel.close(mux_ch)
+            mux_wake.wake()
             std.tasks.Task.join_ok(move hs_task)
             std.tasks.Task.join_ok(move mux_task)
             std.tasks.Task.join_ok(move guest_task)

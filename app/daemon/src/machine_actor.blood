@@ -65,6 +65,7 @@ priv fn run_start_op(
     machines_cli: MachineClient,
     dns_store: DnsZoneStore,
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+    hostsvc_cfg: HostSvcConfig,
 ) -> MachineActorReply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     if reap_dead_machines(mut running, cfg.vmm_enabled) {
         sync_running_views(running.view_of(), machines_cli, dns_store)
@@ -87,7 +88,7 @@ priv fn run_start_op(
         .Ok(()) => {
             let gip = if cfg.vmm_enabled { wait_machine_guest_ready(sup, 15000u64) } else { "" }
             sync_guest_clock_on_sup(sup)
-            let attached = if cfg.vmm_enabled { attach_hostsvc_tunnel_for_sup(sup, "m:${meta.name}", hostsvc_sink) } else { false }
+            let attached = if cfg.vmm_enabled { attach_hostsvc_tunnel_for_sup(sup, "m:${meta.name}", hostsvc_sink, hostsvc_cfg) } else { false }
             running.push(ManagedMachine {
                 name: meta.name.clone(), sup: move sup,
                 bal_state: bloodcrate_core.BalloonPolicyState { current_target_mib: meta.memory_mib, idle_shrink_ticks: 0u32 },
@@ -263,6 +264,7 @@ pub fn run_machine_actor(
     machines_cli: MachineClient,
     dns_store: DnsZoneStore,
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+    hostsvc_cfg: HostSvcConfig,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     machines_cli.set_root_dir(cfg.root_dir)
     let running: Vec<ManagedMachine> = []
@@ -270,7 +272,12 @@ pub fn run_machine_actor(
     let last_clock_ns = std.perf.now_ns()
 
     while true {
-        match ch.recv_timeout(500000000u64) {
+        let next_res = if running.is_empty() {
+            try { Result<MachineActorReq, std.sync.RecvTimeoutError>.Ok(ch.recv()?) } catch {
+                std.sync.ChannelClosed => Result<MachineActorReq, std.sync.RecvTimeoutError>.Err(.Closed)
+            }
+        } else { ch.recv_timeout(500000000u64) }
+        match move next_res {
             .Ok(req) => {
                 let MachineActorReq { op, reply } = move req
                 let epoch_s = (std.sys.Clock.wall().ns / 1000000000i64).to_u64()
@@ -298,7 +305,7 @@ pub fn run_machine_actor(
                             .Err(code) => MachineActorReply.Err { code },
                         }
                     },
-                    .Start { name } => run_start_op(cfg, name, mut running, machines_cli, dns_store, hostsvc_sink),
+                    .Start { name } => run_start_op(cfg, name, mut running, machines_cli, dns_store, hostsvc_sink, hostsvc_cfg),
                     .Stop { name } => match read_machine_meta(cfg.root_dir, name) {
                         .None => MachineActorReply.Err { code: "machine_not_found" },
                         .Some(meta) => {
@@ -457,7 +464,7 @@ pub fn run_machine_actor(
                 let sup_s = running[i].sup.share()
                 run_adaptive_balloon_tick(sup_s, mut running[i].bal_state)
                 if cfg.vmm_enabled && !running[i].hostsvc_attached {
-                    if attach_hostsvc_tunnel_for_sup(sup_s, "m:${running[i].name}", hostsvc_sink) {
+                    if attach_hostsvc_tunnel_for_sup(sup_s, "m:${running[i].name}", hostsvc_sink, hostsvc_cfg) {
                         running[i].hostsvc_attached = true
                         sync_guest_clock_on_sup(sup_s)
                     }

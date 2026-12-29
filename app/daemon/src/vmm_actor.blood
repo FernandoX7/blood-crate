@@ -211,6 +211,9 @@ pub fn run_vmm_actor(
     sup: VmmSupervisor,
     ch: std.sync.Channel<VmmActorReq>,
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
+    hostsvc_cfg: HostSvcConfig,
+    upgrades: PendingUpgradeTable,
+    tty_cache: ContainerTtyCache,
     locale: bloodcrate_l10n.Locale,
 ) needs {
     std.sys.Clock,
@@ -232,7 +235,7 @@ pub fn run_vmm_actor(
     let attached_gen: u64 = 0u64
     if cfg.enabled {
         sync_guest_clock_on_sup(sup)
-        if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+        if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) {
             attached_gen = sup.generation()
         }
     }
@@ -249,7 +252,7 @@ pub fn run_vmm_actor(
                                 bal_state.current_target_mib = cfg.memory_mib
                                 bal_state.idle_shrink_ticks = 0u32
                                 sync_guest_clock_on_sup(sup)
-                                if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+                                if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) {
                                     attached_gen = cur_gen
                                 }
                             }
@@ -262,7 +265,7 @@ pub fn run_vmm_actor(
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
                             sync_guest_clock_on_sup(sup)
-                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
+                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) { sup.generation() } else { 0u64 }
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
@@ -279,7 +282,7 @@ pub fn run_vmm_actor(
                             bal_state.current_target_mib = cfg.memory_mib
                             bal_state.idle_shrink_ticks = 0u32
                             sync_guest_clock_on_sup(sup)
-                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
+                            attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) { sup.generation() } else { 0u64 }
                             VmmActorReply.Ok
                         },
                         .Err(message) => VmmActorReply.Err { message },
@@ -306,7 +309,7 @@ pub fn run_vmm_actor(
                                     bal_state.current_target_mib = cfg.memory_mib
                                     bal_state.idle_shrink_ticks = 0u32
                                     sync_guest_clock_on_sup(sup)
-                                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
+                                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) { sup.generation() } else { 0u64 }
                                     VmmActorReply.TrimOk { bytes: 0u64 }
                                 },
                                 .Err(message) => VmmActorReply.Err { message },
@@ -328,8 +331,14 @@ pub fn run_vmm_actor(
                     bal_state.current_target_mib = cfg.memory_mib
                     bal_state.idle_shrink_ticks = 0u32
                     sync_guest_clock_on_sup(sup)
-                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) { sup.generation() } else { 0u64 }
+                    attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) { sup.generation() } else { 0u64 }
                     write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
+                }
+                if upgrades.has_active() {
+                    let reaped = upgrades.reap_stale(PENDING_UPGRADE_TTL_NS)
+                    for cid in reaped {
+                        tty_cache.end_attach(cid)
+                    }
                 }
             },
             .Err(.Closed) => break,
@@ -339,7 +348,7 @@ pub fn run_vmm_actor(
             last_balloon_ns = now
             run_adaptive_balloon_tick(sup, mut bal_state)
             let cur_gen = sup.generation()
-            if cur_gen > 0u64 && cur_gen != attached_gen && attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink) {
+            if cur_gen > 0u64 && cur_gen != attached_gen && attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) {
                 attached_gen = cur_gen
                 sync_guest_clock_on_sup(sup)
             }

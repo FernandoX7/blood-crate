@@ -229,27 +229,6 @@ pub fn build_reply_from_upstream(head: UpstreamHead, move body: Vec<u8>) -> http
     resp
 }
 
-pub fn build_pull_head_from_upstream(head: UpstreamHead) -> http.ResponseHead {
-    let out = http.ResponseHead.new(head.status)
-    if !head.content_type.is_empty() {
-        let _ = try { out.headers.set("Content-Type", head.content_type)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    for pair in head.headers {
-        let _ = try { out.headers.append(pair.0, pair.1)?; true } catch {
-            http.InvalidHeader.EmptyName
-            | http.InvalidHeader.BadNameByte { .. }
-            | http.InvalidHeader.BadValueByte { .. }
-            | http.InvalidHeader.EmptyBearerToken => false
-        }
-    }
-    out
-}
-
 pub fn build_101_response_head(proto: str, content_type: str) -> Option<http.ResponseHead> {
     let h = http.ResponseHead.new(101u16)
     let ok = try {

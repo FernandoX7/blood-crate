@@ -58,25 +58,30 @@ priv const RT_CATCH_DELETE: u32 = 93u32
 
 priv const MAX_DOCKER_REQ_BODY: u64 = 67108864u64
 
-priv fn is_streaming_route(route_id: u32, head: UpstreamHead, is_head: bool) -> bool {
-    if is_head || head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 {
-        return false
+priv fn is_long_pipe_route(route_id: u32) -> bool {
+    route_id == RT_IMAGES_CREATE || route_id == RT_V_IMAGES_CREATE || route_id == RT_BUILD || route_id == RT_V_BUILD
+}
+
+priv fn is_streaming_catchall_chunked(route_id: u32, head: UpstreamHead, is_head: bool) -> bool {
+    if is_head || !head.is_chunked || head.status < 200u16 || head.status >= 300u16 || head.status == 204u16 { return false }
+    !is_create_container_route(route_id) && route_id != RT_CONTAINERS_INSPECT && route_id != RT_V_CONTAINERS_INSPECT && !is_container_lifecycle_route(route_id)
+}
+
+priv fn make_pipe_outcome_with_timeout(
+    req: http.Request, pipe_tbl: DockerPipeTable, head_timeout_ns: u64, locale: bloodcrate_l10n.Locale,
+) -> http.Outcome {
+    let req_wire = build_upstream_http_request(
+        req.method(), req.path(), req.query(), raw_req_headers_slice(req), req.body_bytes(), false,
+    )
+    let .Some(flight) = pipe_tbl.register_req_with_timeout(std.bytes.Bytes.into_vec(move req_wire), head_timeout_ns) else {
+        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
     }
-    route_id == RT_IMAGES_CREATE
-        || route_id == RT_V_IMAGES_CREATE
-        || route_id == RT_BUILD
-        || route_id == RT_V_BUILD
-        || head.is_chunked
+    http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight }
 }
 
 priv fn make_pipe_outcome(req: http.Request, pipe_tbl: DockerPipeTable, locale: bloodcrate_l10n.Locale) -> http.Outcome {
     let req_wire = build_upstream_http_request(
-        req.method(),
-        req.path(),
-        req.query(),
-        raw_req_headers_slice(req),
-        req.body_bytes(),
-        false,
+        req.method(), req.path(), req.query(), raw_req_headers_slice(req), req.body_bytes(), false,
     )
     let .Some(flight) = pipe_tbl.register_req(std.bytes.Bytes.into_vec(move req_wire)) else {
         return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
@@ -103,7 +108,7 @@ priv fn forward_docker_request(
     meta: http.RequestMeta,
     req: http.Request,
     sup: VmmClient,
-    pulls: PullStreamTable,
+    pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
@@ -119,6 +124,9 @@ priv fn forward_docker_request(
         return http.Outcome.Reply(
             http.Response.text(200u16, "OK").with_header("API-Version", "1.47")
         )
+    }
+    if is_long_pipe_route(meta.route_id) {
+        return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, locale)
     }
 
     // Ensure any in-flight off-loop `POST /containers/{id}/attach` handshake for this container
@@ -186,10 +194,9 @@ priv fn forward_docker_request(
             http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable"))
         },
         .Ok((head, trailing)) => {
-            if is_streaming_route(meta.route_id, head, is_head) {
-                let resp_head = build_pull_head_from_upstream(head)
-                match pulls.register(meta.request_id, move vsock_fd, head, move trailing) {
-                    .Some(flight) => http.Outcome.Pull { head: move resp_head, flight },
+            if is_streaming_catchall_chunked(meta.route_id, head, is_head) {
+                match pipe_tbl.register_preopened(move vsock_fd, head, std.bytes.Bytes.into_vec(move trailing)) {
+                    .Some(flight) => http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight },
                     .None => http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
                 }
             } else {
@@ -375,7 +382,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 pub layer DockerWorkerHandler(
     sup: VmmClient,
     machines: MachineClient,
-    pulls: PullStreamTable,
+    pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
@@ -394,14 +401,13 @@ pub layer DockerWorkerHandler(
         if is_machine_control_route(meta.route_id) {
             return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
+        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
     }
 }
 
 pub layer DockerExchange(
     sup: VmmClient,
     machines: MachineClient,
-    pulls: PullStreamTable,
     upgrades: PendingUpgradeTable,
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
@@ -409,6 +415,7 @@ pub layer DockerExchange(
     dns_store: DnsZoneStore,
     hostsvc_cfg: HostSvcConfig,
     hs_sink: std.sync.Sink<UpgradeHandshakeJob>,
+    hs_wake: WakeSlot,
     server_handle: http.ServerHandle,
     locale: bloodcrate_l10n.Locale,
 ): http.Exchange needs {
@@ -425,6 +432,9 @@ pub layer DockerExchange(
             || meta.route_id == RT_EVENTS || meta.route_id == RT_V_EVENTS
         {
             return make_pipe_outcome(req, pipe_tbl, locale)
+        }
+        if is_long_pipe_route(meta.route_id) {
+            return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, locale)
         }
         if meta.route_id == RT_CONTAINERS_ATTACH
             || meta.route_id == RT_V_CONTAINERS_ATTACH
@@ -445,15 +455,7 @@ pub layer DockerExchange(
         if is_machine_control_route(meta.route_id) {
             return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
         }
-        forward_docker_request(meta, req, sup, pulls, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
-    }
-
-    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        pulls.step_pull(flight, mut out)
-    }
-
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        pulls.cancel_request(meta.request_id)
+        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
     }
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
@@ -473,7 +475,10 @@ pub layer DockerExchange(
             req_wire: move up_meta.req_wire,
         }
         match hs_sink.try_send(move job) {
-            .Ok(()) => Option<http.DetachedConn>.None,
+            .Ok(()) => {
+                hs_wake.wake()
+                Option<http.DetachedConn>.None
+            },
             .Err(.Full { item }) | .Err(.Closed { item }) => {
                 tty_cache.end_attach(item.attach_cid)
                 close_upgrade_handshake_job(move item)

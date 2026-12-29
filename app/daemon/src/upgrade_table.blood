@@ -58,6 +58,17 @@ pub fn PendingUpgradeTable.release(move t: PendingUpgradeTable) {
     std.sync.Shared.release_mutex(move state)
 }
 
+pub fn PendingUpgradeTable.has_active(t: PendingUpgradeTable) -> bool {
+    std.sync.Shared.with_mutex(t.state, |mut st| {
+        for i in 0u64..st.items.len() {
+            if st.items[i].active {
+                return true
+            }
+        }
+        false
+    })
+}
+
 /// Reaps abandoned `Outcome.Upgrade` slots whose client disconnected before `on_upgrade` fired.
 pub fn PendingUpgradeTable.reap_stale(t: PendingUpgradeTable, max_age_ns: u64) -> Vec<str> {
     let now = std.perf.now_ns()

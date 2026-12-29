@@ -19,6 +19,7 @@ priv struct HostSvcCfgInner {
     clipboard_enabled: bool = true,
     clip_file_path: str = "",
     clip_delay_ms: u64 = 0u64,
+    bridge_waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
 }
 
 /// Clipboard storage backend: production macOS pasteboard or isolated regular file for testing.
@@ -61,7 +62,50 @@ pub fn HostSvcConfig.share(c: HostSvcConfig) -> HostSvcConfig {
 
 pub fn HostSvcConfig.release(move c: HostSvcConfig) {
     let HostSvcConfig { state } = move c
-    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move state, |move st| {
+        let HostSvcCfgInner { bridge_waker, .. } = move st
+        match move bridge_waker {
+            .Some(w) => w.release(),
+            .None => (),
+        }
+    })
+}
+
+pub fn HostSvcConfig.set_bridge_waker(c: HostSvcConfig, move w: std.sys.Waker) {
+    let prev = std.sync.Shared.with_mutex(c.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.bridge_waker, Option<std.sys.Waker>.Some(move w))
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn HostSvcConfig.clear_bridge_waker(c: HostSvcConfig) {
+    let prev = std.sync.Shared.with_mutex(c.state, |mut st| {
+        std.mem.replace<Option<std.sys.Waker>>(mut st.bridge_waker, Option<std.sys.Waker>.None)
+    })
+    match move prev {
+        .Some(old) => old.release(),
+        .None => (),
+    }
+}
+
+pub fn HostSvcConfig.wake_bridge(c: HostSvcConfig) {
+    let w_opt = std.sync.Shared.with_mutex(c.state, |mut st| {
+        if st.bridge_waker is .Some(w) {
+            Option<std.sys.Waker>.Some(w.share())
+        } else {
+            Option<std.sys.Waker>.None
+        }
+    })
+    match move w_opt {
+        .Some(w) => {
+            w.wake()
+            w.release()
+        },
+        .None => (),
+    }
 }
 
 pub fn HostSvcConfig.ssh_auth_sock(c: HostSvcConfig) -> str {
@@ -225,84 +269,50 @@ priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn signal_raw_wake(raw_fd: i32) needs { std.sys.Net } {
-    if raw_fd < 0i32 {
-        return
-    }
-    let fd = std.os.from_raw(raw_fd)
-    let one = std.bytes.Bytes.with_capacity(1u64)
-    one.push_byte(1u8)
-    let _ = try { let _ = std.sys.Net.send_from(fd, one, 0u64)?; true } catch { std.sys.IoError { .. } => false }
-    let _ = std.os.into_raw(move fd)
-}
-
-pub fn drain_raw_wake(raw_fd: i32) needs { std.sys.Net } {
-    if raw_fd < 0i32 {
-        return
-    }
-    let fd = std.os.from_raw(raw_fd)
-    let tmp = std.bytes.Bytes.with_capacity(64u64)
-    for _i in 0u64..16u64 {
-        tmp.clear()
-        let step = try {
-            Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut tmp, 64u64)?)
-        } catch {
-            std.sys.IoError { .. } => Result<u64, u8>.Err(1u8),
-        }
-        match step {
-            .Ok(n) => if n == 0u64 { break },
-            .Err(_) => break,
-        }
-    }
-    let _ = std.os.into_raw(move fd)
-}
-
 /// Dedicated off-loop clipboard worker so slow or hung macOS pasteboard calls never stall
 /// concurrent `SSH_AUTH_SOCK` agent traffic on the `AF_VSOCK:5005` poll reactor.
 pub fn run_clipboard_worker(
     req_ch: std.sync.Channel<ClipWorkerReq>,
     resp_sink: std.sync.Sink<ClipWorkerResp>,
-    wake_tx_raw: i32,
     cfg: HostSvcConfig,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
     while !stop_flag.load(std.sync.Ordering.Acquire) {
-        match req_ch.recv_timeout(100000000u64) {
-            .Ok(req) => match req {
-                .Get { tun_idx, tun_gen, conn_id } => {
-                    let data = exec_clip_get(cfg)
-                    let pending = Option<ClipWorkerResp>.Some(ClipWorkerResp {
-                        tun_idx,
-                        tun_gen,
-                        conn_id,
-                        data: move data,
-                    })
-                    while !stop_flag.load(std.sync.Ordering.Acquire) {
-                        let .Some(msg) = move pending else { break }
-                        match resp_sink.try_send(move msg) {
-                            .Ok(()) => {
-                                signal_raw_wake(wake_tx_raw)
-                                pending = Option<ClipWorkerResp>.None
-                                break
-                            },
-                            .Err(.Full { item }) => {
-                                pending = Option<ClipWorkerResp>.Some(move item)
-                                signal_raw_wake(wake_tx_raw)
-                                poll_sleep_ms(2u64)
-                            },
-                            .Err(.Closed { .. }) => {
-                                pending = Option<ClipWorkerResp>.None
-                                break
-                            },
-                        }
+        let req = try { req_ch.recv()? } catch {
+            std.sync.ChannelClosed => break
+        }
+        match req {
+            .Get { tun_idx, tun_gen, conn_id } => {
+                let data = exec_clip_get(cfg)
+                let pending = Option<ClipWorkerResp>.Some(ClipWorkerResp {
+                    tun_idx,
+                    tun_gen,
+                    conn_id,
+                    data: move data,
+                })
+                while !stop_flag.load(std.sync.Ordering.Acquire) {
+                    let .Some(msg) = move pending else { break }
+                    match resp_sink.try_send(move msg) {
+                        .Ok(()) => {
+                            cfg.wake_bridge()
+                            pending = Option<ClipWorkerResp>.None
+                            break
+                        },
+                        .Err(.Full { item }) => {
+                            pending = Option<ClipWorkerResp>.Some(move item)
+                            cfg.wake_bridge()
+                            poll_sleep_ms(2u64)
+                        },
+                        .Err(.Closed { .. }) => {
+                            pending = Option<ClipWorkerResp>.None
+                            break
+                        },
                     }
-                },
-                .Set { data } => {
-                    exec_clip_set(cfg, data.view_of())
-                },
+                }
             },
-            .Err(.Timeout) => continue,
-            .Err(.Closed) => break,
+            .Set { data } => {
+                exec_clip_set(cfg, data.view_of())
+            },
         }
     }
 }
@@ -395,6 +405,32 @@ pub fn close_host_tunnel(
     for i in 0u64..clients.len() {
         if clients[i].active && clients[i].tun_idx == tun_idx {
             close_host_client(mut poller, mut clients[i], mut tunnels, false)
+        }
+    }
+}
+
+pub fn drain_clip_responses(
+    clip_resp_ch: std.sync.Channel<ClipWorkerResp>,
+    mut poller: std.sys.Poller,
+    mut tunnels: Vec<HostTunnelSlot>,
+    mut clients: Vec<HostClientSlot>,
+) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        match clip_resp_ch.try_recv() {
+            .Ok(resp) => {
+                if resp.tun_idx < tunnels.len() && tunnels[resp.tun_idx].active && tunnels[resp.tun_idx].gen == resp.tun_gen {
+                    if resp.data is .Some(bytes) {
+                        if !bytes.is_empty() {
+                            bloodcrate_wire.encode_hostsvc_data(resp.conn_id, bytes.view_of(), mut tunnels[resp.tun_idx].tx)
+                        }
+                    }
+                    bloodcrate_wire.encode_hostsvc_close(resp.conn_id, mut tunnels[resp.tun_idx].tx)
+                    if !flush_hs_tx(tunnels[resp.tun_idx].fd, mut tunnels[resp.tun_idx].tx) {
+                        close_host_tunnel(mut poller, resp.tun_idx, mut tunnels, mut clients)
+                    }
+                }
+            },
+            .Err(.Empty) | .Err(.Closed) => break,
         }
     }
 }
