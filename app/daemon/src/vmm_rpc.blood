@@ -212,6 +212,27 @@ pub fn guest_rpc_call(
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
 
     while std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+            std.sys.IoError { .. } => break
+        }
+        let peer_closed = false
+        while rx.len() < 65536u64 {
+            match bloodcrate_sys_darwin.try_read_fd(fd, mut scratch.slice_mut(0u64, 1024u64)) {
+                .Bytes(n) => rx.push_bytes(scratch.view_range(0u64, n)),
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => {
+                    peer_closed = true
+                    break
+                },
+            }
+        }
         let maybe = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
             bloodcrate_wire.WireError.Truncated
             | bloodcrate_wire.WireError.BadMagic
@@ -228,23 +249,37 @@ pub fn guest_rpc_call(
                 | bloodcrate_wire.WireError.Malformed => Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_decode_failed")
             }
         }
-        let now = std.perf.now_ns()
-        if now >= deadline {
-            break
-        }
-        let rem = deadline - now
-        let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
-        let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
-            std.sys.IoError { .. } => break
-        }
-        while rx.len() < 65536u64 {
-            match bloodcrate_sys_darwin.try_read_fd(fd, mut scratch.slice_mut(0u64, 1024u64)) {
-                .Bytes(n) => rx.push_bytes(scratch.view_range(0u64, n)),
-                .WouldBlock => break,
-                .Interrupted => continue,
-                .Eof | .Error { .. } => return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_eof"),
-            }
+        if peer_closed {
+            return Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_eof")
         }
     }
     Result<bloodcrate_wire.GuestResponse, str>.Err("rpc_timeout")
+}
+
+pub fn probe_guest_runtime_status(sup: VmmSupervisor) -> Option<bloodcrate_wire.GuestResponse> needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let t0 = std.perf.now_ns()
+    for attempt in 0u64..2u64 {
+        let timeout_ms = if attempt == 0u64 { 1500u64 } else { 800u64 }
+        if sup.connect_vsock_no_recover(bloodcrate_core.DEFAULT_VSOCK_PORT) is .Ok(vfd) {
+            if guest_rpc_call(move vfd, bloodcrate_wire.GuestRequest.RuntimeStatus, timeout_ms) is .Ok(rep) {
+                if rep is .RuntimeInfo { .. } {
+                    return Option<bloodcrate_wire.GuestResponse>.Some(rep)
+                }
+            }
+        }
+        let now = std.perf.now_ns()
+        let elapsed_ms = if now >= t0 { (now - t0) / 1000000u64 } else { 0u64 }
+        if attempt == 0u64 && elapsed_ms < 500u64 {
+            sleep_ms(30u64)
+        } else {
+            break
+        }
+    }
+    Option<bloodcrate_wire.GuestResponse>.None
 }

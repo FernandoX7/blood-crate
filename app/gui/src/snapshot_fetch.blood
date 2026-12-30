@@ -141,6 +141,12 @@ priv fn enrich_image_arches(
 
 priv const STATUS_TRANSIENT_GRACE_LIMIT: u64 = 3u64
 
+@derive(Copy, std.Eq, std.Show)
+pub struct SnapshotPollTracker {
+    pub status_misses: u64 = 0u64,
+    pub docker_unready_misses: u64 = 0u64,
+}
+
 priv fn json_root_is(body: [u8], expected: std.json.Kind) -> bool {
     let cur = std.json.Cursor.new(body)
     try { cur.kind()? == expected } catch { std.json.Bad { .. } => false }
@@ -180,7 +186,7 @@ pub fn fetch_dashboard_snapshot_tracked(
     config: BackendConfig,
     include_storage_assets: bool,
     prev: DashboardSnapshot,
-    mut status_transient_misses: u64,
+    mut tracker: SnapshotPollTracker,
     mut arch_cache: ImageArchCache,
 ) -> DashboardSnapshot needs {
     std.sys.Clock,
@@ -205,28 +211,32 @@ pub fn fetch_dashboard_snapshot_tracked(
         .Ok(r) => move r,
         .Err(err) => {
             if err == "connect" {
-                status_transient_misses = 0u64
+                tracker.status_misses = 0u64
+                tracker.docker_unready_misses = 0u64
                 return snap
             }
-            if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+            if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut tracker.status_misses) is .Some(kept) {
                 return kept
             }
+            tracker.docker_unready_misses = 0u64
             return snap
         },
     }
     if st_resp.status != 200u16 {
-        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut tracker.status_misses) is .Some(kept) {
             return kept
         }
+        tracker.docker_unready_misses = 0u64
         return snap
     }
     let .Some(tel) = parse_telemetry_json(st_resp.body.view_of()) else {
-        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut status_transient_misses) is .Some(kept) {
+        if preserve_prev_on_transient(prev, dns_installed, ssh_installed, mut tracker.status_misses) is .Some(kept) {
             return kept
         }
+        tracker.docker_unready_misses = 0u64
         return snap
     }
-    status_transient_misses = 0u64
+    tracker.status_misses = 0u64
     tel.dns_resolver_installed = dns_installed
     tel.ssh_config_installed = ssh_installed
     if tel.docker_sock.is_empty() {
@@ -278,6 +288,7 @@ pub fn fetch_dashboard_snapshot_tracked(
     }
 
     if snap.telemetry.docker_ready {
+        tracker.docker_unready_misses = 0u64
         let got_ctrs = false
         if gui_http_request(cfg.docker_sock, "GET", "/containers/json?all=1", b"", 4000u64) is .Ok(cr) {
             if cr.status == 200u16 && json_root_is(cr.body.view_of(), std.json.Kind.Array) {
@@ -315,6 +326,26 @@ pub fn fetch_dashboard_snapshot_tracked(
             snap.images = prev.images.clone()
             snap.volumes = prev.volumes.clone()
         }
+    } else if snap.telemetry.vm_running
+        && prev.telemetry.connected
+        && prev.telemetry.vm_running
+        && prev.telemetry.docker_ready
+        && prev.telemetry.vm_pid == snap.telemetry.vm_pid
+    {
+        tracker.docker_unready_misses = tracker.docker_unready_misses + 1u64
+        if tracker.docker_unready_misses < STATUS_TRANSIENT_GRACE_LIMIT {
+            snap.telemetry.docker_ready = true
+            if snap.telemetry.guest_ip.is_empty() {
+                snap.telemetry.guest_ip = prev.telemetry.guest_ip.clone()
+            }
+            snap.containers = prev.containers.clone()
+            snap.images = prev.images.clone()
+            snap.volumes = prev.volumes.clone()
+        } else {
+            tracker.docker_unready_misses = 0u64
+        }
+    } else {
+        tracker.docker_unready_misses = 0u64
     }
     snap
 }
@@ -330,7 +361,7 @@ pub fn fetch_dashboard_snapshot(
     std.sys.Unix,
     std.sys.Poll,
 } {
-    let misses: u64 = 0u64
+    let tracker = SnapshotPollTracker {}
     let cache = ImageArchCache {}
-    fetch_dashboard_snapshot_tracked(config, include_storage_assets, prev, mut misses, mut cache)
+    fetch_dashboard_snapshot_tracked(config, include_storage_assets, prev, mut tracker, mut cache)
 }

@@ -133,10 +133,10 @@ pub fn run_daemon_worker(
     bloodcrate_sys_darwin.DarwinNative,
 } {
     let cfg = config
-    let status_misses: u64 = 0u64
+    let poll_tracker = SnapshotPollTracker {}
     let arch_cache = ImageArchCache {}
     let last_sys_dark = bloodcrate_sys_darwin.system_is_dark()
-    let last_snap = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut status_misses, mut arch_cache)
+    let last_snap = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut poll_tracker, mut arch_cache)
     let last_assets_ns = std.perf.now_ns()
     let last_status_emit_ns = last_assets_ns
     let last_poll_ns = last_assets_ns
@@ -221,7 +221,7 @@ pub fn run_daemon_worker(
             let on_settings = tab_id == 3u64
             let need_assets = should_poll_storage_assets(force_assets, visible, tab_id, now, last_assets_ns)
             let allow_cosmetic = should_emit_cosmetic_status(visible, tab_id, now, last_status_emit_ns)
-            let next_snap = fetch_dashboard_snapshot_tracked(cfg, need_assets, last_snap, mut status_misses, mut arch_cache)
+            let next_snap = fetch_dashboard_snapshot_tracked(cfg, need_assets, last_snap, mut poll_tracker, mut arch_cache)
             last_poll_ns = std.perf.now_ns()
             if need_assets {
                 last_assets_ns = last_poll_ns

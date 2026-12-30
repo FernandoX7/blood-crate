@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv fn send_mock_vmm_reply(
+    cli: std.os.Fd,
+    reply: bloodcrate_wire.VmmReply,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    let encoded = try { bloodcrate_wire.encode_vmm_reply(reply)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => return
+    }
+    let _ = bloodcrate_sys_darwin.send_meta_no_fd(cli, encoded.view_of())
+}
+
+priv fn read_one_vmm_command(cli: std.os.Fd) -> Option<bloodcrate_wire.VmmCommand> needs {
+    std.sys.Clock,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(cli)
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let scratch = std.bytes.Bytes.zeroed(512u64)
+    let deadline = std.perf.now_ns() + 1000000000u64
+    while std.perf.now_ns() < deadline {
+        match bloodcrate_sys_darwin.try_read_fd(cli, mut scratch.slice_mut(0u64, 512u64)) {
+            .Bytes(n) => {
+                rx.push_bytes(scratch.view_range(0u64, n))
+                let frame = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
+                    bloodcrate_wire.WireError.Truncated
+                    | bloodcrate_wire.WireError.BadMagic
+                    | bloodcrate_wire.WireError.FrameTooLarge
+                    | bloodcrate_wire.WireError.Malformed => return Option<bloodcrate_wire.VmmCommand>.None
+                }
+                if frame is .Some(payload) {
+                    return try {
+                        Option<bloodcrate_wire.VmmCommand>.Some(bloodcrate_wire.decode_vmm_command(payload.view_of())?)
+                    } catch {
+                        bloodcrate_wire.WireError.Truncated
+                        | bloodcrate_wire.WireError.BadMagic
+                        | bloodcrate_wire.WireError.FrameTooLarge
+                        | bloodcrate_wire.WireError.Malformed => Option<bloodcrate_wire.VmmCommand>.None
+                    }
+                }
+            },
+            .WouldBlock => sleep_ms(5u64),
+            .Interrupted => continue,
+            .Eof | .Error { .. } => return Option<bloodcrate_wire.VmmCommand>.None,
+        }
+    }
+    Option<bloodcrate_wire.VmmCommand>.None
+}
+
+priv fn read_one_guest_request(peer: std.os.Fd) -> bool needs {
+    std.sys.Clock,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(peer)
+    let rx = std.bytes.Bytes.with_capacity(256u64)
+    let scratch = std.bytes.Bytes.zeroed(512u64)
+    let deadline = std.perf.now_ns() + 1000000000u64
+    while std.perf.now_ns() < deadline {
+        match bloodcrate_sys_darwin.try_read_fd(peer, mut scratch.slice_mut(0u64, 512u64)) {
+            .Bytes(n) => {
+                rx.push_bytes(scratch.view_range(0u64, n))
+                let frame = try { bloodcrate_wire.try_extract_frame(mut rx)? } catch {
+                    bloodcrate_wire.WireError.Truncated
+                    | bloodcrate_wire.WireError.BadMagic
+                    | bloodcrate_wire.WireError.FrameTooLarge
+                    | bloodcrate_wire.WireError.Malformed => return false
+                }
+                if frame is .Some(_) {
+                    return true
+                }
+            },
+            .WouldBlock => sleep_ms(2u64),
+            .Interrupted => continue,
+            .Eof | .Error { .. } => return false,
+        }
+    }
+    false
+}
+
+priv fn write_mock_guest_runtime_info(
+    peer: std.os.Fd,
+    docker_ready: bool,
+    ip_addr: str,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    let resp = bloodcrate_wire.GuestResponse.RuntimeInfo {
+        disk_mounted: true,
+        net_up: true,
+        docker_ready,
+        rosetta_ready: true,
+        ip_addr: ip_addr.clone(),
+        guest_uptime_ms: 12345u64,
+        mem_total_kb: 2097152u64,
+        mem_available_kb: 1572864u64,
+        mem_cached_kb: 262144u64,
+    }
+    let encoded = try { bloodcrate_wire.encode_response(resp)? } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.Malformed => return
+    }
+    let _ = bloodcrate_sys_darwin.send_meta_no_fd(peer, encoded.view_of())
+}
+
+// Mock VMM control server modes:
+// 0 = running pid 43 + healthy RuntimeInfo(docker_ready=true)
+// 1 = running pid 43 + ConnectVsock fails on 1st attempt, succeeds on retry
+// 2 = running pid 43 + ConnectVsock fails on every attempt (simulates vsock contention)
+// 3 = running pid 43 + genuine RuntimeInfo(docker_ready=false)
+// 4 = vm_running=false (VM stopped)
+// 5 = running pid 99 (restarted VM) + ConnectVsock fails (must NOT reuse pid 43 cache)
+priv fn run_mock_vmm_status_server(
+    sock_path: str,
+    ready_sink: std.sync.Sink<bool>,
+    stop_srv: std.sync.Atomic<bool>,
+    mode: std.sync.Atomic<u64>,
+    fail_once: std.sync.Atomic<bool>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Unix, bloodcrate_sys_darwin.DarwinNative } {
+    let listener = try { std.sys.Unix.listen(sock_path, 16i32)? } catch {
+        std.sys.IoError { .. } => { let _ = ready_sink.try_send(false); return }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = bloodcrate_sys_darwin.set_fd_nonblocking(listener)
+    let _ = ready_sink.try_send(true)
+    while !stop_srv.load(std.sync.Ordering.Acquire) {
+        let cli_opt = try {
+            Option<std.os.Fd>.Some(std.sys.Unix.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None
+        }
+        let .Some(cli) = move cli_opt else {
+            sleep_ms(5u64)
+            continue
+        }
+        let m = mode.load(std.sync.Ordering.Acquire)
+        if read_one_vmm_command(cli) is .Some(cmd) {
+            match cmd {
+                .Status => {
+                    let running = m != 4u64
+                    let pid = if m == 4u64 { 0u32 } else if m == 5u64 { 99u32 } else { 43u32 }
+                    send_mock_vmm_reply(cli, bloodcrate_wire.VmmReply.Status {
+                        running, pid, uptime_ms: 5000u64, cpus: 2u32,
+                        memory_mib: 2048u64, balloon_target_mib: 1024u64, rosetta_enabled: true,
+                    })
+                },
+                .ConnectVsock { port } => {
+                    let drop_this = m == 2u64 || m == 5u64 || (m == 1u64 && fail_once.swap(false, std.sync.Ordering.AcqRel))
+                    if drop_this {
+                        send_mock_vmm_reply(cli, bloodcrate_wire.VmmReply.Error { code: 61i32, message: "busy" })
+                    } else {
+                        let pair_res = try {
+                            Result<(std.os.Fd, std.os.Fd), u8>.Ok(std.sys.Unix.pair_nonblocking()?)
+                        } catch {
+                            std.sys.IoError { .. } => Result<(std.os.Fd, std.os.Fd), u8>.Err(1u8)
+                        }
+                        match move pair_res {
+                            .Ok((client_end, guest_end)) => {
+                                defer std.sys.Net.close_quiet(move guest_end)
+                                let enc = try {
+                                    bloodcrate_wire.encode_vmm_reply(bloodcrate_wire.VmmReply.VsockReady { port })?
+                                } catch {
+                                    bloodcrate_wire.WireError.Truncated
+                                    | bloodcrate_wire.WireError.BadMagic
+                                    | bloodcrate_wire.WireError.FrameTooLarge
+                                    | bloodcrate_wire.WireError.Malformed => []
+                                }
+                                let _ = bloodcrate_sys_darwin.send_fd_with_meta(cli, client_end, enc.view_of())
+                                std.sys.Net.close_quiet(move client_end)
+                                if read_one_guest_request(guest_end) {
+                                    write_mock_guest_runtime_info(guest_end, m != 3u64, "192.168.64.7")
+                                }
+                            },
+                            .Err(_) => (),
+                        }
+                    }
+                },
+                _ => send_mock_vmm_reply(cli, bloodcrate_wire.VmmReply.Ack),
+            }
+        }
+        std.sys.Net.close_quiet(move cli)
+    }
+}
+
+test "vmm_supervisor_status_retries_and_caches_transient_vsock_misses_fail_closed" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let sock = "/tmp/bc-vmm-st-${bloodcrate_sys_darwin.current_pid()}-${(std.perf.now_ns() + 73u64) % 1000000u64}.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let ready = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let stop_srv = std.sync.Atomic.new<bool>(false)
+        let mode = std.sync.Atomic.new<u64>(0u64)
+        let fail_once = std.sync.Atomic.new<bool>(false)
+
+        let sup = VmmSupervisor.new(VmmSupervisorConfig {
+            enabled: true,
+            vmm_sock: sock.clone(),
+            docker_sock: "/tmp/unused.sock",
+            cpus: 2u32,
+            memory_mib: 2048u64,
+        })
+        defer sup.release()
+
+        scope {
+            let srv = fork {
+                let rs = ready.sink()
+                defer std.sync.Sink.release(move rs)
+                run_mock_vmm_status_server(sock, rs, stop_srv, mode, fail_once)
+            }
+            assert (match ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
+
+            // 1. Healthy status populates live guest runtime state and cache.
+            let s0 = sup.status()
+            assert s0.vm_running && s0.vm_pid == 43u32 && s0.docker_ready && s0.disk_mounted && s0.net_up && s0.guest_ip == "192.168.64.7"
+
+            // 2. Single fast vsock failure recovers immediately via internal retry.
+            mode.store(1u64, std.sync.Ordering.Release)
+            fail_once.store(true, std.sync.Ordering.Release)
+            let s1 = sup.status()
+            assert s1.vm_running && s1.docker_ready && !fail_once.load(std.sync.Ordering.Acquire)
+
+            // 3. Persistent vsock failures preserve cached state on 1st & 2nd misses, then fail closed on 3rd.
+            mode.store(2u64, std.sync.Ordering.Release)
+            let s2a = sup.status()
+            assert s2a.vm_running && s2a.docker_ready && s2a.guest_ip == "192.168.64.7"
+            let s2b = sup.status()
+            assert s2b.vm_running && s2b.docker_ready && s2b.guest_ip == "192.168.64.7"
+            let s2c = sup.status()
+            assert s2c.vm_running && !s2c.docker_ready && !s2c.disk_mounted && s2c.guest_ip.is_empty()
+
+            // 4. Re-seed healthy cache, then verify genuine guest docker_ready=false is reported immediately.
+            mode.store(0u64, std.sync.Ordering.Release)
+            let s3 = sup.status()
+            assert s3.docker_ready
+            mode.store(3u64, std.sync.Ordering.Release)
+            let s4 = sup.status()
+            assert s4.vm_running && s4.disk_mounted && !s4.docker_ready
+
+            // 5. Re-seed healthy cache, then verify changed vm_pid or vm_running=false immediately clears cache.
+            mode.store(0u64, std.sync.Ordering.Release)
+            assert sup.status().docker_ready
+            mode.store(5u64, std.sync.Ordering.Release)
+            let s5 = sup.status()
+            assert s5.vm_running && s5.vm_pid == 99u32 && !s5.docker_ready
+
+            mode.store(0u64, std.sync.Ordering.Release)
+            assert sup.status().docker_ready
+            mode.store(4u64, std.sync.Ordering.Release)
+            let s6 = sup.status()
+            assert !s6.vm_running && !s6.docker_ready
+
+            stop_srv.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

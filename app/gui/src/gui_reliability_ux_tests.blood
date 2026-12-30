@@ -143,8 +143,10 @@ priv fn run_fault_snapshot_server(
             if m == 2u64 {
                 write_raw_mock(cli, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
             } else {
-                let dready = if m == 3u64 { "false" } else { "true" }
-                let b = "{\"version\":\"0.1.0\",\"daemon_pid\":42,\"vm_running\":true,\"vm_pid\":43,\"cpus\":2,\"memory_mib\":2048,\"docker_ready\":$dready,\"dns_port\":10053,\"dns_domain\":\"bloodcrate.local\",\"forwarded_ports\":[]}"
+                let vrun = if m == 4u64 { "false" } else { "true" }
+                let vpid = if m == 4u64 { "0" } else if m == 5u64 { "99" } else { "43" }
+                let dready = if m == 3u64 || m == 4u64 || m == 5u64 { "false" } else { "true" }
+                let b = "{\"version\":\"0.1.0\",\"daemon_pid\":42,\"vm_running\":$vrun,\"vm_pid\":$vpid,\"cpus\":2,\"memory_mib\":2048,\"docker_ready\":$dready,\"dns_port\":10053,\"dns_domain\":\"bloodcrate.local\",\"forwarded_ports\":[]}"
                 write_raw_mock(cli, "HTTP/1.1 200 OK\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n$b")
             }
         } else if m == 1u64 {
@@ -197,41 +199,54 @@ test "snapshot_fetch_preserves_lists_on_transient_errors_and_clears_on_real_offl
             }
             assert (match ready.recv_timeout(2000000000u64) { .Ok(b) => b, .Err(_) => false })
 
-            let misses: u64 = 0u64
+            let tracker = SnapshotPollTracker {}
             let arch_cache = ImageArchCache {}
             // 1. Healthy poll populates all lists.
-            let s0 = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut misses, mut arch_cache)
-            assert misses == 0u64 && s0.telemetry.connected && s0.telemetry.docker_ready
+            let s0 = fetch_dashboard_snapshot_tracked(cfg, true, DashboardSnapshot {}, mut tracker, mut arch_cache)
+            assert tracker.status_misses == 0u64 && tracker.docker_unready_misses == 0u64
+            assert s0.telemetry.connected && s0.telemetry.docker_ready
             assert s0.containers.len() == 1u64 && s0.machines.len() == 1u64 && s0.machines[0u64].snapshots.len() == 1u64
             assert s0.images.len() == 1u64 && s0.volumes.len() == 1u64 && s0.storage.docker_available
 
             // 2. Transient 502 errors on containers/machines/images/volumes/df preserve every prior list.
             mode.store(1u64, std.sync.Ordering.Release)
-            let s1 = fetch_dashboard_snapshot_tracked(cfg, true, s0, mut misses, mut arch_cache)
+            let s1 = fetch_dashboard_snapshot_tracked(cfg, true, s0, mut tracker, mut arch_cache)
             assert s1.telemetry.connected && s1.containers.len() == 1u64 && s1.containers[0u64].name == "demo"
             assert s1.machines.len() == 1u64 && s1.machines[0u64].snapshots.len() == 1u64
             assert s1.images.len() == 1u64 && s1.volumes.len() == 1u64 && s1.storage.docker_available
 
             // 3. Transient 503 on /_bloodcrate/status preserves prev during grace (1st & 2nd misses), offline on 3rd.
             mode.store(2u64, std.sync.Ordering.Release)
-            let s2a = fetch_dashboard_snapshot_tracked(cfg, false, s1, mut misses, mut arch_cache)
-            assert misses == 1u64 && s2a.telemetry.connected && s2a.containers.len() == 1u64
-            let s2b = fetch_dashboard_snapshot_tracked(cfg, false, s2a, mut misses, mut arch_cache)
-            assert misses == 2u64 && s2b.telemetry.connected && s2b.containers.len() == 1u64
-            let s2c = fetch_dashboard_snapshot_tracked(cfg, false, s2b, mut misses, mut arch_cache)
-            assert misses == 0u64 && !s2c.telemetry.connected && s2c.containers.is_empty()
+            let s2a = fetch_dashboard_snapshot_tracked(cfg, false, s1, mut tracker, mut arch_cache)
+            assert tracker.status_misses == 1u64 && s2a.telemetry.connected && s2a.containers.len() == 1u64
+            let s2b = fetch_dashboard_snapshot_tracked(cfg, false, s2a, mut tracker, mut arch_cache)
+            assert tracker.status_misses == 2u64 && s2b.telemetry.connected && s2b.containers.len() == 1u64
+            let s2c = fetch_dashboard_snapshot_tracked(cfg, false, s2b, mut tracker, mut arch_cache)
+            assert tracker.status_misses == 0u64 && !s2c.telemetry.connected && s2c.containers.is_empty()
 
-            // 4. Genuine 200 status with docker_ready == false clears containers/images/volumes while keeping machines.
+            // 4. Transient docker_ready == false while same VM PID stays running preserves lists on 1st & 2nd polls, clears on 3rd.
             mode.store(3u64, std.sync.Ordering.Release)
-            let s3 = fetch_dashboard_snapshot_tracked(cfg, true, s1, mut misses, mut arch_cache)
-            assert s3.telemetry.connected && !s3.telemetry.docker_ready
-            assert s3.containers.is_empty() && s3.images.is_empty() && s3.volumes.is_empty()
-            assert s3.machines.len() == 1u64
+            let s3a = fetch_dashboard_snapshot_tracked(cfg, true, s1, mut tracker, mut arch_cache)
+            assert tracker.docker_unready_misses == 1u64 && s3a.telemetry.connected && s3a.telemetry.docker_ready
+            assert s3a.containers.len() == 1u64 && s3a.images.len() == 1u64 && s3a.volumes.len() == 1u64
+            let s3b = fetch_dashboard_snapshot_tracked(cfg, true, s3a, mut tracker, mut arch_cache)
+            assert tracker.docker_unready_misses == 2u64 && s3b.telemetry.docker_ready && s3b.containers.len() == 1u64
+            let s3c = fetch_dashboard_snapshot_tracked(cfg, true, s3b, mut tracker, mut arch_cache)
+            assert tracker.docker_unready_misses == 0u64 && s3c.telemetry.connected && !s3c.telemetry.docker_ready
+            assert s3c.containers.is_empty() && s3c.images.is_empty() && s3c.volumes.is_empty() && s3c.machines.len() == 1u64
 
-            // 5. Hard connect failure (nonexistent socket) goes offline immediately without grace delay.
+            // 5. Genuine VM stop (vm_running == false) or new VM PID clears Docker lists immediately without grace delay.
+            mode.store(4u64, std.sync.Ordering.Release)
+            let s4a = fetch_dashboard_snapshot_tracked(cfg, true, s1, mut tracker, mut arch_cache)
+            assert tracker.docker_unready_misses == 0u64 && !s4a.telemetry.vm_running && !s4a.telemetry.docker_ready && s4a.containers.is_empty()
+            mode.store(5u64, std.sync.Ordering.Release)
+            let s4b = fetch_dashboard_snapshot_tracked(cfg, true, s1, mut tracker, mut arch_cache)
+            assert tracker.docker_unready_misses == 0u64 && s4b.telemetry.vm_pid == 99u32 && !s4b.telemetry.docker_ready && s4b.containers.is_empty()
+
+            // 6. Hard connect failure (nonexistent socket) goes offline immediately without grace delay.
             let dead_cfg = BackendConfig { docker_sock: "/tmp/bc-gui-nonexistent-sock-9999.sock", ..cfg.clone() }
-            let s4 = fetch_dashboard_snapshot_tracked(dead_cfg, false, s1, mut misses, mut arch_cache)
-            assert !s4.telemetry.connected && s4.containers.is_empty() && misses == 0u64
+            let s5 = fetch_dashboard_snapshot_tracked(dead_cfg, false, s1, mut tracker, mut arch_cache)
+            assert !s5.telemetry.connected && s5.containers.is_empty() && tracker.status_misses == 0u64 && tracker.docker_unready_misses == 0u64
 
             stop_srv.store(true, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move srv)

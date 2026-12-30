@@ -180,11 +180,9 @@ pub fn attach_hostsvc_tunnel_for_sup(
 
 pub fn wait_machine_guest_ready(sup: VmmSupervisor, timeout_ms: u64) -> str needs {
     std.sys.Clock,
-    std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
     std.sys.Poll,
-    std.sys.Process,
     bloodcrate_sys_darwin.DarwinNative,
 } {
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
