@@ -303,6 +303,7 @@ pub enum GuiMsg {
     ClearLogs,
     TermSendBytes(Vec<u8>),
     TermScroll(i64),
+    TermWheel { dy_q16: i32, precise: bool },
     TermPageUp,
     TermPageDown,
     TermJumpBottom,

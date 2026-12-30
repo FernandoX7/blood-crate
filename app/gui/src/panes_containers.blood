@@ -3,7 +3,7 @@ namespace bloodcrate_gui
 
 pub const QUICKSTART_DOCKER_CMD: str = "docker run -it -p 80:80 docker/getting-started"
 
-priv fn format_container_meta(c: ContainerItem, now_unix: u64, loc: bloodcrate_l10n.Locale) -> str {
+priv fn format_container_meta(c: ContainerItem, now_unix: u64, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> str {
     let b = std.bytes.Bytes.new()
     if !c.image.is_empty() {
         b.push_str(c.image)
@@ -12,7 +12,7 @@ priv fn format_container_meta(c: ContainerItem, now_unix: u64, loc: bloodcrate_l
         if !b.is_empty() { b.push_str(" \u{00B7} ") }
         b.push_str(c.status)
     }
-    let created_lbl = format_created_age(now_unix, c.created_unix, loc)
+    let created_lbl = format_created_age(now_unix, c.created_unix, loc, l10n)
     if !created_lbl.is_empty() {
         if !b.is_empty() { b.push_str(" \u{00B7} ") }
         b.push_str(created_lbl)
@@ -43,8 +43,8 @@ pub fn draw_containers_pane(
     }
     if state.detail_expanded && state.detail_mode != ContainerDetailMode.None {
         match state.detail_mode {
-            .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, mut cursor),
-            .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, mut cursor),
+            .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, state.l10n, mut cursor),
+            .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor),
             .None => (),
         }
         return
@@ -66,8 +66,8 @@ pub fn draw_containers_pane(
 
     v.row("c_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.row("c_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
-            v.text("t", bloodcrate_l10n.t(loc, "gui.containers_title"), title_st)
-            let cnt_lbl = bloodcrate_l10n.format_count(loc, "gui.containers_count", total_ctrs)
+            v.text("t", state.l10n.t(loc, "gui.containers_title"), title_st)
+            let cnt_lbl = state.l10n.format_count(loc, "gui.containers_count", total_ctrs)
             draw_section_count(mut v, "cnt", cnt_lbl, pal)
         }
         v.row("c_rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
@@ -75,20 +75,20 @@ pub fn draw_containers_pane(
                 mut v,
                 "vm_sh",
                 "terminal",
-                bloodcrate_l10n.t(loc, "gui.action_vm_shell"),
+                state.l10n.t(loc, "gui.action_vm_shell"),
                 BtnSpec { variant: ActionVariant.ToolbarCapsule, compact: true, disabled: !state.snap.telemetry.vm_running },
                 pal,
                 GuiMsg.OpenVmTerm,
                 mut cursor,
             )
-            v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_open_vm_shell"))
+            v.describe_label(state.l10n.t(loc, "gui.a11y_open_vm_shell"))
             draw_square_icon_btn(
                 mut v,
                 "ref",
                 IconBtnSpec {
                     symbol: "arrow.clockwise",
-                    a11y: bloodcrate_l10n.t(loc, "gui.a11y_refresh_view"),
-                    tooltip: bloodcrate_l10n.t(loc, "gui.tip_refresh"),
+                    a11y: state.l10n.t(loc, "gui.a11y_refresh_view"),
+                    tooltip: state.l10n.t(loc, "gui.tip_refresh"),
                     btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                 },
                 pal,
@@ -111,14 +111,14 @@ pub fn draw_containers_pane(
             v.decorative()
             v.field(
                 "c_search",
-                bloodcrate_l10n.t(loc, "gui.containers_search_placeholder"),
+                state.l10n.t(loc, "gui.containers_search_placeholder"),
                 state.container_search,
                 ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: fld_st },
                 |move s| GuiMsg.ContainerSearchInput(move s),
             )
-            v.describe_label(bloodcrate_l10n.t(loc, "gui.a11y_container_search"))
+            v.describe_label(state.l10n.t(loc, "gui.a11y_container_search"))
             if !query.is_empty() {
-                let filt_lbl = bloodcrate_l10n.t_args(loc, "gui.containers_filter_count", [
+                let filt_lbl = state.l10n.t_args(loc, "gui.containers_filter_count", [
                     bloodcrate_l10n.arg("shown", "${filtered_ix.len()}"),
                     bloodcrate_l10n.arg("total", "$total_ctrs"),
                 ])
@@ -128,8 +128,8 @@ pub fn draw_containers_pane(
                     "clr",
                     IconBtnSpec {
                         symbol: "xmark.circle.fill",
-                        a11y: bloodcrate_l10n.t(loc, "gui.a11y_clear_search"),
-                        tooltip: bloodcrate_l10n.t(loc, "gui.tip_clear_search"),
+                        a11y: state.l10n.t(loc, "gui.a11y_clear_search"),
+                        tooltip: state.l10n.t(loc, "gui.tip_clear_search"),
                         btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                     },
                     pal,
@@ -168,8 +168,8 @@ pub fn draw_containers_pane(
         v.col("c_empty", empty_box) { mut v =>
             v.system_symbol("sym", "shippingbox", TOK_SPACE_XL, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
             v.decorative()
-            v.text("t", bloodcrate_l10n.t(loc, "gui.containers_empty_title"), h_st)
-            v.text("d", bloodcrate_l10n.t(loc, "gui.containers_empty_detail"), d_st)
+            v.text("t", state.l10n.t(loc, "gui.containers_empty_title"), h_st)
+            v.text("d", state.l10n.t(loc, "gui.containers_empty_detail"), d_st)
             v.spacer("qs_sp", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fixed { pt: TOK_SPACE_XS })
             v.row("qs_well", ui.Box { style: qs_well_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                 v.text("cmd", QUICKSTART_DOCKER_CMD, qs_cmd_st)
@@ -178,8 +178,8 @@ pub fn draw_containers_pane(
                     "cpy_qs",
                     IconBtnSpec {
                         symbol: "doc.on.doc",
-                        a11y: bloodcrate_l10n.t(loc, "gui.a11y_copy_quickstart"),
-                        tooltip: bloodcrate_l10n.t(loc, "gui.tip_copy_command"),
+                        a11y: state.l10n.t(loc, "gui.a11y_copy_quickstart"),
+                        tooltip: state.l10n.t(loc, "gui.tip_copy_command"),
                         btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                     },
                     pal,
@@ -194,8 +194,8 @@ pub fn draw_containers_pane(
             "c_fempty",
             EmptyCardSpec {
                 symbol: "magnifyingglass",
-                title: bloodcrate_l10n.t(loc, "gui.containers_filter_empty_title"),
-                detail: bloodcrate_l10n.t(loc, "gui.containers_filter_empty_detail"),
+                title: state.l10n.t(loc, "gui.containers_filter_empty_title"),
+                detail: state.l10n.t(loc, "gui.containers_filter_empty_detail"),
             },
             pal,
             state.theme,
@@ -216,7 +216,7 @@ pub fn draw_containers_pane(
                 let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
                 let sym = if is_run { "shippingbox.fill" } else { "shippingbox" }
                 let st_tone = if is_run { StatusTone.Running } else { StatusTone.Stopped }
-                let meta_line = format_container_meta(c, state.snap.fetched_unix, loc)
+                let meta_line = format_container_meta(c, state.snap.fetched_unix, loc, state.l10n)
                 let show_dns = !c.dns_host.is_empty() && (!state.sidebar_open || state.window_w >= TOK_WINDOW_DEFAULT_W)
                 let row_box = ui.Box {
                     style: rst,
@@ -277,31 +277,31 @@ pub fn draw_containers_pane(
                                 mut v,
                                 "sh",
                                 "terminal",
-                                bloodcrate_l10n.t(loc, "gui.action_shell"),
+                                state.l10n.t(loc, "gui.action_shell"),
                                 BtnSpec { variant: ActionVariant.Secondary },
                                 pal,
                                 GuiMsg.OpenContainerTerm { id: c.id.clone(), name: c.name.clone() },
                                 mut cursor,
                             )
-                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_container_shell", "name", c.name))
+                            v.describe_label(state.l10n.t1(loc, "gui.a11y_container_shell", "name", c.name))
                             draw_icon_action_btn(
                                 mut v,
                                 "logs",
                                 "doc.text",
-                                bloodcrate_l10n.t(loc, "gui.action_logs"),
+                                state.l10n.t(loc, "gui.action_logs"),
                                 BtnSpec { variant: ActionVariant.Ghost },
                                 pal,
                                 GuiMsg.OpenContainerLogs(c.id.clone()),
                                 mut cursor,
                             )
-                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_container_logs", "name", c.name))
+                            v.describe_label(state.l10n.t1(loc, "gui.a11y_container_logs", "name", c.name))
                             draw_square_icon_btn(
                                 mut v,
                                 "stop",
                                 IconBtnSpec {
                                     symbol: "stop.fill",
-                                    a11y: bloodcrate_l10n.t1(loc, "gui.a11y_container_stop", "name", c.name),
-                                    tooltip: bloodcrate_l10n.t(loc, "gui.tip_container_stop"),
+                                    a11y: state.l10n.t1(loc, "gui.a11y_container_stop", "name", c.name),
+                                    tooltip: state.l10n.t(loc, "gui.tip_container_stop"),
                                     btn: BtnSpec { variant: ActionVariant.Ghost },
                                 },
                                 pal,
@@ -313,8 +313,8 @@ pub fn draw_containers_pane(
                                 "rst",
                                 IconBtnSpec {
                                     symbol: "arrow.clockwise",
-                                    a11y: bloodcrate_l10n.t1(loc, "gui.a11y_container_restart", "name", c.name),
-                                    tooltip: bloodcrate_l10n.t(loc, "gui.tip_container_restart"),
+                                    a11y: state.l10n.t1(loc, "gui.a11y_container_restart", "name", c.name),
+                                    tooltip: state.l10n.t(loc, "gui.tip_container_restart"),
                                     btn: BtnSpec { variant: ActionVariant.Ghost },
                                 },
                                 pal,
@@ -326,32 +326,32 @@ pub fn draw_containers_pane(
                                 mut v,
                                 "strt",
                                 "play.fill",
-                                bloodcrate_l10n.t(loc, "gui.action_start"),
+                                state.l10n.t(loc, "gui.action_start"),
                                 BtnSpec { variant: ActionVariant.Secondary },
                                 pal,
                                 GuiMsg.ContainerAct { id: c.id.clone(), op: ContainerOp.Start },
                                 mut cursor,
                             )
-                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_container_start", "name", c.name))
+                            v.describe_label(state.l10n.t1(loc, "gui.a11y_container_start", "name", c.name))
                             draw_icon_action_btn(
                                 mut v,
                                 "logs",
                                 "doc.text",
-                                bloodcrate_l10n.t(loc, "gui.action_logs"),
+                                state.l10n.t(loc, "gui.action_logs"),
                                 BtnSpec { variant: ActionVariant.Ghost },
                                 pal,
                                 GuiMsg.OpenContainerLogs(c.id.clone()),
                                 mut cursor,
                             )
-                            v.describe_label(bloodcrate_l10n.t1(loc, "gui.a11y_container_logs", "name", c.name))
+                            v.describe_label(state.l10n.t1(loc, "gui.a11y_container_logs", "name", c.name))
                         }
                         draw_square_icon_btn(
                             mut v,
                             "del",
                             IconBtnSpec {
                                 symbol: "trash",
-                                a11y: bloodcrate_l10n.t1(loc, "gui.a11y_container_delete", "name", c.name),
-                                tooltip: bloodcrate_l10n.t(loc, "gui.tip_container_delete"),
+                                a11y: state.l10n.t1(loc, "gui.a11y_container_delete", "name", c.name),
+                                tooltip: state.l10n.t(loc, "gui.tip_container_delete"),
                                 btn: BtnSpec { variant: ActionVariant.Danger },
                             },
                             pal,
@@ -366,8 +366,8 @@ pub fn draw_containers_pane(
     }
 
     match state.detail_mode {
-        .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, mut cursor),
-        .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, mut cursor),
+        .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, state.l10n, mut cursor),
+        .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor),
         .None => (),
     }
 }

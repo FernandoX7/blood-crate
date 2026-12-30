@@ -394,6 +394,7 @@ pub fn draw_drawer_splitter(
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) {
     let hovered = layout.splitter_hovered
     let pill_color = if hovered || layout.dragging { pal.text_terminal } else { pal.term_ansi_8 }
@@ -420,7 +421,7 @@ pub fn draw_drawer_splitter(
             h: ui.Sizing.Fixed { pt: TOK_SPLITTER_PILL_H },
         })
     }
-    v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_resize_drawer"))
+    v.describe_label(l10n.t(locale, "gui.a11y_resize_drawer"))
     v.on_drag(|ev| match ev.kind {
         .Start => Option<GuiMsg>.Some(GuiMsg.DetailResizeStart),
         .Move => {

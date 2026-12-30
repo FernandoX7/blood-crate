@@ -56,16 +56,16 @@ pub fn parse_machines_json(body: [u8]) -> Option<Vec<MachineRow>> {
     }
 }
 
-pub fn format_machines_lines(rows: [MachineRow], locale: bloodcrate_l10n.Locale) -> Vec<str> {
+pub fn format_machines_lines(rows: [MachineRow], locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
     if rows.is_empty() {
-        return [bloodcrate_l10n.t(locale, "cli.machine_list_empty")]
+        return [l10n.t(locale, "cli.machine_list_empty")]
     }
-    let out: Vec<str> = [bloodcrate_l10n.t(locale, "cli.machine_list_header")]
+    let out: Vec<str> = [l10n.t(locale, "cli.machine_list_header")]
     for r in rows {
         let st = if r.running {
-            bloodcrate_l10n.t(locale, "cli.machine_state_running")
+            l10n.t(locale, "cli.machine_state_running")
         } else {
-            bloodcrate_l10n.t(locale, "cli.machine_state_stopped")
+            l10n.t(locale, "cli.machine_state_stopped")
         }
         let ip = if r.guest_ip.is_empty() { "-" } else { std.text.escape_term_hazards(r.guest_ip) }
         let mem = "${r.memory_mib} MiB"
@@ -75,7 +75,7 @@ pub fn format_machines_lines(rows: [MachineRow], locale: bloodcrate_l10n.Locale)
         let line = "${pad_col(s_name, 16u64)} ${pad_col(s_distro, 10u64)} ${pad_col(st, 10u64)} ${pad_col("${r.cpus}", 5u64)} ${pad_col(mem, 11u64)} ${pad_col(ip, 16u64)} $disk"
         out.push(line)
     }
-    out.push(bloodcrate_l10n.format_count(locale, "cli.machine_list_summary", rows.len()))
+    out.push(l10n.format_count(locale, "cli.machine_list_summary", rows.len()))
     out
 }
 
@@ -104,11 +104,11 @@ pub fn parse_snapshots_json(body: [u8]) -> Option<Vec<SnapshotRow>> {
     }
 }
 
-pub fn format_snapshots_lines(name: str, rows: [SnapshotRow], locale: bloodcrate_l10n.Locale) -> Vec<str> {
+pub fn format_snapshots_lines(name: str, rows: [SnapshotRow], locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
     if rows.is_empty() {
-        return [bloodcrate_l10n.t1(locale, "cli.machine_snapshot_empty", "name", std.text.escape_term_hazards(name))]
+        return [l10n.t1(locale, "cli.machine_snapshot_empty", "name", std.text.escape_term_hazards(name))]
     }
-    let out: Vec<str> = [bloodcrate_l10n.t(locale, "cli.machine_snapshot_header")]
+    let out: Vec<str> = [l10n.t(locale, "cli.machine_snapshot_header")]
     for r in rows {
         let sz = bloodcrate_l10n.format_bytes(locale, r.allocated_bytes)
         out.push("${pad_col(std.text.escape_term_hazards(r.name), 24u64)} $sz")
@@ -202,58 +202,58 @@ priv fn fmt_docker_df_row(label: str, count: u64, size: u64, reclaimable: u64, l
     "${pad_col(label, 24u64)} ${pad_col("$count", 10u64)} ${pad_col(sz, 14u64)} $rec"
 }
 
-pub fn format_df_lines(rep: DfReportRow, locale: bloodcrate_l10n.Locale) -> Vec<str> {
-    let out: Vec<str> = [bloodcrate_l10n.t(locale, "cli.df_header")]
+pub fn format_df_lines(rep: DfReportRow, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
+    let out: Vec<str> = [l10n.t(locale, "cli.df_header")]
     if rep.docker.available {
-        out.push(bloodcrate_l10n.t(locale, "cli.df_docker_header"))
+        out.push(l10n.t(locale, "cli.df_docker_header"))
         out.push(fmt_docker_df_row(
-            bloodcrate_l10n.t(locale, "cli.df_docker_images"),
+            l10n.t(locale, "cli.df_docker_images"),
             rep.docker.images_count,
             rep.docker.images_size,
             rep.docker.images_reclaimable,
             locale,
         ))
         out.push(fmt_docker_df_row(
-            bloodcrate_l10n.t(locale, "cli.df_docker_containers"),
+            l10n.t(locale, "cli.df_docker_containers"),
             rep.docker.containers_count,
             rep.docker.containers_size,
             0u64,
             locale,
         ))
         out.push(fmt_docker_df_row(
-            bloodcrate_l10n.t(locale, "cli.df_docker_volumes"),
+            l10n.t(locale, "cli.df_docker_volumes"),
             rep.docker.volumes_count,
             rep.docker.volumes_size,
             0u64,
             locale,
         ))
         out.push(fmt_docker_df_row(
-            bloodcrate_l10n.t(locale, "cli.df_docker_buildcache"),
+            l10n.t(locale, "cli.df_docker_buildcache"),
             rep.docker.buildcache_count,
             rep.docker.buildcache_size,
             rep.docker.buildcache_reclaimable,
             locale,
         ))
     } else {
-        out.push(bloodcrate_l10n.t(locale, "cli.df_docker_offline"))
+        out.push(l10n.t(locale, "cli.df_docker_offline"))
     }
 
-    out.push(bloodcrate_l10n.t(locale, "cli.df_disks_header"))
+    out.push(l10n.t(locale, "cli.df_disks_header"))
     let dstate = if rep.docker_vm_running {
-        bloodcrate_l10n.t(locale, "cli.machine_state_running")
+        l10n.t(locale, "cli.machine_state_running")
     } else {
-        bloodcrate_l10n.t(locale, "cli.machine_state_stopped")
+        l10n.t(locale, "cli.machine_state_stopped")
     }
     let dlog = bloodcrate_l10n.format_bytes(locale, rep.docker_disk_logical)
     let dalloc = bloodcrate_l10n.format_bytes(locale, rep.docker_disk_allocated)
-    let dlabel = bloodcrate_l10n.t(locale, "cli.df_docker_disk")
+    let dlabel = l10n.t(locale, "cli.df_docker_disk")
     out.push("${pad_col(dlabel, 24u64)} ${pad_col(dstate, 10u64)} ${pad_col(dlog, 14u64)} ${pad_col(dalloc, 14u64)} 0")
 
     for m in rep.machines {
         let mst = if m.running {
-            bloodcrate_l10n.t(locale, "cli.machine_state_running")
+            l10n.t(locale, "cli.machine_state_running")
         } else {
-            bloodcrate_l10n.t(locale, "cli.machine_state_stopped")
+            l10n.t(locale, "cli.machine_state_stopped")
         }
         let mlog = bloodcrate_l10n.format_bytes(locale, m.disk_logical_bytes)
         let malloc = bloodcrate_l10n.format_bytes(locale, m.disk_allocated_bytes)
@@ -269,7 +269,7 @@ pub fn format_df_lines(rep: DfReportRow, locale: bloodcrate_l10n.Locale) -> Vec<
         bloodcrate_l10n.arg("logical", bloodcrate_l10n.format_bytes(locale, rep.total_logical_bytes)),
         bloodcrate_l10n.arg("allocated", bloodcrate_l10n.format_bytes(locale, rep.total_allocated_bytes)),
     ]
-    out.push(bloodcrate_l10n.t_args(locale, "cli.df_total_line", targs.view_of()))
+    out.push(l10n.t_args(locale, "cli.df_total_line", targs.view_of()))
     out
 }
 
@@ -303,10 +303,10 @@ pub fn parse_compact_json(body: [u8]) -> Option<CompactReportRow> {
     }
 }
 
-pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Locale) -> Vec<str> {
-    let out: Vec<str> = [bloodcrate_l10n.t(locale, "cli.compact_header")]
+pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
+    let out: Vec<str> = [l10n.t(locale, "cli.compact_header")]
     if rep.items.is_empty() {
-        out.push(bloodcrate_l10n.t(locale, "cli.compact_empty"))
+        out.push(l10n.t(locale, "cli.compact_empty"))
         return out
     }
     for it in rep.items {
@@ -317,9 +317,9 @@ pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Local
             bloodcrate_l10n.arg("reclaimed", bloodcrate_l10n.format_bytes(locale, it.reclaimed_bytes)),
             bloodcrate_l10n.arg("trimmed", bloodcrate_l10n.format_bytes(locale, it.trimmed_bytes)),
         ]
-        out.push(bloodcrate_l10n.t_args(locale, "cli.compact_item", args.view_of()))
+        out.push(l10n.t_args(locale, "cli.compact_item", args.view_of()))
     }
-    out.push(bloodcrate_l10n.t1(
+    out.push(l10n.t1(
         locale,
         "cli.compact_summary",
         "reclaimed",
@@ -328,36 +328,36 @@ pub fn format_compact_lines(rep: CompactReportRow, locale: bloodcrate_l10n.Local
     out
 }
 
-pub fn cmd_df(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_df(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
     let paths = resolve_paths(data_dir)
     match unix_http_request(paths.docker_sock, "GET", "/_bloodcrate/df", b"", 30000u64) {
         .Ok(resp) => {
             if resp.status != 200u16 {
-                let msg = bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", extract_daemon_err(resp, locale))
+                let msg = l10n.t1(locale, "cli.err_http_failed", "detail", extract_daemon_err(resp, locale, l10n))
                 write_cli_err(mode, msg)
                 return 1u8
             }
             let .Some(rep) = parse_df_json(resp.body.view_of()) else {
-                write_cli_err(mode, bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                write_cli_err(mode, l10n.t(locale, "cli.err_json_parse"))
                 return 1u8
             }
             if mode == OutputMode.Json {
                 write_line(format_df_json(rep))
             } else {
-                write_lines(format_df_lines(rep, locale))
+                write_lines(format_df_lines(rep, locale, l10n))
             }
             0u8
         },
         .Err(_) => {
-            write_cli_err(mode, bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+            write_cli_err(mode, l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
     }
 }
 
-pub fn cmd_compact(target: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_compact(target: str, data_dir: Option<str>, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio,
 } {
     let paths = resolve_paths(data_dir)
@@ -370,18 +370,18 @@ pub fn cmd_compact(target: str, data_dir: Option<str>, locale: bloodcrate_l10n.L
     match unix_http_request(paths.docker_sock, "POST", "/_bloodcrate/compact", body.view_of(), 120000u64) {
         .Ok(resp) => {
             if resp.status != 200u16 {
-                write_line(bloodcrate_l10n.t1(locale, "cli.compact_failed", "detail", extract_daemon_err(resp, locale)))
+                write_line(l10n.t1(locale, "cli.compact_failed", "detail", extract_daemon_err(resp, locale, l10n)))
                 return 1u8
             }
             let .Some(rep) = parse_compact_json(resp.body.view_of()) else {
-                write_line(bloodcrate_l10n.t(locale, "cli.err_json_parse"))
+                write_line(l10n.t(locale, "cli.err_json_parse"))
                 return 1u8
             }
-            write_lines(format_compact_lines(rep, locale))
+            write_lines(format_compact_lines(rep, locale, l10n))
             0u8
         },
         .Err(_) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
+            write_line(l10n.t1(locale, "cli.err_daemon_unreachable", "socket", paths.docker_sock))
             1u8
         },
     }

@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct WheelSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn wheel_on(
+    mut h: WheelSceneHarness,
+    move msg: GuiMsg,
+    move cmds: ui.Cmds<GuiMsg>,
+) -> ui.Cmds<GuiMsg> {
+    update_app(mut h.state, move msg, mut cmds, mut h.out_cmds)
+    move cmds
+}
+
+priv fn step_wheel_scene(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: WheelSceneHarness,
+    ev: ui.Input,
+) -> ui.engine.FrameKind {
+    let txt = ui.OutlineText {}
+    sc.input_with(mut h, ev, |hh, mut v| draw_app(hh.state, mut v), wheel_on)
+    sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn make_many_containers_snapshot(count: u64) -> DashboardSnapshot {
+    let snap = sample_snapshot()
+    snap.containers.clear()
+    for i in 0u64..count {
+        snap.containers.push(ContainerItem {
+            id: "ctr000000000000$i",
+            short_id: "ctr0000$i",
+            name: "service-$i",
+            image: "alpine:3.22",
+            state: if (i % 2u64) == 0u64 { "running" } else { "exited" },
+            status: if (i % 2u64) == 0u64 { "Up 5 minutes" } else { "Exited (0) 2 minutes ago" },
+            dns_host: "service-$i.bloodcrate.local",
+            ports_text: "8080->80/tcp",
+            created_unix: 1798499000u64,
+        })
+    }
+    snap
+}
+
+test "terminal_wheel_precise_accumulator_discrete_notch_page_and_reset_invariants" {
+    let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = WheelSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+
+    let bulk = std.bytes.Bytes.new()
+    for i in 0u64..80u64 {
+        bulk.push_str("scrollback-line-$i\r\n")
+    }
+    h.state.term_state.feed_bytes(bulk.view_of())
+    assert h.state.term_state.snap.scroll.scrollback_len >= 40u64
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(tr) = sc.rect_of(term_screen_id()) else { assert false; return }
+    let cx = tr.x + (tr.w * 0.5)
+    let cy = tr.y + (tr.h * 0.5)
+
+    // 1. Sub-line precise trackpad micro-ticks accumulate without jumping 3 lines prematurely.
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: -6.0, precise: true })
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+    assert h.state.term_state.scroll_accum_pt < -5.5 && h.state.term_state.scroll_accum_pt > -6.5
+
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: -6.0, precise: true })
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+    assert h.state.term_state.scroll_accum_pt < -11.5 && h.state.term_state.scroll_accum_pt > -12.5
+
+    // Third micro-tick crosses TOK_LINE_HEIGHT_TERMINAL_PT (16.0 pt) -> smooth exact 1-line advance.
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: -6.0, precise: true })
+    assert h.state.term_state.snap.scroll.viewport_offset == 1u64
+    assert h.state.term_state.scroll_accum_pt < -1.5 && h.state.term_state.scroll_accum_pt > -2.5
+
+    // 2. Direction reversal clears stale opposite-sign fractional remainder immediately.
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: 4.0, precise: true })
+    assert h.state.term_state.snap.scroll.viewport_offset == 1u64
+    assert h.state.term_state.scroll_accum_pt > 3.5 && h.state.term_state.scroll_accum_pt < 4.5
+
+    // 3. Discrete notched mouse wheel steps proportionally (3 * TOK_LINE_HEIGHT_TERMINAL_PT == 3 lines) and clears fraction.
+    let three_lines_dy = -(TOK_LINE_HEIGHT_TERMINAL_PT * 3.0)
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: three_lines_dy, precise: false, notch: true })
+    assert h.state.term_state.snap.scroll.viewport_offset == 4u64
+    assert h.state.term_state.scroll_accum_pt == 0.0
+
+    // 4. Page-sized discrete wheel triggers full viewport PageUp jump.
+    let before_page = h.state.term_state.snap.scroll.viewport_offset
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: -600.0, precise: false, page: true })
+    assert h.state.term_state.snap.scroll.viewport_offset > before_page + 4u64
+    assert h.state.term_state.scroll_accum_pt == 0.0
+
+    // 5. TermJumpBottom and alt-screen entry cleanly zero accumulator.
+    let _ = step_wheel_scene(mut sc, mut sh, mut h, ui.Input.Wheel { x: cx, y: cy, dy: -9.0, precise: true })
+    assert h.state.term_state.scroll_accum_pt != 0.0
+    let cmds = ui.Cmds.new<GuiMsg>()
+    update_app(mut h.state, GuiMsg.TermJumpBottom, mut cmds, mut h.out_cmds)
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+    assert h.state.term_state.scroll_accum_pt == 0.0
+
+    h.state.term_state.feed_bytes(b"\x1b[?1049h")
+    assert h.state.term_state.term.is_alt_screen()
+    h.state.term_state.apply_wheel(-40.0, true)
+    assert h.state.term_state.scroll_accum_pt == 0.0
+    assert h.state.term_state.snap.scroll.viewport_offset == 0u64
+}
+
+test "list_scroll_notched_wheel_eases_smoothly_and_lands_instantly_on_reduced_motion" {
+    let list_id = app_root_id().child("main").child("body").child("c_list")
+
+    // 1. Full motion: discrete notched wheel eases smoothly across ticks and settles cleanly to Idle.
+    let sc_full = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc_full.prefer(ui.MotionPref.Full)
+    let sh_full = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h_full = WheelSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h_full.state.snap = make_many_containers_snapshot(24u64)
+
+    let txt = ui.OutlineText {}
+    let _ = sc_full.step_outline_with(h_full, mut sh_full, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(lr) = sc_full.rect_of(list_id) else { assert false; return }
+    let lx = lr.x + (lr.w * 0.5)
+    let ly = lr.y + (lr.h * 0.5)
+
+    // Establish monotonic clock baseline before notched wheel event.
+    let _ = step_wheel_scene(mut sc_full, mut sh_full, mut h_full, ui.Input.Tick { now_ns: 10000000u64 })
+    let fk_wheel = step_wheel_scene(mut sc_full, mut sh_full, mut h_full, ui.Input.Wheel {
+        x: lx,
+        y: ly,
+        dy: 96.0,
+        precise: false,
+        notch: true,
+    })
+    assert !(fk_wheel is .Idle)
+    assert sc_full.scroll_of(list_id) > 90.0
+
+    // Mid-ease tick (16 ms later) must still animate (Paint), proving smooth discrete wheel easing.
+    let fk_mid = step_wheel_scene(mut sc_full, mut sh_full, mut h_full, ui.Input.Tick { now_ns: 26000000u64 })
+    assert fk_mid is .Paint
+
+    // Advance monotonic clock past ease settle window -> must settle to Idle (zero lingering idle wakeups).
+    let settled_idle = false
+    let t_ns: u64 = 42000000u64
+    for _step in 0u64..40u64 {
+        let fk = step_wheel_scene(mut sc_full, mut sh_full, mut h_full, ui.Input.Tick { now_ns: t_ns })
+        if fk is .Idle {
+            settled_idle = true
+            break
+        }
+        t_ns = t_ns + 25000000u64
+    }
+    assert settled_idle
+    assert sc_full.next_deadline_ns() is .None
+
+    // 2. Reduced motion: discrete notched wheel lands immediately with zero easing frames.
+    let sc_red = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc_red.prefer(ui.MotionPref.Reduced)
+    let sh_red = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h_red = WheelSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h_red.state.snap = make_many_containers_snapshot(24u64)
+
+    let _ = sc_red.step_outline_with(h_red, mut sh_red, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let .Some(lr2) = sc_red.rect_of(list_id) else { assert false; return }
+    let _ = step_wheel_scene(mut sc_red, mut sh_red, mut h_red, ui.Input.Tick { now_ns: 10000000u64 })
+    let _ = step_wheel_scene(mut sc_red, mut sh_red, mut h_red, ui.Input.Wheel {
+        x: lr2.x + (lr2.w * 0.5),
+        y: lr2.y + (lr2.h * 0.5),
+        dy: 96.0,
+        precise: false,
+        notch: true,
+    })
+    assert sc_red.scroll_of(list_id) > 90.0
+    let fk_red_tick = step_wheel_scene(mut sc_red, mut sh_red, mut h_red, ui.Input.Tick { now_ns: 26000000u64 })
+    assert fk_red_tick is .Idle
+    assert sc_red.next_deadline_ns() is .None
+}

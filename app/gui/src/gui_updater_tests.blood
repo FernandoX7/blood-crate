@@ -30,12 +30,13 @@ priv fn click_updater_id(mut sc: ui.Scene<GuiMsg>, mut sh: ui.Window, mut h: Upd
 
 test "menubar_and_updater_events_en_es_parity" {
     let snap = DashboardSnapshot {}
-    let raw_en = build_menubar_payload(snap, bloodcrate_l10n.Locale.En)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let raw_en = build_menubar_payload(snap, bloodcrate_l10n.Locale.En, l10n)
     let txt_en = std.text.from_utf8_lossy(raw_en.view_of())
     assert txt_en.contains("check_updates")
     assert txt_en.contains("Check for Updates...")
 
-    let raw_es = build_menubar_payload(snap, bloodcrate_l10n.Locale.Es)
+    let raw_es = build_menubar_payload(snap, bloodcrate_l10n.Locale.Es, l10n)
     let txt_es = std.text.from_utf8_lossy(raw_es.view_of())
     assert txt_es.contains("check_updates")
     assert txt_es.contains("Buscar actualizaciones...")
@@ -48,12 +49,12 @@ test "menubar_and_updater_events_en_es_parity" {
     assert parse_updater_event("other") == UpdaterBridgeEvent.Unknown
 
     let u_dev = UpdaterUiState { version_label: "0.1.0", build_label: "" }
-    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.En) == "Version 0.1.0 (development build)"
-    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.Es) == "Version 0.1.0 (compilacion de desarrollo)"
+    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.En, l10n) == "Version 0.1.0 (development build)"
+    assert format_updater_version_line(u_dev, bloodcrate_l10n.Locale.Es, l10n) == "Version 0.1.0 (compilacion de desarrollo)"
 
     let u_pkg = UpdaterUiState { version_label: "0.1.1", build_label: "2" }
-    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.En) == "Version 0.1.1 (build 2)"
-    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.Es) == "Version 0.1.1 (compilacion 2)"
+    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.En, l10n) == "Version 0.1.1 (build 2)"
+    assert format_updater_version_line(u_pkg, bloodcrate_l10n.Locale.Es, l10n) == "Version 0.1.1 (compilacion 2)"
 }
 
 test "updater_state_transitions_dev_ready_and_load_failed" {

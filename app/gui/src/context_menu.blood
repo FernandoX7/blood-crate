@@ -33,61 +33,62 @@ priv fn push_ctx_sep(mut spec: ContextMenuSpec) {
 pub fn build_context_menu_spec(
     target: ContextMenuTarget,
     loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> ContextMenuSpec {
     let spec = ContextMenuSpec {}
     match target {
         .None => (),
         .Container { dns_host, running, .. } => {
             if running {
-                push_ctx_action(mut spec, "term", bloodcrate_l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
-                push_ctx_action(mut spec, "logs", bloodcrate_l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
-                push_ctx_action(mut spec, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
-                push_ctx_action(mut spec, "restart", bloodcrate_l10n.t(loc, "gui.action_restart"), "arrow.clockwise", false, false)
+                push_ctx_action(mut spec, "term", l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
+                push_ctx_action(mut spec, "logs", l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
+                push_ctx_action(mut spec, "stop", l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
+                push_ctx_action(mut spec, "restart", l10n.t(loc, "gui.action_restart"), "arrow.clockwise", false, false)
             } else {
-                push_ctx_action(mut spec, "start", bloodcrate_l10n.t(loc, "gui.action_start"), "play.fill", false, false)
-                push_ctx_action(mut spec, "logs", bloodcrate_l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
+                push_ctx_action(mut spec, "start", l10n.t(loc, "gui.action_start"), "play.fill", false, false)
+                push_ctx_action(mut spec, "logs", l10n.t(loc, "gui.ctx_view_logs"), "doc.text", false, false)
             }
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
             if !dns_host.is_empty() {
-                push_ctx_action(mut spec, "copy_dns", bloodcrate_l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
+                push_ctx_action(mut spec, "copy_dns", l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
             }
-            push_ctx_action(mut spec, "copy_id", bloodcrate_l10n.t(loc, "gui.ctx_copy_container_id"), "number", false, false)
+            push_ctx_action(mut spec, "copy_id", l10n.t(loc, "gui.ctx_copy_container_id"), "number", false, false)
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+            push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
         .Machine { dns_host, running, .. } => {
             if running {
-                push_ctx_action(mut spec, "term", bloodcrate_l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
-                push_ctx_action(mut spec, "stop", bloodcrate_l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
+                push_ctx_action(mut spec, "term", l10n.t(loc, "gui.ctx_open_terminal"), "terminal", false, false)
+                push_ctx_action(mut spec, "stop", l10n.t(loc, "gui.action_stop"), "stop.fill", false, false)
             } else {
-                push_ctx_action(mut spec, "start", bloodcrate_l10n.t(loc, "gui.action_start"), "play.fill", false, false)
+                push_ctx_action(mut spec, "start", l10n.t(loc, "gui.action_start"), "play.fill", false, false)
             }
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
-            push_ctx_action(mut spec, "copy_ssh", bloodcrate_l10n.t(loc, "gui.ctx_copy_ssh"), "terminal", false, false)
+            push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_name"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_ssh", l10n.t(loc, "gui.ctx_copy_ssh"), "terminal", false, false)
             if !dns_host.is_empty() {
-                push_ctx_action(mut spec, "copy_dns", bloodcrate_l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
+                push_ctx_action(mut spec, "copy_dns", l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
             }
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", running, true)
+            push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", running, true)
         },
         .Image { .. } => {
-            push_ctx_action(mut spec, "copy_ref", bloodcrate_l10n.t(loc, "gui.ctx_copy_image_ref"), "doc.on.doc", false, false)
-            push_ctx_action(mut spec, "copy_id", bloodcrate_l10n.t(loc, "gui.ctx_copy_image_id"), "number", false, false)
+            push_ctx_action(mut spec, "copy_ref", l10n.t(loc, "gui.ctx_copy_image_ref"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_id", l10n.t(loc, "gui.ctx_copy_image_id"), "number", false, false)
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+            push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
         .Volume { .. } => {
-            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_volume_name"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_volume_name"), "doc.on.doc", false, false)
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", false, true)
+            push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
         .Snapshot { machine_running, .. } => {
-            push_ctx_action(mut spec, "restore", bloodcrate_l10n.t(loc, "gui.ctx_restore_snapshot"), "arrow.counterclockwise", machine_running, false)
-            push_ctx_action(mut spec, "copy_name", bloodcrate_l10n.t(loc, "gui.ctx_copy_snapshot_name"), "doc.on.doc", false, false)
+            push_ctx_action(mut spec, "restore", l10n.t(loc, "gui.ctx_restore_snapshot"), "arrow.counterclockwise", machine_running, false)
+            push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_snapshot_name"), "doc.on.doc", false, false)
             push_ctx_sep(mut spec)
-            push_ctx_action(mut spec, "delete", bloodcrate_l10n.t(loc, "gui.action_delete"), "trash", machine_running, true)
+            push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", machine_running, true)
         },
     }
     spec
@@ -244,8 +245,8 @@ pub fn open_context_menu(mut cm: ContextMenuState, move target: ContextMenuTarge
     cm.menu.set_open(true)
 }
 
-pub fn context_menu_pick_msg(cm: ContextMenuState, loc: bloodcrate_l10n.Locale, idx: u32) -> Option<GuiMsg> {
-    let spec = build_context_menu_spec(cm.target, loc)
+pub fn context_menu_pick_msg(cm: ContextMenuState, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, idx: u32) -> Option<GuiMsg> {
+    let spec = build_context_menu_spec(cm.target, loc, l10n)
     let i = idx.to_u64()
     if i >= spec.entries.len() {
         return Option<GuiMsg>.None
@@ -256,9 +257,9 @@ pub fn context_menu_pick_msg(cm: ContextMenuState, loc: bloodcrate_l10n.Locale, 
     }
 }
 
-pub fn context_menu_nav(mut cm: ContextMenuState, loc: bloodcrate_l10n.Locale, op: u8) {
+pub fn context_menu_nav(mut cm: ContextMenuState, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, op: u8) {
     if !cm.menu.open { return }
-    let spec = build_context_menu_spec(cm.target, loc)
+    let spec = build_context_menu_spec(cm.target, loc, l10n)
     if op == 0u8 {
         let _ = cm.menu.move_next(spec.entries.view_of())
     } else if op == 1u8 {
@@ -270,13 +271,13 @@ pub fn context_menu_nav(mut cm: ContextMenuState, loc: bloodcrate_l10n.Locale, o
     }
 }
 
-pub fn context_menu_activate_highlighted(cm: ContextMenuState, loc: bloodcrate_l10n.Locale) -> Option<GuiMsg> {
+pub fn context_menu_activate_highlighted(cm: ContextMenuState, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Option<GuiMsg> {
     if !cm.menu.open { return Option<GuiMsg>.None }
-    let spec = build_context_menu_spec(cm.target, loc)
+    let spec = build_context_menu_spec(cm.target, loc, l10n)
     let .Some(ix) = cm.menu.select_highlighted(spec.entries.view_of()) else {
         return Option<GuiMsg>.None
     }
-    context_menu_pick_msg(cm, loc, ix)
+    context_menu_pick_msg(cm, loc, l10n, ix)
 }
 
 /// Attaches right-click (`ui.Button.Right`) and `Control+Click` context menu opening to the just-closed node.
@@ -309,7 +310,7 @@ pub fn draw_context_menu_overlay(
     if !state.ctx_menu.menu.open {
         return
     }
-    let spec = build_context_menu_spec(state.ctx_menu.target, state.locale)
+    let spec = build_context_menu_spec(state.ctx_menu.target, state.locale, state.l10n)
     if spec.entries.is_empty() {
         return
     }
@@ -360,7 +361,7 @@ pub fn draw_context_menu_overlay(
                     v.key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.ContextMenuActivateHighlighted)
                     v.key(ui.KeyIn.Space, ui.Mods {}, GuiMsg.ContextMenuActivateHighlighted)
                     v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CloseContextMenu)
-                    v.describe_label(bloodcrate_l10n.t(state.locale, "gui.a11y_context_menu"))
+                    v.describe_label(state.l10n.t(state.locale, "gui.a11y_context_menu"))
                     v.describe(ui.EXPANDED, "")
                     for i in 0u64..spec.entries.len() {
                         match spec.entries[i] {

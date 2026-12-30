@@ -21,8 +21,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [Perf 1/4] Running blood bench (-O3) across wire, core, daemon, and gui hot paths"
-blood bench --samples 10 pkg/wire/ pkg/core/ app/daemon/ app/gui/
+echo "==> [Perf 1/4] Running blood bench (-O3) across wire, core, l10n, daemon, and gui hot paths"
+blood bench --samples 10 pkg/wire/ pkg/core/ pkg/l10n/ app/daemon/ app/gui/
 
 echo "==> [Perf 2/4] Ensuring release binaries are built and codesigned"
 mkdir -p "$ROOT/dist"

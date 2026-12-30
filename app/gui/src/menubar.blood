@@ -16,34 +16,34 @@ priv fn push_mb_sep(mut out: std.bytes.Bytes) {
 }
 
 /// Serializes the localized macOS `NSStatusItem` quick switcher menu using NUL-delimited records.
-pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Locale) -> Vec<u8> {
+pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let tel = snap.telemetry
     let status_line = if !tel.connected {
-        bloodcrate_l10n.t(locale, "gui.mb_status_offline")
+        l10n.t(locale, "gui.mb_status_offline")
     } else if tel.vm_running {
         let args: Vec<bloodcrate_l10n.L10nArg> = [
             bloodcrate_l10n.arg("cpus", "${tel.cpus}"),
             bloodcrate_l10n.arg("balloon", "${tel.balloon_target_mib}"),
             bloodcrate_l10n.arg("mem", "${tel.memory_mib}"),
         ]
-        bloodcrate_l10n.t_args(locale, "gui.mb_status_running", args.view_of())
+        l10n.t_args(locale, "gui.mb_status_running", args.view_of())
     } else {
-        bloodcrate_l10n.t(locale, "gui.mb_status_stopped")
+        l10n.t(locale, "gui.mb_status_stopped")
     }
 
     push_mb_record(mut out, "H", "", status_line)
-    push_mb_record(mut out, "I", "open_window", bloodcrate_l10n.t(locale, "gui.mb_open_window"))
+    push_mb_record(mut out, "I", "open_window", l10n.t(locale, "gui.mb_open_window"))
     if tel.connected && tel.vm_running {
-        push_mb_record(mut out, "I", "vm_stop", bloodcrate_l10n.t(locale, "gui.mb_stop_vm"))
+        push_mb_record(mut out, "I", "vm_stop", l10n.t(locale, "gui.mb_stop_vm"))
     } else {
-        push_mb_record(mut out, "I", "vm_start", bloodcrate_l10n.t(locale, "gui.mb_start_vm"))
+        push_mb_record(mut out, "I", "vm_start", l10n.t(locale, "gui.mb_start_vm"))
     }
     push_mb_sep(mut out)
 
-    push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_section_containers"))
+    push_mb_record(mut out, "H", "", l10n.t(locale, "gui.mb_section_containers"))
     if snap.containers.is_empty() {
-        push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_no_containers"))
+        push_mb_record(mut out, "H", "", l10n.t(locale, "gui.mb_no_containers"))
     } else {
         let limit = if snap.containers.len() > 8u64 { 8u64 } else { snap.containers.len() }
         for i in 0u64..limit {
@@ -52,18 +52,18 @@ pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Lo
             let kind = if is_run { "C" } else { "I" }
             let act = if is_run { "ctr_stop:${c.id}" } else { "ctr_start:${c.id}" }
             let lbl = if is_run {
-                bloodcrate_l10n.t1(locale, "gui.mb_item_stop", "name", c.name)
+                l10n.t1(locale, "gui.mb_item_stop", "name", c.name)
             } else {
-                bloodcrate_l10n.t1(locale, "gui.mb_item_start", "name", c.name)
+                l10n.t1(locale, "gui.mb_item_start", "name", c.name)
             }
             push_mb_record(mut out, kind, act, lbl)
         }
     }
     push_mb_sep(mut out)
 
-    push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_section_machines"))
+    push_mb_record(mut out, "H", "", l10n.t(locale, "gui.mb_section_machines"))
     if snap.machines.is_empty() {
-        push_mb_record(mut out, "H", "", bloodcrate_l10n.t(locale, "gui.mb_no_machines"))
+        push_mb_record(mut out, "H", "", l10n.t(locale, "gui.mb_no_machines"))
     } else {
         let limit = if snap.machines.len() > 8u64 { 8u64 } else { snap.machines.len() }
         for i in 0u64..limit {
@@ -71,16 +71,16 @@ pub fn build_menubar_payload(snap: DashboardSnapshot, locale: bloodcrate_l10n.Lo
             let kind = if m.running { "C" } else { "I" }
             let act = if m.running { "mach_stop:${m.name}" } else { "mach_start:${m.name}" }
             let lbl = if m.running {
-                bloodcrate_l10n.t1(locale, "gui.mb_item_stop", "name", m.name)
+                l10n.t1(locale, "gui.mb_item_stop", "name", m.name)
             } else {
-                bloodcrate_l10n.t1(locale, "gui.mb_item_start", "name", m.name)
+                l10n.t1(locale, "gui.mb_item_start", "name", m.name)
             }
             push_mb_record(mut out, kind, act, lbl)
         }
     }
     push_mb_sep(mut out)
-    push_mb_record(mut out, "I", "check_updates", bloodcrate_l10n.t(locale, "gui.action_check_updates_menu"))
-    push_mb_record(mut out, "I", "quit", bloodcrate_l10n.t(locale, "gui.mb_quit"))
+    push_mb_record(mut out, "I", "check_updates", l10n.t(locale, "gui.action_check_updates_menu"))
+    push_mb_record(mut out, "I", "quit", l10n.t(locale, "gui.mb_quit"))
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -132,7 +132,7 @@ pub fn sync_menubar_if_needed(mut state: AppState) needs { bloodcrate_sys_darwin
     if !state.menubar_enabled || !state.menubar_dirty {
         return
     }
-    let payload = build_menubar_payload(state.snap, state.locale)
+    let payload = build_menubar_payload(state.snap, state.locale, state.l10n)
     let same = payload.len() == state.last_menubar_bytes.len()
     if same {
         for i in 0u64..payload.len() {

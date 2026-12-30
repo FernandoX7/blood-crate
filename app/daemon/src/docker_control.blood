@@ -1,8 +1,43 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-pub fn docker_json_error(status: u16, locale: bloodcrate_l10n.Locale, key: str) -> http.Response {
-    let msg = bloodcrate_l10n.t(locale, key)
+pub struct DaemonL10n {
+    inner: std.sync.Shared<bloodcrate_l10n.L10n>,
+    pub locale: bloodcrate_l10n.Locale,
+}
+
+pub fn DaemonL10n.new(locale: bloodcrate_l10n.Locale) -> DaemonL10n {
+    DaemonL10n {
+        inner: std.sync.Shared.new<bloodcrate_l10n.L10n>(bloodcrate_l10n.L10n.load()),
+        locale,
+    }
+}
+
+pub fn DaemonL10n.share(d: DaemonL10n) -> DaemonL10n {
+    DaemonL10n {
+        inner: std.sync.Shared.share(d.inner),
+        locale: d.locale,
+    }
+}
+
+pub fn DaemonL10n.release(move d: DaemonL10n) {
+    std.sync.Shared.release(move d.inner)
+}
+
+pub fn DaemonL10n.t(d: DaemonL10n, loc: bloodcrate_l10n.Locale, key: str) -> str {
+    std.sync.Shared.with(d.inner, |l| l.t(loc, key))
+}
+
+pub fn DaemonL10n.t1(d: DaemonL10n, loc: bloodcrate_l10n.Locale, key: str, name: str, val: str) -> str {
+    std.sync.Shared.with(d.inner, |l| l.t1(loc, key, name, val))
+}
+
+pub fn DaemonL10n.format_message(d: DaemonL10n, loc: bloodcrate_l10n.Locale, key: bloodcrate_l10n.MessageKey) -> str {
+    std.sync.Shared.with(d.inner, |l| l.format_message(loc, key))
+}
+
+pub fn docker_json_error(status: u16, l10n: DaemonL10n, key: str) -> http.Response {
+    let msg = l10n.t(l10n.locale, key)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("message", msg)
@@ -86,7 +121,7 @@ pub fn handle_bloodcrate_control(
     dns_store: DnsZoneStore,
     hostsvc_cfg: HostSvcConfig,
     server_handle: http.ServerHandle,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> http.Outcome needs {
     std.sys.Net,
 } {
@@ -113,7 +148,7 @@ pub fn handle_bloodcrate_control(
             std.json.Bad { .. } => Option<bool>.None,
         }
         let .Some(enabled) = enabled_opt else {
-            return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_bad_request"))
+            return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_bad_request"))
         }
         hostsvc_cfg.set_clipboard_enabled(enabled)
         let w = std.json.Writer.new()
@@ -131,7 +166,7 @@ pub fn handle_bloodcrate_control(
             std.json.Bad { .. } => Option<bool>.None,
         }
         let .Some(enabled) = enabled_opt else {
-            return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_bad_request"))
+            return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_bad_request"))
         }
         let restart = extract_json_bool(body, "restart")
         return match sup.set_rosetta(RosettaToggleReq { enabled, restart }) {
@@ -148,7 +183,7 @@ pub fn handle_bloodcrate_control(
                 w.end_object()
                 http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
             },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_VM_START {
@@ -157,7 +192,7 @@ pub fn handle_bloodcrate_control(
                 ports_store.trigger_sync()
                 ok_json_response()
             },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_VM_STOP {
@@ -166,7 +201,7 @@ pub fn handle_bloodcrate_control(
                 ports_store.set_desired([])
                 ok_json_response()
             },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_VM_RESTART {
@@ -175,7 +210,7 @@ pub fn handle_bloodcrate_control(
                 ports_store.trigger_sync()
                 ok_json_response()
             },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_VM_TRIM {
@@ -188,7 +223,7 @@ pub fn handle_bloodcrate_control(
                 w.end_object()
                 http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
             },
-            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_vmm_unavailable")),
+            .Err(_) => http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_vmm_unavailable")),
         }
     }
     if route_id == RT_BC_DAEMON_STOP {
@@ -197,7 +232,7 @@ pub fn handle_bloodcrate_control(
         server_handle.shutdown()
         return ok_json_response()
     }
-    http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
+    http.Outcome.Reply(docker_json_error(404u16, l10n, "daemon.err_not_found"))
 }
 
 pub fn raw_req_headers_slice(req: http.Request) -> [u8] from { req } {

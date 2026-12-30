@@ -83,8 +83,9 @@ test "status_parse_and_format_en_es" {
     assert info.port_conflicts_count == 1u64
     assert info.guest_mem_available_mib == 1640u64
 
-    let en = format_status_lines(info, Option<u64>.Some(1u64), bloodcrate_l10n.Locale.En)
-    let es = format_status_lines(info, Option<u64>.Some(2u64), bloodcrate_l10n.Locale.Es)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let en = format_status_lines(info, Option<u64>.Some(1u64), bloodcrate_l10n.Locale.En, l10n)
+    let es = format_status_lines(info, Option<u64>.Some(2u64), bloodcrate_l10n.Locale.Es, l10n)
     assert en.len() >= 11u64
     assert en[0u64] == "BloodCrate Runtime Status"
     assert es[0u64] == "Estado del entorno BloodCrate"
@@ -126,8 +127,9 @@ test "ps_and_images_format_en_es" {
     assert ps_rows[0u64].id == "abcdef012345"
     assert ps_rows[0u64].name == "demo"
 
-    let ps_en = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.En)
-    let ps_es = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.Es)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let ps_en = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.En, l10n)
+    let ps_es = format_ps_lines(ps_rows, bloodcrate_l10n.Locale.Es, l10n)
     assert ps_en[ps_en.len() - 1u64] == "Total: 1 container"
     assert ps_es[ps_es.len() - 1u64] == "Total: 1 contenedor"
 
@@ -140,12 +142,12 @@ test "ps_and_images_format_en_es" {
     assert img_rows[0u64].repo == "alpine"
     assert img_rows[0u64].tag == "latest"
 
-    let img_en = format_images_lines(img_rows, bloodcrate_l10n.Locale.En)
-    let img_es = format_images_lines(img_rows, bloodcrate_l10n.Locale.Es)
+    let img_en = format_images_lines(img_rows, bloodcrate_l10n.Locale.En, l10n)
+    let img_es = format_images_lines(img_rows, bloodcrate_l10n.Locale.Es, l10n)
     assert img_en[img_en.len() - 1u64] == "Total: 2 images"
     assert img_es[img_es.len() - 1u64] == "Total: 2 imagenes"
 
-    let empty_ps = format_ps_lines([], bloodcrate_l10n.Locale.Es)
+    let empty_ps = format_ps_lines([], bloodcrate_l10n.Locale.Es, l10n)
     assert empty_ps[0u64] == "No se encontraron contenedores"
 }
 
@@ -168,7 +170,8 @@ test "pad_col_handles_exact_width_and_multibyte_utf8" {
             name: "utf8-test",
         },
     ]
-    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.En)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.En, l10n)
     assert lines.len() == 3u64
     assert lines[1u64].contains("12345678901234")
     assert lines[1u64].contains("utf8-test")
@@ -184,26 +187,27 @@ test "dns_resolver_setup_and_symlink_override_temp_paths" {
         defer {
             let _ = try { dir.close()?; true } catch { std.sys.IoError { .. } => false }
         }
+        let l10n = bloodcrate_l10n.L10n.load()
         let resolver_file = std.path.join(std.path.join(base, "resolver"), "bloodcrate.local")
-        let rc = cmd_dns(true, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En)
+        let rc = cmd_dns(true, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En, l10n)
         assert rc == 0u8
         let txt = std.sys.Fs.read_text(resolver_file)?
         assert txt.contains("nameserver 127.0.0.1")
         assert txt.contains("port 10053")
 
         // Verify read-only bcrate dns succeeds both on matching and mismatched resolver port files.
-        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En) == 0u8
+        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.En, l10n) == 0u8
         std.sys.write_text(resolver_file, "nameserver 127.0.0.1\nport 9999\n")?
-        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.Es) == 0u8
+        assert cmd_dns(false, Option<str>.Some(resolver_file.clone()), Option<str>.Some(base.clone()), bloodcrate_l10n.Locale.Es, l10n) == 0u8
 
         let sock1 = std.path.join(base, "s1.sock")
         let sock2 = std.path.join(base, "s2.sock")
         let link_p = std.path.join(base, "docker.sock")
         std.sys.write_text(sock1, "s1")?
         std.sys.write_text(sock2, "s2")?
-        assert apply_cli_docker_sock_symlink(sock1, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.En)
+        assert apply_cli_docker_sock_symlink(sock1, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.En, l10n)
         assert std.sys.Fs.read_link(link_p)? == sock1
-        assert apply_cli_docker_sock_symlink(sock2, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.Es)
+        assert apply_cli_docker_sock_symlink(sock2, Option<str>.Some(link_p.clone()), bloodcrate_l10n.Locale.Es, l10n)
         assert std.sys.Fs.read_link(link_p)? == sock2
     }
 }
@@ -311,16 +315,17 @@ test "machine_df_compact_format_en_es_and_ssh_include_idempotent" {
     let m_raw = std.bytes.of_str(r#"{"machines":[{"name":"dev1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":17179869184,"disk_allocated_bytes":67108864,"snapshot_count":1,"snapshots_allocated_bytes":4096}]}"#)
     let .Some(mrows) = parse_machines_json(m_raw.view_of()) else { assert false; return }
     assert mrows.len() == 1u64
-    let m_en = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.En)
-    let m_es = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.Es)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let m_en = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.En, l10n)
+    let m_es = format_machines_lines(mrows.view_of(), bloodcrate_l10n.Locale.Es, l10n)
     assert m_en[m_en.len() - 1u64] == "Total: 1 machine"
     assert m_es[m_es.len() - 1u64] == "Total: 1 maquina"
-    assert format_machines_lines([], bloodcrate_l10n.Locale.Es)[0u64] == "No se encontraron maquinas Linux"
+    assert format_machines_lines([], bloodcrate_l10n.Locale.Es, l10n)[0u64] == "No se encontraron maquinas Linux"
 
     let df_raw = std.bytes.of_str(r#"{"docker":{"available":true,"images_count":2,"images_size":16777216,"images_reclaimable":4194304,"containers_count":1,"containers_size":1048576,"volumes_count":1,"volumes_size":65536,"buildcache_count":0,"buildcache_size":0,"buildcache_reclaimable":0},"docker_vm_running":true,"docker_disk_logical":68719476736,"docker_disk_allocated":536870912,"machines":[{"name":"dev1","distro":"alpine","running":true,"cpus":2,"memory_mib":1024,"guest_ip":"192.168.64.9","disk_logical_bytes":17179869184,"disk_allocated_bytes":67108864,"snapshot_count":1,"snapshots_allocated_bytes":4096}],"total_logical_bytes":85899345920,"total_allocated_bytes":603979776}"#)
     let .Some(df) = parse_df_json(df_raw.view_of()) else { assert false; return }
-    let df_en = format_df_lines(df, bloodcrate_l10n.Locale.En)
-    let df_es = format_df_lines(parse_df_json(df_raw.view_of()) ?? DfReportRow {}, bloodcrate_l10n.Locale.Es)
+    let df_en = format_df_lines(df, bloodcrate_l10n.Locale.En, l10n)
+    let df_es = format_df_lines(parse_df_json(df_raw.view_of()) ?? DfReportRow {}, bloodcrate_l10n.Locale.Es, l10n)
     assert df_en[0u64].contains("Unified Storage Usage")
     assert df_es[0u64].contains("Uso unificado de almacenamiento")
     assert df_en[df_en.len() - 1u64].contains("APFS on-disk")
@@ -328,7 +333,7 @@ test "machine_df_compact_format_en_es_and_ssh_include_idempotent" {
 
     let c_raw = std.bytes.of_str(r#"{"results":[{"name":"dev1","before_bytes":134217728,"after_bytes":67108864,"reclaimed_bytes":67108864,"trimmed_bytes":67108864}],"total_reclaimed_bytes":67108864}"#)
     let .Some(comp) = parse_compact_json(c_raw.view_of()) else { assert false; return }
-    let comp_en = format_compact_lines(comp, bloodcrate_l10n.Locale.En)
+    let comp_en = format_compact_lines(comp, bloodcrate_l10n.Locale.En, l10n)
     assert comp_en.len() == 3u64
     assert comp_en[1u64].contains("Compacted dev1")
 
@@ -364,8 +369,9 @@ test "cli_start_no_clipboard_flag_and_status_clipboard_lines_en_es" {
     assert info_opt is .Some(_)
     if info_opt is .Some(info) {
         assert !info.clipboard_enabled
-        let en = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.En)
-        let es = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.Es)
+        let l10n = bloodcrate_l10n.L10n.load()
+        let en = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.En, l10n)
+        let es = format_status_lines(info, Option<u64>.None, bloodcrate_l10n.Locale.Es, l10n)
         let en_joined = std.text.join(en, "\n")
         let es_joined = std.text.join(es, "\n")
         assert en_joined.contains("Clipboard bridge: disabled")
@@ -386,12 +392,13 @@ test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
     let evil_ansi = "web\x1b[31mred\x1b]0;spoof\x07"
     let evil_bidi = "safe\u{202E}txt\r\ninjected"
 
+    let l10n = bloodcrate_l10n.L10n.load()
     let ps_lines = format_ps_lines([ContainerRow {
         id: "abc\x1b[2J",
         image: evil_ansi.clone(),
         status: "Up\r\nFake",
         name: evil_bidi.clone(),
-    }], bloodcrate_l10n.Locale.En)
+    }], bloodcrate_l10n.Locale.En, l10n)
     let ps_row = ps_lines[1u64]
     assert !ps_row.contains("\x1b") && !ps_row.contains("\x07") && !ps_row.contains("\u{202E}")
     assert !ps_row.contains("\r") && !ps_row.contains("\n")
@@ -402,7 +409,7 @@ test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
         tag: evil_bidi.clone(),
         id: "deadbeef\x07",
         size: 1024u64,
-    }], bloodcrate_l10n.Locale.En)
+    }], bloodcrate_l10n.Locale.En, l10n)
     let img_row = img_lines[1u64]
     assert !img_row.contains("\x1b") && !img_row.contains("\u{202E}") && !img_row.contains("\x07")
     assert img_row.contains("\\x1b") && img_row.contains("\\u{202e}")
@@ -414,7 +421,7 @@ test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
         dns_domain: "bad\u{202E}.local",
         docker_sock: "/tmp/a\nb.sock",
         disk_path: "/tmp/d\x07.raw",
-    }, Option<u64>.None, bloodcrate_l10n.Locale.En)
+    }, Option<u64>.None, bloodcrate_l10n.Locale.En, l10n)
     let st_joined = std.text.join(st_lines, " | ")
     assert !st_joined.contains("\x1b") && !st_joined.contains("\u{202E}") && !st_joined.contains("\x07")
     assert !st_joined.contains("\n")
@@ -427,32 +434,32 @@ test "cli_formatters_neutralize_ansi_osc_and_bidi_term_hazards" {
         cpus: 2u64,
         memory_mib: 512u64,
         guest_ip: "10.0.0.2\r\n",
-    }], bloodcrate_l10n.Locale.En)
+    }], bloodcrate_l10n.Locale.En, l10n)
     let m_row = m_lines[1u64]
     assert !m_row.contains("\x1b") && !m_row.contains("\u{202E}") && !m_row.contains("\r") && !m_row.contains("\n")
 
-    let snap_lines = format_snapshots_lines("m\x1b[31m", [SnapshotRow { name: evil_ansi.clone(), allocated_bytes: 4096u64 }], bloodcrate_l10n.Locale.En)
+    let snap_lines = format_snapshots_lines("m\x1b[31m", [SnapshotRow { name: evil_ansi.clone(), allocated_bytes: 4096u64 }], bloodcrate_l10n.Locale.En, l10n)
     assert !snap_lines[1u64].contains("\x1b") && snap_lines[1u64].contains("\\x1b")
-    let snap_empty = format_snapshots_lines("m\u{202E}x", [], bloodcrate_l10n.Locale.En)
+    let snap_empty = format_snapshots_lines("m\u{202E}x", [], bloodcrate_l10n.Locale.En, l10n)
     assert !snap_empty[0u64].contains("\u{202E}") && snap_empty[0u64].contains("\\u{202e}")
 
     let df_lines = format_df_lines(DfReportRow {
         machines: [MachineRow { name: evil_ansi.clone(), running: false }],
-    }, bloodcrate_l10n.Locale.En)
+    }, bloodcrate_l10n.Locale.En, l10n)
     let df_joined = std.text.join(df_lines, " | ")
     assert !df_joined.contains("\x1b") && df_joined.contains("\\x1b")
 
     let cmp_lines = format_compact_lines(CompactReportRow {
         items: [CompactItemRow { name: evil_bidi.clone() }],
-    }, bloodcrate_l10n.Locale.En)
+    }, bloodcrate_l10n.Locale.En, l10n)
     assert !cmp_lines[1u64].contains("\u{202E}") && cmp_lines[1u64].contains("\\u{202e}")
 
     let resp_body = std.bytes.of_str("{\"message\":\"err\\u001b[31m\\u202eboom\\nnext\"}")
-    let daemon_err = extract_daemon_err(UnixHttpResp { status: 500u16, body: move resp_body }, bloodcrate_l10n.Locale.En)
+    let daemon_err = extract_daemon_err(UnixHttpResp { status: 500u16, body: move resp_body }, bloodcrate_l10n.Locale.En, l10n)
     assert !daemon_err.contains("\x1b") && !daemon_err.contains("\u{202E}") && !daemon_err.contains("\n")
     assert daemon_err.contains("\\x1b") && daemon_err.contains("\\u{202e}") && daemon_err.contains("\\n")
 
-    let shell_err = localize_shell_err(bloodcrate_l10n.Locale.En, "msg:bad\x1b[31m\u{202E}\n")
+    let shell_err = localize_shell_err(bloodcrate_l10n.Locale.En, l10n, "msg:bad\x1b[31m\u{202E}\n")
     assert !shell_err.contains("\x1b") && !shell_err.contains("\u{202E}") && !shell_err.contains("\n")
     assert shell_err.contains("\\x1b") && shell_err.contains("\\u{202e}") && shell_err.contains("\\n")
 

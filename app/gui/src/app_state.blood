@@ -19,6 +19,7 @@ pub struct AppState {
     pub locale_pref: LocalePref = LocalePref.System,
     pub system_locale: bloodcrate_l10n.Locale = bloodcrate_l10n.Locale.En,
     pub locale: bloodcrate_l10n.Locale = bloodcrate_l10n.Locale.En,
+    pub l10n: bloodcrate_l10n.L10n = bloodcrate_l10n.L10n.fallback(),
     pub lang_menu_open: bool = false,
     pub window_visible: bool = true,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
@@ -73,6 +74,7 @@ pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppStat
         locale_pref: LocalePref.System,
         system_locale: locale,
         locale,
+        l10n: bloodcrate_l10n.L10n.load(),
         term_state: move ts,
     }
 }
@@ -234,19 +236,19 @@ pub fn update_app(
             open_context_menu(mut s.ctx_menu, move target, x, y)
         },
         .CloseContextMenu => close_context_menu(mut s.ctx_menu),
-        .ContextMenuMoveNext => context_menu_nav(mut s.ctx_menu, s.locale, 0u8),
-        .ContextMenuMovePrev => context_menu_nav(mut s.ctx_menu, s.locale, 1u8),
-        .ContextMenuMoveFirst => context_menu_nav(mut s.ctx_menu, s.locale, 2u8),
-        .ContextMenuMoveLast => context_menu_nav(mut s.ctx_menu, s.locale, 3u8),
+        .ContextMenuMoveNext => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 0u8),
+        .ContextMenuMovePrev => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 1u8),
+        .ContextMenuMoveFirst => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 2u8),
+        .ContextMenuMoveLast => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 3u8),
         .ContextMenuActivateHighlighted => {
-            let act_opt = context_menu_activate_highlighted(s.ctx_menu, s.locale)
+            let act_opt = context_menu_activate_highlighted(s.ctx_menu, s.locale, s.l10n)
             close_context_menu(mut s.ctx_menu)
             if move act_opt is .Some(act) {
                 update_app(mut s, move act, mut cmds, mut out_cmds)
             }
         },
         .ContextMenuPick(idx) => {
-            let act_opt = context_menu_pick_msg(s.ctx_menu, s.locale, idx)
+            let act_opt = context_menu_pick_msg(s.ctx_menu, s.locale, s.l10n, idx)
             close_context_menu(mut s.ctx_menu)
             if move act_opt is .Some(act) {
                 update_app(mut s, move act, mut cmds, mut out_cmds)
@@ -255,7 +257,8 @@ pub fn update_app(
         .CopyText(txt) => {
             if !txt.is_empty() {
                 s.pending_clipboard_write = Option<str>.Some(txt)
-                set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_copied"))
+                let toast = s.l10n.t(s.locale, "gui.toast_copied")
+                set_toast(mut s, false, toast)
             }
         },
         .OpenContainerLogs(cid) => {
@@ -328,12 +331,14 @@ pub fn update_app(
             }
         },
         .TermScroll(delta) => s.term_state.scroll_viewport(vt.ScrollTarget.Delta(delta)),
+        .TermWheel { dy_q16, precise } => s.term_state.apply_wheel(dy_q16.to_f64().to_f32() / 16.0, precise),
         .TermPageUp => s.term_state.scroll_viewport(vt.ScrollTarget.PageUp),
         .TermPageDown => s.term_state.scroll_viewport(vt.ScrollTarget.PageDown),
         .TermJumpBottom => s.term_state.scroll_viewport(vt.ScrollTarget.Bottom),
         .TermCopyOutput => {
             s.pending_clipboard_write = Option<str>.Some(s.term_state.plain_output())
-            set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_term_copied"))
+            let toast = s.l10n.t(s.locale, "gui.toast_term_copied")
+            set_toast(mut s, false, toast)
         },
         .TermPaste => {
             if s.term_state.connected {
@@ -391,7 +396,8 @@ pub fn update_app(
             if !s.snap.telemetry.connected { return }
             let clean = s.create_name_input.trim()
             if clean.is_empty() {
-                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
             } else {
                 let distro = distro_from_index(s.create_distro_idx)
                 s.create_name_input = ""
@@ -403,7 +409,8 @@ pub fn update_app(
             if selected_machine_is_running(s) { return }
             let clean = s.clone_target_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
-                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
             } else {
                 s.clone_target_input = ""
                 out_cmds.push(BackendCmd.MachineClone { source: s.selected_machine_name.clone(), target: clean })
@@ -414,7 +421,8 @@ pub fn update_app(
             if selected_machine_is_running(s) { return }
             let clean = s.snap_name_input.trim()
             if clean.is_empty() || s.selected_machine_name.is_empty() {
-                set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_name_required"))
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
             } else {
                 s.snap_name_input = ""
                 out_cmds.push(BackendCmd.MachineSnapshotCreate { name: s.selected_machine_name.clone(), snapshot: clean })

@@ -91,6 +91,7 @@ priv fn run_bootstrap_script(
     script_path: str,
     script_args: [str],
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> Result<(), str> needs { std.sys.Process } {
     let args: Vec<str> = []
     for kv in env_pairs {
@@ -107,7 +108,7 @@ priv fn run_bootstrap_script(
     let res = try {
         Result<std.sys.Output, str>.Ok(std.sys.Process.run_status(cmd)?)
     } catch {
-        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing")),
+        std.sys.IoError { .. } => Result<std.sys.Output, str>.Err(l10n.t(locale, "cli.bootstrap_script_missing")),
     }
     match move res {
         .Ok(out) => {
@@ -138,6 +139,7 @@ priv fn nonempty_file(path: str) -> bool needs { std.sys.Fs } {
 
 pub fn ensure_runtime_bootstrapped(
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let cache = resolve_abs_user_path(resolve_cache_root())
     let kernel = std.path.join(std.path.join(cache, "kernel"), "Image")
@@ -150,21 +152,21 @@ pub fn ensure_runtime_bootstrapped(
         return Result<(), str>.Ok(())
     }
 
-    write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_preparing"))
+    write_line(l10n.t(locale, "cli.bootstrap_preparing"))
     let vmm_bin = resolve_sibling_bin("bloodcrate-vmm", "dist/bloodcrate-vmm")
     let guest_bin_opt = resolve_bundled_guest_init(cache)
 
     if need_kernel {
         let .Some(fk) = resolve_vm_script("fetch-kernel.sh") else {
-            return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+            return Result<(), str>.Err(l10n.t(locale, "cli.bootstrap_script_missing"))
         }
-        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_kernel"))
+        write_line(l10n.t(locale, "cli.bootstrap_step_kernel"))
         let env_k: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
-        run_bootstrap_script(env_k.view_of(), fk, [], locale)?
+        run_bootstrap_script(env_k.view_of(), fk, [], locale, l10n)?
     }
 
     if need_initrd {
-        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_initrd"))
+        write_line(l10n.t(locale, "cli.bootstrap_step_initrd"))
         let packed = false
         if resolve_vm_script("pack-initramfs.sh") is .Some(pi) {
             if guest_bin_opt is .Some(gb) {
@@ -173,24 +175,24 @@ pub fn ensure_runtime_bootstrapped(
                     "BLOODCRATE_GUEST_INIT=$gb",
                 ]
                 let pargs: Vec<str> = [initrd.clone()]
-                run_bootstrap_script(env_p.view_of(), pi, pargs.view_of(), locale)?
+                run_bootstrap_script(env_p.view_of(), pi, pargs.view_of(), locale, l10n)?
                 packed = true
             }
         }
         if !packed {
             let .Some(bi) = resolve_vm_script("build-guest-initramfs.sh") else {
-                return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+                return Result<(), str>.Err(l10n.t(locale, "cli.bootstrap_script_missing"))
             }
             let env_b: Vec<str> = ["BLOODCRATE_CACHE_DIR=$cache"]
-            run_bootstrap_script(env_b.view_of(), bi, [], locale)?
+            run_bootstrap_script(env_b.view_of(), bi, [], locale, l10n)?
         }
     }
 
     if need_rootfs {
         let .Some(br) = resolve_vm_script("build-rootfs.sh") else {
-            return Result<(), str>.Err(bloodcrate_l10n.t(locale, "cli.bootstrap_script_missing"))
+            return Result<(), str>.Err(l10n.t(locale, "cli.bootstrap_script_missing"))
         }
-        write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_step_rootfs"))
+        write_line(l10n.t(locale, "cli.bootstrap_step_rootfs"))
         let env_r: Vec<str> = [
             "BLOODCRATE_CACHE_DIR=$cache",
             "BLOODCRATE_KERNEL=$kernel",
@@ -203,12 +205,12 @@ pub fn ensure_runtime_bootstrapped(
             env_r.push("BLOODCRATE_GUEST_INIT=$gb")
         }
         let rargs: Vec<str> = [rootfs.clone()]
-        run_bootstrap_script(env_r.view_of(), br, rargs.view_of(), locale)?
+        run_bootstrap_script(env_r.view_of(), br, rargs.view_of(), locale, l10n)?
     }
 
     if !nonempty_file(kernel) || !nonempty_file(initrd) || !nonempty_file(rootfs) {
-        return Result<(), str>.Err(bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths"))
+        return Result<(), str>.Err(l10n.t(locale, "daemon.err_vmm_missing_paths"))
     }
-    write_line(bloodcrate_l10n.t(locale, "cli.bootstrap_ready"))
+    write_line(l10n.t(locale, "cli.bootstrap_ready"))
     Result<(), str>.Ok(())
 }

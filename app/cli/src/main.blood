@@ -251,7 +251,7 @@ priv fn detect_cli_locale() -> bloodcrate_l10n.Locale needs { std.sys.Env } {
     )
 }
 
-priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
+priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
@@ -262,12 +262,12 @@ priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale) -> u8
 } {
     match mcmd {
         .Create { name, distro, cpus, memory_mib, data_dir } => {
-            cmd_machine_create(name, distro, cpus, memory_mib, data_dir, locale)
+            cmd_machine_create(name, distro, cpus, memory_mib, data_dir, locale, l10n)
         },
-        .List { json, data_dir } => cmd_machine_list(data_dir, output_mode_from(json), locale),
-        .Start { name, data_dir } => cmd_machine_start(name, data_dir, locale),
-        .Stop { name, data_dir } => cmd_machine_stop(name, data_dir, locale),
-        .Clone { source, target, data_dir } => cmd_machine_clone(source, target, data_dir, locale),
+        .List { json, data_dir } => cmd_machine_list(data_dir, output_mode_from(json), locale, l10n),
+        .Start { name, data_dir } => cmd_machine_start(name, data_dir, locale, l10n),
+        .Stop { name, data_dir } => cmd_machine_stop(name, data_dir, locale, l10n),
+        .Clone { source, target, data_dir } => cmd_machine_clone(source, target, data_dir, locale, l10n),
         .Snapshot { name, snapshot, list, restore, delete_snap, data_dir } => {
             cmd_machine_snapshot(name, MachineSnapOpts {
                 snapshot: snapshot.clone(),
@@ -275,25 +275,25 @@ priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale) -> u8
                 restore,
                 delete_snap,
                 data_dir: data_dir.clone(),
-            }, locale)
+            }, locale, l10n)
         },
-        .Delete { name, data_dir } => cmd_machine_delete(name, data_dir, locale),
-        .Shell { name, data_dir } => cmd_machine_shell(name, data_dir, locale),
+        .Delete { name, data_dir } => cmd_machine_delete(name, data_dir, locale, l10n),
+        .Shell { name, data_dir } => cmd_machine_shell(name, data_dir, locale, l10n),
         .Run { name, tty, no_tty, cwd, data_dir, cmd } => {
             cmd_machine_run(name, MachineRunOpts {
                 tty,
                 no_tty,
                 cwd: cwd.clone(),
                 data_dir: data_dir.clone(),
-            }, cmd.view_of(), locale)
+            }, cmd.view_of(), locale, l10n)
         },
-        .Export { name, output, data_dir } => cmd_machine_export(name, output, data_dir, locale),
-        .Import { name, input, data_dir } => cmd_machine_import(name, input, data_dir, locale),
+        .Export { name, output, data_dir } => cmd_machine_export(name, output, data_dir, locale, l10n),
+        .Import { name, input, data_dir } => cmd_machine_import(name, input, data_dir, locale, l10n),
         .Proxy { name, data_dir } => cmd_machine_proxy(name, data_dir),
     }
 }
 
-priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 needs {
+priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
@@ -315,21 +315,21 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 ne
                 symlink_docker_sock,
                 docker_sock_link: docker_sock_link.clone(),
                 data_dir: data_dir.clone(),
-            }, locale)
+            }, locale, l10n)
         },
-        .Stop { data_dir } => cmd_stop(data_dir, locale),
-        .Status { json, data_dir } => cmd_status(data_dir, output_mode_from(json), locale),
-        .Ps { all, json, data_dir } => cmd_ps(all, data_dir, output_mode_from(json), locale),
-        .Images { json, data_dir } => cmd_images(data_dir, output_mode_from(json), locale),
-        .Shell { data_dir } => cmd_shell(data_dir, locale),
-        .Machine(mcmd) => dispatch_machine(mcmd, locale),
+        .Stop { data_dir } => cmd_stop(data_dir, locale, l10n),
+        .Status { json, data_dir } => cmd_status(data_dir, output_mode_from(json), locale, l10n),
+        .Ps { all, json, data_dir } => cmd_ps(all, data_dir, output_mode_from(json), locale, l10n),
+        .Images { json, data_dir } => cmd_images(data_dir, output_mode_from(json), locale, l10n),
+        .Shell { data_dir } => cmd_shell(data_dir, locale, l10n),
+        .Machine(mcmd) => dispatch_machine(mcmd, locale, l10n),
         .Run { machine, tty, no_tty, cwd, data_dir, cmd } => {
             cmd_machine_run(machine, MachineRunOpts {
                 tty,
                 no_tty,
                 cwd: cwd.clone(),
                 data_dir: data_dir.clone(),
-            }, cmd.view_of(), locale)
+            }, cmd.view_of(), locale, l10n)
         },
         .Ssh { machine, config, setup_config, ssh_config_path, data_dir, cmd } => {
             cmd_ssh(SshOpts {
@@ -338,19 +338,20 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale) -> u8 ne
                 setup_config,
                 ssh_config_path: ssh_config_path.clone(),
                 data_dir: data_dir.clone(),
-            }, cmd.view_of(), locale)
+            }, cmd.view_of(), locale, l10n)
         },
-        .Df { json, data_dir } => cmd_df(data_dir, output_mode_from(json), locale),
-        .Compact { target, data_dir } => cmd_compact(target, data_dir, locale),
-        .Dns { setup, resolver_path, data_dir } => cmd_dns(setup, resolver_path, data_dir, locale),
-        .Doctor { json, data_dir } => cmd_doctor(data_dir, output_mode_from(json), locale),
-        .Version { json, data_dir } => cmd_version(data_dir, output_mode_from(json), locale),
+        .Df { json, data_dir } => cmd_df(data_dir, output_mode_from(json), locale, l10n),
+        .Compact { target, data_dir } => cmd_compact(target, data_dir, locale, l10n),
+        .Dns { setup, resolver_path, data_dir } => cmd_dns(setup, resolver_path, data_dir, locale, l10n),
+        .Doctor { json, data_dir } => cmd_doctor(data_dir, output_mode_from(json), locale, l10n),
+        .Version { json, data_dir } => cmd_version(data_dir, output_mode_from(json), locale, l10n),
     }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
         let locale = detect_cli_locale()
-        cli.run<BcrateCmd>(|cmd| dispatch(cmd, locale))
+        let l10n = bloodcrate_l10n.L10n.load()
+        cli.run<BcrateCmd>(|cmd| dispatch(cmd, locale, l10n))
     }
 }

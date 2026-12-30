@@ -411,7 +411,8 @@ test "liquid_glass_toolbar_hover_tooltips_pointer_cursor_and_floating_toast_zero
     assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
 
     // 3. Floating Liquid Glass Toast renders without shifting page header (zero content jump) & dismisses cleanly.
-    set_toast(mut h.state, false, bloodcrate_l10n.t(h.state.locale, "gui.toast_ok"))
+    let toast_msg = h.state.l10n.t(h.state.locale, "gui.toast_ok")
+    set_toast(mut h.state, false, toast_msg)
     sc.invalidate()
     let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
     let toast_id = hud_id.child("toast_wrap").child("toast_band").child("toast")

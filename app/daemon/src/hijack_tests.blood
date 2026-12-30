@@ -167,8 +167,10 @@ priv fn run_unix_docker_server(
         .Err(.Closed { item }) => item.release(),
     }
     defer handle.release()
+    let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+    defer l10n.release()
     provide {
-        DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, bloodcrate_l10n.Locale.En),
+        DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, l10n),
         http.Ticker.None,
         http.SseHub.None,
         http.WorkerLane.None,

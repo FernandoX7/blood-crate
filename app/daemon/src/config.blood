@@ -34,19 +34,19 @@ pub fn apply_docker_sock_symlink(
 
 pub fn prepare_unix_socket_path(
     sock_path: str,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
     let st_opt = try {
         Option<std.sys.Stat>.Some(std.sys.Fs.lstat(sock_path)?)
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => Option<std.sys.Stat>.None,
-        std.sys.IoError { .. } => return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stat", "path", sock_path)),
+        std.sys.IoError { .. } => return Result<(), str>.Err(l10n.t1(l10n.locale, "daemon.err_socket_stat", "path", sock_path)),
     }
     let .Some(st) = st_opt else {
         return Result<(), str>.Ok(())
     }
     if (st.mode & S_IFMT) != S_IFSOCK {
-        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_not_sock", "path", sock_path))
+        return Result<(), str>.Err(l10n.t1(l10n.locale, "daemon.err_socket_not_sock", "path", sock_path))
     }
     let active = try {
         let probe = std.sys.Unix.connect(sock_path)?
@@ -56,13 +56,13 @@ pub fn prepare_unix_socket_path(
         std.sys.IoError { .. } => false
     }
     if active {
-        return Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_active", "path", sock_path))
+        return Result<(), str>.Err(l10n.t1(l10n.locale, "daemon.err_socket_active", "path", sock_path))
     }
     try {
         std.sys.Fs.remove(sock_path)?
         Result<(), str>.Ok(())
     } catch {
-        std.sys.IoError { .. } => Result<(), str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_socket_stale", "path", sock_path))
+        std.sys.IoError { .. } => Result<(), str>.Err(l10n.t1(l10n.locale, "daemon.err_socket_stale", "path", sock_path))
     }
 }
 
@@ -100,7 +100,7 @@ pub fn resolve_cache_root(home_dir: str) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home_dir, ".cache"), "bloodcrate")
 }
 
-pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Result<DaemonOpts, str> {
+pub fn parse_daemon_args(args: Vec<str>, l10n: DaemonL10n) -> Result<DaemonOpts, str> {
     let opts = DaemonOpts {}
     let i: u64 = 0u64
     while i < args.len() {
@@ -134,7 +134,7 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
             || a == "--clipboard-file"
         {
             if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
-                return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t(locale, "daemon.err_listen_arg"))
+                return Result<DaemonOpts, str>.Err(l10n.t(l10n.locale, "daemon.err_listen_arg"))
             }
             let v = args[i + 1u64].clone()
             if a == "--listen" {
@@ -176,7 +176,7 @@ pub fn parse_daemon_args(args: Vec<str>, locale: bloodcrate_l10n.Locale) -> Resu
             }
             i = i + 2u64
         } else {
-            return Result<DaemonOpts, str>.Err(bloodcrate_l10n.t1(locale, "daemon.err_unknown_arg", "arg", a))
+            return Result<DaemonOpts, str>.Err(l10n.t1(l10n.locale, "daemon.err_unknown_arg", "arg", a))
         }
     }
     Result<DaemonOpts, str>.Ok(move opts)
@@ -196,21 +196,21 @@ pub struct DaemonEnv {
     pub clipboard_file: str,
 }
 
-priv fn localize_vmm_start_err(locale: bloodcrate_l10n.Locale, detail: str) -> str {
+priv fn localize_vmm_start_err(l10n: DaemonL10n, detail: str) -> str {
     if detail == "vmm_boot_timeout" {
-        return bloodcrate_l10n.t(locale, "daemon.err_vmm_boot_timeout")
+        return l10n.t(l10n.locale, "daemon.err_vmm_boot_timeout")
     }
     if detail == "missing_vmm_paths" {
-        return bloodcrate_l10n.t(locale, "daemon.err_vmm_missing_paths")
+        return l10n.t(l10n.locale, "daemon.err_vmm_missing_paths")
     }
     if detail.starts_with("spawn_failed_") {
         let code = detail[13u64..detail.len()].clone()
-        return bloodcrate_l10n.t1(locale, "daemon.err_vmm_spawn_failed", "code", code)
+        return l10n.t1(l10n.locale, "daemon.err_vmm_spawn_failed", "code", code)
     }
     detail.clone()
 }
 
-pub fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Result<DaemonEnv, u8> needs {
+pub fn init_daemon_env(opts: DaemonOpts, l10n: DaemonL10n) -> Result<DaemonEnv, u8> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
@@ -231,7 +231,7 @@ pub fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Resu
     ensure_dir_quiet(paths.logs_dir)
 
     let sock_path = if opts.listen_sock.is_empty() { paths.docker_sock.clone() } else { opts.listen_sock.clone() }
-    match prepare_unix_socket_path(sock_path, locale) {
+    match prepare_unix_socket_path(sock_path, l10n) {
         .Ok(()) => (),
         .Err(msg) => {
             write_line(msg)
@@ -288,8 +288,8 @@ pub fn init_daemon_env(opts: DaemonOpts, locale: bloodcrate_l10n.Locale) -> Resu
             .Ok(()) => (),
             .Err(detail) => {
                 sup.release()
-                let localized = localize_vmm_start_err(locale, detail)
-                write_line(bloodcrate_l10n.t1(locale, "daemon.err_vmm_start", "detail", localized))
+                let localized = localize_vmm_start_err(l10n, detail)
+                write_line(l10n.t1(l10n.locale, "daemon.err_vmm_start", "detail", localized))
                 return Result<DaemonEnv, u8>.Err(1u8)
             },
         }

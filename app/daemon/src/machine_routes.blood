@@ -30,7 +30,7 @@ pub fn is_machine_upgrade_route(route_id: u32) -> bool {
     route_id == RT_BC_MACHINE_SHELL || route_id == RT_BC_MACHINE_EXEC || route_id == RT_BC_MACHINE_PROXY
 }
 
-priv fn machine_err_response(code: str, locale: bloodcrate_l10n.Locale) -> http.Outcome {
+priv fn machine_err_response(code: str, l10n: DaemonL10n) -> http.Outcome {
     let (status, key): (u16, str) = if code == "machine_invalid" {
         (400u16, "daemon.err_machine_invalid")
     } else if code == "machine_exists" {
@@ -50,7 +50,7 @@ priv fn machine_err_response(code: str, locale: bloodcrate_l10n.Locale) -> http.
     } else {
         (500u16, "daemon.err_machine_io")
     }
-    http.Outcome.Reply(docker_json_error(status, locale, key))
+    http.Outcome.Reply(docker_json_error(status, l10n, key))
 }
 
 priv fn json_outcome(status: u16, move payload: Vec<u8>) -> http.Outcome {
@@ -180,22 +180,22 @@ pub fn handle_machine_control_route(
     vmm_cli: VmmClient,
     machines: MachineClient,
     hostsvc_cfg: HostSvcConfig,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> http.Outcome needs { std.sys.Fs, std.sys.Net } {
     let body = req.body_bytes()
     if route_id == RT_BC_DF {
         return match machines.call(MachineActorOp.Df, 30000000000u64) {
             .DfDone { report } => json_outcome(200u16, encode_df_json(report)),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_COMPACT {
         let target = extract_json_str(body, "target") ?? "all"
         return match machines.call(MachineActorOp.Compact { target }, 120000000000u64) {
             .CompactDone { items } => json_outcome(200u16, encode_compact_json(items)),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_SSH_AGENT {
@@ -203,7 +203,7 @@ pub fn handle_machine_control_route(
         if hostsvc_cfg.try_update_ssh_auth_sock(sock) {
             return ok_json_response()
         }
-        return http.Outcome.Reply(docker_json_error(400u16, locale, "daemon.err_ssh_agent_invalid"))
+        return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_ssh_agent_invalid"))
     }
     if route_id == RT_BC_CLOCK_SYNC {
         let _ = vmm_cli.sync_clock()
@@ -213,8 +213,8 @@ pub fn handle_machine_control_route(
     if route_id == RT_BC_MACHINES_LIST {
         return match machines.call(MachineActorOp.List, 15000000000u64) {
             .Machines { items } => json_outcome(200u16, encode_machines_list_json(items)),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINES_CREATE {
@@ -222,7 +222,7 @@ pub fn handle_machine_control_route(
         let distro = extract_json_str(body, "distro") ?? "alpine"
         let cpus_u64 = extract_json_u64(body, "cpus")
         if cpus_u64 > bloodcrate_core.MAX_CPUS.to_u64() {
-            return machine_err_response("machine_invalid", locale)
+            return machine_err_response("machine_invalid", l10n)
         }
         let cpus = cpus_u64.to_u32()
         let memory_mib = extract_json_u64(body, "memory_mib")
@@ -236,8 +236,8 @@ pub fn handle_machine_control_route(
                 w.end_object()
                 json_outcome(201u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
             },
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_IMPORT {
@@ -245,8 +245,8 @@ pub fn handle_machine_control_route(
         let input = extract_json_str(body, "input") ?? ""
         return match machines.call(MachineActorOp.Import { name, input }, 180000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
 
@@ -261,30 +261,30 @@ pub fn handle_machine_control_route(
                 w.end_object()
                 json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
             },
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_STOP {
         return match machines.call(MachineActorOp.Stop { name: mname }, 20000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_DELETE {
         return match machines.call(MachineActorOp.Delete { name: mname }, 20000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_CLONE {
         let target = extract_json_str(body, "target") ?? ""
         return match machines.call(MachineActorOp.Clone { source: mname, target }, 30000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_SNAPS_LIST {
@@ -306,32 +306,32 @@ pub fn handle_machine_control_route(
                 w.end_object()
                 json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
             },
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_SNAPS_CREATE {
         let snap = extract_json_str(body, "snapshot") ?? ""
         return match machines.call(MachineActorOp.SnapshotCreate { name: mname, snapshot: snap }, 30000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_SNAPS_RESTORE {
         let snap = extract_json_str(body, "snapshot") ?? ""
         return match machines.call(MachineActorOp.SnapshotRestore { name: mname, snapshot: snap }, 30000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_SNAPS_DELETE {
         let snap = extract_snapshot_name_from_path(req.path())
         return match machines.call(MachineActorOp.SnapshotDelete { name: mname, snapshot: snap }, 15000000000u64) {
             .Ok => ok_json_response(),
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
     if route_id == RT_BC_MACHINE_EXPORT {
@@ -345,11 +345,11 @@ pub fn handle_machine_control_route(
                 w.end_object()
                 json_outcome(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
             },
-            .Err { code } => machine_err_response(code, locale),
-            _ => machine_err_response("machine_io", locale),
+            .Err { code } => machine_err_response(code, l10n),
+            _ => machine_err_response("machine_io", l10n),
         }
     }
-    http.Outcome.Reply(docker_json_error(404u16, locale, "daemon.err_not_found"))
+    http.Outcome.Reply(docker_json_error(404u16, l10n, "daemon.err_not_found"))
 }
 
 /// Validates machine existence and running state synchronously before upgrading `shell`/`exec`/`proxy` streams.
@@ -359,22 +359,22 @@ pub fn prepare_machine_upgrade(
     machines: MachineClient,
     upgrades: PendingUpgradeTable,
     tty_cache: ContainerTtyCache,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> http.Outcome needs { std.sys.Fs } {
     let raw_name = extract_machine_name_from_path(path_bytes)
     let mname = match bloodcrate_core.validate_machine_name(raw_name) {
         .Ok(n) => n,
-        .Err(_) => return machine_err_response("machine_invalid", locale),
+        .Err(_) => return machine_err_response("machine_invalid", l10n),
     }
     if !machines.is_running(mname) {
         let root = machines.root_dir()
         if !root.is_empty() && read_machine_meta(root, mname) is .None {
-            return machine_err_response("machine_not_found", locale)
+            return machine_err_response("machine_not_found", l10n)
         }
-        return machine_err_response("machine_not_running", locale)
+        return machine_err_response("machine_not_running", l10n)
     }
     let .Some(head) = build_101_response_head("tcp", "") else {
-        return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+        return http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_header"))
     }
     let (vport, vinit): (u32, Vec<u8>) = if route_id == RT_BC_MACHINE_EXEC {
         (bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT, [])
@@ -389,7 +389,7 @@ pub fn prepare_machine_upgrade(
         (bloodcrate_core.DEFAULT_VSOCK_SHELL_PORT, [])
     }
     let .Some(flight) = upgrades.insert_target(true, mname, vport, move vinit, "", [], tty_cache) else {
-        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
+        return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_upgrade_failed"))
     }
     http.Outcome.Upgrade { head: move head, flight }
 }

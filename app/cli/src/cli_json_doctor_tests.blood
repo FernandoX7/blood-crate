@@ -34,7 +34,8 @@ test "pad_col_aligns_utf8_spanish_accents_wide_chars_and_truncation" {
         ContainerRow { id: "aaa111", image: "im\u{00E1}gen:v1", status: "En ejecuci\u{00F3}n", name: "n1" },
         ContainerRow { id: "bbb222", image: "alpine:3.22", status: "Up 5s", name: "n2" },
     ]
-    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.Es)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let lines = format_ps_lines(rows, bloodcrate_l10n.Locale.Es, l10n)
     assert lines.len() == 4u64
     // Prefix up to container name must have identical display width for both accented and ASCII rows.
     let idx1 = (try lines[1u64].find("n1")).ok() ?? 0u64
@@ -151,25 +152,68 @@ test "doctor_macos_version_dir_writability_and_docker_host_hints" {
     }
 
     // 3. DOCKER_HOST / /var/run/docker.sock reachability evaluation across all cases (en & es).
+    let l10n = bloodcrate_l10n.L10n.load()
     let sock = "/tmp/bc/docker.sock"
-    let e_ok = evaluate_docker_host_hint(Option<str>.Some("unix:///tmp/bc/docker.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.En)
+    let e_ok = evaluate_docker_host_hint(Option<str>.Some("unix:///tmp/bc/docker.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.En, l10n)
     assert e_ok.status == "ok" && e_ok.detail.contains(sock)
 
-    let e_var_run_host = evaluate_docker_host_hint(Option<str>.Some("unix:///var/run/docker.sock"), sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En)
+    let e_var_run_host = evaluate_docker_host_hint(Option<str>.Some("unix:///var/run/docker.sock"), sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En, l10n)
     assert e_var_run_host.status == "ok" && e_var_run_host.detail.contains("/var/run/docker.sock")
 
-    let e_other = evaluate_docker_host_hint(Option<str>.Some("unix:///other.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es)
+    let e_other = evaluate_docker_host_hint(Option<str>.Some("unix:///other.sock"), sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es, l10n)
     assert e_other.status == "warn" && e_other.detail.contains("DOCKER_HOST")
 
-    let e_link = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En)
+    let e_link = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some(sock.clone()), true, bloodcrate_l10n.Locale.En, l10n)
     assert e_link.status == "ok" && e_link.detail.contains("/var/run/docker.sock")
 
-    let e_broken = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/dead.sock"), false, bloodcrate_l10n.Locale.En)
+    let e_broken = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/dead.sock"), false, bloodcrate_l10n.Locale.En, l10n)
     assert e_broken.status == "warn" && e_broken.detail.contains("elsewhere")
 
-    let e_other_sock = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/other.sock"), true, bloodcrate_l10n.Locale.En)
+    let e_other_sock = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.Some("/var/run/other.sock"), true, bloodcrate_l10n.Locale.En, l10n)
     assert e_other_sock.status == "warn" && e_other_sock.detail.contains("DOCKER_HOST")
 
-    let e_hint = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es)
+    let e_hint = evaluate_docker_host_hint(Option<str>.None, sock, Option<str>.None, false, bloodcrate_l10n.Locale.Es, l10n)
     assert e_hint.status == "warn" && e_hint.detail.contains("--symlink-docker-sock")
+}
+
+priv layer FailingOutStdio(fail_kind: std.sys.IoKind): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: fail_kind, path: "<stdout>" }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "cli_report_handles_broken_pipe_zero_and_other_stdout_errors_nonzero" {
+    let ver_usage = try {
+        let _ = cli.parse<BcrateCmd>(["--version"])?
+        assert false
+        return
+    } catch {
+        u => move u,
+    }
+    assert ver_usage.code == 0u8
+
+    let help_usage = try {
+        let _ = cli.parse<BcrateCmd>(["--help"])?
+        assert false
+        return
+    } catch {
+        u => move u,
+    }
+    assert help_usage.code == 0u8
+
+    // BrokenPipe on stdout during --version / --help exits 0 (normal pager/head pipe close).
+    let rc_pipe = provide { FailingOutStdio(std.sys.IoKind.BrokenPipe) } {
+        cli.report(move ver_usage)
+    }
+    assert rc_pipe == 0u8
+
+    // Non-BrokenPipe stdout write failure during --help exits 1 (Blood 0.0.28 #12488).
+    let rc_err = provide { FailingOutStdio(std.sys.IoKind.Denied) } {
+        cli.report(move help_usage)
+    }
+    assert rc_err == 1u8
 }

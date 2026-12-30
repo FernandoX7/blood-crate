@@ -35,30 +35,31 @@ pub fn format_relative_age(
     now_unix: u64,
     created_unix: u64,
     loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> str {
     if created_unix == 0u64 || now_unix == 0u64 {
         return ""
     }
     if created_unix >= now_unix {
-        return bloodcrate_l10n.t(loc, "gui.age_just_now")
+        return l10n.t(loc, "gui.age_just_now")
     }
     let diff = now_unix - created_unix
     if diff < SECS_PER_MIN {
-        bloodcrate_l10n.t(loc, "gui.age_just_now")
+        l10n.t(loc, "gui.age_just_now")
     } else if diff < SECS_PER_HOUR {
         let mins = diff / SECS_PER_MIN
-        bloodcrate_l10n.t1(loc, "gui.age_minutes", "n", "$mins")
+        l10n.t1(loc, "gui.age_minutes", "n", "$mins")
     } else if diff < SECS_PER_DAY {
         let hrs = diff / SECS_PER_HOUR
-        bloodcrate_l10n.t1(loc, "gui.age_hours", "n", "$hrs")
+        l10n.t1(loc, "gui.age_hours", "n", "$hrs")
     } else if diff < SECS_PER_WEEK {
-        bloodcrate_l10n.format_count(loc, "gui.age_days", diff / SECS_PER_DAY)
+        l10n.format_count(loc, "gui.age_days", diff / SECS_PER_DAY)
     } else if diff < SECS_PER_MONTH {
-        bloodcrate_l10n.format_count(loc, "gui.age_weeks", diff / SECS_PER_WEEK)
+        l10n.format_count(loc, "gui.age_weeks", diff / SECS_PER_WEEK)
     } else if diff < SECS_PER_YEAR {
-        bloodcrate_l10n.format_count(loc, "gui.age_months", diff / SECS_PER_MONTH)
+        l10n.format_count(loc, "gui.age_months", diff / SECS_PER_MONTH)
     } else {
-        bloodcrate_l10n.format_count(loc, "gui.age_years", diff / SECS_PER_YEAR)
+        l10n.format_count(loc, "gui.age_years", diff / SECS_PER_YEAR)
     }
 }
 
@@ -67,12 +68,13 @@ pub fn format_created_age(
     now_unix: u64,
     created_unix: u64,
     loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> str {
-    let age = format_relative_age(now_unix, created_unix, loc)
+    let age = format_relative_age(now_unix, created_unix, loc, l10n)
     if age.is_empty() {
         return ""
     }
-    bloodcrate_l10n.t1(loc, "gui.created_age_fmt", "age", age)
+    l10n.t1(loc, "gui.created_age_fmt", "age", age)
 }
 
 /// Normalizes Docker image `Architecture` strings to canonical compact labels (`"amd64"` / `"arm64"`).

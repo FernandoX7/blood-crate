@@ -39,16 +39,16 @@ pub fn parse_updater_event(raw: str) -> UpdaterBridgeEvent {
     }
 }
 
-pub fn format_updater_version_line(u: UpdaterUiState, loc: bloodcrate_l10n.Locale) -> str {
+pub fn format_updater_version_line(u: UpdaterUiState, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> str {
     let ver = if u.version_label.is_empty() { bloodcrate_core.VERSION } else { u.version_label }
     if u.build_label.is_empty() {
-        bloodcrate_l10n.t1(loc, "gui.settings_updates_version_dev", "version", ver)
+        l10n.t1(loc, "gui.settings_updates_version_dev", "version", ver)
     } else {
         let args: Vec<bloodcrate_l10n.L10nArg> = [
             bloodcrate_l10n.arg("version", ver),
             bloodcrate_l10n.arg("build", u.build_label),
         ]
-        bloodcrate_l10n.t_args(loc, "gui.settings_updates_version_build", args.view_of())
+        l10n.t_args(loc, "gui.settings_updates_version_build", args.view_of())
     }
 }
 
@@ -61,10 +61,12 @@ pub fn request_update_check(mut s: AppState) {
             s.updater.pending_check_now = true
         },
         .DevBuild => {
-            set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_updates_dev_build"))
+            let msg = s.l10n.t(s.locale, "gui.toast_updates_dev_build")
+            set_toast(mut s, false, msg)
         },
         .LoadFailed => {
-            set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_updates_load_err"))
+            let msg = s.l10n.t(s.locale, "gui.toast_updates_load_err")
+            set_toast(mut s, true, msg)
         },
     }
 }
@@ -76,13 +78,16 @@ pub fn toggle_auto_update_checks(mut s: AppState) {
             s.updater.auto_checks = next
             s.updater.pending_auto_toggle = Option<bool>.Some(next)
             let key = if next { "gui.toast_updates_auto_on" } else { "gui.toast_updates_auto_off" }
-            set_toast(mut s, false, bloodcrate_l10n.t(s.locale, key))
+            let msg = s.l10n.t(s.locale, key)
+            set_toast(mut s, false, msg)
         },
         .DevBuild => {
-            set_toast(mut s, false, bloodcrate_l10n.t(s.locale, "gui.toast_updates_dev_build"))
+            let msg = s.l10n.t(s.locale, "gui.toast_updates_dev_build")
+            set_toast(mut s, false, msg)
         },
         .LoadFailed => {
-            set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_updates_load_err"))
+            let msg = s.l10n.t(s.locale, "gui.toast_updates_load_err")
+            set_toast(mut s, true, msg)
         },
     }
 }
@@ -110,7 +115,7 @@ pub fn refresh_updater_bridge_props(mut s: AppState) needs { bloodcrate_sys_darw
 pub fn sync_updater_runtime(mut s: AppState, auto_schedule: bool) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     let changed = false
     if !s.updater.app_menu_attached || s.updater.app_menu_dirty {
-        let lbl = bloodcrate_l10n.t(s.locale, "gui.action_check_updates_menu")
+        let lbl = s.l10n.t(s.locale, "gui.action_check_updates_menu")
         if bloodcrate_sys_darwin.updater_attach_app_menu(lbl) == 0i32 {
             s.updater.app_menu_attached = true
             s.updater.app_menu_dirty = false
@@ -134,7 +139,8 @@ pub fn sync_updater_runtime(mut s: AppState, auto_schedule: bool) -> bool needs 
         s.updater.pending_check_now = false
         let rc = bloodcrate_sys_darwin.updater_check_for_updates()
         if rc != 0i32 {
-            set_toast(mut s, true, bloodcrate_l10n.t(s.locale, "gui.toast_updates_load_err"))
+            let msg = s.l10n.t(s.locale, "gui.toast_updates_load_err")
+            set_toast(mut s, true, msg)
         }
         changed = true
     }
@@ -182,15 +188,15 @@ pub fn draw_updates_card(
     v.col("upd_card", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, pad: ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_LG) }) { mut v =>
         v.row("upd_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.col("upd_meta", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
-                v.text("h", bloodcrate_l10n.t(loc, "gui.settings_updates_heading"), head_st)
-                v.text("v", format_updater_version_line(u, loc), body_st)
+                v.text("h", state.l10n.t(loc, "gui.settings_updates_heading"), head_st)
+                v.text("v", format_updater_version_line(u, loc, state.l10n), body_st)
             }
             let check_disabled = u.relaunch_pending || (u.availability == bloodcrate_sys_darwin.UpdaterAvailability.Ready && !u.can_check)
             draw_icon_action_btn(
                 mut v,
                 "upd_chk",
                 "arrow.down.circle",
-                bloodcrate_l10n.t(loc, "gui.settings_updates_check_btn"),
+                state.l10n.t(loc, "gui.settings_updates_check_btn"),
                 BtnSpec { variant: ActionVariant.Secondary, compact: true, disabled: check_disabled },
                 pal,
                 GuiMsg.CheckForUpdates,
@@ -200,7 +206,7 @@ pub fn draw_updates_card(
         draw_switch_row(
             mut v,
             "sw_auto_upd",
-            bloodcrate_l10n.t(loc, "gui.settings_updates_auto_label"),
+            state.l10n.t(loc, "gui.settings_updates_auto_label"),
             u.auto_checks,
             pal,
             mode,
@@ -208,11 +214,11 @@ pub fn draw_updates_card(
             GuiMsg.ToggleAutoUpdates,
         )
         if u.relaunch_pending {
-            draw_info_banner(mut v, "upd_rel", "", bloodcrate_l10n.t(loc, "gui.settings_updates_relaunching"), StatusTone.Info, pal)
+            draw_info_banner(mut v, "upd_rel", "", state.l10n.t(loc, "gui.settings_updates_relaunching"), StatusTone.Info, pal)
         } else if u.availability == bloodcrate_sys_darwin.UpdaterAvailability.DevBuild {
-            draw_info_banner(mut v, "upd_dev", "", bloodcrate_l10n.t(loc, "gui.settings_updates_dev_note"), StatusTone.Neutral, pal)
+            draw_info_banner(mut v, "upd_dev", "", state.l10n.t(loc, "gui.settings_updates_dev_note"), StatusTone.Neutral, pal)
         } else if u.availability == bloodcrate_sys_darwin.UpdaterAvailability.LoadFailed {
-            draw_info_banner(mut v, "upd_err", "", bloodcrate_l10n.t(loc, "gui.settings_updates_load_err"), StatusTone.Warning, pal)
+            draw_info_banner(mut v, "upd_err", "", state.l10n.t(loc, "gui.settings_updates_load_err"), StatusTone.Warning, pal)
         }
     }
 }

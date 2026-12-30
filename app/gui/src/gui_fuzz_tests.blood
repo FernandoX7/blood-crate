@@ -91,7 +91,15 @@ test "regression_utf8_http_status_line_short_id_and_oversized_chunk_line" {
 test "fuzz_gui_app_state_reducer_logs_and_terminal_ansi_snapshot_invariants" (_seed: u64, mut t: std.Tape) {
     let init_loc = if t.bool() { bloodcrate_l10n.Locale.En } else { bloodcrate_l10n.Locale.Es }
     let init_th = if t.bool() { ThemeMode.Dark } else { ThemeMode.Light }
-    let st = AppState.new(init_loc, init_th)
+    let st = AppState {
+        theme_pref: ThemePref.System,
+        system_is_dark: init_th == ThemeMode.Dark,
+        theme: init_th,
+        locale_pref: LocalePref.System,
+        system_locale: init_loc,
+        locale: init_loc,
+    }
+    st.term_state.sync_theme(init_th)
     st.snap = sample_snapshot()
     let cmds = ui.Cmds.new<GuiMsg>()
     let out: Vec<BackendCmd> = []
@@ -150,8 +158,14 @@ test "fuzz_gui_app_state_reducer_logs_and_terminal_ansi_snapshot_invariants" (_s
             }
             st.term_state.feed_bytes(raw.view_of())
         } else if op == 7u64 {
-            let delta: i64 = (t.pick(11u64)).to_i64() - 5i64
-            update_app(mut st, GuiMsg.TermScroll(delta), mut cmds, mut out)
+            if t.bool() {
+                let delta: i64 = (t.pick(11u64)).to_i64() - 5i64
+                update_app(mut st, GuiMsg.TermScroll(delta), mut cmds, mut out)
+            } else {
+                let q: i32 = (t.pick(16000u64)).to_i32() - 8000i32
+                update_app(mut st, GuiMsg.TermWheel { dy_q16: q, precise: t.bool() }, mut cmds, mut out)
+            }
+            assert std.f32.is_finite(st.term_state.scroll_accum_pt)
         } else if op == 8u64 {
             let w = 880u64 + t.pick(800u64)
             let h = 580u64 + t.pick(600u64)

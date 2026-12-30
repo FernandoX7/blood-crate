@@ -16,6 +16,7 @@ pub struct TerminalSurfaceState {
     pub label: str = "",
     pub feed_chunks: u64 = 0u64,
     pub color_scheme: vt.ColorScheme = vt.ColorScheme.Dark,
+    pub scroll_accum_pt: f32 = 0.0,
 }
 
 pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
@@ -55,6 +56,7 @@ pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
     s.connected = false
     s.label = label.clone()
     s.feed_chunks = 0u64
+    s.scroll_accum_pt = 0.0
 }
 
 pub fn TerminalSurfaceState.resize(mut s: TerminalSurfaceState, rows: u16, cols: u16) {
@@ -81,10 +83,63 @@ pub fn TerminalSurfaceState.feed_bytes(mut s: TerminalSurfaceState, bytes: [u8])
 
 pub fn TerminalSurfaceState.scroll_viewport(mut s: TerminalSurfaceState, target: vt.ScrollTarget) {
     if s.term.is_alt_screen() {
+        s.scroll_accum_pt = 0.0
         return
+    }
+    match target {
+        .Delta(_) => (),
+        _ => s.scroll_accum_pt = 0.0,
     }
     s.term.scroll(target)
     s.sync_snapshot()
+    if s.snap.scroll.viewport_offset == 0u64 || s.snap.scroll.viewport_offset >= s.snap.scroll.scrollback_len {
+        s.scroll_accum_pt = 0.0
+    }
+}
+
+/// Applies wheel/trackpad scroll deltas to terminal scrollback:
+/// - `precise == true` (Apple trackpad / Magic Mouse) accumulates fractional points against
+///   `TOK_LINE_HEIGHT_TERMINAL_PT` for smooth 1:1 line stepping and resets immediately on reversal.
+/// - `precise == false` (notched wheel / page wheel) scales proportionally to `dy_pt` (stepping
+///   a full viewport page when `|dy_pt|` spans >= 80% of the visible terminal height).
+pub fn TerminalSurfaceState.apply_wheel(mut s: TerminalSurfaceState, dy_pt: f32, precise: bool) {
+    if s.term.is_alt_screen() || s.snap.scroll.scrollback_len == 0u64 || !std.f32.is_finite(dy_pt) || dy_pt == 0.0 {
+        if s.term.is_alt_screen() {
+            s.scroll_accum_pt = 0.0
+        }
+        return
+    }
+    let line_h = TOK_LINE_HEIGHT_TERMINAL_PT
+    if precise {
+        if (s.scroll_accum_pt > 0.0 && dy_pt < 0.0) || (s.scroll_accum_pt < 0.0 && dy_pt > 0.0) {
+            s.scroll_accum_pt = 0.0
+        }
+        let next = s.scroll_accum_pt + dy_pt
+        let acc = if next > 4096.0 { 4096.0 } else if next < -4096.0 { -4096.0 } else { next }
+        let neg = acc < 0.0
+        let mag = if neg { -acc } else { acc }
+        let steps = (mag / line_h).to_u64()
+        let rem = mag - (steps.to_f64().to_f32() * line_h)
+        s.scroll_accum_pt = if neg { -rem } else { rem }
+        if steps > 0u64 {
+            let capped = if steps > 64u64 { 64u64 } else { steps }
+            let delta: i64 = if neg { capped.to_i64() } else { -(capped.to_i64()) }
+            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+        }
+    } else {
+        s.scroll_accum_pt = 0.0
+        let neg = dy_pt < 0.0
+        let mag = if neg { -dy_pt } else { dy_pt }
+        let page_thresh = s.rows.to_f64().to_f32() * line_h * 0.8
+        if page_thresh > line_h && mag >= page_thresh {
+            s.scroll_viewport(if neg { vt.ScrollTarget.PageUp } else { vt.ScrollTarget.PageDown })
+        } else {
+            let raw = ((mag + (line_h * 0.5)) / line_h).to_u64()
+            let lines = if raw < 1u64 { 1u64 } else if raw > 32u64 { 32u64 } else { raw }
+            let delta: i64 = if neg { lines.to_i64() } else { -(lines.to_i64()) }
+            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+        }
+    }
 }
 
 pub fn TerminalSurfaceState.plain_output(s: TerminalSurfaceState) -> str {
@@ -239,6 +294,7 @@ pub fn draw_terminal_pane(
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
     mut cursor: HoverCursorSink,
 ) {
     let shell_pad = if layout.expanded {
@@ -263,42 +319,42 @@ pub fn draw_terminal_pane(
     let div_st = v.style(ui.Style { radius: TOK_RADIUS_NONE, bg: Option<ui.Color>.Some(pal.border_term_subtle) })
 
     let disp_label = if ts.label == "vm" || ts.label.is_empty() {
-        bloodcrate_l10n.t(locale, "gui.vm_shell_name")
+        l10n.t(locale, "gui.vm_shell_name")
     } else {
         ts.label.clone()
     }
-    let heading = bloodcrate_l10n.t1(locale, "gui.term_title", "name", disp_label)
+    let heading = l10n.t1(locale, "gui.term_title", "name", disp_label)
     let (status_sym, status_lbl, status_tone): (str, str, StatusTone) = if ts.connected {
-        ("bolt.fill", bloodcrate_l10n.t(locale, "gui.status_running"), StatusTone.Running)
+        ("bolt.fill", l10n.t(locale, "gui.status_running"), StatusTone.Running)
     } else if ts.connecting {
-        ("clock.fill", bloodcrate_l10n.t(locale, "gui.term_connecting"), StatusTone.Starting)
+        ("clock.fill", l10n.t(locale, "gui.term_connecting"), StatusTone.Starting)
     } else {
-        ("xmark.circle", bloodcrate_l10n.t(locale, "gui.term_disconnected"), StatusTone.Stopped)
+        ("xmark.circle", l10n.t(locale, "gui.term_disconnected"), StatusTone.Stopped)
     }
     let scroll_off = ts.snap.scroll.viewport_offset
     let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
     let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
     let exp_tip = if layout.expanded {
-        bloodcrate_l10n.t(locale, "gui.tip_restore_split")
+        l10n.t(locale, "gui.tip_restore_split")
     } else {
-        bloodcrate_l10n.t(locale, "gui.tip_expand_drawer")
+        l10n.t(locale, "gui.tip_expand_drawer")
     }
     let exp_a11y = if layout.expanded {
-        bloodcrate_l10n.t(locale, "gui.a11y_restore_drawer")
+        l10n.t(locale, "gui.a11y_restore_drawer")
     } else {
-        bloodcrate_l10n.t(locale, "gui.a11y_expand_drawer")
+        l10n.t(locale, "gui.a11y_expand_drawer")
     }
 
     v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_SM }) { mut v =>
         if !layout.expanded {
-            draw_drawer_splitter(mut v, layout, pal, locale)
+            draw_drawer_splitter(mut v, layout, pal, locale, l10n)
         }
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
                 v.text("ttl", heading, title_st)
                 draw_status_indicator(mut v, "st", status_sym, status_lbl, status_tone, pal, false)
                 if scroll_off > 0u64 {
-                    draw_chip(mut v, "sb_pos", bloodcrate_l10n.t1(locale, "gui.term_scrollback_pos", "lines", "$scroll_off"), pal)
+                    draw_chip(mut v, "sb_pos", l10n.t1(locale, "gui.term_scrollback_pos", "lines", "$scroll_off"), pal)
                 }
             }
             v.row("rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
@@ -306,21 +362,21 @@ pub fn draw_terminal_pane(
                     draw_action_btn(
                         mut v,
                         "btm",
-                        bloodcrate_l10n.t(locale, "gui.action_jump_bottom"),
+                        l10n.t(locale, "gui.action_jump_bottom"),
                         BtnSpec { variant: ActionVariant.TerminalGhost },
                         pal,
                         GuiMsg.TermJumpBottom,
                         mut cursor,
                     )
-                    v.describe_label(bloodcrate_l10n.t(locale, "gui.a11y_jump_bottom"))
+                    v.describe_label(l10n.t(locale, "gui.a11y_jump_bottom"))
                 }
                 draw_square_icon_btn(
                     mut v,
                     "cpy",
                     IconBtnSpec {
                         symbol: "doc.on.doc",
-                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_copy_terminal"),
-                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_copy_output"),
+                        a11y: l10n.t(locale, "gui.a11y_copy_terminal"),
+                        tooltip: l10n.t(locale, "gui.tip_copy_output"),
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
@@ -345,8 +401,8 @@ pub fn draw_terminal_pane(
                     "close",
                     IconBtnSpec {
                         symbol: "xmark",
-                        a11y: bloodcrate_l10n.t(locale, "gui.a11y_close_terminal"),
-                        tooltip: bloodcrate_l10n.t(locale, "gui.tip_close_drawer"),
+                        a11y: l10n.t(locale, "gui.a11y_close_terminal"),
+                        tooltip: l10n.t(locale, "gui.tip_close_drawer"),
                         btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                     },
                     pal,
@@ -369,12 +425,18 @@ pub fn draw_terminal_pane(
         v.on_input_masked(term_mask, |move ev| {
             match ev.kind {
                 .Down { .. } | .Up { .. } => ui.Reply<GuiMsg>.Take,
-                .Wheel { dy, .. } => {
+                .Wheel { dy, precise, .. } => {
                     if !can_wheel || !std.f32.is_finite(dy) || dy == 0.0 {
                         ui.Reply<GuiMsg>.Pass
                     } else {
-                        let lines: i64 = if dy < 0.0 { 3i64 } else { -3i64 }
-                        ui.Reply<GuiMsg>.Send(GuiMsg.TermScroll(lines))
+                        let clamped = if dy > 4096.0 { 4096.0 } else if dy < -4096.0 { -4096.0 } else { dy }
+                        let q: i32 = if clamped < 0.0 {
+                            -((((-clamped) * 16.0) + 0.5).to_i32())
+                        } else {
+                            ((clamped * 16.0) + 0.5).to_i32()
+                        }
+                        let q_nz = if q != 0i32 { q } else if clamped < 0.0 { -1i32 } else { 1i32 }
+                        ui.Reply<GuiMsg>.Send(GuiMsg.TermWheel { dy_q16: q_nz, precise })
                     }
                 },
                 .Key { key, .. } => {

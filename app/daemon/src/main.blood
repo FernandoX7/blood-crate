@@ -54,7 +54,7 @@ priv fn run_signal_watcher(
     sig_ch: std.sync.Channel<std.sys.SignalWatcher>,
     handle: http.ServerHandle,
     stop_flag: std.sync.Atomic<bool>,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) needs { std.sys.Signals, std.sys.Stdio } {
     let watcher_opt = try {
         Option<std.sys.SignalWatcher>.Some(sig_ch.recv()?)
@@ -70,7 +70,7 @@ priv fn run_signal_watcher(
             std.sys.IoError { .. } => break
         }
         if got is .Some(_) {
-            write_line(bloodcrate_l10n.t(locale, "daemon.stopping"))
+            write_line(l10n.t(l10n.locale, "daemon.stopping"))
             handle.shutdown()
             break
         }
@@ -107,8 +107,10 @@ priv fn open_signal_channel() -> std.sync.Channel<std.sys.SignalWatcher> needs {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
         let locale = detect_daemon_locale()
+        let l10n = DaemonL10n.new(locale)
+        defer l10n.release()
         let args = std.os.args()
-        let opts = match parse_daemon_args(args, locale) {
+        let opts = match parse_daemon_args(args, l10n) {
             .Ok(o) => move o,
             .Err(msg) => {
                 write_line(msg)
@@ -116,13 +118,13 @@ pub fn main() -> u8 {
             },
         }
         if opts.show_help {
-            write_line(bloodcrate_l10n.t(locale, "daemon.usage"))
+            write_line(l10n.t(l10n.locale, "daemon.usage"))
             return 0u8
         }
         let _ = bloodcrate_sys_darwin.start_mempressure_monitor()
         defer bloodcrate_sys_darwin.stop_mempressure_monitor()
 
-        let env = match init_daemon_env(opts, locale) {
+        let env = match init_daemon_env(opts, l10n) {
             .Ok(e) => move e,
             .Err(code) => return code,
         }
@@ -158,7 +160,7 @@ pub fn main() -> u8 {
         let bound = try { http.BoundServer.bind_unix(sock_path, move server_cfg)? } catch {
             std.sys.IoError { .. } => {
                 let _ = sup.stop()
-                write_line(bloodcrate_l10n.t1(locale, "daemon.err_bind", "path", sock_path))
+                write_line(l10n.t1(l10n.locale, "daemon.err_bind", "path", sock_path))
                 return 1u8
             }
         }
@@ -173,11 +175,11 @@ pub fn main() -> u8 {
         if symlink_docker_sock {
             let rc = apply_docker_sock_symlink(sock_path, docker_sock_link)
             if rc == 0i32 {
-                write_line(bloodcrate_l10n.t1(locale, "cli.symlink_created", "socket", sock_path))
+                write_line(l10n.t1(l10n.locale, "cli.symlink_created", "socket", sock_path))
             } else {
                 let ecode = -rc
-                let det = bloodcrate_l10n.t1(locale, "cli.err_errno", "code", "$ecode")
-                write_line(bloodcrate_l10n.t1(locale, "cli.err_symlink_failed", "detail", det))
+                let det = l10n.t1(l10n.locale, "cli.err_errno", "code", "$ecode")
+                write_line(l10n.t1(l10n.locale, "cli.err_symlink_failed", "detail", det))
             }
         }
 
@@ -251,8 +253,8 @@ pub fn main() -> u8 {
         let pipe_sink = pipe_ch.sink()
         defer std.sync.Sink.release(move pipe_sink)
 
-        write_line(bloodcrate_l10n.format_message(locale, bloodcrate_l10n.MessageKey.DaemonReady))
-        write_line(bloodcrate_l10n.t1(locale, "daemon.listening", "socket", sock_path))
+        write_line(l10n.format_message(l10n.locale, bloodcrate_l10n.MessageKey.DaemonReady))
+        write_line(l10n.t1(l10n.locale, "daemon.listening", "socket", sock_path))
 
         let cli_w = vmm_cli.share()
         let mac_w = machines_cli.share()
@@ -263,9 +265,10 @@ pub fn main() -> u8 {
         let hsc_w = hostsvc_cfg.share()
         let h_w = handle.share()
         let h_ex = handle.share()
+        let l10n_w = l10n.share()
 
         provide {
-            DockerWorkerHandler(cli_w, mac_w, pipe_w, tty_w, ports_w, dns_w, hsc_w, h_w, locale),
+            DockerWorkerHandler(cli_w, mac_w, pipe_w, tty_w, ports_w, dns_w, hsc_w, h_w, l10n_w),
             http.SseHub.None,
         } {
             scope {
@@ -275,12 +278,14 @@ pub fn main() -> u8 {
                     let hsc_a = hostsvc_cfg.share()
                     let up_a = upgrades.share()
                     let tc_a = tty_cache.share()
+                    let l10n_a = l10n.share()
                     defer sup_actor.release()
                     defer std.sync.Sink.release(move hs_tun_s)
                     defer hsc_a.release()
                     defer up_a.release()
                     defer tc_a.release()
-                    run_vmm_actor(sup_actor, vmm_ch, hs_tun_s, hsc_a, up_a, tc_a, locale)
+                    defer l10n_a.release()
+                    run_vmm_actor(sup_actor, vmm_ch, hs_tun_s, hsc_a, up_a, tc_a, l10n_a)
                 }
                 let machine_task = fork {
                     let c = vmm_cli.share()
@@ -336,15 +341,19 @@ pub fn main() -> u8 {
                 }
                 let dns_task = fork {
                     let ds = dns_store.share()
+                    let l10n_d = l10n.share()
                     defer ds.release()
-                    run_dns_server(ds, dns_port, stop_bg, locale, true)
+                    defer l10n_d.release()
+                    run_dns_server(ds, dns_port, stop_bg, l10n_d, true)
                 }
                 let fwd_task = fork {
                     let ps = ports_store.share()
                     let fs = fwd_ch.sink()
+                    let l10n_f = l10n.share()
                     defer ps.release()
                     defer std.sync.Sink.release(move fs)
-                    run_port_forwarder(ps, fs, stop_bg, locale, true)
+                    defer l10n_f.release()
+                    run_port_forwarder(ps, fs, stop_bg, l10n_f, true)
                 }
                 let fwd_conn_task = fork {
                     let c = vmm_cli.share()
@@ -366,12 +375,14 @@ pub fn main() -> u8 {
                 }
                 let sig_task = fork {
                     let h_sig = handle.share()
+                    let l10n_s = l10n.share()
                     defer h_sig.release()
-                    run_signal_watcher(sig_ch, h_sig, stop_bg, locale)
+                    defer l10n_s.release()
+                    run_signal_watcher(sig_ch, h_sig, stop_bg, l10n_s)
                 }
 
                 provide {
-                    DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, locale),
+                    DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, l10n),
                     http.Ticker.None,
                     http.WorkerLane.FromPool(wpool),
                     DockerPipeLane(pipe_tbl, pipe_sink),
@@ -430,11 +441,12 @@ pub fn main() -> u8 {
         dns_w.release()
         hsc_w.release()
         h_w.release()
+        l10n_w.release()
 
         upgrades.close_all()
         pipe_tbl.close_all()
         let _ = sup.stop()
-        write_line(bloodcrate_l10n.t(locale, "daemon.stopped"))
+        write_line(l10n.t(l10n.locale, "daemon.stopped"))
         0u8
     }
 }

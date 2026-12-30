@@ -194,7 +194,7 @@ pub fn run_dns_server(
     store: DnsZoneStore,
     desired_port: u16,
     stop_flag: std.sync.Atomic<bool>,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
     log_ready: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let bind_res = bind_dns_udp(desired_port)
@@ -204,7 +204,7 @@ pub fn run_dns_server(
     defer std.sys.Net.close_quiet(move udp_fd)
     store.set_port(actual_port)
     if log_ready {
-        write_line(bloodcrate_l10n.t1(locale, "daemon.dns_listening", "port", "$actual_port"))
+        write_line(l10n.t1(l10n.locale, "daemon.dns_listening", "port", "$actual_port"))
     }
 
     let poller = try { std.sys.Poll.open()? } catch {

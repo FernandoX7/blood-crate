@@ -125,7 +125,7 @@ pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
 }
 
 pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
-    let title = bloodcrate_l10n.t(state.locale, "gui.app_title")
+    let title = state.l10n.t(state.locale, "gui.app_title")
     sh.window_with(ui.app.MAIN, title, build_window_spec(state))
     sh.on_change(|info| GuiMsg.WindowResized {
         w: if std.f32.is_finite(info.w) && info.w > 0.0 && info.w <= 32768.0 { info.w.to_u64() } else { 0u64 },
@@ -304,7 +304,8 @@ pub fn main() -> u8 {
         }
         let locale = resolve_locale(locale_pref, sys_locale)
         if opts.show_help {
-            let line = "${bloodcrate_l10n.t(locale, "gui.app_title")} - ${bloodcrate_l10n.t(locale, "gui.app_subtitle")} (${bloodcrate_core.VERSION})\n"
+            let l10n = bloodcrate_l10n.L10n.load()
+            let line = "${l10n.t(locale, "gui.app_title")} - ${l10n.t(locale, "gui.app_subtitle")} (${bloodcrate_core.VERSION})\n"
             let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?; true } catch { std.sys.IoError { .. } => false }
             return 0u8
         }
@@ -415,7 +416,7 @@ pub fn main() -> u8 {
 
             // Initialize native macOS NSStatusItem menu bar companion once AppKit is ready.
             if opts.enable_menubar {
-                let tip = bloodcrate_l10n.t(locale, "gui.mb_tooltip")
+                let tip = state.l10n.t(locale, "gui.mb_tooltip")
                 if bloodcrate_sys_darwin.menubar_init("", tip) == 0i32 {
                     state.menubar_enabled = true
                     state.menubar_wake_fd = bloodcrate_sys_darwin.menubar_wake_fd()

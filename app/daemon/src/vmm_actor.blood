@@ -214,7 +214,7 @@ pub fn run_vmm_actor(
     hostsvc_cfg: HostSvcConfig,
     upgrades: PendingUpgradeTable,
     tty_cache: ContainerTtyCache,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) needs {
     std.sys.Clock,
     std.sys.Fs,
@@ -332,7 +332,7 @@ pub fn run_vmm_actor(
                     bal_state.idle_shrink_ticks = 0u32
                     sync_guest_clock_on_sup(sup)
                     attached_gen = if attach_hostsvc_tunnel_for_sup(sup, "docker", hostsvc_sink, hostsvc_cfg) { sup.generation() } else { 0u64 }
-                    write_line(bloodcrate_l10n.t(locale, "daemon.err_vmm_recovered"))
+                    write_line(l10n.t(l10n.locale, "daemon.err_vmm_recovered"))
                 }
                 if upgrades.has_active() {
                     let reaped = upgrades.reap_stale(PENDING_UPGRADE_TTL_NS)

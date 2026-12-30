@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_l10n
+
+pub fn bench_l10n_compiled_lookup_en(mut b: std.perf.Bencher) -> u64 {
+    let l10n = L10n.load()
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = l10n.t(Locale.En, "gui.nav_containers")
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_l10n_compiled_plural_es(mut b: std.perf.Bencher) -> u64 {
+    let l10n = L10n.load()
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = l10n.format_count(Locale.Es, "cli.ps_summary", 3u64)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_l10n_format_bytes_zero_catalog(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = format_bytes(Locale.Es, 2500000u64)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+test "smoke_l10n_benchmarks" {
+    let cfg = std.perf.BenchConfig {
+        target_batch_ns: 1000u64,
+        warmup_batches: 0u64,
+        samples: 1u64,
+        fixed_batch_iters: Option<u64>.Some(2u64),
+    }
+    let b0 = std.perf.Bencher.with_config("l10n_lookup", cfg)
+    let b1 = std.perf.Bencher.with_config("l10n_plural", cfg)
+    let b2 = std.perf.Bencher.with_config("l10n_bytes", cfg)
+    assert bench_l10n_compiled_lookup_en(mut b0) > 0u64
+    assert bench_l10n_compiled_plural_es(mut b1) > 0u64
+    assert bench_l10n_format_bytes_zero_catalog(mut b2) > 0u64
+}

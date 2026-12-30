@@ -314,7 +314,7 @@ pub fn run_port_forwarder(
     store: PortForwardStore,
     accept_sink: std.sync.Sink<FwdAcceptJob>,
     stop_flag: std.sync.Atomic<bool>,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
     log_conflicts: bool,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
     let poller = try { std.sys.Poll.open()? } catch {
@@ -422,7 +422,7 @@ pub fn run_port_forwarder(
                             conflicts.push(ConflictEntry { port: t.host_port, next_retry_ns: now_ns + CONFLICT_RETRY_INTERVAL_NS })
                             if log_conflicts {
                                 let p = t.host_port
-                                write_line(bloodcrate_l10n.t1(locale, "daemon.port_conflict", "port", "$p"))
+                                write_line(l10n.t1(l10n.locale, "daemon.port_conflict", "port", "$p"))
                             }
                         }
                     },

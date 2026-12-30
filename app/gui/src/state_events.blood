@@ -32,17 +32,17 @@ pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
         || contains_ignore_ascii_case(c.short_id, q)
 }
 
-priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, detail: str) -> str {
-    if detail == "connect" { return bloodcrate_l10n.t(loc, "cli.err_shell_connect") }
-    if detail == "send" { return bloodcrate_l10n.t(loc, "cli.err_shell_send") }
-    if detail == "recv" { return bloodcrate_l10n.t(loc, "cli.err_shell_recv") }
-    if detail == "eof" { return bloodcrate_l10n.t(loc, "cli.err_shell_eof") }
-    if detail == "timeout" { return bloodcrate_l10n.t(loc, "cli.err_shell_timeout") }
-    if detail == "http_head" { return bloodcrate_l10n.t(loc, "cli.err_shell_protocol") }
-    if detail == "bootstrap_script_missing" { return bloodcrate_l10n.t(loc, "cli.bootstrap_script_missing") }
-    if detail == "bootstrap_failed" { return bloodcrate_l10n.t(loc, "daemon.err_vmm_missing_paths") }
+priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, detail: str) -> str {
+    if detail == "connect" { return l10n.t(loc, "cli.err_shell_connect") }
+    if detail == "send" { return l10n.t(loc, "cli.err_shell_send") }
+    if detail == "recv" { return l10n.t(loc, "cli.err_shell_recv") }
+    if detail == "eof" { return l10n.t(loc, "cli.err_shell_eof") }
+    if detail == "timeout" { return l10n.t(loc, "cli.err_shell_timeout") }
+    if detail == "http_head" { return l10n.t(loc, "cli.err_shell_protocol") }
+    if detail == "bootstrap_script_missing" { return l10n.t(loc, "cli.bootstrap_script_missing") }
+    if detail == "bootstrap_failed" { return l10n.t(loc, "daemon.err_vmm_missing_paths") }
     if detail.starts_with("http_") && detail.len() > 5u64 {
-        return bloodcrate_l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
+        return l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
     }
     detail.clone()
 }
@@ -84,9 +84,9 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
         },
         .Toast { is_err, key, detail } => {
             let txt = if detail.is_empty() {
-                bloodcrate_l10n.t(loc, key)
+                s.l10n.t(loc, key)
             } else {
-                bloodcrate_l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, detail))
+                s.l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, s.l10n, detail))
             }
             set_toast(mut s, is_err, txt)
         },
@@ -94,9 +94,9 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             s.compacting = false
             let txt = if ok {
                 let sz = bloodcrate_l10n.format_bytes(loc, reclaimed_bytes)
-                bloodcrate_l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz)
+                s.l10n.t1(loc, "gui.storage_compact_done", "reclaimed", sz)
             } else {
-                bloodcrate_l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, err_detail))
+                s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err_detail))
             }
             set_toast(mut s, !ok, txt)
         },
@@ -116,6 +116,7 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
                     s.term_state.sync_theme(s.theme)
                     s.term_state.snap = vt.Snapshot.empty()
                     s.term_state.feed_chunks = 0u64
+                    s.term_state.scroll_accum_pt = 0.0
                 }
                 if bytes.is_empty() {
                     if reset { s.term_state.sync_snapshot() }

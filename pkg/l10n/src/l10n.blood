@@ -16,12 +16,21 @@ pub enum MessageKey {
     HijackAttached,
 }
 
+priv fn parse_builtin_locale(tag: str) -> i18n.Locale {
+    loop {
+        if (try i18n.Locale.parse(tag)).ok() is .Some(loc) {
+            return loc
+        }
+        assert false
+    }
+}
+
 pub fn en_locale() -> i18n.Locale {
-    (try i18n.Locale.parse("en")).ok() ?? i18n.Locale { language: "en", script: .None, r#region: .None, variants: [] }
+    parse_builtin_locale("en")
 }
 
 pub fn es_locale() -> i18n.Locale {
-    (try i18n.Locale.parse("es")).ok() ?? i18n.Locale { language: "es", script: .None, r#region: .None, variants: [] }
+    parse_builtin_locale("es")
 }
 
 pub fn to_i18n_locale(locale: Locale) -> i18n.Locale {
@@ -46,13 +55,96 @@ pub fn build_catalog() -> i18n.Catalog {
         | i18n.Error.InvalidJson { .. }
         | i18n.Error.InvalidTemplate { .. }
         | i18n.Error.TemplateDepthExceeded { .. }
-        | i18n.Error.MissingKey { .. } => false,
+        | i18n.Error.MissingKey { .. }
+        | i18n.Error.InvalidDataBlob { .. }
+        | i18n.Error.InvalidXliff { .. }
+        | i18n.Error.InvalidPo { .. } => false,
     }
     cat
 }
 
-pub fn translator(locale: Locale) -> i18n.Translator {
-    i18n.Translator.new(to_i18n_locale(locale), build_catalog())
+/// Precompiled en/es catalog backed by `i18n.CompiledCatalog`.
+/// Construct once (`L10n.load()`) and reuse across GUI frames, CLI output, and daemon routes
+/// to evaluate MessageFormat 2.0 templates with zero per-call JSON parsing.
+pub struct L10n {
+    compiled: Option<i18n.CompiledCatalog>,
+    en: i18n.Locale,
+    es: i18n.Locale,
+}
+
+pub fn L10n.fallback() -> L10n {
+    L10n { compiled: Option<i18n.CompiledCatalog>.None, en: en_locale(), es: es_locale() }
+}
+
+pub fn L10n.load() -> L10n {
+    let en = en_locale()
+    let es = es_locale()
+    let cat = build_catalog()
+    let compiled = try {
+        Option<i18n.CompiledCatalog>.Some(cat.compile()?)
+    } catch {
+        i18n.Error.InvalidLocale { .. }
+        | i18n.Error.InputTooLong { .. }
+        | i18n.Error.InvalidCurrency { .. }
+        | i18n.Error.InvalidNumber { .. }
+        | i18n.Error.InvalidJson { .. }
+        | i18n.Error.InvalidTemplate { .. }
+        | i18n.Error.TemplateDepthExceeded { .. }
+        | i18n.Error.MissingKey { .. }
+        | i18n.Error.InvalidDataBlob { .. }
+        | i18n.Error.InvalidXliff { .. }
+        | i18n.Error.InvalidPo { .. } => Option<i18n.CompiledCatalog>.None,
+    }
+    L10n { compiled: move compiled, en: move en, es: move es }
+}
+
+priv fn L10n.resolve_locale(l: L10n, locale: Locale) -> i18n.Locale {
+    match locale {
+        Locale.En => l.en.clone(),
+        Locale.Es => l.es.clone(),
+    }
+}
+
+pub fn L10n.t(l: L10n, locale: Locale, key: str) -> str {
+    let loc = l.resolve_locale(locale)
+    match l.compiled {
+        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key),
+        .None => key.clone(),
+    }
+}
+
+pub fn L10n.t1(l: L10n, locale: Locale, key: str, name: str, val: str) -> str {
+    let loc = l.resolve_locale(locale)
+    let args: Vec<i18n.ArgEntry> = [i18n.arg_str(name, val)]
+    match l.compiled {
+        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .None => key.clone(),
+    }
+}
+
+pub fn L10n.t_args(l: L10n, locale: Locale, key: str, entries: [L10nArg]) -> str {
+    let loc = l.resolve_locale(locale)
+    let args: Vec<i18n.ArgEntry> = Vec.with_capacity<i18n.ArgEntry>(entries.len())
+    for e in entries {
+        args.push(i18n.arg_str(e.name, e.value))
+    }
+    match l.compiled {
+        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .None => key.clone(),
+    }
+}
+
+pub fn L10n.format_count(l: L10n, locale: Locale, key: str, count: u64) -> str {
+    let loc = l.resolve_locale(locale)
+    let args: Vec<i18n.ArgEntry> = [i18n.arg_u64("count", count)]
+    match l.compiled {
+        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .None => key.clone(),
+    }
+}
+
+pub fn L10n.format_message(l: L10n, locale: Locale, key: MessageKey) -> str {
+    l.t(locale, message_key_str(key))
 }
 
 pub fn negotiate_locale(tag: str) -> Locale {
@@ -61,7 +153,7 @@ pub fn negotiate_locale(tag: str) -> Locale {
         .None => (try i18n.Locale.parse(tag.trim())).ok(),
     }
     match parsed {
-        .Some(loc) => if loc.language == "es" { Locale.Es } else { Locale.En },
+        .Some(loc) => if loc.language_code() == "es" { Locale.Es } else { Locale.En },
         .None => Locale.En,
     }
 }
@@ -95,10 +187,6 @@ pub fn message_key_str(key: MessageKey) -> str {
     }
 }
 
-pub fn format_message(locale: Locale, key: MessageKey) -> str {
-    t(locale, message_key_str(key))
-}
-
 pub struct L10nArg {
     pub name: str,
     pub value: str,
@@ -108,31 +196,8 @@ pub fn arg(name: str, value: str) -> L10nArg {
     L10nArg { name: name.clone(), value: value.clone() }
 }
 
-pub fn t(locale: Locale, key: str) -> str {
-    let empty: Vec<i18n.ArgEntry> = []
-    translator(locale).t_or_key(key, empty.view_of())
-}
-
-pub fn t1(locale: Locale, key: str, name: str, val: str) -> str {
-    let args: Vec<i18n.ArgEntry> = [i18n.arg_str(name, val)]
-    translator(locale).t_or_key(key, args.view_of())
-}
-
-pub fn t_args(locale: Locale, key: str, entries: [L10nArg]) -> str {
-    let args: Vec<i18n.ArgEntry> = Vec.with_capacity<i18n.ArgEntry>(entries.len())
-    for e in entries {
-        args.push(i18n.arg_str(e.name, e.value))
-    }
-    translator(locale).t_or_key(key, args.view_of())
-}
-
-pub fn format_count(locale: Locale, key: str, count: u64) -> str {
-    let args: Vec<i18n.ArgEntry> = [i18n.arg_u64("count", count)]
-    translator(locale).t_or_key(key, args.view_of())
-}
-
 pub fn format_bytes(locale: Locale, bytes: u64) -> str {
-    translator(locale).bytes(bytes)
+    i18n.Translator.for_locale(to_i18n_locale(locale)).bytes(bytes)
 }
 
 /// Returns the native autonym for a supported locale (invariant across UI languages).

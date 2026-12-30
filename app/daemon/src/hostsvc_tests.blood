@@ -183,8 +183,9 @@ test "hostsvc_clipboard_offload_never_stalls_concurrent_ssh_agent_and_roundtrips
 }
 
 test "daemon_args_support_no_clipboard_and_clipboard_file" {
-    let loc = bloodcrate_l10n.Locale.En
-    let parsed = parse_daemon_args(["--no-clipboard", "--clipboard-file", "/tmp/bc-test-clip.dat"], loc)
+    let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+    defer l10n.release()
+    let parsed = parse_daemon_args(["--no-clipboard", "--clipboard-file", "/tmp/bc-test-clip.dat"], l10n)
     match move parsed {
         .Ok(o) => {
             assert !o.enable_clipboard

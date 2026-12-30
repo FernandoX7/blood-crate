@@ -425,8 +425,8 @@ pub fn draw_hud_overlays(
                             "td",
                             IconBtnSpec {
                                 symbol: "xmark",
-                                a11y: bloodcrate_l10n.t(state.locale, "gui.a11y_dismiss_toast"),
-                                tooltip: bloodcrate_l10n.t(state.locale, "gui.tip_dismiss_toast"),
+                                a11y: state.l10n.t(state.locale, "gui.a11y_dismiss_toast"),
+                                tooltip: state.l10n.t(state.locale, "gui.tip_dismiss_toast"),
                                 btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                             },
                             pal,

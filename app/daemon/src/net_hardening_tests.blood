@@ -78,9 +78,11 @@ test "port_forwarder_recovers_automatically_when_conflict_clears" {
             let fwd_t = fork {
                 let s = store.share()
                 let sink = fwd_ch.sink()
+                let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
                 defer s.release()
                 defer std.sync.Sink.release(move sink)
-                run_port_forwarder(s, sink, stop, bloodcrate_l10n.Locale.En, false)
+                defer l10n.release()
+                run_port_forwarder(s, sink, stop, l10n, false)
             }
 
             let saw_conflict = false
@@ -348,13 +350,16 @@ test "worker_pipe_unified_streams_images_build_and_chunked_catchall" {
         let hsc_w = hostsvc_cfg.share()
         let h_w = handle.share()
         let h_ex = handle.share()
+        let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+        defer l10n.release()
+        let l10n_w = l10n.share()
         let hs_sink = hs_ch.sink()
         defer std.sync.Sink.release(move hs_sink)
         let pipe_sink = pipe_ch.sink()
         defer std.sync.Sink.release(move pipe_sink)
 
         provide {
-            DockerWorkerHandler(cli_w, mac_w, pt_w, tc_w, ps_w, ds_w, hsc_w, h_w, bloodcrate_l10n.Locale.En),
+            DockerWorkerHandler(cli_w, mac_w, pt_w, tc_w, ps_w, ds_w, hsc_w, h_w, l10n_w),
             http.SseHub.None,
         } {
             scope {
@@ -399,7 +404,7 @@ test "worker_pipe_unified_streams_images_build_and_chunked_catchall" {
                     res
                 }
                 provide {
-                    DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, bloodcrate_l10n.Locale.En),
+                    DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, l10n),
                     http.Ticker.None,
                     http.WorkerLane.FromPool(wpool),
                     DockerPipeLane(pipe_tbl, pipe_sink),
@@ -430,7 +435,7 @@ test "worker_pipe_unified_streams_images_build_and_chunked_catchall" {
             }
         }
         h_ex.release(); cli_w.release(); mac_w.release(); pt_w.release(); tc_w.release()
-        ps_w.release(); ds_w.release(); hsc_w.release(); h_w.release()
+        ps_w.release(); ds_w.release(); hsc_w.release(); h_w.release(); l10n_w.release()
         pipe_tbl.close_all()
     }
 }

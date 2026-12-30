@@ -94,8 +94,9 @@ priv fn route_host_click(
 
 test "collapsible_sidebar_traffic_light_clearance_footer_centering_and_shortcuts" {
     // 1. Brand title is two-word "Blood Crate" in both en and es catalogs.
-    assert bloodcrate_l10n.t(bloodcrate_l10n.Locale.En, "gui.app_title") == "Blood Crate"
-    assert bloodcrate_l10n.t(bloodcrate_l10n.Locale.Es, "gui.app_title") == "Blood Crate"
+    let l10n = bloodcrate_l10n.L10n.load()
+    assert l10n.t(bloodcrate_l10n.Locale.En, "gui.app_title") == "Blood Crate"
+    assert l10n.t(bloodcrate_l10n.Locale.Es, "gui.app_title") == "Blood Crate"
 
     let sc = ui.Scene.open<GuiMsg>(512u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
     sc.prefer(ui.MotionPref.Reduced)
@@ -309,6 +310,7 @@ test "right_click_and_control_click_context_menus_keyboard_nav_copy_and_dismiss"
     let spec = build_context_menu_spec(
         ContextMenuTarget.Container { id: "c1", name: "web", dns_host: "web.bloodcrate.local", short_id: "c1", running: true },
         bloodcrate_l10n.Locale.En,
+        h.state.l10n,
     )
     let (cx, cy) = compute_context_menu_pos(1170.0, 750.0, spec.entries.view_of(), 1180.0, 760.0)
     assert cx + TOK_CTX_MENU_W <= 1180.0 - TOK_OVERLAY_MARGIN + 0.5
@@ -391,7 +393,7 @@ test "headless_metal_renders_collapsed_sidebar_context_menu_tooltip_and_native_c
             st_tip.snap = sample_snapshot()
             st_tip.selected_container_id = "abcdef1234567890"
             st_tip.tooltip.sm = ui.kit.TooltipState.Visible
-            st_tip.tooltip.text = bloodcrate_l10n.t(bloodcrate_l10n.Locale.En, "gui.tip_hide_sidebar")
+            st_tip.tooltip.text = st_tip.l10n.t(bloodcrate_l10n.Locale.En, "gui.tip_hide_sidebar")
             st_tip.tooltip.anchor = ui.Rect.new(249.0, 12.0, 28.0, 28.0)
             capture_craft_png(out_dir, "craft-tooltip-$tag.png", mode, mut st_tip)
         }

@@ -75,31 +75,32 @@ test "relative_age_formatter_rfc3339_parser_and_image_arch_metadata" {
     let now: u64 = 1798500000u64
     let en = bloodcrate_l10n.Locale.En
     let es = bloodcrate_l10n.Locale.Es
+    let l10n = bloodcrate_l10n.L10n.load()
 
     // Safe zero and future clock-skew handling (zero underflow or trap).
-    assert format_relative_age(now, 0u64, en) == ""
-    assert format_relative_age(0u64, now, en) == ""
-    assert format_created_age(now, 0u64, en) == ""
-    assert format_relative_age(now, now + 3600u64, en) == "Just now"
-    assert format_relative_age(now, now + 3600u64, es) == "Ahora mismo"
-    assert format_relative_age(now, now - 45u64, en) == "Just now"
+    assert format_relative_age(now, 0u64, en, l10n) == ""
+    assert format_relative_age(0u64, now, en, l10n) == ""
+    assert format_created_age(now, 0u64, en, l10n) == ""
+    assert format_relative_age(now, now + 3600u64, en, l10n) == "Just now"
+    assert format_relative_age(now, now + 3600u64, es, l10n) == "Ahora mismo"
+    assert format_relative_age(now, now - 45u64, en, l10n) == "Just now"
 
     // Minutes, hours, days, weeks, months, years in both en and es.
-    assert format_relative_age(now, now - 720u64, en) == "12m ago"
-    assert format_relative_age(now, now - 720u64, es) == "hace 12 min"
-    assert format_relative_age(now, now - 10800u64, en) == "3h ago"
-    assert format_relative_age(now, now - 10800u64, es) == "hace 3 h"
-    assert format_relative_age(now, now - 86400u64, en) == "1 day ago"
-    assert format_relative_age(now, now - 432000u64, en) == "5 days ago"
-    assert format_relative_age(now, now - 432000u64, es) == "hace 5 d\u{00ED}as"
-    assert format_relative_age(now, now - 1209600u64, en) == "2 weeks ago"
-    assert format_relative_age(now, now - 1209600u64, es) == "hace 2 semanas"
-    assert format_relative_age(now, now - 7776000u64, en) == "3 months ago"
-    assert format_relative_age(now, now - 7776000u64, es) == "hace 3 meses"
-    assert format_relative_age(now, now - 63072000u64, en) == "2 years ago"
-    assert format_relative_age(now, now - 63072000u64, es) == "hace 2 a\u{00F1}os"
-    assert format_created_age(now, now - 10800u64, en) == "Created 3h ago"
-    assert format_created_age(now, now - 10800u64, es) == "Creado hace 3 h"
+    assert format_relative_age(now, now - 720u64, en, l10n) == "12m ago"
+    assert format_relative_age(now, now - 720u64, es, l10n) == "hace 12 min"
+    assert format_relative_age(now, now - 10800u64, en, l10n) == "3h ago"
+    assert format_relative_age(now, now - 10800u64, es, l10n) == "hace 3 h"
+    assert format_relative_age(now, now - 86400u64, en, l10n) == "1 day ago"
+    assert format_relative_age(now, now - 432000u64, en, l10n) == "5 days ago"
+    assert format_relative_age(now, now - 432000u64, es, l10n) == "hace 5 d\u{00ED}as"
+    assert format_relative_age(now, now - 1209600u64, en, l10n) == "2 weeks ago"
+    assert format_relative_age(now, now - 1209600u64, es, l10n) == "hace 2 semanas"
+    assert format_relative_age(now, now - 7776000u64, en, l10n) == "3 months ago"
+    assert format_relative_age(now, now - 7776000u64, es, l10n) == "hace 3 meses"
+    assert format_relative_age(now, now - 63072000u64, en, l10n) == "2 years ago"
+    assert format_relative_age(now, now - 63072000u64, es, l10n) == "hace 2 a\u{00F1}os"
+    assert format_created_age(now, now - 10800u64, en, l10n) == "Created 3h ago"
+    assert format_created_age(now, now - 10800u64, es, l10n) == "Creado hace 3 h"
 
     // RFC 3339 parsing for Docker Volume CreatedAt.
     let parsed_ts = parse_rfc3339_unix_s("2026-12-28T04:59:02Z")
@@ -259,7 +260,7 @@ test "mandatory_delete_confirmation_modal_guards_all_five_resources_and_cancels_
     assert got_vol_del
 
     // Spanish localization of all 5 modal targets includes exact names cleanly.
-    let (es_t, es_b) = confirm_delete_title_body(ConfirmDeleteTarget.Snapshot { machine_name: "dev-deb", snapshot_name: "clean" }, bloodcrate_l10n.Locale.Es)
+    let (es_t, es_b) = confirm_delete_title_body(ConfirmDeleteTarget.Snapshot { machine_name: "dev-deb", snapshot_name: "clean" }, bloodcrate_l10n.Locale.Es, h.state.l10n)
     assert es_t.contains("instantanea") && es_b.contains("clean") && es_b.contains("dev-deb")
 }
 

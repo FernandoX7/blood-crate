@@ -247,17 +247,18 @@ pub fn format_status_lines(
     info: StatusInfo,
     running_containers: Option<u64>,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> Vec<str> {
     let lines: Vec<str> = []
-    lines.push(bloodcrate_l10n.t(locale, "cli.status_header"))
+    lines.push(l10n.t(locale, "cli.status_header"))
     if info.vm_running {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_running"))
+        lines.push(l10n.t(locale, "cli.status_running"))
     } else {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_stopped"))
+        lines.push(l10n.t(locale, "cli.status_stopped"))
     }
     if info.vm_pid > 0u64 {
         let pid_s = info.vm_pid
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_pid", "pid", "$pid_s"))
+        lines.push(l10n.t1(locale, "cli.status_vm_pid", "pid", "$pid_s"))
     }
     let cpus_s = info.cpus
     let mem_s = info.memory_mib
@@ -267,7 +268,7 @@ pub fn format_status_lines(
         bloodcrate_l10n.arg("mem_mib", "$mem_s"),
         bloodcrate_l10n.arg("balloon_mib", "$bal_s"),
     ]
-    lines.push(bloodcrate_l10n.t_args(locale, "cli.status_vm_resources", res_args.view_of()))
+    lines.push(l10n.t_args(locale, "cli.status_vm_resources", res_args.view_of()))
     if info.guest_mem_total_mib > 0u64 {
         let p_key = if info.host_mem_pressure == "critical" {
             "cli.pressure_critical"
@@ -276,7 +277,7 @@ pub fn format_status_lines(
         } else {
             "cli.pressure_normal"
         }
-        let p_lbl = bloodcrate_l10n.t(locale, p_key)
+        let p_lbl = l10n.t(locale, p_key)
         let av_s = info.guest_mem_available_mib
         let tot_s = info.guest_mem_total_mib
         let cch_s = info.guest_mem_cached_mib
@@ -286,22 +287,22 @@ pub fn format_status_lines(
             bloodcrate_l10n.arg("cached_mib", "$cch_s"),
             bloodcrate_l10n.arg("pressure", p_lbl),
         ]
-        lines.push(bloodcrate_l10n.t_args(locale, "cli.status_guest_mem", mem_args.view_of()))
+        lines.push(l10n.t_args(locale, "cli.status_guest_mem", mem_args.view_of()))
     }
     let up_s = info.vm_uptime_ms
-    lines.push(bloodcrate_l10n.t1(locale, "cli.status_vm_uptime", "ms", "$up_s"))
+    lines.push(l10n.t1(locale, "cli.status_vm_uptime", "ms", "$up_s"))
     if !info.guest_ip.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_guest_ip", "ip", std.text.escape_term_hazards(info.guest_ip)))
+        lines.push(l10n.t1(locale, "cli.status_guest_ip", "ip", std.text.escape_term_hazards(info.guest_ip)))
     }
     if info.rosetta_enabled {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_rosetta_on"))
+        lines.push(l10n.t(locale, "cli.status_rosetta_on"))
     } else {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_rosetta_off"))
+        lines.push(l10n.t(locale, "cli.status_rosetta_off"))
     }
     if info.clipboard_enabled {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_clipboard_on"))
+        lines.push(l10n.t(locale, "cli.status_clipboard_on"))
     } else {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_clipboard_off"))
+        lines.push(l10n.t(locale, "cli.status_clipboard_off"))
     }
     if info.dns_port > 0u64 {
         let dp_s = info.dns_port
@@ -314,36 +315,36 @@ pub fn format_status_lines(
             bloodcrate_l10n.arg("port", "$dp_s"),
             bloodcrate_l10n.arg("domain", dom),
         ]
-        lines.push(bloodcrate_l10n.t_args(locale, "cli.status_dns", dns_args.view_of()))
+        lines.push(l10n.t_args(locale, "cli.status_dns", dns_args.view_of()))
     }
-    lines.push(bloodcrate_l10n.format_count(locale, "cli.status_ports", info.forwarded_ports_count))
+    lines.push(l10n.format_count(locale, "cli.status_ports", info.forwarded_ports_count))
     if info.port_conflicts_count > 0u64 {
-        lines.push(bloodcrate_l10n.format_count(locale, "cli.status_port_conflicts", info.port_conflicts_count))
+        lines.push(l10n.format_count(locale, "cli.status_port_conflicts", info.port_conflicts_count))
     }
     if info.docker_ready {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_docker_ready"))
+        lines.push(l10n.t(locale, "cli.status_docker_ready"))
     } else {
-        lines.push(bloodcrate_l10n.t(locale, "cli.status_docker_starting"))
+        lines.push(l10n.t(locale, "cli.status_docker_starting"))
     }
     if running_containers is .Some(n) {
-        lines.push(bloodcrate_l10n.format_count(locale, "cli.containers_running", n))
+        lines.push(l10n.format_count(locale, "cli.containers_running", n))
     }
     if !info.docker_sock.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_socket", "socket", std.text.escape_term_hazards(info.docker_sock)))
+        lines.push(l10n.t1(locale, "cli.status_socket", "socket", std.text.escape_term_hazards(info.docker_sock)))
     }
     if !info.disk_path.is_empty() {
-        lines.push(bloodcrate_l10n.t1(locale, "cli.status_disk", "disk", std.text.escape_term_hazards(info.disk_path)))
+        lines.push(l10n.t1(locale, "cli.status_disk", "disk", std.text.escape_term_hazards(info.disk_path)))
     }
     lines
 }
 
-pub fn format_ps_lines(rows: Vec<ContainerRow>, locale: bloodcrate_l10n.Locale) -> Vec<str> {
+pub fn format_ps_lines(rows: Vec<ContainerRow>, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
     let lines: Vec<str> = []
     if rows.is_empty() {
-        lines.push(bloodcrate_l10n.t(locale, "cli.ps_empty"))
+        lines.push(l10n.t(locale, "cli.ps_empty"))
         return lines
     }
-    lines.push(bloodcrate_l10n.t(locale, "cli.ps_header"))
+    lines.push(l10n.t(locale, "cli.ps_header"))
     for r in rows {
         let c0 = pad_col(std.text.escape_term_hazards(r.id), 14u64)
         let c1 = pad_col(std.text.escape_term_hazards(r.image), 22u64)
@@ -351,17 +352,17 @@ pub fn format_ps_lines(rows: Vec<ContainerRow>, locale: bloodcrate_l10n.Locale) 
         let c3 = std.text.escape_term_hazards(r.name)
         lines.push("$c0 $c1 $c2 $c3")
     }
-    lines.push(bloodcrate_l10n.format_count(locale, "cli.ps_summary", rows.len()))
+    lines.push(l10n.format_count(locale, "cli.ps_summary", rows.len()))
     lines
 }
 
-pub fn format_images_lines(rows: Vec<ImageRow>, locale: bloodcrate_l10n.Locale) -> Vec<str> {
+pub fn format_images_lines(rows: Vec<ImageRow>, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> Vec<str> {
     let lines: Vec<str> = []
     if rows.is_empty() {
-        lines.push(bloodcrate_l10n.t(locale, "cli.images_empty"))
+        lines.push(l10n.t(locale, "cli.images_empty"))
         return lines
     }
-    lines.push(bloodcrate_l10n.t(locale, "cli.images_header"))
+    lines.push(l10n.t(locale, "cli.images_header"))
     for r in rows {
         let c0 = pad_col(std.text.escape_term_hazards(r.repo), 24u64)
         let c1 = pad_col(std.text.escape_term_hazards(r.tag), 12u64)
@@ -369,6 +370,6 @@ pub fn format_images_lines(rows: Vec<ImageRow>, locale: bloodcrate_l10n.Locale) 
         let c3 = bloodcrate_l10n.format_bytes(locale, r.size)
         lines.push("$c0 $c1 $c2 $c3")
     }
-    lines.push(bloodcrate_l10n.format_count(locale, "cli.images_summary", rows.len()))
+    lines.push(l10n.format_count(locale, "cli.images_summary", rows.len()))
     lines
 }

@@ -106,6 +106,7 @@ pub fn evaluate_docker_host_hint(
     var_run_target: Option<str>,
     var_run_exists: bool,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> DockerHostEval {
     let expected = "unix://$bloodcrate_sock"
     let var_run_linked = match var_run_target {
@@ -118,13 +119,13 @@ pub fn evaluate_docker_host_hint(
             if cur == expected {
                 return DockerHostEval {
                     status: "ok",
-                    detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_host_ok", "socket", bloodcrate_sock),
+                    detail: l10n.t1(locale, "cli.doctor_detail_docker_host_ok", "socket", bloodcrate_sock),
                 }
             }
             if var_run_linked && cur == "unix://$DEFAULT_VAR_RUN_DOCKER_SOCK" {
                 return DockerHostEval {
                     status: "ok",
-                    detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
+                    detail: l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
                 }
             }
             let args: Vec<bloodcrate_l10n.L10nArg> = [
@@ -133,25 +134,25 @@ pub fn evaluate_docker_host_hint(
             ]
             return DockerHostEval {
                 status: "warn",
-                detail: bloodcrate_l10n.t_args(locale, "cli.doctor_detail_docker_host_other", args.view_of()),
+                detail: l10n.t_args(locale, "cli.doctor_detail_docker_host_other", args.view_of()),
             }
         }
     }
     if var_run_linked {
         return DockerHostEval {
             status: "ok",
-            detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
+            detail: l10n.t1(locale, "cli.doctor_detail_docker_sock_linked", "socket", bloodcrate_sock),
         }
     }
     if var_run_exists || var_run_target is .Some(_) {
         return DockerHostEval {
             status: "warn",
-            detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_sock_other", "socket", bloodcrate_sock),
+            detail: l10n.t1(locale, "cli.doctor_detail_docker_sock_other", "socket", bloodcrate_sock),
         }
     }
     DockerHostEval {
         status: "warn",
-        detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_docker_host_hint", "socket", bloodcrate_sock),
+        detail: l10n.t1(locale, "cli.doctor_detail_docker_host_hint", "socket", bloodcrate_sock),
     }
 }
 
@@ -242,14 +243,15 @@ priv fn check_file_entry(
     check_key: str,
     path: str,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
     mut issues: u64,
 ) needs { std.sys.Fs } {
-    let label = bloodcrate_l10n.t(locale, check_key)
+    let label = l10n.t(locale, check_key)
     if file_exists(path) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_present", "path", path)
+        let det = l10n.t1(locale, "cli.doctor_detail_present", "path", path)
         push_check(mut checks, DoctorCheck { id: id.clone(), status: "ok", label, detail: det }, mut issues)
     } else {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", path)
+        let det = l10n.t1(locale, "cli.doctor_detail_missing", "path", path)
         push_check(mut checks, DoctorCheck { id: id.clone(), status: "fail", label, detail: det }, mut issues)
     }
 }
@@ -260,19 +262,20 @@ priv fn check_writable_entry(
     check_key: str,
     dir: str,
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
     mut issues: u64,
 ) needs { std.sys.Fs } {
-    let label = bloodcrate_l10n.t(locale, check_key)
+    let label = l10n.t(locale, check_key)
     if probe_dir_writable(dir) {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_writable", "path", dir)
+        let det = l10n.t1(locale, "cli.doctor_detail_writable", "path", dir)
         push_check(mut checks, DoctorCheck { id: id.clone(), status: "ok", label, detail: det }, mut issues)
     } else {
-        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_not_writable", "path", dir)
+        let det = l10n.t1(locale, "cli.doctor_detail_not_writable", "path", dir)
         push_check(mut checks, DoctorCheck { id: id.clone(), status: "fail", label, detail: det }, mut issues)
     }
 }
 
-pub fn cmd_doctor(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale) -> u8 needs {
+pub fn cmd_doctor(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
@@ -293,83 +296,83 @@ pub fn cmd_doctor(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l1
     let issues: u64 = 0u64
 
     // 1. Host macOS >= 15.0 Sequoia
-    let mac_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_macos")
+    let mac_lbl = l10n.t(locale, "cli.doctor_check_macos")
     match check_macos_product_version() {
         .Some(ver_s) => {
             match parse_macos_version(ver_s) {
                 .Some((maj, _)) => {
                     if maj >= MIN_MACOS_MAJOR {
-                        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_macos_ok", "version", ver_s)
+                        let det = l10n.t1(locale, "cli.doctor_detail_macos_ok", "version", ver_s)
                         push_check(mut checks, DoctorCheck { id: "host_macos", status: "ok", label: mac_lbl, detail: det }, mut issues)
                     } else {
-                        let det = bloodcrate_l10n.t1(locale, "cli.doctor_detail_macos_old", "version", ver_s)
+                        let det = l10n.t1(locale, "cli.doctor_detail_macos_old", "version", ver_s)
                         push_check(mut checks, DoctorCheck { id: "host_macos", status: "fail", label: mac_lbl, detail: det }, mut issues)
                     }
                 },
-                .None => push_check(mut checks, DoctorCheck { id: "host_macos", status: "warn", label: mac_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_macos_unknown") }, mut issues),
+                .None => push_check(mut checks, DoctorCheck { id: "host_macos", status: "warn", label: mac_lbl, detail: l10n.t(locale, "cli.doctor_detail_macos_unknown") }, mut issues),
             }
         },
-        .None => push_check(mut checks, DoctorCheck { id: "host_macos", status: "warn", label: mac_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_macos_unknown") }, mut issues),
+        .None => push_check(mut checks, DoctorCheck { id: "host_macos", status: "warn", label: mac_lbl, detail: l10n.t(locale, "cli.doctor_detail_macos_unknown") }, mut issues),
     }
 
     // 2. Cache & Data directory writability
-    check_writable_entry(mut checks, "cache_dir", "cli.doctor_check_cache_dir", cache, locale, mut issues)
-    check_writable_entry(mut checks, "data_dir", "cli.doctor_check_data_dir", paths.root_dir, locale, mut issues)
+    check_writable_entry(mut checks, "cache_dir", "cli.doctor_check_cache_dir", cache, locale, l10n, mut issues)
+    check_writable_entry(mut checks, "data_dir", "cli.doctor_check_data_dir", paths.root_dir, locale, l10n, mut issues)
 
     // 3. Hypervisor binary + virtualization entitlement
-    let vmm_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_vmm")
+    let vmm_lbl = l10n.t(locale, "cli.doctor_check_vmm")
     if !file_exists(vmm_bin) {
-        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "fail", label: vmm_lbl, detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", vmm_bin) }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "fail", label: vmm_lbl, detail: l10n.t1(locale, "cli.doctor_detail_missing", "path", vmm_bin) }, mut issues)
     } else if check_codesign_entitlement(vmm_bin) {
-        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "ok", label: vmm_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_signed") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "ok", label: vmm_lbl, detail: l10n.t(locale, "cli.doctor_detail_signed") }, mut issues)
     } else {
-        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "fail", label: vmm_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_unsigned") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "vmm_bin", status: "fail", label: vmm_lbl, detail: l10n.t(locale, "cli.doctor_detail_unsigned") }, mut issues)
     }
 
-    check_file_entry(mut checks, "daemon_bin", "cli.doctor_check_daemon_bin", daemon_bin, locale, mut issues)
-    check_file_entry(mut checks, "kernel", "cli.doctor_check_kernel", kernel, locale, mut issues)
-    check_file_entry(mut checks, "initrd", "cli.doctor_check_initrd", initrd, locale, mut issues)
-    check_file_entry(mut checks, "rootfs", "cli.doctor_check_rootfs", rootfs, locale, mut issues)
+    check_file_entry(mut checks, "daemon_bin", "cli.doctor_check_daemon_bin", daemon_bin, locale, l10n, mut issues)
+    check_file_entry(mut checks, "kernel", "cli.doctor_check_kernel", kernel, locale, l10n, mut issues)
+    check_file_entry(mut checks, "initrd", "cli.doctor_check_initrd", initrd, locale, l10n, mut issues)
+    check_file_entry(mut checks, "rootfs", "cli.doctor_check_rootfs", rootfs, locale, l10n, mut issues)
 
-    let d_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_daemon")
+    let d_lbl = l10n.t(locale, "cli.doctor_check_daemon")
     if query_status(paths.docker_sock, 1500u64) is .Some(_) {
-        push_check(mut checks, DoctorCheck { id: "daemon", status: "ok", label: d_lbl, detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_running", "socket", paths.docker_sock) }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "daemon", status: "ok", label: d_lbl, detail: l10n.t1(locale, "cli.doctor_detail_running", "socket", paths.docker_sock) }, mut issues)
     } else {
-        push_check(mut checks, DoctorCheck { id: "daemon", status: "warn", label: d_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_stopped") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "daemon", status: "warn", label: d_lbl, detail: l10n.t(locale, "cli.doctor_detail_stopped") }, mut issues)
     }
 
-    let cli_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_docker_cli")
+    let cli_lbl = l10n.t(locale, "cli.doctor_check_docker_cli")
     match check_docker_cli() {
         .Some(ver) => push_check(mut checks, DoctorCheck { id: "docker_cli", status: "ok", label: cli_lbl, detail: ver }, mut issues),
-        .None => push_check(mut checks, DoctorCheck { id: "docker_cli", status: "warn", label: cli_lbl, detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_missing", "path", "docker") }, mut issues),
+        .None => push_check(mut checks, DoctorCheck { id: "docker_cli", status: "warn", label: cli_lbl, detail: l10n.t1(locale, "cli.doctor_detail_missing", "path", "docker") }, mut issues),
     }
 
-    let sock_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_docker_sock")
+    let sock_lbl = l10n.t(locale, "cli.doctor_check_docker_sock")
     if file_exists(paths.docker_sock) {
-        push_check(mut checks, DoctorCheck { id: "docker_sock", status: "ok", label: sock_lbl, detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_present", "path", paths.docker_sock) }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "docker_sock", status: "ok", label: sock_lbl, detail: l10n.t1(locale, "cli.doctor_detail_present", "path", paths.docker_sock) }, mut issues)
     } else {
-        push_check(mut checks, DoctorCheck { id: "docker_sock", status: "warn", label: sock_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_stopped") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "docker_sock", status: "warn", label: sock_lbl, detail: l10n.t(locale, "cli.doctor_detail_stopped") }, mut issues)
     }
 
     // 4. DOCKER_HOST / /var/run/docker.sock reachability hints
-    let dh_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_docker_host")
+    let dh_lbl = l10n.t(locale, "cli.doctor_check_docker_host")
     let var_run_tgt = (try std.sys.Fs.read_link(DEFAULT_VAR_RUN_DOCKER_SOCK)).ok()
     let var_run_ex = file_exists(DEFAULT_VAR_RUN_DOCKER_SOCK)
-    let dh_eval = evaluate_docker_host_hint(std.sys.Env.var("DOCKER_HOST"), paths.docker_sock, var_run_tgt, var_run_ex, locale)
+    let dh_eval = evaluate_docker_host_hint(std.sys.Env.var("DOCKER_HOST"), paths.docker_sock, var_run_tgt, var_run_ex, locale, l10n)
     push_check(mut checks, DoctorCheck { id: "docker_host", status: dh_eval.status, label: dh_lbl, detail: dh_eval.detail }, mut issues)
 
-    let ros_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_rosetta")
+    let ros_lbl = l10n.t(locale, "cli.doctor_check_rosetta")
     if file_exists(vmm_bin) && check_rosetta_installed(vmm_bin) {
-        push_check(mut checks, DoctorCheck { id: "rosetta", status: "ok", label: ros_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_rosetta_on") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "rosetta", status: "ok", label: ros_lbl, detail: l10n.t(locale, "cli.doctor_detail_rosetta_on") }, mut issues)
     } else {
-        push_check(mut checks, DoctorCheck { id: "rosetta", status: "warn", label: ros_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_rosetta_off") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "rosetta", status: "warn", label: ros_lbl, detail: l10n.t(locale, "cli.doctor_detail_rosetta_off") }, mut issues)
     }
 
-    let dns_lbl = bloodcrate_l10n.t(locale, "cli.doctor_check_dns_resolver")
+    let dns_lbl = l10n.t(locale, "cli.doctor_check_dns_resolver")
     if file_exists(bloodcrate_core.DEFAULT_RESOLVER_PATH) {
-        push_check(mut checks, DoctorCheck { id: "dns_resolver", status: "ok", label: dns_lbl, detail: bloodcrate_l10n.t1(locale, "cli.doctor_detail_present", "path", bloodcrate_core.DEFAULT_RESOLVER_PATH) }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "dns_resolver", status: "ok", label: dns_lbl, detail: l10n.t1(locale, "cli.doctor_detail_present", "path", bloodcrate_core.DEFAULT_RESOLVER_PATH) }, mut issues)
     } else {
-        push_check(mut checks, DoctorCheck { id: "dns_resolver", status: "warn", label: dns_lbl, detail: bloodcrate_l10n.t(locale, "cli.doctor_detail_dns_hint") }, mut issues)
+        push_check(mut checks, DoctorCheck { id: "dns_resolver", status: "warn", label: dns_lbl, detail: l10n.t(locale, "cli.doctor_detail_dns_hint") }, mut issues)
     }
 
     if mode == OutputMode.Json {
@@ -377,7 +380,7 @@ pub fn cmd_doctor(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l1
         return if issues == 0u64 { 0u8 } else { 1u8 }
     }
 
-    write_line(bloodcrate_l10n.t(locale, "cli.doctor_header"))
+    write_line(l10n.t(locale, "cli.doctor_header"))
     for c in checks {
         let sk = if c.status == "ok" {
             "cli.doctor_ok"
@@ -390,16 +393,16 @@ pub fn cmd_doctor(data_dir: Option<str>, mode: OutputMode, locale: bloodcrate_l1
             bloodcrate_l10n.arg("check", c.label),
             bloodcrate_l10n.arg("detail", c.detail),
         ]
-        write_line(bloodcrate_l10n.t_args(locale, sk, args.view_of()))
+        write_line(l10n.t_args(locale, sk, args.view_of()))
     }
     if issues == 0u64 {
-        write_line(bloodcrate_l10n.t(locale, "cli.doctor_all_ok"))
+        write_line(l10n.t(locale, "cli.doctor_all_ok"))
         0u8
     } else {
         if !file_exists(kernel) || !file_exists(initrd) || !file_exists(rootfs) {
-            write_line(bloodcrate_l10n.t(locale, "cli.doctor_hint_bootstrap"))
+            write_line(l10n.t(locale, "cli.doctor_hint_bootstrap"))
         }
-        write_line(bloodcrate_l10n.format_count(locale, "cli.doctor_summary", issues))
+        write_line(l10n.format_count(locale, "cli.doctor_summary", issues))
         1u8
     }
 }

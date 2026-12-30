@@ -26,6 +26,7 @@ test "posix_locale_detection_precedence" {
 }
 
 test "all_keys_localized_en_and_es" {
+    let l10n = L10n.load()
     let keys: Vec<MessageKey> = [
         MessageKey.DaemonReady,
         MessageKey.VmBooting,
@@ -34,8 +35,8 @@ test "all_keys_localized_en_and_es" {
         MessageKey.HijackAttached,
     ]
     for k in keys {
-        let en = format_message(Locale.En, k)
-        let es = format_message(Locale.Es, k)
+        let en = l10n.format_message(Locale.En, k)
+        let es = l10n.format_message(Locale.Es, k)
         assert !en.is_empty()
         assert !es.is_empty()
         assert en != es
@@ -48,12 +49,31 @@ test "catalog_audit_strict_clean_en_and_es" {
         check_extra_keys: true,
         check_untranslated: true,
         check_plural_branches: true,
+        check_markup: true,
+        check_disallowed_html_tags: true,
+        check_term_hazards: true,
+        check_placeholder_types: true,
+        max_expansion_permille: Option<u64>.None,
         allow_identical_keys: ["gui.app_title"],
     })
     let report = audit.verify(cat)
     assert report.checked_locales == 2u64
-    assert report.base_keys >= 50u64
+    assert report.base_keys >= 400u64
     audit.assert_clean(cat)
+}
+
+test "compiled_l10n_matches_raw_catalog_en_and_es" {
+    let l10n = L10n.load()
+    assert l10n.compiled is .Some(_)
+    assert l10n.t(Locale.En, "gui.app_title") == "Blood Crate"
+    assert l10n.t(Locale.Es, "gui.app_title") == "Blood Crate"
+    assert l10n.format_message(Locale.En, MessageKey.DaemonReady) != l10n.format_message(Locale.Es, MessageKey.DaemonReady)
+    assert l10n.format_count(Locale.En, "cli.ps_summary", 1u64) == "Total: 1 container"
+    assert l10n.format_count(Locale.Es, "cli.ps_summary", 1u64) == "Total: 1 contenedor"
+    assert l10n.format_count(Locale.Es, "cli.ps_summary", 3u64) == "Total: 3 contenedores"
+    assert !l10n.t1(Locale.En, "daemon.listening", "socket", "/tmp/d.sock").is_empty()
+    let entries: Vec<L10nArg> = [arg("logical", "10 MB"), arg("allocated", "4 MB")]
+    assert !l10n.t_args(Locale.Es, "gui.storage_total_meta", entries.view_of()).is_empty()
 }
 
 test "catalog_audit_catches_extra_untranslated_and_missing_plural_branch" {
@@ -89,17 +109,18 @@ test "catalog_audit_catches_extra_untranslated_and_missing_plural_branch" {
 }
 
 test "mf2_plurals_en_and_es" {
-    assert format_count(Locale.En, "cli.ps_summary", 0u64) == "Total: 0 containers"
-    assert format_count(Locale.En, "cli.ps_summary", 1u64) == "Total: 1 container"
-    assert format_count(Locale.En, "cli.ps_summary", 3u64) == "Total: 3 containers"
+    let l10n = L10n.load()
+    assert l10n.format_count(Locale.En, "cli.ps_summary", 0u64) == "Total: 0 containers"
+    assert l10n.format_count(Locale.En, "cli.ps_summary", 1u64) == "Total: 1 container"
+    assert l10n.format_count(Locale.En, "cli.ps_summary", 3u64) == "Total: 3 containers"
 
-    assert format_count(Locale.Es, "cli.ps_summary", 0u64) == "Total: 0 contenedores"
-    assert format_count(Locale.Es, "cli.ps_summary", 1u64) == "Total: 1 contenedor"
-    assert format_count(Locale.Es, "cli.ps_summary", 3u64) == "Total: 3 contenedores"
+    assert l10n.format_count(Locale.Es, "cli.ps_summary", 0u64) == "Total: 0 contenedores"
+    assert l10n.format_count(Locale.Es, "cli.ps_summary", 1u64) == "Total: 1 contenedor"
+    assert l10n.format_count(Locale.Es, "cli.ps_summary", 3u64) == "Total: 3 contenedores"
 
-    assert format_count(Locale.En, "cli.images_summary", 1u64) == "Total: 1 image"
-    assert format_count(Locale.Es, "cli.images_summary", 1u64) == "Total: 1 imagen"
-    assert format_count(Locale.Es, "cli.images_summary", 2u64) == "Total: 2 imagenes"
+    assert l10n.format_count(Locale.En, "cli.images_summary", 1u64) == "Total: 1 image"
+    assert l10n.format_count(Locale.Es, "cli.images_summary", 1u64) == "Total: 1 imagen"
+    assert l10n.format_count(Locale.Es, "cli.images_summary", 2u64) == "Total: 2 imagenes"
 
     assert !format_bytes(Locale.En, 2500000u64).is_empty()
     assert !format_bytes(Locale.Es, 2500000u64).is_empty()

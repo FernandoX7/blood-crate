@@ -31,33 +31,34 @@ pub fn can_request_delete(s: AppState, target: ConfirmDeleteTarget) -> bool {
 pub fn confirm_delete_title_body(
     target: ConfirmDeleteTarget,
     loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> (str, str) {
     match target {
         .Container { name, id } => {
             let disp = if name.is_empty() { short_hex_id(id) } else { name }
             (
-                bloodcrate_l10n.t(loc, "gui.confirm_delete_container_title"),
-                bloodcrate_l10n.t1(loc, "gui.confirm_delete_container_body", "name", disp),
+                l10n.t(loc, "gui.confirm_delete_container_title"),
+                l10n.t1(loc, "gui.confirm_delete_container_body", "name", disp),
             )
         },
         .Machine { name } => (
-            bloodcrate_l10n.t(loc, "gui.confirm_delete_machine_title"),
-            bloodcrate_l10n.t1(loc, "gui.confirm_delete_machine_body", "name", name),
+            l10n.t(loc, "gui.confirm_delete_machine_title"),
+            l10n.t1(loc, "gui.confirm_delete_machine_body", "name", name),
         ),
         .Image { repo_tag, id } => {
             let disp = if repo_tag.is_empty() { short_hex_id(id) } else { repo_tag }
             (
-                bloodcrate_l10n.t(loc, "gui.confirm_delete_image_title"),
-                bloodcrate_l10n.t1(loc, "gui.confirm_delete_image_body", "name", disp),
+                l10n.t(loc, "gui.confirm_delete_image_title"),
+                l10n.t1(loc, "gui.confirm_delete_image_body", "name", disp),
             )
         },
         .Volume { name } => (
-            bloodcrate_l10n.t(loc, "gui.confirm_delete_volume_title"),
-            bloodcrate_l10n.t1(loc, "gui.confirm_delete_volume_body", "name", name),
+            l10n.t(loc, "gui.confirm_delete_volume_title"),
+            l10n.t1(loc, "gui.confirm_delete_volume_body", "name", name),
         ),
         .Snapshot { machine_name, snapshot_name } => (
-            bloodcrate_l10n.t(loc, "gui.confirm_delete_snapshot_title"),
-            bloodcrate_l10n.t_args(loc, "gui.confirm_delete_snapshot_body", [
+            l10n.t(loc, "gui.confirm_delete_snapshot_title"),
+            l10n.t_args(loc, "gui.confirm_delete_snapshot_body", [
                 bloodcrate_l10n.arg("snapshot", snapshot_name),
                 bloodcrate_l10n.arg("machine", machine_name),
             ]),
@@ -111,7 +112,7 @@ pub fn draw_confirm_dialog_overlay(
         return
     }
     let loc = state.locale
-    let (title, body) = confirm_delete_title_body(target, loc)
+    let (title, body) = confirm_delete_title_body(target, loc, state.l10n)
     let scrim_st = v.style(ui.Style {
         overlay: true,
         blocks_input: true,
@@ -193,7 +194,7 @@ pub fn draw_confirm_dialog_overlay(
                         draw_action_btn(
                             mut v,
                             "cancel",
-                            bloodcrate_l10n.t(loc, "gui.action_cancel"),
+                            state.l10n.t(loc, "gui.action_cancel"),
                             BtnSpec { variant: ActionVariant.Secondary, compact: false },
                             pal,
                             GuiMsg.CancelDelete,
@@ -202,7 +203,7 @@ pub fn draw_confirm_dialog_overlay(
                         draw_action_btn(
                             mut v,
                             "confirm",
-                            bloodcrate_l10n.t(loc, "gui.action_delete"),
+                            state.l10n.t(loc, "gui.action_delete"),
                             BtnSpec { variant: ActionVariant.Primary, compact: false },
                             pal,
                             GuiMsg.ConfirmDelete,

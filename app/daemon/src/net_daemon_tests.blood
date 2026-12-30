@@ -45,8 +45,9 @@ test "dns_udp_responder_resolves_bloodcrate_local_live" {
         scope {
             let dns_task = fork {
                 let s = store.share()
-                defer s.release()
-                run_dns_server(s, 0u16, stop, bloodcrate_l10n.Locale.En, false)
+                let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+                defer s.release(); defer l10n.release()
+                run_dns_server(s, 0u16, stop, l10n, false)
             }
             let ok = try {
                 let bound_port: u16 = 0u16
@@ -172,9 +173,9 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
             let fwd_t = fork {
                 let s = store.share()
                 let sink = fwd_ch.sink()
-                defer s.release()
-                defer std.sync.Sink.release(move sink)
-                run_port_forwarder(s, sink, stop, bloodcrate_l10n.Locale.En, false)
+                let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+                defer s.release(); defer std.sync.Sink.release(move sink); defer l10n.release()
+                run_port_forwarder(s, sink, stop, l10n, false)
             }
             let conn_t = fork {
                 let c = vmm_cli.share()
@@ -480,7 +481,9 @@ test "bind_rewrite_resolves_real_symlinks_and_daemon_symlink_flag" {
         std.sys.write_text(sock_a, "a")?
         std.sys.write_text(sock_b, "b")?
 
-        let parsed = parse_daemon_args(["--symlink-docker-sock", "--docker-sock-link", link_p.clone(), "--dns-port", "10553", "--no-rosetta"], bloodcrate_l10n.Locale.En)
+        let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+        defer l10n.release()
+        let parsed = parse_daemon_args(["--symlink-docker-sock", "--docker-sock-link", link_p.clone(), "--dns-port", "10553", "--no-rosetta"], l10n)
         let .Ok(opts) = parsed else { assert false; return }
         assert opts.symlink_docker_sock
         assert opts.docker_sock_link == link_p

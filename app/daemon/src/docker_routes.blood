@@ -68,23 +68,23 @@ priv fn is_streaming_catchall_chunked(route_id: u32, head: UpstreamHead, is_head
 }
 
 priv fn make_pipe_outcome_with_timeout(
-    req: http.Request, pipe_tbl: DockerPipeTable, head_timeout_ns: u64, locale: bloodcrate_l10n.Locale,
+    req: http.Request, pipe_tbl: DockerPipeTable, head_timeout_ns: u64, l10n: DaemonL10n,
 ) -> http.Outcome {
     let req_wire = build_upstream_http_request(
         req.method(), req.path(), req.query(), raw_req_headers_slice(req), req.body_bytes(), false,
     )
     let .Some(flight) = pipe_tbl.register_req_with_timeout(std.bytes.Bytes.into_vec(move req_wire), head_timeout_ns) else {
-        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
+        return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_docker_unreachable"))
     }
     http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight }
 }
 
-priv fn make_pipe_outcome(req: http.Request, pipe_tbl: DockerPipeTable, locale: bloodcrate_l10n.Locale) -> http.Outcome {
+priv fn make_pipe_outcome(req: http.Request, pipe_tbl: DockerPipeTable, l10n: DaemonL10n) -> http.Outcome {
     let req_wire = build_upstream_http_request(
         req.method(), req.path(), req.query(), raw_req_headers_slice(req), req.body_bytes(), false,
     )
     let .Some(flight) = pipe_tbl.register_req(std.bytes.Bytes.into_vec(move req_wire)) else {
-        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable"))
+        return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_docker_unreachable"))
     }
     http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight }
 }
@@ -113,7 +113,7 @@ priv fn forward_docker_request(
     ports_store: PortForwardStore,
     dns_store: DnsZoneStore,
     hostsvc_cfg: HostSvcConfig,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> http.Outcome needs {
     std.sys.Fs,
     std.sys.Net,
@@ -126,7 +126,7 @@ priv fn forward_docker_request(
         )
     }
     if is_long_pipe_route(meta.route_id) {
-        return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, locale)
+        return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, l10n)
     }
 
     // Ensure any in-flight off-loop `POST /containers/{id}/attach` handshake for this container
@@ -145,7 +145,7 @@ priv fn forward_docker_request(
 
     let vsock_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
         .Ok(fd) => move fd,
-        .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
+        .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_docker_unreachable")),
     }
 
     let body_bytes = req.body_bytes()
@@ -191,13 +191,13 @@ priv fn forward_docker_request(
     match move head_res {
         .Err(_) => {
             std.sys.Net.close_quiet(move vsock_fd)
-            http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable"))
+            http.Outcome.Reply(docker_json_error(502u16, l10n, "daemon.err_docker_unreachable"))
         },
         .Ok((head, trailing)) => {
             if is_streaming_catchall_chunked(meta.route_id, head, is_head) {
                 match pipe_tbl.register_preopened(move vsock_fd, head, std.bytes.Bytes.into_vec(move trailing)) {
                     .Some(flight) => http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight },
-                    .None => http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_docker_unreachable")),
+                    .None => http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_docker_unreachable")),
                 }
             } else {
                 let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, 120000u64, is_head)
@@ -222,7 +222,7 @@ priv fn forward_docker_request(
                         }
                         http.Outcome.Reply(build_reply_from_upstream(head, move body))
                     },
-                    .Err(_) => http.Outcome.Reply(docker_json_error(502u16, locale, "daemon.err_docker_unreachable")),
+                    .Err(_) => http.Outcome.Reply(docker_json_error(502u16, l10n, "daemon.err_docker_unreachable")),
                 }
             }
         },
@@ -240,27 +240,27 @@ priv fn handle_upgrade_request(
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
     hostsvc_cfg: HostSvcConfig,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ) -> http.Outcome needs { std.sys.Fs } {
     if req.header("X-BloodCrate-Ssh-Auth-Sock") is .Some(agent_sock) {
         let _ = hostsvc_cfg.try_update_ssh_auth_sock(agent_sock)
     }
     if meta.route_id == RT_BC_SHELL {
         let .Some(head) = build_101_response_head("tcp", "") else {
-            return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+            return http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_header"))
         }
         let .Some(flight) = upgrades.insert(true, "", [], tty_cache) else {
-            return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
+            return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_upgrade_failed"))
         }
         return http.Outcome.Upgrade { head: move head, flight }
     }
     if is_machine_upgrade_route(meta.route_id) {
-        return prepare_machine_upgrade(meta.route_id, req.path(), machines, upgrades, tty_cache, locale)
+        return prepare_machine_upgrade(meta.route_id, req.path(), machines, upgrades, tty_cache, l10n)
     }
 
     let req_proto_opt = req.header("Upgrade")
     let .Some(req_proto) = req_proto_opt else {
-        return make_pipe_outcome(req, pipe_tbl, locale)
+        return make_pipe_outcome(req, pipe_tbl, l10n)
     }
 
     let attach_cid = ""
@@ -285,7 +285,7 @@ priv fn handle_upgrade_request(
 
     let .Some(resp_head) = build_101_response_head(req_proto, content_type) else {
         tty_cache.end_attach(attach_cid)
-        return http.Outcome.Reply(docker_json_error(500u16, locale, "daemon.err_header"))
+        return http.Outcome.Reply(docker_json_error(500u16, l10n, "daemon.err_header"))
     }
     let req_wire = build_upstream_http_request(
         req.method(),
@@ -297,7 +297,7 @@ priv fn handle_upgrade_request(
     )
     let .Some(flight) = upgrades.insert(false, attach_cid, std.bytes.Bytes.into_vec(move req_wire), tty_cache) else {
         tty_cache.end_attach(attach_cid)
-        return http.Outcome.Reply(docker_json_error(503u16, locale, "daemon.err_upgrade_failed"))
+        return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_upgrade_failed"))
     }
     http.Outcome.Upgrade { head: move resp_head, flight }
 }
@@ -388,7 +388,7 @@ pub layer DockerWorkerHandler(
     dns_store: DnsZoneStore,
     hostsvc_cfg: HostSvcConfig,
     server_handle: http.ServerHandle,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ): http.WorkerHandler needs {
     std.sys.Fs,
     std.sys.Net,
@@ -396,12 +396,12 @@ pub layer DockerWorkerHandler(
 } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id >= RT_BC_CLIPBOARD && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, locale)
+            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, l10n)
         }
         if is_machine_control_route(meta.route_id) {
-            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
+            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, l10n)
         }
-        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
+        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, l10n)
     }
 }
 
@@ -417,7 +417,7 @@ pub layer DockerExchange(
     hs_sink: std.sync.Sink<UpgradeHandshakeJob>,
     hs_wake: WakeSlot,
     server_handle: http.ServerHandle,
-    locale: bloodcrate_l10n.Locale,
+    l10n: DaemonL10n,
 ): http.Exchange needs {
     std.sys.Fs,
     std.sys.Net,
@@ -431,10 +431,10 @@ pub layer DockerExchange(
         if meta.route_id == RT_CONTAINERS_LOGS || meta.route_id == RT_V_CONTAINERS_LOGS
             || meta.route_id == RT_EVENTS || meta.route_id == RT_V_EVENTS
         {
-            return make_pipe_outcome(req, pipe_tbl, locale)
+            return make_pipe_outcome(req, pipe_tbl, l10n)
         }
         if is_long_pipe_route(meta.route_id) {
-            return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, locale)
+            return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, l10n)
         }
         if meta.route_id == RT_CONTAINERS_ATTACH
             || meta.route_id == RT_V_CONTAINERS_ATTACH
@@ -447,15 +447,15 @@ pub layer DockerExchange(
             || meta.route_id == RT_BC_SHELL
             || is_machine_upgrade_route(meta.route_id)
         {
-            return handle_upgrade_request(meta, req, machines, upgrades, pipe_tbl, tty_cache, hostsvc_cfg, locale)
+            return handle_upgrade_request(meta, req, machines, upgrades, pipe_tbl, tty_cache, hostsvc_cfg, l10n)
         }
         if meta.route_id >= RT_BC_CLIPBOARD && meta.route_id <= RT_BC_DNS {
-            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, locale)
+            return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, l10n)
         }
         if is_machine_control_route(meta.route_id) {
-            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, locale)
+            return handle_machine_control_route(meta.route_id, req, sup, machines, hostsvc_cfg, l10n)
         }
-        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, locale)
+        forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, l10n)
     }
 
     fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {

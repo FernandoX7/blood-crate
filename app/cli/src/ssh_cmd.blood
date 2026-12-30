@@ -84,6 +84,7 @@ pub fn cmd_ssh(
     opts: SshOpts,
     cmd: [str],
     locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -105,11 +106,11 @@ pub fn cmd_ssh(
                     bloodcrate_l10n.arg("path", std.path.join(std.path.join(paths.root_dir, "ssh"), "config")),
                     bloodcrate_l10n.arg("detail", detail),
                 ]
-                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                write_line(l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
                 return 1u8
             },
         }
-        write_line(bloodcrate_l10n.t1(locale, "cli.ssh_config_written", "path", managed))
+        write_line(l10n.t1(locale, "cli.ssh_config_written", "path", managed))
         let home = std.sys.Env.var("HOME") ?? "/tmp"
         let user_cfg = match opts.ssh_config_path {
             .Some(p) => if p.is_empty() { std.path.join(std.path.join(home, ".ssh"), "config") } else { p },
@@ -117,7 +118,7 @@ pub fn cmd_ssh(
         }
         match include_ssh_config_in_file(managed, user_cfg) {
             .Ok(()) => {
-                write_line(bloodcrate_l10n.t1(locale, "cli.ssh_config_included", "path", user_cfg))
+                write_line(l10n.t1(locale, "cli.ssh_config_included", "path", user_cfg))
                 return 0u8
             },
             .Err(detail) => {
@@ -125,7 +126,7 @@ pub fn cmd_ssh(
                     bloodcrate_l10n.arg("path", user_cfg),
                     bloodcrate_l10n.arg("detail", detail),
                 ]
-                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                write_line(l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
                 return 1u8
             },
         }
@@ -139,7 +140,7 @@ pub fn cmd_ssh(
                     bloodcrate_l10n.arg("path", std.path.join(std.path.join(paths.root_dir, "ssh"), "config")),
                     bloodcrate_l10n.arg("detail", detail),
                 ]
-                write_line(bloodcrate_l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
+                write_line(l10n.t_args(locale, "cli.ssh_config_failed", args.view_of()))
                 return 1u8
             },
         }
@@ -151,22 +152,22 @@ pub fn cmd_ssh(
     }
 
     let .Some(mname_raw) = opts.machine else {
-        write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
+        write_line(l10n.t(locale, "cli.ssh_machine_required"))
         return 2u8
     }
     if mname_raw.is_empty() {
-        write_line(bloodcrate_l10n.t(locale, "cli.ssh_machine_required"))
+        write_line(l10n.t(locale, "cli.ssh_machine_required"))
         return 2u8
     }
-    let .Some(mname) = normalize_cli_machine_name(mname_raw, locale) else { return 2u8 }
+    let .Some(mname) = normalize_cli_machine_name(mname_raw, locale, l10n) else { return 2u8 }
     if !cmd.is_empty() {
-        return cmd_machine_run(mname, MachineRunOpts { data_dir: opts.data_dir.clone() }, cmd, locale)
+        return cmd_machine_run(mname, MachineRunOpts { data_dir: opts.data_dir.clone() }, cmd, locale, l10n)
     }
-    write_line(bloodcrate_l10n.t1(locale, "cli.ssh_connecting", "name", mname))
+    write_line(l10n.t1(locale, "cli.ssh_connecting", "name", mname))
     match unix_http_upgrade_shell_path(paths.docker_sock, "/_bloodcrate/machines/$mname/shell") {
         .Ok(()) => 0u8,
         .Err(detail) => {
-            write_line(bloodcrate_l10n.t1(locale, "cli.err_http_failed", "detail", localize_shell_err(locale, detail)))
+            write_line(l10n.t1(locale, "cli.err_http_failed", "detail", localize_shell_err(locale, l10n, detail)))
             1u8
         },
     }

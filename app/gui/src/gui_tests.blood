@@ -200,8 +200,9 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
 
 test "menubar_quick_switcher_en_es_serialization_and_action_routing" {
     let snap = sample_snapshot()
-    let en_raw = build_menubar_payload(snap, bloodcrate_l10n.Locale.En)
-    let es_raw = build_menubar_payload(snap, bloodcrate_l10n.Locale.Es)
+    let l10n = bloodcrate_l10n.L10n.load()
+    let en_raw = build_menubar_payload(snap, bloodcrate_l10n.Locale.En, l10n)
+    let es_raw = build_menubar_payload(snap, bloodcrate_l10n.Locale.Es, l10n)
     let en_txt = std.text.from_utf8_lossy(en_raw.view_of())
     let es_txt = std.text.from_utf8_lossy(es_raw.view_of())
 
