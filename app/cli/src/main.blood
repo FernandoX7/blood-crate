@@ -306,7 +306,7 @@ priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale, l10n:
         .Stop { name, data_dir } => cmd_machine_stop(name, data_dir, locale, l10n),
         .Clone { source, target, data_dir } => cmd_machine_clone(source, target, data_dir, locale, l10n),
         .Snapshot { name, snapshot, list, restore, delete_snap, data_dir } => {
-            cmd_machine_snapshot(name, MachineSnapOpts {
+            cmd_machine_snapshot(name, MachineSnapOptions {
                 snapshot: snapshot.clone(),
                 list,
                 restore,
@@ -317,7 +317,7 @@ priv fn dispatch_machine(mcmd: MachineCmd, locale: bloodcrate_l10n.Locale, l10n:
         .Delete { name, data_dir } => cmd_machine_delete(name, data_dir, locale, l10n),
         .Shell { name, data_dir } => cmd_machine_shell(name, data_dir, locale, l10n),
         .Run { name, tty, no_tty, cwd, data_dir, cmd } => {
-            cmd_machine_run(name, MachineRunOpts {
+            cmd_machine_run(name, MachineRunOptions {
                 tty,
                 no_tty,
                 cwd: cwd.clone(),
@@ -343,7 +343,7 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale, l10n: bl
 } {
     match parsed_cmd {
         .Start { cpus, memory_mib, no_rosetta, no_clipboard, dns_port, symlink_docker_sock, docker_sock_link, data_dir } => {
-            cmd_start(StartOpts {
+            cmd_start(StartOptions {
                 cpus,
                 memory_mib,
                 no_rosetta,
@@ -361,7 +361,7 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale, l10n: bl
         .Shell { data_dir } => cmd_shell(data_dir, locale, l10n),
         .Machine(mcmd) => dispatch_machine(mcmd, locale, l10n),
         .Run { machine, tty, no_tty, cwd, data_dir, cmd } => {
-            cmd_machine_run(machine, MachineRunOpts {
+            cmd_machine_run(machine, MachineRunOptions {
                 tty,
                 no_tty,
                 cwd: cwd.clone(),
@@ -369,7 +369,7 @@ priv fn dispatch(parsed_cmd: BcrateCmd, locale: bloodcrate_l10n.Locale, l10n: bl
             }, cmd.view_of(), locale, l10n)
         },
         .Ssh { machine, config, setup_config, ssh_config_path, data_dir, cmd } => {
-            cmd_ssh(SshOpts {
+            cmd_ssh(SshOptions {
                 machine: machine.clone(),
                 show_config: config,
                 setup_config,

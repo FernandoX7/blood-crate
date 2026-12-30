@@ -30,6 +30,7 @@ pub struct StatusInfo {
     pub port_conflicts_count: u64 = 0u64,
 }
 
+@derive(std.Json)
 pub struct ContainerRow {
     pub id: str = "",
     pub image: str = "",
@@ -37,10 +38,13 @@ pub struct ContainerRow {
     pub name: str = "",
 }
 
+@derive(std.Json)
 pub struct ImageRow {
+    @std.Json(rename: "repository")
     pub repo: str = "",
     pub tag: str = "",
     pub id: str = "",
+    @std.Json(rename: "size_bytes")
     pub size: u64 = 0u64,
 }
 
@@ -85,13 +89,13 @@ pub fn pad_col(s: str, width: u64) -> str {
         for _i in used_w..width {
             b.push_byte(32u8)
         }
-        return (try b.to_str()).ok() ?? s.clone()
+        return (try std.bytes.Bytes.into_str(move b)).ok() ?? s.clone()
     }
     b.push_str(s)
     for _i in dw..width {
         b.push_byte(32u8)
     }
-    (try b.to_str()).ok() ?? s.clone()
+    (try std.bytes.Bytes.into_str(move b)).ok() ?? s.clone()
 }
 
 priv fn count_json_array_field(cur: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {

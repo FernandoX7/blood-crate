@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_cli
 
-pub struct MachineSnapOpts {
+pub struct MachineSnapOptions {
     pub snapshot: Option<str> = Option<str>.None,
     pub list: bool = false,
     pub restore: bool = false,
@@ -9,7 +9,7 @@ pub struct MachineSnapOpts {
     pub data_dir: Option<str> = Option<str>.None,
 }
 
-pub struct MachineRunOpts {
+pub struct MachineRunOptions {
     pub tty: bool = false,
     pub no_tty: bool = false,
     pub cwd: Option<str> = Option<str>.None,
@@ -214,10 +214,11 @@ pub fn cmd_machine_clone(source: str, target: str, data_dir: Option<str>, locale
 
 pub fn cmd_machine_snapshot(
     name: str,
-    opts: MachineSnapOpts,
+    options: MachineSnapOptions,
     locale: bloodcrate_l10n.Locale,
     l10n: bloodcrate_l10n.L10n,
 ) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio } {
+    let opts = options
     let .Some(norm) = normalize_cli_machine_name(name, locale, l10n) else { return 2u8 }
     let paths = resolve_paths(opts.data_dir)
     let snap_raw = opts.snapshot ?? ""
@@ -410,13 +411,14 @@ pub fn cmd_machine_shell(name: str, data_dir: Option<str>, locale: bloodcrate_l1
 
 pub fn cmd_machine_run(
     name: str,
-    opts: MachineRunOpts,
+    options: MachineRunOptions,
     cmd: [str],
     locale: bloodcrate_l10n.Locale,
     l10n: bloodcrate_l10n.L10n,
 ) -> u8 needs {
     std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, bloodcrate_sys_darwin.DarwinNative,
 } {
+    let opts = options
     let .Some(norm) = normalize_cli_machine_name(name, locale, l10n) else { return 2u8 }
     if cmd.is_empty() {
         write_line(l10n.t(locale, "cli.run_cmd_required"))

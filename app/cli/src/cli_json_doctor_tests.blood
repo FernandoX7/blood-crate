@@ -75,6 +75,7 @@ test "cli_json_flag_parsing_and_writer_roundtrip_all_seven_commands" {
     let st_off = format_status_json(Option<StatusInfo>.None, Option<u64>.None, "/tmp/docker.sock")
     let c_off = std.json.Cursor.new(std.bytes.of_str(st_off).view_of())
     assert (try c_off.bool_or("connected", true)).ok() == Option<bool>.Some(false)
+    assert st_off.contains("\"running_containers\":null")
 
     // 3. ps --json
     let ps_j = format_ps_json([ContainerRow { id: "abc123", image: "alpine:latest", status: "Up 2s", name: "web" }])
@@ -123,6 +124,8 @@ test "cli_json_flag_parsing_and_writer_roundtrip_all_seven_commands" {
     let v_off = format_version_json("0.1.0", Option<DockerVersionInfo>.None)
     let c_voff = std.json.Cursor.new(std.bytes.of_str(v_off).view_of())
     assert (try c_voff.bool_or("server_online", true)).ok() == Option<bool>.Some(false)
+    assert v_off.contains("\"api_version\":null")
+    assert v_off.contains("\"server_version\":null")
 
     let err_j = format_error_json("daemon \"offline\"")
     let c_err = std.json.Cursor.new(std.bytes.of_str(err_j).view_of())

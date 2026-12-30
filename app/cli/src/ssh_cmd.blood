@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_cli
 
-pub struct SshOpts {
+pub struct SshOptions {
     pub machine: Option<str> = Option<str>.None,
     pub show_config: bool = false,
     pub setup_config: bool = false,
@@ -81,7 +81,7 @@ priv fn ensure_managed_ssh_config(
 }
 
 pub fn cmd_ssh(
-    opts: SshOpts,
+    options: SshOptions,
     cmd: [str],
     locale: bloodcrate_l10n.Locale,
     l10n: bloodcrate_l10n.L10n,
@@ -95,6 +95,7 @@ pub fn cmd_ssh(
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let opts = options
     let is_default_root = opts.data_dir is .None && std.sys.Env.var("BLOODCRATE_DATA_DIR") is .None
     let paths = resolve_paths(opts.data_dir)
 
@@ -161,7 +162,7 @@ pub fn cmd_ssh(
     }
     let .Some(mname) = normalize_cli_machine_name(mname_raw, locale, l10n) else { return 2u8 }
     if !cmd.is_empty() {
-        return cmd_machine_run(mname, MachineRunOpts { data_dir: opts.data_dir.clone() }, cmd, locale, l10n)
+        return cmd_machine_run(mname, MachineRunOptions { data_dir: opts.data_dir.clone() }, cmd, locale, l10n)
     }
     write_line(l10n.t1(locale, "cli.ssh_connecting", "name", mname))
     match unix_http_upgrade_shell_path(paths.docker_sock, "/_bloodcrate/machines/$mname/shell") {

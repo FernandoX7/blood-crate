@@ -132,7 +132,7 @@ pub fn localize_shell_err(locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.
     l10n.t(locale, "cli.err_shell_protocol")
 }
 
-pub struct StartOpts {
+pub struct StartOptions {
     pub cpus: u32,
     pub memory_mib: u64,
     pub no_rosetta: bool,
@@ -143,7 +143,7 @@ pub struct StartOpts {
     pub data_dir: Option<str>,
 }
 
-pub fn cmd_start(opts: StartOpts, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
+pub fn cmd_start(options: StartOptions, locale: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> u8 needs {
     std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
@@ -154,6 +154,7 @@ pub fn cmd_start(opts: StartOpts, locale: bloodcrate_l10n.Locale, l10n: bloodcra
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let opts = options
     let paths = resolve_paths(opts.data_dir)
     if query_status(paths.docker_sock, 1500u64) is .Some(st) {
         if opts.no_clipboard && st.clipboard_enabled {

@@ -123,8 +123,8 @@ priv fn parse_http_response_head(head_bytes: [u8]) -> Result<ParsedHttpHead, str
     let is_chunked = false
     let content_length = Option<u64>.None
     let first = true
-    for line in head_str.lines() {
-        let clean = line.trim()
+    for raw_line in std.text.lines_views(head_str) {
+        let clean = std.text.trim_view(raw_line)
         if first {
             first = false
             status = parse_status_code(clean)
@@ -136,10 +136,10 @@ priv fn parse_http_response_head(head_bytes: [u8]) -> Result<ParsedHttpHead, str
         if clean.is_empty() { continue }
         let colon = (try clean.find(":")).ok() ?? clean.len()
         if colon < clean.len() {
-            let k = clean[0u64..colon].trim()
-            let v = clean[(colon + 1u64)..clean.len()].trim()
+            let k = std.text.trim_view(clean[0u64..colon])
+            let v = std.text.trim_view(clean[(colon + 1u64)..clean.len()])
             if k.eq_ignore_ascii_case("transfer-encoding")
-                && std.text.ascii_lower_str(v).contains("chunked")
+                && (v.eq_ignore_ascii_case("chunked") || std.text.ascii_lower_str(v.to_owned()).contains("chunked"))
             {
                 is_chunked = true
             } else if k.eq_ignore_ascii_case("content-length") {
@@ -181,9 +181,9 @@ pub fn parse_status_code(line: str) -> u16 {
 }
 
 pub fn bytes_slice_to_str(data: [u8]) -> Option<str> {
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(data.len())
     b.push_bytes(data)
-    (try b.to_str()).ok()
+    (try std.bytes.Bytes.into_str(move b)).ok()
 }
 
 pub fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {

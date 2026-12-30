@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_cli
 
+@derive(std.Json)
 pub struct MachineRow {
     pub name: str = "",
     pub distro: str = "",
@@ -116,6 +117,7 @@ pub fn format_snapshots_lines(name: str, rows: [SnapshotRow], locale: bloodcrate
     out
 }
 
+@derive(std.Json)
 pub struct DockerDfRow {
     pub available: bool = false,
     pub images_count: u64 = 0u64,
@@ -130,6 +132,7 @@ pub struct DockerDfRow {
     pub buildcache_reclaimable: u64 = 0u64,
 }
 
+@derive(std.Json)
 pub struct DfReportRow {
     pub docker: DockerDfRow = DockerDfRow {},
     pub docker_vm_running: bool = false,
