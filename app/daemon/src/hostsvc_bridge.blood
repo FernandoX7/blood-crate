@@ -88,6 +88,15 @@ priv fn handle_tunnel_open(
         bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
         return
     }
+    let peer_ok = match std.os.current_euid() {
+        .Some(my_uid) => try { std.sys.Unix.peer(fd)?.uid() == my_uid } catch { std.sys.IoError { .. } => false },
+        .None => false,
+    }
+    if !peer_ok {
+        std.sys.Net.close_quiet(move fd)
+        bloodcrate_wire.encode_hostsvc_close(conn_id, mut tunnels[tun_idx].tx)
+        return
+    }
     let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
     clients[free_idx].active = true
     clients[free_idx].tun_idx = tun_idx

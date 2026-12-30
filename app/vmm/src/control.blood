@@ -412,7 +412,7 @@ pub fn serve_vmm_control_loop(
             return 1u8
         },
     }
-    let listener = try { std.sys.Unix.listen(cfg.control_sock, 64i32)? } catch {
+    let listener = try { std.sys.Unix.listen_with_mode(cfg.control_sock, 64i32, 0o600u32)? } catch {
         std.sys.IoError { .. } => {
             print_line("vmm: failed to listen on ${cfg.control_sock}")
             return 1u8

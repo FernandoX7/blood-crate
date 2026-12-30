@@ -214,8 +214,17 @@ priv fn admit_hs_job(
     mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
     mut slots: Vec<HandshakeSlot>,
-) needs { std.sys.Net } {
+) needs { std.sys.Net, std.sys.Unix } {
     let UpgradeHandshakeJob { client_fd, client_init, is_shell, target_machine, vsock_port, vsock_init, attach_cid, req_wire } = move job
+    let peer_ok = match std.os.current_euid() {
+        .Some(my_uid) => try { std.sys.Unix.peer(client_fd)?.uid() == my_uid } catch { std.sys.IoError { .. } => false },
+        .None => false,
+    }
+    if !peer_ok {
+        tty_cache.end_attach(attach_cid)
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
     let port = if vsock_port > 0u32 {
         vsock_port
     } else if is_shell {
@@ -273,7 +282,16 @@ priv fn admit_hs_job(
         slots[free_idx].rx.clear()
         slots[free_idx].reg = Option<std.sys.Interest>.None
         slots[free_idx].deadline_ns = std.perf.now_ns() + HS_TIMEOUT_NS
-        let _ = flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx)
+        if !flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx) {
+            tty_cache.end_attach(slots[free_idx].attach_cid)
+            slots[free_idx].attach_cid = ""
+            std.sys.Net.close_quiet(std.os.from_raw(slots[free_idx].vsock_fd))
+            std.sys.Net.close_quiet(std.os.from_raw(slots[free_idx].client_fd))
+            slots[free_idx].active = false
+            slots[free_idx].client_fd = -1i32
+            slots[free_idx].vsock_fd = -1i32
+            slots[free_idx].tx.clear()
+        }
     } else {
         tty_cache.end_attach(attach_cid)
         std.sys.Net.close_quiet(move vsock_fd)
@@ -291,7 +309,7 @@ pub fn run_upgrade_handshaker(
     hs_wake: WakeSlot,
     mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let poller = try { std.sys.Poll.open()? } catch {
         std.sys.IoError { .. } => return
     }

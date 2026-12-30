@@ -14,7 +14,6 @@ int32_t bc_darwin_set_nonblocking(int32_t fd);
 int32_t bc_darwin_close_fd(int32_t fd);
 int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *meta, size_t meta_len);
 int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32_t *out_fd);
-int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes);
 int32_t bc_darwin_open_log_append(const char *path);
 int32_t bc_darwin_isatty(int32_t fd);
 int32_t bc_darwin_fd_is_reg(int32_t fd);

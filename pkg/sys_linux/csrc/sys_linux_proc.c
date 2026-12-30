@@ -377,14 +377,14 @@ int32_t bc_linux_spawn_exec(
     size_t extra_envc = 0;
     if (env_nul != NULL && env_len > 0) {
         env_copy = (char *)malloc(env_len + 1u);
-        if (env_copy == NULL) {
-            free(argv_copy);
-            return -ENOMEM;
-        }
+        if (env_copy == NULL) { free(argv_copy); return -ENOMEM; }
         memcpy(env_copy, env_nul, env_len);
         env_copy[env_len] = '\0';
-        for (size_t ep = 0; ep < env_len && extra_envc < 63u; ep += strlen(env_copy + ep) + 1u) {
-            if (env_copy[ep] != '\0') extra_env[extra_envc++] = env_copy + ep;
+        for (size_t ep = 0; ep < env_len; ep += strlen(env_copy + ep) + 1u) {
+            if (env_copy[ep] != '\0') {
+                if (extra_envc >= 63u) { free(argv_copy); free(env_copy); return -E2BIG; }
+                extra_env[extra_envc++] = env_copy + ep;
+            }
         }
     }
 

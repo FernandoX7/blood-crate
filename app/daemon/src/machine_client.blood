@@ -184,6 +184,10 @@ pub fn MachineClient.connect_vsock(c: MachineClient, name: str, port: u32) -> Re
     }
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
 /// Parses Docker Engine `GET /system/df` JSON into `DockerDfStats`.
 pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
     let out = DockerDfStats {}
@@ -198,13 +202,13 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 let it = arr
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
-                    out.images_count = out.images_count + 1u64
+                    out.images_count = saturating_add_u64(out.images_count, 1u64)
                     let sz_raw = el.i64_or("Size", 0i64)?
                     let sz = if sz_raw > 0i64 { sz_raw.to_u64() } else { 0u64 }
                     let cnt = el.i64_or("Containers", 0i64)?
-                    out.images_size = out.images_size + sz
+                    out.images_size = saturating_add_u64(out.images_size, sz)
                     if cnt <= 0i64 {
-                        out.images_reclaimable = out.images_reclaimable + sz
+                        out.images_reclaimable = saturating_add_u64(out.images_reclaimable, sz)
                     }
                 }
             }
@@ -214,10 +218,10 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 let it = arr
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
-                    out.containers_count = out.containers_count + 1u64
+                    out.containers_count = saturating_add_u64(out.containers_count, 1u64)
                     let srw = el.i64_or("SizeRw", 0i64)?
                     if srw > 0i64 {
-                        out.containers_size = out.containers_size + srw.to_u64()
+                        out.containers_size = saturating_add_u64(out.containers_size, srw.to_u64())
                     }
                 }
             }
@@ -227,12 +231,12 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 let it = arr
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
-                    out.volumes_count = out.volumes_count + 1u64
+                    out.volumes_count = saturating_add_u64(out.volumes_count, 1u64)
                     if el.opt_field("UsageData")? is .Some(ud) {
                         if ud.kind()? == std.json.Kind.Object {
                             let sz = ud.i64_or("Size", 0i64)?
                             if sz > 0i64 {
-                                out.volumes_size = out.volumes_size + sz.to_u64()
+                                out.volumes_size = saturating_add_u64(out.volumes_size, sz.to_u64())
                             }
                         }
                     }
@@ -244,13 +248,13 @@ pub fn parse_docker_df_json(body: [u8]) -> DockerDfStats {
                 let it = arr
                 while true {
                     let .Some(el) = it.next_elem()? else { break }
-                    out.buildcache_count = out.buildcache_count + 1u64
+                    out.buildcache_count = saturating_add_u64(out.buildcache_count, 1u64)
                     let sz_raw = el.i64_or("Size", 0i64)?
                     let sz = if sz_raw > 0i64 { sz_raw.to_u64() } else { 0u64 }
                     let in_use = el.bool_or("InUse", false)?
-                    out.buildcache_size = out.buildcache_size + sz
+                    out.buildcache_size = saturating_add_u64(out.buildcache_size, sz)
                     if !in_use {
-                        out.buildcache_reclaimable = out.buildcache_reclaimable + sz
+                        out.buildcache_reclaimable = saturating_add_u64(out.buildcache_reclaimable, sz)
                     }
                 }
             }

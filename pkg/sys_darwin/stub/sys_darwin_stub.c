@@ -58,12 +58,6 @@ int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32
     return -1000 - ENOSYS;
 }
 
-int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes) {
-    (void)path;
-    (void)size_bytes;
-    return -ENOSYS;
-}
-
 int32_t bc_darwin_open_log_append(const char *path) {
     (void)path;
     return -ENOSYS;

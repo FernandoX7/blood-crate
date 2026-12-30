@@ -157,13 +157,24 @@ pub fn main() -> u8 {
             max_conns: 128u64,
             drain_ms: 3000u64,
         }
-        let bound = try { http.BoundServer.bind_unix(sock_path, move server_cfg)? } catch {
-            std.sys.IoError { .. } => {
-                let _ = sup.stop()
-                write_line(l10n.t1(l10n.locale, "daemon.err_bind", "path", sock_path))
-                return 1u8
-            }
+        let listener_opt = try {
+            let lfd = std.sys.Unix.listen_with_mode(sock_path, 128i32, 0o600u32)?
+            errdefer std.sys.Net.close_quiet(move lfd)
+            std.sys.Net.set_nonblocking(lfd, true)?
+            Option<std.os.Fd>.Some(move lfd)
+        } catch {
+            std.sys.IoError { .. } => Option<std.os.Fd>.None
         }
+        let .Some(listener) = move listener_opt else {
+            let _ = sup.stop()
+            write_line(l10n.t1(l10n.locale, "daemon.err_bind", "path", sock_path))
+            return 1u8
+        }
+        let bound = http.BoundServer.from_listener(
+            move listener,
+            http.BoundAddr.Unix { path: sock_path.clone() },
+            move server_cfg,
+        )
         defer {
             if is_own_pid_file(daemon_pid_file, daemon_pid) {
                 remove_path_quiet(sock_path)

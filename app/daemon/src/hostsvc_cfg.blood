@@ -138,7 +138,10 @@ pub fn HostSvcConfig.clip_backend(c: HostSvcConfig) -> ClipBackend {
 /// Validates that `path` refers to an existing Unix domain socket before adopting it as active `SSH_AUTH_SOCK`.
 pub fn HostSvcConfig.try_update_ssh_auth_sock(c: HostSvcConfig, path: str) -> bool needs { std.sys.Fs } {
     let clean = path.trim()
-    if clean.is_empty() || clean.len() > 256u64 || clean.byte(0u64) != 47u8 {
+    if clean.is_empty() || clean.len() > 104u64 || clean.byte(0u64) != 47u8 || clean.contains("..") {
+        return false
+    }
+    if clean.ends_with("/docker.sock") || clean.ends_with("/vmm.sock") {
         return false
     }
     let st_opt = try {

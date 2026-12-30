@@ -228,7 +228,7 @@ priv fn wait_for_console_marker(
                         return (false, elapsed_ms)
                     }
                     if acc.len() > MAX_CONSOLE_WINDOW {
-                        let keep = marker.len()
+                        let keep = if marker.len() > 24u64 { marker.len() } else { 24u64 }
                         let drop_n = if acc.len() > keep { acc.len() - keep } else { 0u64 }
                         acc.consume(drop_n)
                     }

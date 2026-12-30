@@ -133,11 +133,22 @@ int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *me
         memcpy(CMSG_DATA(cmsg), &raw, sizeof(int));
     }
 
+    const uint8_t *base = (const uint8_t *)iov.iov_base;
+    size_t total = iov.iov_len;
+    size_t sent = 0;
     int retries = 0;
-    for (;;) {
+    while (sent < total) {
+        iov.iov_base = (void *)(base + sent);
+        iov.iov_len = total - sent;
         ssize_t n = sendmsg((int)sock_fd, &msg, 0);
-        if (n >= 0) {
-            return 0;
+        if (n > 0) {
+            sent += (size_t)n;
+            msg.msg_control = NULL;
+            msg.msg_controllen = 0;
+            continue;
+        }
+        if (n == 0) {
+            return -EIO;
         }
         if (errno == EINTR) {
             continue;
@@ -150,6 +161,7 @@ int32_t bc_darwin_send_fd(int32_t sock_fd, int32_t fd_to_send, const uint8_t *me
         }
         return -errno;
     }
+    return 0;
 }
 
 int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32_t *out_fd) {
@@ -192,7 +204,7 @@ int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32
 
     int received = -1;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS && cmsg->cmsg_len >= CMSG_LEN(0)) {
             size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
             size_t count = data_len / sizeof(int);
             const int *fds = (const int *)CMSG_DATA(cmsg);
@@ -214,22 +226,6 @@ int64_t bc_darwin_recv_fd(int32_t sock_fd, uint8_t *meta, size_t meta_cap, int32
         }
     }
     return (int64_t)n;
-}
-
-int32_t bc_darwin_create_sparse_file(const char *path, uint64_t size_bytes) {
-    if (path == NULL || path[0] == '\0' || size_bytes == 0 || (size_bytes % 512u) != 0) {
-        return -EINVAL;
-    }
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        return -errno;
-    }
-    int rc = 0;
-    if (ftruncate(fd, (off_t)size_bytes) != 0) {
-        rc = -errno;
-    }
-    close(fd);
-    return rc;
 }
 
 int32_t bc_darwin_open_log_append(const char *path) {

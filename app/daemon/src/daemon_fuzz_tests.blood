@@ -443,3 +443,17 @@ test "fuzz_docker_pipe_table_state_machine_transitions" (_seed: u64, mut t: std.
         let _ = tbl.take_req(fid)
     }
 }
+
+@tag("fuzz")
+test "fuzz_parse_docker_df_json_saturating_and_malformed" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(1024u64)
+    let st = parse_docker_df_json(raw.view_of())
+    assert st.images_reclaimable <= st.images_size || st.images_size == std.u64.MAX
+    // Explicit overflow-saturation check: three i64::MAX image sizes must saturate without trapping.
+    let huge = r#"{"Images":[{"Size":9223372036854775807,"Containers":0},{"Size":9223372036854775807,"Containers":0},{"Size":9223372036854775807,"Containers":0}]}"#
+    let ov = parse_docker_df_json(std.bytes.of_str(huge).view_of())
+    assert ov.available
+    assert ov.images_count == 3u64
+    assert ov.images_size == std.u64.MAX
+    assert ov.images_reclaimable == std.u64.MAX
+}

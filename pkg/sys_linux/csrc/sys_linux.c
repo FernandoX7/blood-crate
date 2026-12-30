@@ -313,7 +313,8 @@ int32_t bc_linux_write_file(const char *path, const uint8_t *buf, size_t len) {
             return -saved;
         }
         if (n == 0) {
-            break;
+            close(fd);
+            return -EIO;
         }
         off += (size_t)n;
     }

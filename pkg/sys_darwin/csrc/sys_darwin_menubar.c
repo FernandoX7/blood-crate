@@ -95,13 +95,13 @@ static void bc_enqueue_action(const char *action_utf8) {
         g_mb_q_tail = (g_mb_q_tail + 1) % BC_MB_QUEUE_CAP;
         g_mb_q_count++;
     }
-    pthread_mutex_unlock(&g_mb_mu);
     int wfd = atomic_load_explicit(&g_mb_wake_wfd, memory_order_acquire);
     if (wfd >= 0) {
         uint8_t byte = 1u;
         ssize_t unused = write(wfd, &byte, 1);
         (void)unused;
     }
+    pthread_mutex_unlock(&g_mb_mu);
 }
 
 static void bc_menu_action_imp(id self, SEL _cmd, id sender) {
@@ -366,13 +366,17 @@ int32_t bc_darwin_menubar_set_menu(const uint8_t *items_nul, size_t items_len) {
 int32_t bc_darwin_menubar_poll_action(uint8_t *out_buf, size_t out_cap) {
     if (out_buf == NULL || out_cap == 0) return 0;
     pthread_mutex_lock(&g_mb_mu);
-    if (g_mb_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_mb_wake_rfd);
-    if (g_mb_q_count == 0) { pthread_mutex_unlock(&g_mb_mu); return 0; }
+    if (g_mb_q_count == 0) {
+        if (g_mb_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_mb_wake_rfd);
+        pthread_mutex_unlock(&g_mb_mu);
+        return 0;
+    }
     size_t len = strlen(g_mb_queue[g_mb_q_head]);
     if (len > out_cap) len = out_cap;
     memcpy(out_buf, g_mb_queue[g_mb_q_head], len);
     g_mb_q_head = (g_mb_q_head + 1) % BC_MB_QUEUE_CAP;
     g_mb_q_count--;
+    if (g_mb_q_count == 0 && g_mb_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_mb_wake_rfd);
     pthread_mutex_unlock(&g_mb_mu);
     return (int32_t)len;
 }

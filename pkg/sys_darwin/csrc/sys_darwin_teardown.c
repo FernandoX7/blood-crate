@@ -138,9 +138,13 @@ static void bc_td_send_daemon_stop(const char *sock_path) {
         ssize_t n = write(fd, req + sent, total - sent);
         if (n > 0) {
             sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
         } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1, 1000) <= 0) break;
+            int pr = poll(&pfd, 1, 1000);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) break;
         } else {
             break;
         }
@@ -148,8 +152,12 @@ static void bc_td_send_daemon_stop(const char *sock_path) {
     char drain[512];
     for (int i = 0; i < 2; i++) {
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        if (poll(&pfd, 1, 250) <= 0) break;
-        if (read(fd, drain, sizeof(drain)) <= 0) break;
+        int pr = poll(&pfd, 1, 250);
+        if (pr < 0 && errno == EINTR) { i--; continue; }
+        if (pr <= 0) break;
+        ssize_t r = read(fd, drain, sizeof(drain));
+        if (r < 0 && errno == EINTR) { i--; continue; }
+        if (r <= 0) break;
     }
     close(fd);
 }

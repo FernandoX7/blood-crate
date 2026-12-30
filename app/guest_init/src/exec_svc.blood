@@ -143,7 +143,7 @@ pub fn accept_exec_clients(
 }
 
 priv fn drain_exec_client_frames(mut s: ExecSlot) needs { bloodcrate_sys_linux.LinuxNative } {
-    while s.started && !s.v_eof && !s.v_wclosed && s.in_buf.len() < MAX_EXEC_BUF {
+    while s.started && !s.v_wclosed && !s.vsock_rx.is_empty() && s.in_buf.len() < MAX_EXEC_BUF {
         let fr_opt = try {
             bloodcrate_wire.try_decode_exec_client_frame(mut s.vsock_rx)?
         } catch {
@@ -152,6 +152,7 @@ priv fn drain_exec_client_frames(mut s: ExecSlot) needs { bloodcrate_sys_linux.L
             | bloodcrate_wire.WireError.FrameTooLarge
             | bloodcrate_wire.WireError.Malformed => {
                 s.v_eof = true
+                s.vsock_rx.clear()
                 Option<bloodcrate_wire.ExecClientFrame>.None
             }
         }

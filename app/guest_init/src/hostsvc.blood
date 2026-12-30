@@ -196,6 +196,11 @@ pub fn step_hostsvc_tunnel(
                 .Data { conn_id, payload } => {
                     for i in 0u64..hs.clients.len() {
                         if hs.clients[i].active && hs.clients[i].conn_id == conn_id && !hs.clients[i].w_closed {
+                            let plen = payload.len()
+                            if plen > MAX_HOSTSVC_BUF || hs.clients[i].tx.len() > MAX_HOSTSVC_BUF - plen {
+                                close_hostsvc_client(mut poller, mut hs.clients[i], mut hs.tunnel_tx, true)
+                                break
+                            }
                             hs.clients[i].tx.push_bytes(payload.view_of())
                             if !flush_raw_tx(hs.clients[i].fd, mut hs.clients[i].tx) {
                                 hs.clients[i].w_closed = true

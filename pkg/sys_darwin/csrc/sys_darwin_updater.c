@@ -73,13 +73,13 @@ static void bc_upd_enqueue(const char *ev_utf8) {
         g_upd_q_tail = (g_upd_q_tail + 1) % BC_UPD_Q_CAP;
         g_upd_q_count++;
     }
-    pthread_mutex_unlock(&g_upd_mu);
     int wfd = atomic_load_explicit(&g_upd_wake_wfd, memory_order_acquire);
     if (wfd >= 0) {
         uint8_t byte = 1u;
         ssize_t unused = write(wfd, &byte, 1);
         (void)unused;
     }
+    pthread_mutex_unlock(&g_upd_mu);
 }
 
 static unsigned long bc_swizzled_should_terminate(id self, SEL _cmd, id sender) {
@@ -141,6 +141,16 @@ static BOOL bc_del_should_postpone_relaunch(id s, SEL c, id u, id item, void (^i
     memcpy(data_dir_copy, g_upd_data_dir, sizeof(data_dir_copy));
     pthread_mutex_unlock(&g_upd_mu);
     char *dir_heap = strdup(data_dir_copy);
+    if (dir_heap == NULL) {
+        bc_updater_stop_daemon_and_vmm_bounded(data_dir_copy, 12000);
+        atomic_store_explicit(&g_upd_teardown_done, 1, memory_order_release);
+        atomic_store_explicit(&g_upd_teardown_in_flight, 0, memory_order_release);
+        bc_ensure_terminate_swizzle();
+        atomic_store_explicit(&g_upd_relaunching, 1, memory_order_release);
+        copied_handler();
+        Block_release(copied_handler);
+        return YES;
+    }
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         bc_updater_stop_daemon_and_vmm_bounded(dir_heap, 12000);
@@ -261,11 +271,10 @@ int32_t bc_darwin_updater_prepare(const char *data_dir_utf8, uint8_t *build_out,
         }
         g_upd_prepared = 1;
     }
-    pthread_mutex_unlock(&g_upd_mu);
-
     g_upd_can_load = 0;
     g_upd_feed_url[0] = '\0';
     g_upd_fw_path[0] = '\0';
+    pthread_mutex_unlock(&g_upd_mu);
     atomic_store_explicit(&g_upd_status, BC_UPD_DEV_BUILD, memory_order_release);
 
     Class bundle_cls = objc_getClass("NSBundle");
@@ -301,9 +310,11 @@ int32_t bc_darwin_updater_prepare(const char *data_dir_utf8, uint8_t *build_out,
                 struct stat st;
                 if (fn > 0 && fn < (int)sizeof(fw_buf) && lstat(fw_buf, &st) == 0 && S_ISDIR(st.st_mode) &&
                     bc_updater_valid_feed_url(feed_s) && bc_updater_valid_ed_key(key_s)) {
+                    pthread_mutex_lock(&g_upd_mu);
                     memcpy(g_upd_feed_url, feed_s, strlen(feed_s) + 1);
                     memcpy(g_upd_fw_path, fw_buf, strlen(fw_buf) + 1);
                     g_upd_can_load = 1;
+                    pthread_mutex_unlock(&g_upd_mu);
                 }
             }
         }
@@ -460,13 +471,17 @@ int32_t bc_darwin_updater_check_for_updates(void) {
 int32_t bc_darwin_updater_poll_event(uint8_t *out_buf, size_t out_cap) {
     if (out_buf == NULL || out_cap == 0) return 0;
     pthread_mutex_lock(&g_upd_mu);
-    if (g_upd_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_upd_wake_rfd);
-    if (g_upd_q_count == 0) { pthread_mutex_unlock(&g_upd_mu); return 0; }
+    if (g_upd_q_count == 0) {
+        if (g_upd_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_upd_wake_rfd);
+        pthread_mutex_unlock(&g_upd_mu);
+        return 0;
+    }
     size_t len = strlen(g_upd_queue[g_upd_q_head]);
     if (len > out_cap) len = out_cap;
     memcpy(out_buf, g_upd_queue[g_upd_q_head], len);
     g_upd_q_head = (g_upd_q_head + 1) % BC_UPD_Q_CAP;
     g_upd_q_count--;
+    if (g_upd_q_count == 0 && g_upd_wake_rfd >= 0) bc_darwin_wake_pipe_drain((int32_t)g_upd_wake_rfd);
     pthread_mutex_unlock(&g_upd_mu);
     return (int32_t)len;
 }
