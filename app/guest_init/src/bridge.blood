@@ -18,27 +18,6 @@ priv const READ_CHUNK: u64 = 4096u64
 priv const MAX_BRIDGE_BUF: u64 = 65536u64
 priv const DOCKER_SOCK_PATH: str = "/run/docker.sock"
 
-pub struct RelaySlot {
-    pub active: bool = false,
-    pub relay_kind: u8 = RELAY_DOCKER,
-    pub shell_mode: u8 = SHELL_MODE_RAW,
-    pub fwd_connected: bool = false,
-    pub left_fd: i32 = -1i32,
-    pub right_fd: i32 = -1i32,
-    pub child_pid: i32 = -1i32,
-    pub ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
-    pub l2r: std.bytes.Bytes = std.bytes.Bytes.new(),
-    pub r2l: std.bytes.Bytes = std.bytes.Bytes.new(),
-    pub l_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
-    pub r_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
-    pub l_eof: bool = false,
-    pub r_eof: bool = false,
-    pub l_wclosed: bool = false,
-    pub r_wclosed: bool = false,
-    pub pty_last_out_ns: u64 = 0u64,
-    pub pty_eof_sent: u8 = 0u8,
-}
-
 pub struct RuntimeState {
     pub boot_ns: u64 = 0u64,
     pub machine_mode: bool = false,
@@ -117,192 +96,130 @@ pub fn flush_raw_tx(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { bloodc
     true
 }
 
-priv fn close_relay_slot(mut poller: std.sys.Poller, mut r: RelaySlot) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
-    if !r.active {
-        return
-    }
-    let _ = sync_raw_interest(mut poller, r.left_fd, 0u64, mut r.l_reg, false, false)
-    let _ = sync_raw_interest(mut poller, r.right_fd, 0u64, mut r.r_reg, false, false)
-    bloodcrate_sys_linux.close_raw_fd(r.left_fd)
-    bloodcrate_sys_linux.close_raw_fd(r.right_fd)
-    if r.child_pid > 1i32 {
-        let _ = bloodcrate_sys_linux.kill_pid(r.child_pid, 1i32)
-    }
-    r.active = false
-    r.relay_kind = RELAY_DOCKER
-    r.shell_mode = SHELL_MODE_RAW
-    r.fwd_connected = false
-    r.left_fd = -1i32
-    r.right_fd = -1i32
-    r.child_pid = -1i32
-    r.ctrl_buf.clear()
-    r.l2r.clear()
-    r.r2l.clear()
-    r.l_eof = false
-    r.r_eof = false
-    r.l_wclosed = false
-    r.r_wclosed = false
-    r.pty_last_out_ns = 0u64
-    r.pty_eof_sent = 0u8
-}
-
-priv fn step_relay_slot(
-    ev: std.sys.PollEvent,
-    is_left: bool,
-    mut r: RelaySlot,
-    mut scratch: std.bytes.Bytes,
-) needs { bloodcrate_sys_linux.LinuxNative } {
-    if !r.active {
-        return
-    }
-    if is_left {
-        if (ev.readable || ev.hangup) && !r.l_eof && !r.r_wclosed && r.l2r.len() < MAX_BRIDGE_BUF && r.ctrl_buf.len() < MAX_BRIDGE_BUF {
-            while r.l2r.len() < MAX_BRIDGE_BUF && r.ctrl_buf.len() < MAX_BRIDGE_BUF {
-                let want = READ_CHUNK
-                match bloodcrate_sys_linux.try_read_raw(r.left_fd, mut scratch.slice_mut(0u64, want)) {
-                    .Bytes(n) => {
-                        let chunk = scratch.view_range(0u64, n)
-                        if r.relay_kind == RELAY_PTY {
-                            ingest_pty_left_bytes(mut r, chunk)
-                        } else if r.relay_kind == RELAY_FWD {
-                            ingest_fwd_left_bytes(mut r, chunk)
-                        } else {
-                            r.l2r.push_bytes(chunk)
-                        }
-                        if r.l_eof && r.r_wclosed {
-                            break
-                        }
-                    },
-                    .WouldBlock => break,
-                    .Interrupted => continue,
-                    .Eof | .Error { .. } => {
-                        if r.relay_kind == RELAY_PTY && r.shell_mode == SHELL_MODE_DETECT && !r.ctrl_buf.is_empty() {
-                            r.l2r.push_bytes(r.ctrl_buf.view_of())
-                            r.ctrl_buf.clear()
-                            r.shell_mode = SHELL_MODE_RAW
-                        }
-                        r.l_eof = true
-                        break
-                    },
-                }
-            }
-            if r.right_fd >= 0i32 && !r.l2r.is_empty() && !flush_raw_tx(r.right_fd, mut r.l2r) {
-                r.r_wclosed = true
-                r.l2r.clear()
-                r.l_eof = true
-            }
-        }
-        if ev.writable && !r.r2l.is_empty() && !r.l_wclosed {
-            if !flush_raw_tx(r.left_fd, mut r.r2l) {
-                r.l_wclosed = true
-                r.r2l.clear()
-                r.r_eof = true
-            }
-        }
-        if ev.error {
-            r.l_eof = true
-            r.l_wclosed = true
-            r.r2l.clear()
-            r.r_eof = true
-        }
-    } else {
-        if (ev.readable || ev.hangup) && !r.r_eof && !r.l_wclosed && r.r2l.len() < MAX_BRIDGE_BUF {
-            while r.r2l.len() < MAX_BRIDGE_BUF {
-                let room = MAX_BRIDGE_BUF - r.r2l.len()
-                let want = if room < READ_CHUNK { room } else { READ_CHUNK }
-                match bloodcrate_sys_linux.try_read_raw(r.right_fd, mut scratch.slice_mut(0u64, want)) {
-                    .Bytes(n) => { r.r2l.push_bytes(scratch.view_range(0u64, n)); r.pty_last_out_ns = std.perf.now_ns() },
-                    .WouldBlock => break,
-                    .Interrupted => continue,
-                    .Eof | .Error { .. } => {
-                        r.r_eof = true
-                        break
-                    },
-                }
-            }
-            if !r.r2l.is_empty() && !flush_raw_tx(r.left_fd, mut r.r2l) {
-                r.l_wclosed = true
-                r.r2l.clear()
-                r.r_eof = true
-            }
-        }
-        if ev.writable && !r.l2r.is_empty() && !r.r_wclosed {
-            if !flush_raw_tx(r.right_fd, mut r.l2r) {
-                r.r_wclosed = true
-                r.l2r.clear()
-                r.l_eof = true
-            }
-        }
-        if ev.error {
-            r.r_eof = true
-            r.r_wclosed = true
-            r.l2r.clear()
-            r.l_eof = true
-        }
+priv fn register_reactor_listeners(
+    mut poller: std.sys.Poller,
+    rpc_listener: std.os.Fd,
+    docker_listener: std.os.Fd,
+    shell_listener: std.os.Fd,
+    fwd_listener: std.os.Fd,
+    exec_listener: std.os.Fd,
+    hostsvc_listener: std.os.Fd,
+) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register_fd(mut poller, rpc_listener.borrow(), std.sys.Token { raw: TOKEN_RPC_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, docker_listener.borrow(), std.sys.Token { raw: TOKEN_DOCKER_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, shell_listener.borrow(), std.sys.Token { raw: TOKEN_SHELL_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, fwd_listener.borrow(), std.sys.Token { raw: TOKEN_FWD_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, exec_listener.borrow(), std.sys.Token { raw: TOKEN_EXEC_LISTEN }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, hostsvc_listener.borrow(), std.sys.Token { raw: TOKEN_HOSTSVC_LISTEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
 }
 
-priv fn init_relay_slot(mut slot: RelaySlot, kind: u8, left_raw: i32, right_raw: i32, child_pid: i32) {
-    slot.active = true
-    slot.relay_kind = kind
-    slot.shell_mode = if kind == RELAY_PTY { SHELL_MODE_DETECT } else { SHELL_MODE_RAW }
-    slot.fwd_connected = kind != RELAY_FWD
-    slot.left_fd = left_raw
-    slot.right_fd = right_raw
-    slot.child_pid = child_pid
-    slot.ctrl_buf.clear()
-    slot.l2r.clear()
-    slot.r2l.clear()
-    slot.l_reg = Option<std.sys.Interest>.None
-    slot.r_reg = Option<std.sys.Interest>.None
-    slot.l_eof = false
-    slot.r_eof = false
-    slot.l_wclosed = false
-    slot.r_wclosed = false
-    slot.pty_last_out_ns = 0u64
-    slot.pty_eof_sent = 0u8
+priv fn sync_rpc_slots(
+    mut poller: std.sys.Poller,
+    mut rpc_slots: Vec<RpcSlot>,
+    shutdown_requested: bool,
+) -> bool needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    let any_rpc_tx = false
+    for i in 0u64..rpc_slots.len() {
+        if !rpc_slots[i].active {
+            continue
+        }
+        if rpc_slots[i].write_closed || (rpc_slots[i].read_eof && rpc_slots[i].tx.is_empty()) {
+            close_rpc_slot(mut poller, mut rpc_slots[i])
+            continue
+        }
+        if !rpc_slots[i].tx.is_empty() {
+            any_rpc_tx = true
+        }
+        let want_r = !rpc_slots[i].read_eof && !shutdown_requested && rpc_slots[i].tx.len() < MAX_TX_BYTES
+        let want_w = !rpc_slots[i].tx.is_empty() && !rpc_slots[i].write_closed
+        if !sync_raw_interest(mut poller, rpc_slots[i].fd, TOKEN_RPC_BASE + i, mut rpc_slots[i].reg, want_r, want_w) {
+            close_rpc_slot(mut poller, mut rpc_slots[i])
+        }
+    }
+    any_rpc_tx
 }
 
-priv fn accept_relay_clients(
-    listener: std.os.Fd,
-    kind: u8,
+priv fn compute_reactor_poll_wait_ns(relays: [RelaySlot], exec_slots: [ExecSlot]) -> u64 {
+    for r in relays {
+        if r.active && r.relay_kind == RELAY_PTY && r.l_eof && !r.r_wclosed {
+            return 20000000u64
+        }
+    }
+    for ex in exec_slots {
+        if ex.active && ex.started && !ex.child_exited && ex.out_eof && ex.err_eof {
+            return 20000000u64
+        }
+    }
+    500000000u64
+}
+
+priv fn dispatch_listener_event(
+    tok: u64,
+    mut poller: std.sys.Poller,
+    rpc_listener: std.os.Fd,
+    docker_listener: std.os.Fd,
+    shell_listener: std.os.Fd,
+    fwd_listener: std.os.Fd,
+    exec_listener: std.os.Fd,
+    hostsvc_listener: std.os.Fd,
+    agent_unix_raw: i32,
+    clip_unix_raw: i32,
+    mut rpc_slots: Vec<RpcSlot>,
     mut relays: Vec<RelaySlot>,
-) needs { bloodcrate_sys_linux.LinuxNative } {
-    while true {
-        match bloodcrate_sys_linux.vsock_accept(listener) {
-            .Ok(client) => {
-                let left_raw = std.os.into_raw(move client)
-                let slot_idx: u64 = relays.len()
-                for i in 0u64..relays.len() {
-                    if !relays[i].active {
-                        slot_idx = i
-                        break
-                    }
-                }
-                if slot_idx == relays.len() {
-                    bloodcrate_sys_linux.close_raw_fd(left_raw)
-                    continue
-                }
-                if kind == RELAY_PTY {
-                    match bloodcrate_sys_linux.open_pty_shell() {
-                        .Ok((pty_fd, child_pid)) => {
-                            init_relay_slot(mut relays[slot_idx], RELAY_PTY, left_raw, std.os.into_raw(move pty_fd), child_pid)
-                        },
-                        .Err(_) => bloodcrate_sys_linux.close_raw_fd(left_raw),
-                    }
-                } else if kind == RELAY_FWD {
-                    init_relay_slot(mut relays[slot_idx], RELAY_FWD, left_raw, -1i32, -1i32)
-                } else {
-                    match bloodcrate_sys_linux.unix_connect_nonblock(DOCKER_SOCK_PATH) {
-                        .Ok(unix_fd) => {
-                            init_relay_slot(mut relays[slot_idx], RELAY_DOCKER, left_raw, std.os.into_raw(move unix_fd), -1i32)
-                        },
-                        .Err(_) => bloodcrate_sys_linux.close_raw_fd(left_raw),
-                    }
-                }
-            },
-            .Err(_) => break,
-        }
+    mut exec_slots: Vec<ExecSlot>,
+    mut hs: HostSvcState,
+) -> bool needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if tok == TOKEN_RPC_LISTEN {
+        accept_rpc_clients(rpc_listener, mut rpc_slots)
+    } else if tok == TOKEN_DOCKER_LISTEN {
+        accept_relay_clients(docker_listener, RELAY_DOCKER, mut relays)
+    } else if tok == TOKEN_SHELL_LISTEN {
+        accept_relay_clients(shell_listener, RELAY_PTY, mut relays)
+    } else if tok == TOKEN_FWD_LISTEN {
+        accept_relay_clients(fwd_listener, RELAY_FWD, mut relays)
+    } else if tok == TOKEN_EXEC_LISTEN {
+        accept_exec_clients(exec_listener, mut exec_slots)
+    } else if tok == TOKEN_HOSTSVC_LISTEN {
+        accept_hostsvc_tunnel(mut poller, hostsvc_listener, mut hs)
+    } else if tok == TOKEN_AGENT_UNIX_LISTEN {
+        accept_hostsvc_unix_clients(agent_unix_raw, false, mut hs)
+    } else if tok == TOKEN_CLIP_UNIX_LISTEN {
+        accept_hostsvc_unix_clients(clip_unix_raw, true, mut hs)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn dispatch_slot_event(
+    ev: std.sys.PollEvent,
+    mut poller: std.sys.Poller,
+    state: RuntimeState,
+    mut rpc_slots: Vec<RpcSlot>,
+    mut relays: Vec<RelaySlot>,
+    mut exec_slots: Vec<ExecSlot>,
+    mut hs: HostSvcState,
+    mut scratch: std.bytes.Bytes,
+    mut shutdown_requested: bool,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    let tok = ev.token.raw
+    if tok == TOKEN_HOSTSVC_TUNNEL {
+        step_hostsvc_tunnel(ev, mut poller, mut hs, mut scratch)
+    } else if tok >= TOKEN_RPC_BASE && tok < TOKEN_RPC_BASE + MAX_RPC_CONNS {
+        step_rpc_slot(ev, mut rpc_slots[tok - TOKEN_RPC_BASE], state, mut scratch, mut shutdown_requested)
+    } else if tok >= TOKEN_RELAY_BASE && tok < TOKEN_RELAY_BASE + MAX_RELAY_CONNS * 2u64 {
+        let rel = tok - TOKEN_RELAY_BASE
+        step_relay_slot(ev, (rel % 2u64) == 0u64, mut relays[rel / 2u64], mut scratch)
+    } else if tok >= TOKEN_EXEC_BASE && tok < TOKEN_EXEC_BASE + MAX_EXEC_SLOTS * 4u64 {
+        let rel = tok - TOKEN_EXEC_BASE
+        step_exec_slot(ev, rel % 4u64, mut exec_slots[rel / 4u64], mut scratch)
+    } else if tok >= TOKEN_HOSTSVC_CLI_BASE && tok < TOKEN_HOSTSVC_CLI_BASE + MAX_HOSTSVC_CLIENTS {
+        step_hostsvc_client(ev, tok - TOKEN_HOSTSVC_CLI_BASE, mut hs, mut scratch)
     }
 }
 
@@ -323,22 +240,8 @@ pub fn run_guest_reactor(
             return 1u8
         }
     }
-    defer {
-        let _ = close_poller_quiet(mut poller)
-    }
-
-    let reg_ok = try {
-        std.sys.Poll.register_fd(mut poller, rpc_listener.borrow(), std.sys.Token { raw: TOKEN_RPC_LISTEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, docker_listener.borrow(), std.sys.Token { raw: TOKEN_DOCKER_LISTEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, shell_listener.borrow(), std.sys.Token { raw: TOKEN_SHELL_LISTEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, fwd_listener.borrow(), std.sys.Token { raw: TOKEN_FWD_LISTEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, exec_listener.borrow(), std.sys.Token { raw: TOKEN_EXEC_LISTEN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, hostsvc_listener.borrow(), std.sys.Token { raw: TOKEN_HOSTSVC_LISTEN }, std.sys.Interest.of(.Readable))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if !reg_ok {
+    defer { let _ = close_poller_quiet(mut poller) }
+    if !register_reactor_listeners(mut poller, rpc_listener, docker_listener, shell_listener, fwd_listener, exec_listener, hostsvc_listener) {
         log_line("poll register listeners failed")
         return 1u8
     }
@@ -348,146 +251,38 @@ pub fn run_guest_reactor(
     let _ = sync_raw_interest(mut poller, clip_unix_raw, TOKEN_CLIP_UNIX_LISTEN, mut clip_reg, true, false)
 
     let rpc_slots: Vec<RpcSlot> = Vec.with_capacity<RpcSlot>(MAX_RPC_CONNS)
-    for _i in 0u64..MAX_RPC_CONNS {
-        rpc_slots.push(RpcSlot {})
-    }
+    for _i in 0u64..MAX_RPC_CONNS { rpc_slots.push(RpcSlot {}) }
     let relays: Vec<RelaySlot> = Vec.with_capacity<RelaySlot>(MAX_RELAY_CONNS)
-    for _i in 0u64..MAX_RELAY_CONNS {
-        relays.push(RelaySlot {})
-    }
+    for _i in 0u64..MAX_RELAY_CONNS { relays.push(RelaySlot {}) }
     let exec_slots: Vec<ExecSlot> = Vec.with_capacity<ExecSlot>(MAX_EXEC_SLOTS)
-    for _i in 0u64..MAX_EXEC_SLOTS {
-        exec_slots.push(ExecSlot {})
-    }
+    for _i in 0u64..MAX_EXEC_SLOTS { exec_slots.push(ExecSlot {}) }
     let hs = HostSvcState.new()
-
     let scratch = std.bytes.Bytes.zeroed(READ_CHUNK)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
     let shutdown_requested = false
 
     while true {
         reap_and_supervise(mut state, mut exec_slots)
-
-        let any_rpc_tx = false
-        for i in 0u64..rpc_slots.len() {
-            if !rpc_slots[i].active {
-                continue
-            }
-            if rpc_slots[i].write_closed || (rpc_slots[i].read_eof && rpc_slots[i].tx.is_empty()) {
-                close_rpc_slot(mut poller, mut rpc_slots[i])
-                continue
-            }
-            if !rpc_slots[i].tx.is_empty() {
-                any_rpc_tx = true
-            }
-            let want_r = !rpc_slots[i].read_eof && !shutdown_requested && rpc_slots[i].tx.len() < MAX_TX_BYTES
-            let want_w = !rpc_slots[i].tx.is_empty() && !rpc_slots[i].write_closed
-            if !sync_raw_interest(mut poller, rpc_slots[i].fd, TOKEN_RPC_BASE + i, mut rpc_slots[i].reg, want_r, want_w) {
-                close_rpc_slot(mut poller, mut rpc_slots[i])
-            }
-        }
-
-        if shutdown_requested && !any_rpc_tx {
-            break
-        }
-
-        for i in 0u64..relays.len() {
-            if !relays[i].active {
-                continue
-            }
-            if relays[i].relay_kind == RELAY_FWD && !relays[i].fwd_connected {
-                if relays[i].l_eof || relays[i].r_wclosed {
-                    close_relay_slot(mut poller, mut relays[i])
-                    continue
-                }
-                let tok_l = TOKEN_RELAY_BASE + i * 2u64
-                if !sync_raw_interest(mut poller, relays[i].left_fd, tok_l, mut relays[i].l_reg, true, false) {
-                    close_relay_slot(mut poller, mut relays[i])
-                }
-                continue
-            }
-            if relays[i].l_eof && relays[i].l2r.is_empty() && !relays[i].r_wclosed {
-                handle_relay_left_eof(mut relays[i])
-            }
-            if relays[i].r_eof && relays[i].r2l.is_empty() && !relays[i].l_wclosed {
-                let _ = bloodcrate_sys_linux.shutdown_write_raw(relays[i].left_fd)
-                relays[i].l_wclosed = true
-                if relays[i].relay_kind == RELAY_PTY {
-                    relays[i].r_wclosed = true
-                }
-            }
-            if relays[i].l_wclosed && relays[i].r_wclosed {
-                close_relay_slot(mut poller, mut relays[i])
-                continue
-            }
-            let wl_r = !relays[i].l_eof && !relays[i].r_wclosed && relays[i].l2r.len() < MAX_BRIDGE_BUF
-            let wl_w = !relays[i].r2l.is_empty() && !relays[i].l_wclosed
-            let wr_r = !relays[i].r_eof && !relays[i].l_wclosed && relays[i].r2l.len() < MAX_BRIDGE_BUF
-            let wr_w = !relays[i].l2r.is_empty() && !relays[i].r_wclosed
-            if !wl_r && !wl_w && !wr_r && !wr_w {
-                close_relay_slot(mut poller, mut relays[i])
-                continue
-            }
-            let tok_l = TOKEN_RELAY_BASE + i * 2u64
-            let tok_r = tok_l + 1u64
-            if !sync_raw_interest(mut poller, relays[i].left_fd, tok_l, mut relays[i].l_reg, wl_r, wl_w)
-                || !sync_raw_interest(mut poller, relays[i].right_fd, tok_r, mut relays[i].r_reg, wr_r, wr_w)
-            {
-                close_relay_slot(mut poller, mut relays[i])
-            }
-        }
-
+        let any_rpc_tx = sync_rpc_slots(mut poller, mut rpc_slots, shutdown_requested)
+        if shutdown_requested && !any_rpc_tx { break }
+        sync_relay_slots(mut poller, mut relays)
         sync_exec_slots(mut poller, mut exec_slots)
         sync_hostsvc(mut poller, mut hs)
 
-        let fast_pty = for i in 0u64..relays.len() {
-            if relays[i].active && relays[i].relay_kind == RELAY_PTY && relays[i].l_eof && !relays[i].r_wclosed { break true }
-        } else { false }
-        let fast_exec = !fast_pty && for i in 0u64..exec_slots.len() {
-            if exec_slots[i].active && exec_slots[i].started && !exec_slots[i].child_exited && exec_slots[i].out_eof && exec_slots[i].err_eof { break true }
-        } else { false }
-        let poll_wait_ns: u64 = if fast_pty || fast_exec { 20000000u64 } else { 500000000u64 }
-        let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(poll_wait_ns))?
-        } catch {
+        let poll_wait_ns = compute_reactor_poll_wait_ns(relays.view_of(), exec_slots.view_of())
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(poll_wait_ns))? } catch {
             std.sys.IoError { .. } => break
         }
-        if n_ev == 0u64 {
-            continue
-        }
+        if n_ev == 0u64 { continue }
         for ev in events {
-            let tok = ev.token.raw
-            if tok == TOKEN_RPC_LISTEN {
-                accept_rpc_clients(rpc_listener, mut rpc_slots)
-            } else if tok == TOKEN_DOCKER_LISTEN {
-                accept_relay_clients(docker_listener, RELAY_DOCKER, mut relays)
-            } else if tok == TOKEN_SHELL_LISTEN {
-                accept_relay_clients(shell_listener, RELAY_PTY, mut relays)
-            } else if tok == TOKEN_FWD_LISTEN {
-                accept_relay_clients(fwd_listener, RELAY_FWD, mut relays)
-            } else if tok == TOKEN_EXEC_LISTEN {
-                accept_exec_clients(exec_listener, mut exec_slots)
-            } else if tok == TOKEN_HOSTSVC_LISTEN {
-                accept_hostsvc_tunnel(mut poller, hostsvc_listener, mut hs)
-            } else if tok == TOKEN_AGENT_UNIX_LISTEN {
-                accept_hostsvc_unix_clients(agent_unix_raw, false, mut hs)
-            } else if tok == TOKEN_CLIP_UNIX_LISTEN {
-                accept_hostsvc_unix_clients(clip_unix_raw, true, mut hs)
-            } else if tok == TOKEN_HOSTSVC_TUNNEL {
-                step_hostsvc_tunnel(ev, mut poller, mut hs, mut scratch)
-            } else if tok >= TOKEN_RPC_BASE && tok < TOKEN_RPC_BASE + MAX_RPC_CONNS {
-                let idx = tok - TOKEN_RPC_BASE
-                step_rpc_slot(ev, mut rpc_slots[idx], state, mut scratch, mut shutdown_requested)
-            } else if tok >= TOKEN_RELAY_BASE && tok < TOKEN_RELAY_BASE + MAX_RELAY_CONNS * 2u64 {
-                let rel = tok - TOKEN_RELAY_BASE
-                let idx = rel / 2u64
-                let is_left = (rel % 2u64) == 0u64
-                step_relay_slot(ev, is_left, mut relays[idx], mut scratch)
-            } else if tok >= TOKEN_EXEC_BASE && tok < TOKEN_EXEC_BASE + MAX_EXEC_SLOTS * 4u64 {
-                let rel = tok - TOKEN_EXEC_BASE
-                step_exec_slot(ev, rel % 4u64, mut exec_slots[rel / 4u64], mut scratch)
-            } else if tok >= TOKEN_HOSTSVC_CLI_BASE && tok < TOKEN_HOSTSVC_CLI_BASE + MAX_HOSTSVC_CLIENTS {
-                step_hostsvc_client(ev, tok - TOKEN_HOSTSVC_CLI_BASE, mut hs, mut scratch)
+            let handled = dispatch_listener_event(
+                ev.token.raw, mut poller,
+                rpc_listener, docker_listener, shell_listener, fwd_listener, exec_listener, hostsvc_listener,
+                agent_unix_raw, clip_unix_raw,
+                mut rpc_slots, mut relays, mut exec_slots, mut hs,
+            )
+            if !handled {
+                dispatch_slot_event(ev, mut poller, state, mut rpc_slots, mut relays, mut exec_slots, mut hs, mut scratch, mut shutdown_requested)
             }
         }
     }

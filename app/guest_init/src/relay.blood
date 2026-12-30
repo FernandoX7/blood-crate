@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_guest_init
+
+pub struct RelaySlot {
+    pub active: bool = false,
+    pub relay_kind: u8 = RELAY_DOCKER,
+    pub shell_mode: u8 = SHELL_MODE_RAW,
+    pub fwd_connected: bool = false,
+    pub left_fd: i32 = -1i32,
+    pub right_fd: i32 = -1i32,
+    pub child_pid: i32 = -1i32,
+    pub ctrl_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub l2r: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub r2l: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub l_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub r_reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
+    pub l_eof: bool = false,
+    pub r_eof: bool = false,
+    pub l_wclosed: bool = false,
+    pub r_wclosed: bool = false,
+    pub pty_last_out_ns: u64 = 0u64,
+    pub pty_eof_sent: u8 = 0u8,
+}
+
+priv fn close_relay_slot(mut poller: std.sys.Poller, mut r: RelaySlot) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if !r.active {
+        return
+    }
+    let _ = sync_raw_interest(mut poller, r.left_fd, 0u64, mut r.l_reg, false, false)
+    let _ = sync_raw_interest(mut poller, r.right_fd, 0u64, mut r.r_reg, false, false)
+    bloodcrate_sys_linux.close_raw_fd(r.left_fd)
+    bloodcrate_sys_linux.close_raw_fd(r.right_fd)
+    if r.child_pid > 1i32 {
+        let _ = bloodcrate_sys_linux.kill_pid(r.child_pid, 1i32)
+    }
+    r.active = false
+    r.relay_kind = RELAY_DOCKER
+    r.shell_mode = SHELL_MODE_RAW
+    r.fwd_connected = false
+    r.left_fd = -1i32
+    r.right_fd = -1i32
+    r.child_pid = -1i32
+    r.ctrl_buf.clear()
+    r.l2r.clear()
+    r.r2l.clear()
+    r.l_eof = false
+    r.r_eof = false
+    r.l_wclosed = false
+    r.r_wclosed = false
+    r.pty_last_out_ns = 0u64
+    r.pty_eof_sent = 0u8
+}
+
+priv fn step_relay_left(
+    ev: std.sys.PollEvent,
+    mut r: RelaySlot,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if (ev.readable || ev.hangup) && !r.l_eof && !r.r_wclosed && r.l2r.len() < MAX_BRIDGE_BUF && r.ctrl_buf.len() < MAX_BRIDGE_BUF {
+        while r.l2r.len() < MAX_BRIDGE_BUF && r.ctrl_buf.len() < MAX_BRIDGE_BUF {
+            match bloodcrate_sys_linux.try_read_raw(r.left_fd, mut scratch.slice_mut(0u64, READ_CHUNK)) {
+                .Bytes(n) => {
+                    let chunk = scratch.view_range(0u64, n)
+                    if r.relay_kind == RELAY_PTY {
+                        ingest_pty_left_bytes(mut r, chunk)
+                    } else if r.relay_kind == RELAY_FWD {
+                        ingest_fwd_left_bytes(mut r, chunk)
+                    } else {
+                        r.l2r.push_bytes(chunk)
+                    }
+                    if r.l_eof && r.r_wclosed { break }
+                },
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => {
+                    if r.relay_kind == RELAY_PTY && r.shell_mode == SHELL_MODE_DETECT && !r.ctrl_buf.is_empty() {
+                        r.l2r.push_bytes(r.ctrl_buf.view_of())
+                        r.ctrl_buf.clear()
+                        r.shell_mode = SHELL_MODE_RAW
+                    }
+                    r.l_eof = true
+                    break
+                },
+            }
+        }
+        if r.right_fd >= 0i32 && !r.l2r.is_empty() && !flush_raw_tx(r.right_fd, mut r.l2r) {
+            r.r_wclosed = true
+            r.l2r.clear()
+            r.l_eof = true
+        }
+    }
+    if ev.writable && !r.r2l.is_empty() && !r.l_wclosed {
+        if !flush_raw_tx(r.left_fd, mut r.r2l) {
+            r.l_wclosed = true
+            r.r2l.clear()
+            r.r_eof = true
+        }
+    }
+    if ev.error {
+        r.l_eof = true
+        r.l_wclosed = true
+        r.r2l.clear()
+        r.r_eof = true
+    }
+}
+
+priv fn step_relay_right(
+    ev: std.sys.PollEvent,
+    mut r: RelaySlot,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if (ev.readable || ev.hangup) && !r.r_eof && !r.l_wclosed && r.r2l.len() < MAX_BRIDGE_BUF {
+        while r.r2l.len() < MAX_BRIDGE_BUF {
+            let room = MAX_BRIDGE_BUF - r.r2l.len()
+            let want = if room < READ_CHUNK { room } else { READ_CHUNK }
+            match bloodcrate_sys_linux.try_read_raw(r.right_fd, mut scratch.slice_mut(0u64, want)) {
+                .Bytes(n) => { r.r2l.push_bytes(scratch.view_range(0u64, n)); r.pty_last_out_ns = std.perf.now_ns() },
+                .WouldBlock => break,
+                .Interrupted => continue,
+                .Eof | .Error { .. } => { r.r_eof = true; break },
+            }
+        }
+        if !r.r2l.is_empty() && !flush_raw_tx(r.left_fd, mut r.r2l) {
+            r.l_wclosed = true
+            r.r2l.clear()
+            r.r_eof = true
+        }
+    }
+    if ev.writable && !r.l2r.is_empty() && !r.r_wclosed {
+        if !flush_raw_tx(r.right_fd, mut r.l2r) {
+            r.r_wclosed = true
+            r.l2r.clear()
+            r.l_eof = true
+        }
+    }
+    if ev.error {
+        r.r_eof = true
+        r.r_wclosed = true
+        r.l2r.clear()
+        r.l_eof = true
+    }
+}
+
+priv fn step_relay_slot(
+    ev: std.sys.PollEvent,
+    is_left: bool,
+    mut r: RelaySlot,
+    mut scratch: std.bytes.Bytes,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    if !r.active {
+        return
+    }
+    if is_left {
+        step_relay_left(ev, mut r, mut scratch)
+    } else {
+        step_relay_right(ev, mut r, mut scratch)
+    }
+}
+
+priv fn init_relay_slot(mut slot: RelaySlot, kind: u8, left_raw: i32, right_raw: i32, child_pid: i32) {
+    slot.active = true
+    slot.relay_kind = kind
+    slot.shell_mode = if kind == RELAY_PTY { SHELL_MODE_DETECT } else { SHELL_MODE_RAW }
+    slot.fwd_connected = kind != RELAY_FWD
+    slot.left_fd = left_raw
+    slot.right_fd = right_raw
+    slot.child_pid = child_pid
+    slot.ctrl_buf.clear()
+    slot.l2r.clear()
+    slot.r2l.clear()
+    slot.l_reg = Option<std.sys.Interest>.None
+    slot.r_reg = Option<std.sys.Interest>.None
+    slot.l_eof = false
+    slot.r_eof = false
+    slot.l_wclosed = false
+    slot.r_wclosed = false
+    slot.pty_last_out_ns = 0u64
+    slot.pty_eof_sent = 0u8
+}
+
+priv fn accept_relay_clients(
+    listener: std.os.Fd,
+    kind: u8,
+    mut relays: Vec<RelaySlot>,
+) needs { bloodcrate_sys_linux.LinuxNative } {
+    while true {
+        match bloodcrate_sys_linux.vsock_accept(listener) {
+            .Ok(client) => {
+                let left_raw = std.os.into_raw(move client)
+                let slot_idx: u64 = relays.len()
+                for i in 0u64..relays.len() {
+                    if !relays[i].active { slot_idx = i; break }
+                }
+                if slot_idx == relays.len() {
+                    bloodcrate_sys_linux.close_raw_fd(left_raw)
+                    continue
+                }
+                if kind == RELAY_PTY {
+                    match bloodcrate_sys_linux.open_pty_shell() {
+                        .Ok((pty_fd, child_pid)) => init_relay_slot(mut relays[slot_idx], RELAY_PTY, left_raw, std.os.into_raw(move pty_fd), child_pid),
+                        .Err(_) => bloodcrate_sys_linux.close_raw_fd(left_raw),
+                    }
+                } else if kind == RELAY_FWD {
+                    init_relay_slot(mut relays[slot_idx], RELAY_FWD, left_raw, -1i32, -1i32)
+                } else {
+                    match bloodcrate_sys_linux.unix_connect_nonblock(DOCKER_SOCK_PATH) {
+                        .Ok(unix_fd) => init_relay_slot(mut relays[slot_idx], RELAY_DOCKER, left_raw, std.os.into_raw(move unix_fd), -1i32),
+                        .Err(_) => bloodcrate_sys_linux.close_raw_fd(left_raw),
+                    }
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn sync_one_relay_slot(
+    mut poller: std.sys.Poller,
+    idx: u64,
+    mut r: RelaySlot,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    if !r.active {
+        return
+    }
+    let tok_l = TOKEN_RELAY_BASE + idx * 2u64
+    if r.relay_kind == RELAY_FWD && !r.fwd_connected {
+        if r.l_eof || r.r_wclosed || !sync_raw_interest(mut poller, r.left_fd, tok_l, mut r.l_reg, true, false) {
+            close_relay_slot(mut poller, mut r)
+        }
+        return
+    }
+    if r.l_eof && r.l2r.is_empty() && !r.r_wclosed {
+        handle_relay_left_eof(mut r)
+    }
+    if r.r_eof && r.r2l.is_empty() && !r.l_wclosed {
+        let _ = bloodcrate_sys_linux.shutdown_write_raw(r.left_fd)
+        r.l_wclosed = true
+        if r.relay_kind == RELAY_PTY { r.r_wclosed = true }
+    }
+    if r.l_wclosed && r.r_wclosed {
+        close_relay_slot(mut poller, mut r)
+        return
+    }
+    let wl_r = !r.l_eof && !r.r_wclosed && r.l2r.len() < MAX_BRIDGE_BUF
+    let wl_w = !r.r2l.is_empty() && !r.l_wclosed
+    let wr_r = !r.r_eof && !r.l_wclosed && r.r2l.len() < MAX_BRIDGE_BUF
+    let wr_w = !r.l2r.is_empty() && !r.r_wclosed
+    if (!wl_r && !wl_w && !wr_r && !wr_w)
+        || !sync_raw_interest(mut poller, r.left_fd, tok_l, mut r.l_reg, wl_r, wl_w)
+        || !sync_raw_interest(mut poller, r.right_fd, tok_l + 1u64, mut r.r_reg, wr_r, wr_w)
+    {
+        close_relay_slot(mut poller, mut r)
+    }
+}
+
+priv fn sync_relay_slots(
+    mut poller: std.sys.Poller,
+    mut relays: Vec<RelaySlot>,
+) needs { std.sys.Poll, bloodcrate_sys_linux.LinuxNative } {
+    for i in 0u64..relays.len() {
+        sync_one_relay_slot(mut poller, i, mut relays[i])
+    }
+}

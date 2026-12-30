@@ -155,7 +155,7 @@ if [ "$SKIP_BUILD" = "0" ]; then
   blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
   "$ROOT/scripts/vm/setup-musl-sysroot.sh"
   SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
-  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto thin \
+  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto full \
     bloodcrate_guest_init.main \
     --target aarch64-unknown-linux-musl \
     -o "$ROOT/dist/guest_init"
