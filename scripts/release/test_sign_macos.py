@@ -213,8 +213,16 @@ class SimulatedMacSigningRunner:
                 self.zip_store[str(dst)] = snap
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if "-x" in cmd:
+                # Mirror real macOS ditto: symlinks extracted under active process umask.
+                cur_umask = os.umask(0o022)
+                os.umask(cur_umask)
                 src_zip, dst_dir = Path(cmd[-2]), Path(cmd[-1])
                 shutil.copytree(self.zip_store[str(src_zip)], dst_dir, symlinks=True, dirs_exist_ok=True)
+                if os.chmod in os.supports_follow_symlinks:
+                    for dp, dns, fns in os.walk(dst_dir, followlinks=False):
+                        for nm in dns + fns:
+                            if (cand := Path(dp) / nm).is_symlink():
+                                os.chmod(cand, 0o777 & ~cur_umask, follow_symlinks=False)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             shutil.copytree(Path(cmd[-2]), Path(cmd[-1]), symlinks=True)
             return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -322,13 +330,10 @@ class SignMacOSTests(unittest.TestCase):
             self.assertTrue(res["mounted_dmg_app_byte_equal"])
 
             # Strict 8-step inside-out order + DMG (zero --deep when signing).
-            self.assertEqual(
-                sim.signed_targets,
-                [
-                    "Autoupdate", "Updater", "Updater.app", "Sparkle.framework",
-                    "bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "BloodCrate.app", "BloodCrate-0.1.0-arm64.dmg",
-                ],
-            )
+            self.assertEqual(sim.signed_targets, [
+                "Autoupdate", "Updater", "Updater.app", "Sparkle.framework",
+                "bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "BloodCrate.app", "BloodCrate-0.1.0-arm64.dmg",
+            ])
             for sc in sim.signed_cmds:
                 self.assertNotIn("--deep", sc)
             autoupdate_cmd = sim.signed_cmds[0]
@@ -462,10 +467,7 @@ class SignMacOSTests(unittest.TestCase):
         self.assertNotIn("Contents/Resources/guest/guest_init", found)
 
     def test_pinned_ca_adhoc_creds_shred_and_umask_077_rejection(self) -> None:
-        self.assertEqual(
-            ms.APPLE_G2_CA_SHA256,
-            "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a",
-        )
+        self.assertEqual(ms.APPLE_G2_CA_SHA256, "f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a")
         with self.assertRaises(ms.SigningError) as ctx:
             SM.run_signing_pipeline(self._cfg(identity="-"), env=make_env())
         self.assertEqual(ctx.exception.code, "ERR_INVALID_ARGS")
@@ -488,8 +490,7 @@ class SignMacOSTests(unittest.TestCase):
         shutil.copytree(self.app, copy_app, symlinks=True)
         mc.compare_app_trees_byte_for_byte(self.app, copy_app)
         cr = copy_app / "Contents" / "CodeResources"
-        cr.write_bytes(b"TICKET")
-        os.chmod(cr, 0o600)
+        cr.write_bytes(b"TICKET"); os.chmod(cr, 0o600)
         with self.assertRaises(ms.SigningError) as ctx4:
             mc.compare_app_trees_byte_for_byte(copy_app, copy_app)
         self.assertEqual(ctx4.exception.code, "ERR_BYTE_EQUALITY_MISMATCH")

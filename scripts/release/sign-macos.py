@@ -110,7 +110,14 @@ def _verify_mounted_dmg_and_equality(
     extract_dir = work_dir / "verify-zip-extract"
     extract_dir.mkdir(parents=True, exist_ok=True)
 
-    unzip_proc = runner(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)])
+    # Temporarily restore 0o022 umask while extracting the public notarized .zip so ditto
+    # preserves archive symlink inode modes (0o755) instead of masking them to 0o700;
+    # work_dir itself remains 0o700 throughout.
+    prev_umask = os.umask(0o022)
+    try:
+        unzip_proc = runner(["/usr/bin/ditto", "-x", "-k", str(zip_path), str(extract_dir)])
+    finally:
+        os.umask(prev_umask)
     if unzip_proc.returncode != 0:
         raise SigningError("ERR_MOUNTED_DMG_VERIFY_FAILED", "extract_zip")
     zipped_app = extract_dir / "BloodCrate.app"

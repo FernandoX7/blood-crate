@@ -306,6 +306,12 @@ class EphemeralKeychain:
             ["import", str(self._g2_ca_path), "-k", str(self.keychain_path), "-T", "/usr/bin/codesign"],
             stage="import_g2_ca",
         )
+        # Ensure Apple's pinned public Developer ID G2 CA is also visible to macOS trustd.agent,
+        # which searches persistent keychains (login/System) rather than newly added ephemeral ones.
+        if self._orig_default:
+            g2_chk = self._runner(["/usr/bin/security", "find-certificate", "-c", "Developer ID Certification Authority"])
+            if g2_chk.returncode != 0:
+                self._runner(["/usr/bin/security", "add-certificates", "-k", self._orig_default, str(self._g2_ca_path)])
         self._run_sec(
             [
                 "import",
