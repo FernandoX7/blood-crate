@@ -29,7 +29,7 @@ pub fn update_containers_and_search(
         .VolumeSearchClear => s.volume_search = "",
         .FocusSearchBar => focus_active_search_bar(mut s, mut cmds, mut out_cmds),
         .FocusSearchOrTermFind => {
-            if s.detail_mode == ContainerDetailMode.Terminal && s.term_state.open {
+            if is_terminal_visible(s) {
                 update_terminal_and_detail(mut s, GuiMsg.TermSearchOpen, mut cmds, mut out_cmds)
             } else {
                 focus_active_search_bar(mut s, mut cmds, mut out_cmds)
@@ -112,23 +112,25 @@ pub fn update_machines(
 pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
     if s.confirm_delete is .Some(_) {
         s.confirm_delete = Option<ConfirmDeleteTarget>.None
+        sync_terminal_focus(mut s)
     } else if s.pending_paste_guard is .Some(_) {
         s.pending_paste_guard = Option<PendingPasteGuard>.None
-        if s.detail_mode == ContainerDetailMode.Terminal {
+        sync_terminal_focus(mut s)
+        if is_terminal_visible(s) {
             cmds.focus(term_screen_id())
         }
-    } else if s.term_state.search_open {
+    } else if is_terminal_visible(s) && s.term_state.search_open {
         update_terminal_and_detail(mut s, GuiMsg.TermSearchClose, mut cmds, mut out_cmds)
     } else if s.ctx_menu.menu.open {
         close_context_menu(mut s.ctx_menu)
     } else if s.lang_menu_open {
         s.lang_menu_open = false
-    } else if s.detail_mode != ContainerDetailMode.None && s.detail_expanded {
+    } else if is_detail_visible(s) && s.detail_expanded {
         s.detail_expanded = false
         s.detail_dragging = false
         s.splitter_hovered = false
         sync_terminal_grid_for_state(mut s, mut out_cmds)
-    } else if s.detail_mode != ContainerDetailMode.None {
+    } else if is_detail_visible(s) {
         close_active_detail(mut s, mut out_cmds)
     } else if s.toast.visible {
         clear_toast(mut s)
@@ -214,11 +216,18 @@ priv fn update_overlays_and_desktop(
                 close_context_menu(mut s.ctx_menu)
                 tooltip_reset(mut s.tooltip)
                 s.confirm_delete = Option<ConfirmDeleteTarget>.Some(move target)
+                sync_terminal_focus(mut s)
                 cmds.focus(confirm_cancel_btn_id())
             }
         },
-        .CancelDelete => s.confirm_delete = Option<ConfirmDeleteTarget>.None,
-        .ConfirmDelete => exec_confirm_delete(mut s, mut out_cmds),
+        .CancelDelete => {
+            s.confirm_delete = Option<ConfirmDeleteTarget>.None
+            sync_terminal_focus(mut s)
+        },
+        .ConfirmDelete => {
+            exec_confirm_delete(mut s, mut out_cmds)
+            sync_terminal_focus(mut s)
+        },
         .RevealPath { path, fallback_dir } => {
             s.pending_desktop_ops.push(DesktopOp.RevealFile { path, fallback_dir })
         },
@@ -264,6 +273,7 @@ pub fn update_settings_and_overlays(
             if changed && t == GuiTab.Storage {
                 out_cmds.push(BackendCmd.RefreshAll)
             }
+            sync_terminal_focus(mut s)
         },
         .ToggleSidebar => {
             s.sidebar_open = !s.sidebar_open
@@ -330,9 +340,8 @@ pub fn update_settings_and_overlays(
         .WindowResized { w, h } => handle_window_resize(mut s, w, h, mut out_cmds),
         .WindowChanged { w, h, focused } => {
             handle_window_resize(mut s, w, h, mut out_cmds)
-            if s.detail_mode == ContainerDetailMode.Terminal && s.term_state.open {
-                s.term_state.set_focused(focused)
-            }
+            s.term_state.window_focused = focused
+            sync_terminal_focus(mut s)
         },
         .BackendWake | .MenuBarWake | .UpdaterWake => (),
         .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },

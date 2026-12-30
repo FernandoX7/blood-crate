@@ -190,6 +190,7 @@ pub fn draw_resource_search_bar(
         )
         v.describe_label(spec.a11y_label)
         if !q.is_empty() {
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, on_clear.clone())
             let filt_lbl = l10n.t_args(loc, "gui.containers_filter_count", [
                 bloodcrate_l10n.arg("shown", "${spec.shown}"),
                 bloodcrate_l10n.arg("total", "${spec.total}"),

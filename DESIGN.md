@@ -113,7 +113,7 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `term_ansi_15` | `#F8FAFCFF` | `#F8FAFCFF` | ANSI 15 terminal bright white |
 | `term_selection_bg` | `#38BDF842` | `#38BDF84A` | Translucent cyan-blue cell selection highlight inside terminal grid |
 | `term_match_bg` | `#FBBF2438` | `#FBBF2442` | Subtle amber highlight for non-active in-terminal search matches |
-| `term_match_active_bg` | `#F59E0B99` | `#F59E0BA6` | Emphasized amber highlight for active focused in-terminal search match |
+| `term_match_active_bg` | `#F59E0BE6` | `#F59E0BF0` | High-contrast amber highlight for active focused in-terminal search match |
 | `term_match_active_fg` | `#0C0E13FF` | `#0C0E13FF` | High-contrast dark ink over active focused in-terminal search match |
 | `term_bell_bg` | `#FFFFFF16` | `#FFFFFF1C` | Subtle transient visual bell flash tint inside terminal grid |
 | `term_link_accent` | `#60A5FAFF` | `#60A5FAFF` | Subtle sky-blue underline accent for clickable OSC 8 terminal hyperlinks |

@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct Phase10ISceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_p10i_scene(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: Phase10ISceneHarness,
+    ev: ui.Input,
+) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn send_p10i_right_click(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: Phase10ISceneHarness,
+    x: f32,
+    y: f32,
+    mods: u32,
+) {
+    let ev_down = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns: 1000000u64,
+    }
+    let _ = ui.engine.dispatch_host_event_with(
+        ev_down,
+        mut sc,
+        mut h,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let ev_up = ui.engine.HostEvent {
+        kind: ui.engine.EV_UP,
+        mods,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns: 2000000u64,
+    }
+    let _ = ui.engine.dispatch_host_event_with(
+        ev_up,
+        mut sc,
+        mut h,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "scene_logs_drawer_context_menu_opens_and_triggers_export_logs" {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = Phase10ISceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Logs
+    h.state.logs.reset("abcdef1234567890", "web")
+    h.state.logs.push_chunk("server listening on :80\n")
+
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let right_mods: u32 = 1u32 << ui.engine.BUTTON_SHIFT
+    let body = app_root_id().child("main").child("body")
+    let .Some(lines_r) = sc.rect_of(body.child("log_drawer").child("lines")) else {
+        assert false
+        return
+    }
+    // Right-click inside the log scroll area must bubble to log_drawer and open LogsDrawer menu.
+    send_p10i_right_click(mut sc, mut sh, mut h, lines_r.x + lines_r.w * 0.5, lines_r.y + lines_r.h * 0.5, right_mods)
+    assert h.state.ctx_menu.menu.open
+    assert h.state.ctx_menu.target == ContextMenuTarget.LogsDrawer
+
+    // Picking item 0 ("Export Logs...") queues DesktopOp.SaveLogs.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    update_app(mut h.state, GuiMsg.ContextMenuPick(0u32), mut cmds, mut h.out_cmds)
+    assert !h.state.ctx_menu.menu.open
+    assert h.state.pending_desktop_ops.len() == 1u64
+    let is_save = match h.state.pending_desktop_ops[0u64] {
+        .SaveLogs { default_name, content } => default_name == "web" && content.contains("server listening on :80"),
+        _ => false,
+    }
+    assert is_save
+}
+
+test "terminal_selection_paint_spans_expand_word_and_wrapped_lines" {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.term_state.resize(6u16, 20u16)
+    s.term_state.metrics = TermCellMetrics { cell_w: 8.0, line_h: 16.0, measured: true }
+    // Row 0: "alpha beta gamma" (word "beta" is cols 6..10).
+    // Row 1-2: 26-char line soft-wraps across rows 1 and 2 on a 20-col terminal.
+    s.term_state.feed_bytes(b"alpha beta gamma\r\n0123456789abcdefghijUVWXYZ\r\n")
+
+    // Double-click at col 7 ('e' in "beta") must visually span the full word [6, 10).
+    let pt_word = vt.AbsPoint.new(0u64, 7u64)
+    let sel_word = vt.Selection { anchor: pt_word, focus: pt_word, kind: vt.SelectionKind.Word }
+    s.term_state.term.set_selection(sel_word)
+    assert s.term_state.term.selected_text() == "beta"
+    assert compute_selection_vp_span(s.term_state, sel_word, 0u64) == Option<(u64, u64)>.Some((6u64, 10u64))
+    assert compute_selection_vp_span(s.term_state, sel_word, 1u64) is .None
+
+    // Triple-click on wrapped row 1 must visually highlight BOTH wrapped rows 1 and 2 [0, 20).
+    let pt_wrap = vt.AbsPoint.new(1u64, 3u64)
+    let sel_line = vt.Selection { anchor: pt_wrap, focus: pt_wrap, kind: vt.SelectionKind.Line }
+    s.term_state.term.set_selection(sel_line)
+    assert s.term_state.term.selected_text() == "0123456789abcdefghijUVWXYZ"
+    assert compute_selection_vp_span(s.term_state, sel_line, 0u64) is .None
+    assert compute_selection_vp_span(s.term_state, sel_line, 1u64) == Option<(u64, u64)>.Some((0u64, 20u64))
+    assert compute_selection_vp_span(s.term_state, sel_line, 2u64) == Option<(u64, u64)>.Some((0u64, 20u64))
+}
+
+test "terminal_pointer_shift_mid_drag_cancel_cmd_click_and_precise_wheel" {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.term_session_id = 1u64
+    s.term_state.reset_for("web")
+    s.term_state.connecting = false
+    s.term_state.connected = true
+    s.term_state.metrics = TermCellMetrics { cell_w: 8.0, line_h: 16.0, measured: true }
+    // Enable SGR mouse button-event tracking (?1002 + ?1006) + OSC 8 link on row 0.
+    s.term_state.feed_bytes(b"\x1b[?1002h\x1b[?1006h\x1b]8;;https://bloodcrate.com\x07link\x1b]8;;\x07\r\n")
+
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    // 1. Cmd+Click press opens link; paired Cmd+Click release sends ZERO stray SGR mouse release bytes.
+    let sup = ui.tokens.MOD_SUPER
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 8i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: sup }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 8i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: sup }, mut cmds, mut out_cmds)
+    assert s.pending_desktop_ops.len() == 1u64
+    assert out_cmds.is_empty()
+    assert s.term_state.mouse_btn_down is .None && !s.term_state.link_click_active
+
+    // 2. Press without Shift, then press Shift before Release: mouse_btn_down MUST clear and emit release.
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert s.term_state.mouse_btn_down == Option<u8>.Some(0u8)
+    update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: ui.tokens.MOD_SHIFT }, mut cmds, mut out_cmds)
+    assert s.term_state.mouse_btn_down is .None
+    assert out_cmds.len() == 2u64
+
+    // 3. TermPointerCancel clears in-flight mouse_btn_down and selecting cleanly.
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert s.term_state.mouse_btn_down is .Some(_)
+    update_app(mut s, GuiMsg.TermPointerCancel, mut cmds, mut out_cmds)
+    assert s.term_state.mouse_btn_down is .None && !s.term_state.selecting
+
+    // 4. Precise trackpad micro-deltas accumulate against line_h (16 pt) before emitting wheel SGR events.
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.TermMouseWheel { dy_q16: -6i32 * 16i32, precise: true, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert out_cmds.is_empty()
+    update_app(mut s, GuiMsg.TermMouseWheel { dy_q16: -6i32 * 16i32, precise: true, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert out_cmds.is_empty()
+    update_app(mut s, GuiMsg.TermMouseWheel { dy_q16: -6i32 * 16i32, precise: true, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert out_cmds.len() == 1u64
+}
+
+test "cmd_f_escape_and_dec1004_focus_respect_tab_visibility_and_modals" {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.term_session_id = 1u64
+    s.term_state.reset_for("web")
+    s.term_state.connecting = false
+    s.term_state.connected = true
+    s.term_state.feed_bytes(b"\x1b[?1004h")
+
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    // Focus terminal widget on Containers tab -> emits CSI I.
+    update_app(mut s, GuiMsg.TermFocusChanged(true), mut cmds, mut out_cmds)
+    assert s.term_state.focused && out_cmds.len() == 1u64
+
+    // Switch to Storage -> Images while terminal remains open in background:
+    // 1) Emits focus-out CSI O immediately.
+    // 2) WindowChanged(focused=true) must NOT emit bogus focus-in to invisible terminal.
+    // 3) Cmd+F must focus img_search, NOT invisible terminal search!
+    // 4) Escape must clear image_search, NOT close invisible background terminal!
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.SelectTab(GuiTab.Storage), mut cmds, mut out_cmds)
+    assert !s.term_state.focused
+    let sent_focus_out = for c in out_cmds {
+        if c is .TermInput { data } {
+            if std.text.from_utf8_lossy(data.view_of()) == "\x1b[O" { break true }
+        }
+    } else {
+        false
+    }
+    assert sent_focus_out
+
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.SelectStorageSub(1u64), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.WindowChanged { w: TOK_WINDOW_DEFAULT_W.to_u64(), h: TOK_WINDOW_DEFAULT_H.to_u64(), focused: true }, mut cmds, mut out_cmds)
+    assert !s.term_state.focused && out_cmds.is_empty()
+
+    let last_focus = Option<ui.Id>.None
+    update_app(mut s, GuiMsg.FocusSearchOrTermFind, mut cmds, mut out_cmds)
+    cmds.drain(|move eff| match move eff { .Focus { key } => last_focus = Option<ui.Id>.Some(key), _ => () })
+    assert !s.term_state.search_open
+    assert last_focus == search_field_id_for_view(GuiTab.Storage, 1u64)
+
+    update_app(mut s, GuiMsg.ImageSearchInput("nginx"), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert s.image_search.is_empty()
+    assert s.detail_mode == ContainerDetailMode.Terminal && s.term_state.open
+}
+
+test "paste_guard_pluralization_huge_single_line_rev_mix_and_active_match_split" {
+    // 1. Singular vs plural paste_guard_body in both EN and ES.
+    let l10n = bloodcrate_l10n.L10n.load()
+    let en1 = l10n.format_count(bloodcrate_l10n.Locale.En, "gui.paste_guard_body", 1u64)
+    let en3 = l10n.format_count(bloodcrate_l10n.Locale.En, "gui.paste_guard_body", 3u64)
+    let es1 = l10n.format_count(bloodcrate_l10n.Locale.Es, "gui.paste_guard_body", 1u64)
+    let es3 = l10n.format_count(bloodcrate_l10n.Locale.Es, "gui.paste_guard_body", 3u64)
+    assert en1.contains("1 line ") && !en1.contains("1 lines")
+    assert en3.contains("3 lines")
+    assert es1.contains("1 linea ") && !es1.contains("1 lineas")
+    assert es3.contains("3 lineas")
+
+    // 2. Huge (>100 KiB) single-line control payload truncates preview cleanly in bounded space.
+    let big = std.bytes.Bytes.with_capacity(131072u64)
+    big.push_str("\x1b[31m")
+    for _i in 0u64..131000u64 { big.push_byte(97u8) }
+    let big_str = (try std.bytes.Bytes.into_str(move big)).ok() ?? ""
+    let chk = vt.check_paste(big_str)
+    let g = build_paste_guard(big_str, chk)
+    assert g.line_count == 1u64 && g.has_control && !g.has_newline
+    assert g.preview.len() <= 80u64 && !g.preview.contains("\x1b")
+
+    // 3. Full-string rev_mix_str distinguishes equal-length strings with identical endpoints.
+    let h1 = rev_mix_str(14695981039346656037u64, "dev-1a")
+    let h2 = rev_mix_str(14695981039346656037u64, "dev-2a")
+    assert h1 != h2
+
+    // 4. split_run_at_span isolates active search match text for pal.term_match_active_fg rendering.
+    let run = vt.CellRun { start_col: 0u64, end_col: 16u64, style: vt.Style.default(), text: "hello bloodcrate", pinned: false }
+    let sp = split_run_at_span(run, 6u64, 11u64)
+    assert sp.before == "hello " && sp.mid == "blood" && sp.after == "crate"
+    assert sp.mid_start_col == 6u64 && sp.mid_end_col == 11u64
+
+    // 5. Scene Escape inside focused non-empty container search clears search without closing open drawer.
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = Phase10ISceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Logs
+    h.state.logs.reset("abcdef1234567890", "web")
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let body = app_root_id().child("main").child("body")
+    let .Some(sr) = sc.rect_of(body.child("c_filter").child("c_search")) else { assert false; return }
+    step_p10i_scene(mut sc, mut sh, mut h, ui.Input.Down { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 })
+    step_p10i_scene(mut sc, mut sh, mut h, ui.Input.Up { x: sr.x + sr.w * 0.5, y: sr.y + sr.h * 0.5 })
+    step_p10i_scene(mut sc, mut sh, mut h, ui.Input.Commit { text: "web" })
+    assert h.state.container_search == "web"
+    step_p10i_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert h.state.container_search.is_empty()
+    assert h.state.detail_mode == ContainerDetailMode.Logs
+}

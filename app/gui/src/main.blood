@@ -56,9 +56,9 @@ priv fn sync_terminal_metrics_once(
     mut state: AppState,
     term_sink: std.sync.Sink<TermWorkerCmd>,
     term_wake: GuiWakeSlot,
-) needs { ui.WindowHost } {
+) -> bool needs { ui.WindowHost } {
     if state.term_state.metrics.measured {
-        return
+        return false
     }
     let measured = state.term_state.metrics
     let _ = runner.with_window(ui.app.MAIN, |mut win| {
@@ -74,7 +74,9 @@ priv fn sync_terminal_metrics_once(
                 term_wake.wake()
             }
         }
+        return true
     }
+    false
 }
 
 priv fn drain_backend_events(
@@ -353,8 +355,8 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut s)
                 },
             ) {
-                sync_terminal_metrics_once(mut runner, mut state, term_sink, term_wake)
-                let ui_dirty = drain_backend_events(mut state, ev_ch, stream_ch)
+                let ui_dirty = sync_terminal_metrics_once(mut runner, mut state, term_sink, term_wake)
+                if drain_backend_events(mut state, ev_ch, stream_ch) { ui_dirty = true }
                 flush_term_replies(mut state, term_sink, term_wake)
                 if drain_updater_events(mut state) { ui_dirty = true }
                 if sync_updater_runtime(mut state, auto_schedule_updates) { ui_dirty = true }

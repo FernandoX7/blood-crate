@@ -58,6 +58,7 @@ pub fn parse_telemetry_json(body: [u8]) -> Option<RuntimeTelemetry> {
             ssh_agent_configured: cur.bool_or("ssh_agent_configured", false)?,
             guest_ip: cur.str_or("guest_ip", "")?,
             docker_sock: cur.str_or("docker_sock", "")?,
+            disk_path: cur.str_or("disk_path", "")?,
             dns_port: cur.u64_or("dns_port", 0u64)?,
             dns_domain: cur.str_or("dns_domain", bloodcrate_core.DEFAULT_DNS_DOMAIN)?,
             forwarded_ports_count: count_json_array(cur, "forwarded_ports")?,

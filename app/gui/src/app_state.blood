@@ -138,7 +138,7 @@ priv fn is_passive_msg(msg: GuiMsg) -> bool {
         .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
         | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake
         | .WindowResized { .. } | .WindowChanged { .. } | .TermPointerMove { .. }
-        | .TermBellClear | .TermFocusChanged(_) => true,
+        | .TermPointerCancel | .TermBellClear | .TermFocusChanged(_) => true,
         _ => false,
     }
 }
@@ -162,7 +162,7 @@ priv fn classify_msg_domain(msg: GuiMsg) -> u8 {
         | .TermPaste | .TermPasteText(_) | .TermSearchOpen | .TermSearchClose
         | .TermSearchInput(_) | .TermSearchNext | .TermSearchPrev
         | .TermPointerDown { .. } | .TermPointerMove { .. } | .TermPointerUp { .. }
-        | .TermMouseWheel { .. } | .TermFocusChanged(_) | .TermBellClear
+        | .TermPointerCancel | .TermMouseWheel { .. } | .TermFocusChanged(_) | .TermBellClear
         | .CancelPasteGuard | .ConfirmPasteGuard => 2u8,
         _ => 3u8,
     }

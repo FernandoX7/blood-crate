@@ -421,3 +421,53 @@ pub fn split_run_at_col(run: vt.CellRun, cur_c: u64) -> CursorRunSplit {
         }
     }
 }
+
+/// Splits `run` into `(before, mid, after)` around the half-open column range `[span_sc, span_ec)`.
+pub fn split_run_at_span(run: vt.CellRun, span_sc: u64, span_ec: u64) -> CursorRunSplit {
+    if span_ec <= span_sc || span_ec <= run.start_col || span_sc >= run.end_col || run.text.is_empty() {
+        return CursorRunSplit {
+            before: run.text.clone(),
+            mid: "",
+            after: "",
+            mid_start_col: run.end_col,
+            mid_end_col: run.end_col,
+        }
+    }
+    let col = run.start_col
+    let byte_off: u64 = 0u64
+    let n = run.text.len()
+    let mid_start = n
+    let mid_end = n
+    let mid_sc = run.end_col
+    let mid_ec = run.end_col
+    while byte_off < n {
+        let cl = std.text.cluster_bounded(run.text, byte_off, n)
+        let next_off = if cl.end > byte_off { cl.end } else { byte_off + 1u64 }
+        let cw = if cl.width == 0u64 { 1u64 } else { cl.width }
+        let cl_end_col = col + cw
+        if cl_end_col > span_sc && col < span_ec {
+            if mid_start == n {
+                mid_start = byte_off
+                mid_sc = col
+            }
+            mid_end = if next_off <= n { next_off } else { n }
+            mid_ec = if cl_end_col <= run.end_col { cl_end_col } else { run.end_col }
+        }
+        col = cl_end_col
+        byte_off = next_off
+    }
+    if mid_start < n && mid_end > mid_start {
+        let before = run.text[0u64..mid_start].clone()
+        let mid = run.text[mid_start..mid_end].clone()
+        let after = if mid_end < n { run.text[mid_end..n].clone() } else { "" }
+        CursorRunSplit { before, mid, after, mid_start_col: mid_sc, mid_end_col: mid_ec }
+    } else {
+        CursorRunSplit {
+            before: run.text.clone(),
+            mid: "",
+            after: "",
+            mid_start_col: run.end_col,
+            mid_end_col: run.end_col,
+        }
+    }
+}

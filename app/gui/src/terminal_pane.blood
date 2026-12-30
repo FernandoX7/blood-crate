@@ -94,7 +94,7 @@ priv fn draw_terminal_search_bar(
                 "cls_f",
                 IconBtnSpec {
                     symbol: "xmark",
-                    a11y: l10n.t(locale, "gui.a11y_close_terminal"),
+                    a11y: l10n.t(locale, "gui.a11y_term_search_close"),
                     tooltip: l10n.t(locale, "gui.tip_close_drawer"),
                     btn: BtnSpec { variant: ActionVariant.TerminalGhost },
                 },
@@ -106,6 +106,64 @@ priv fn draw_terminal_search_bar(
     }
 }
 
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option<u8>.Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option<u8>.Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option<u8>.Some(b - 87u8)
+    } else {
+        Option<u8>.None
+    }
+}
+
+priv fn percent_decode_path(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 37u8 && i + 2u64 < n {
+            if hex_nibble_val(bs[i + 1u64]) is .Some(hi) {
+                if hex_nibble_val(bs[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i = i + 1u64
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? raw.clone()
+}
+
+pub fn sanitize_osc7_cwd(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let path_part = if trimmed.starts_with("file://") && trimmed.len() > 7u64 {
+        let rest = trimmed[7u64..trimmed.len()]
+        let rb: [u8] = rest
+        let slash = std.bytes.find_byte(rb, 0u64, rb.len(), 47u8)
+        if slash < rb.len() { rest[slash..rest.len()].clone() } else { trimmed.clone() }
+    } else {
+        trimmed.clone()
+    }
+    let decoded = percent_decode_path(path_part)
+    truncate_gui_utf8(std.text.escape_term_hazards(decoded), 96u64)
+}
+
+pub fn sanitize_osc_title(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    truncate_gui_utf8(std.text.escape_term_hazards(trimmed), 72u64)
+}
+
 priv fn format_term_header_subtitle(ts: TerminalSurfaceState) -> str {
     if !ts.title_subtitle.is_empty() && !ts.cwd_subtitle.is_empty() && ts.title_subtitle != ts.cwd_subtitle {
         truncate_gui_utf8("${ts.title_subtitle} \u{00B7} ${ts.cwd_subtitle}", 72u64)
@@ -113,6 +171,106 @@ priv fn format_term_header_subtitle(ts: TerminalSurfaceState) -> str {
         ts.cwd_subtitle.clone()
     } else {
         ts.title_subtitle.clone()
+    }
+}
+
+priv fn route_terminal_wheel_event(
+    dy: f32,
+    precise: bool,
+    ev: ui.InputEvent,
+    can_wheel: bool,
+    app_mouse: bool,
+    alt_scr: bool,
+    alt_scroll: bool,
+) -> ui.Reply<GuiMsg> {
+    if !can_wheel || !std.f32.is_finite(dy) || dy == 0.0 {
+        return ui.Reply<GuiMsg>.Pass
+    }
+    let clamped = if dy > 4096.0 { 4096.0 } else if dy < -4096.0 { -4096.0 } else { dy }
+    let q: i32 = if clamped < 0.0 {
+        -((((-clamped) * 16.0) + 0.5).to_i32())
+    } else {
+        ((clamped * 16.0) + 0.5).to_i32()
+    }
+    let q_nz = if q != 0i32 { q } else if clamped < 0.0 { -1i32 } else { 1i32 }
+    if (app_mouse && !ev.mods.shift) || (alt_scr && alt_scroll) {
+        ui.Reply<GuiMsg>.Send(GuiMsg.TermMouseWheel {
+            dy_q16: q_nz,
+            precise,
+            x_q16: pt_to_q16_clamped(ev.x),
+            y_q16: pt_to_q16_clamped(ev.y),
+            mods_bits: pack_ui_mods_bits(ev.mods),
+        })
+    } else {
+        ui.Reply<GuiMsg>.Send(GuiMsg.TermWheel { dy_q16: q_nz, precise })
+    }
+}
+
+priv fn route_terminal_key_event(
+    ts: TerminalSurfaceState,
+    ev: ui.InputEvent,
+    alt_scr: bool,
+) -> ui.Reply<GuiMsg> {
+    if ev.kind is .Key { key, .. } {
+        let plain_cmd = ev.mods.cmd && !ev.mods.ctrl && !ev.mods.opt
+        if plain_cmd && (key == (ui.KeyIn.Char { ch: 118u32 }) || key == (ui.KeyIn.Char { ch: 86u32 })) && ts.connected {
+            return ui.Reply<GuiMsg>.Send(GuiMsg.TermPaste)
+        }
+        if plain_cmd && (key == (ui.KeyIn.Char { ch: 99u32 }) || key == (ui.KeyIn.Char { ch: 67u32 })) {
+            return ui.Reply<GuiMsg>.Send(GuiMsg.TermCopySelectionOrOutput)
+        }
+        if plain_cmd && (key == (ui.KeyIn.Char { ch: 102u32 }) || key == (ui.KeyIn.Char { ch: 70u32 })) {
+            return ui.Reply<GuiMsg>.Send(GuiMsg.TermSearchOpen)
+        }
+        if !alt_scr && !ev.mods.cmd && key == ui.KeyIn.PageUp {
+            return ui.Reply<GuiMsg>.Send(GuiMsg.TermPageUp)
+        }
+        if !alt_scr && !ev.mods.cmd && key == ui.KeyIn.PageDown {
+            return ui.Reply<GuiMsg>.Send(GuiMsg.TermPageDown)
+        }
+    }
+    if !ts.connected {
+        return ui.Reply<GuiMsg>.Pass
+    }
+    match encode_ui_input_for_vt(ts.term, ev) {
+        .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
+        .None => ui.Reply<GuiMsg>.Pass,
+    }
+}
+
+priv fn route_terminal_input_event(
+    ts: TerminalSurfaceState,
+    move ev: ui.InputEvent,
+    can_wheel: bool,
+    app_mouse: bool,
+    alt_scr: bool,
+    alt_scroll: bool,
+) -> ui.Reply<GuiMsg> {
+    match ev.kind {
+        .Down { button, clicks } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerDown {
+            button: ui_button_to_code(button),
+            clicks,
+            x_q16: pt_to_q16_clamped(ev.x),
+            y_q16: pt_to_q16_clamped(ev.y),
+            mods_bits: pack_ui_mods_bits(ev.mods),
+        }),
+        .Move => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerMove {
+            x_q16: pt_to_q16_clamped(ev.x),
+            y_q16: pt_to_q16_clamped(ev.y),
+            mods_bits: pack_ui_mods_bits(ev.mods),
+        }),
+        .Up { button } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerUp {
+            button: ui_button_to_code(button),
+            x_q16: pt_to_q16_clamped(ev.x),
+            y_q16: pt_to_q16_clamped(ev.y),
+            mods_bits: pack_ui_mods_bits(ev.mods),
+        }),
+        .Cancel => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerCancel),
+        .Focus => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(true)),
+        .Blur => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(false)),
+        .Wheel { dy, precise, .. } => route_terminal_wheel_event(dy, precise, ev, can_wheel, app_mouse, alt_scr, alt_scroll),
+        .Key { .. } | .Text { .. } => route_terminal_key_event(ts, ev, alt_scr),
+        _ => ui.Reply<GuiMsg>.Pass,
     }
 }
 
@@ -264,6 +422,7 @@ pub fn draw_terminal_pane(
         let can_wheel = (!alt_scr && ts.snap.scroll.scrollback_len > 0u64) || app_mouse || (alt_scr && modes.alt_scroll)
         let term_mask = ui.InputMask.of(ui.InputMask.Flag.Down)
             .with(ui.InputMask.Flag.Up)
+            .with(ui.InputMask.Flag.Cancel)
             .with(ui.InputMask.Flag.Key)
             .with(ui.InputMask.Flag.Text)
             .with(ui.InputMask.Flag.Focus)
@@ -274,88 +433,9 @@ pub fn draw_terminal_pane(
         if can_wheel {
             term_mask = term_mask.with(ui.InputMask.Flag.Wheel)
         }
+        let alt_scroll = modes.alt_scroll
         v.on_input_masked(term_mask, |move ev| {
-            match ev.kind {
-                .Down { button, clicks } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerDown {
-                    button: ui_button_to_code(button),
-                    clicks,
-                    x_q16: pt_to_q16_clamped(ev.x),
-                    y_q16: pt_to_q16_clamped(ev.y),
-                    mods_bits: pack_ui_mods_bits(ev.mods),
-                }),
-                .Move => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerMove {
-                    x_q16: pt_to_q16_clamped(ev.x),
-                    y_q16: pt_to_q16_clamped(ev.y),
-                    mods_bits: pack_ui_mods_bits(ev.mods),
-                }),
-                .Up { button } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerUp {
-                    button: ui_button_to_code(button),
-                    x_q16: pt_to_q16_clamped(ev.x),
-                    y_q16: pt_to_q16_clamped(ev.y),
-                    mods_bits: pack_ui_mods_bits(ev.mods),
-                }),
-                .Focus => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(true)),
-                .Blur => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(false)),
-                .Wheel { dy, precise, .. } => {
-                    if !can_wheel || !std.f32.is_finite(dy) || dy == 0.0 {
-                        ui.Reply<GuiMsg>.Pass
-                    } else {
-                        let clamped = if dy > 4096.0 { 4096.0 } else if dy < -4096.0 { -4096.0 } else { dy }
-                        let q: i32 = if clamped < 0.0 {
-                            -((((-clamped) * 16.0) + 0.5).to_i32())
-                        } else {
-                            ((clamped * 16.0) + 0.5).to_i32()
-                        }
-                        let q_nz = if q != 0i32 { q } else if clamped < 0.0 { -1i32 } else { 1i32 }
-                        if (app_mouse && !ev.mods.shift) || (alt_scr && modes.alt_scroll) {
-                            ui.Reply<GuiMsg>.Send(GuiMsg.TermMouseWheel {
-                                up: dy < 0.0,
-                                x_q16: pt_to_q16_clamped(ev.x),
-                                y_q16: pt_to_q16_clamped(ev.y),
-                                mods_bits: pack_ui_mods_bits(ev.mods),
-                            })
-                        } else {
-                            ui.Reply<GuiMsg>.Send(GuiMsg.TermWheel { dy_q16: q_nz, precise })
-                        }
-                    }
-                },
-                .Key { key, .. } => {
-                    if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 118u32 }) && ts.connected {
-                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermPaste)
-                    }
-                    if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 99u32 }) {
-                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermCopySelectionOrOutput)
-                    }
-                    if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 102u32 }) {
-                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermSearchOpen)
-                    }
-                    if !alt_scr && !ev.mods.cmd && key == ui.KeyIn.PageUp {
-                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermPageUp)
-                    }
-                    if !alt_scr && !ev.mods.cmd && key == ui.KeyIn.PageDown {
-                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermPageDown)
-                    }
-                    if !ts.connected {
-                        ui.Reply<GuiMsg>.Pass
-                    } else {
-                        match encode_ui_input_for_vt(ts.term, ev) {
-                            .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
-                            .None => ui.Reply<GuiMsg>.Pass,
-                        }
-                    }
-                },
-                .Text { .. } => {
-                    if !ts.connected {
-                        ui.Reply<GuiMsg>.Pass
-                    } else {
-                        match encode_ui_input_for_vt(ts.term, ev) {
-                            .Some(bytes) => ui.Reply<GuiMsg>.Send(GuiMsg.TermSendBytes(move bytes)),
-                            .None => ui.Reply<GuiMsg>.Pass,
-                        }
-                    }
-                },
-                _ => ui.Reply<GuiMsg>.Pass,
-            }
+            route_terminal_input_event(ts, move ev, can_wheel, app_mouse, alt_scr, alt_scroll)
         })
     }
 }

@@ -206,6 +206,6 @@ pub fn draw_log_viewer_pane(
                 }
             }
         }
-        attach_row_context_menu(mut v, ContextMenuTarget.LogsDrawer)
     }
+    attach_row_context_menu(mut v, ContextMenuTarget.LogsDrawer)
 }

@@ -14,13 +14,8 @@ priv fn settings_telemetry_rev(state: AppState) -> u64 {
     h = rev_mix(h, tel.guest_mem_available_mib)
     h = rev_mix(h, tel.guest_mem_total_mib)
     h = rev_mix(h, tel.guest_mem_cached_mib)
-    h = rev_mix(h, tel.host_mem_pressure.len())
-    h = rev_mix(h, tel.docker_sock.len())
-    let pb: [u8] = tel.host_mem_pressure
-    if !pb.is_empty() {
-        h = rev_mix(h, pb[0u64].to_u64())
-    }
-    h
+    h = rev_mix_str(h, tel.host_mem_pressure)
+    rev_mix_str(h, tel.docker_sock)
 }
 
 pub fn draw_settings_pane(

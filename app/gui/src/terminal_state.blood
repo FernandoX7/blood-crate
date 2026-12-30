@@ -14,64 +14,6 @@ pub enum TermPointerOutcome {
     BlockedUrl,
 }
 
-priv fn hex_nibble_val(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 {
-        Option<u8>.Some(b - 48u8)
-    } else if b >= 65u8 && b <= 70u8 {
-        Option<u8>.Some(b - 55u8)
-    } else if b >= 97u8 && b <= 102u8 {
-        Option<u8>.Some(b - 87u8)
-    } else {
-        Option<u8>.None
-    }
-}
-
-priv fn percent_decode_path(raw: str) -> str {
-    let bs: [u8] = raw
-    let n = bs.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        if bs[i] == 37u8 && i + 2u64 < n {
-            if hex_nibble_val(bs[i + 1u64]) is .Some(hi) {
-                if hex_nibble_val(bs[i + 2u64]) is .Some(lo) {
-                    out.push_byte((hi << 4u8) | lo)
-                    i = i + 3u64
-                    continue
-                }
-            }
-        }
-        out.push_byte(bs[i])
-        i = i + 1u64
-    }
-    (try std.bytes.Bytes.into_str(move out)).ok() ?? raw.clone()
-}
-
-pub fn sanitize_osc7_cwd(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return ""
-    }
-    let path_part = if trimmed.starts_with("file://") && trimmed.len() > 7u64 {
-        let rest = trimmed[7u64..trimmed.len()]
-        let rb: [u8] = rest
-        let slash = std.bytes.find_byte(rb, 0u64, rb.len(), 47u8)
-        if slash < rb.len() { rest[slash..rest.len()].clone() } else { trimmed.clone() }
-    } else {
-        trimmed.clone()
-    }
-    let decoded = percent_decode_path(path_part)
-    truncate_gui_utf8(std.text.escape_term_hazards(decoded), 96u64)
-}
-
-pub fn sanitize_osc_title(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return ""
-    }
-    truncate_gui_utf8(std.text.escape_term_hazards(trimmed), 72u64)
-}
-
 pub struct TerminalSurfaceState {
     pub term: vt.Terminal,
     pub snap: vt.Snapshot = vt.Snapshot.empty(),
@@ -87,7 +29,10 @@ pub struct TerminalSurfaceState {
     pub color_scheme: vt.ColorScheme = vt.ColorScheme.Dark,
     pub metrics: TermCellMetrics = TermCellMetrics {},
     pub scroll_accum_pt: f32 = 0.0,
+    pub wheel_mouse_accum_pt: f32 = 0.0,
     pub focused: bool = false,
+    pub widget_focused: bool = false,
+    pub window_focused: bool = true,
     pub bell_active: bool = false,
     pub bell_deadline_ns: u64 = 0u64,
     pub bell_armed: bool = false,
@@ -95,6 +40,7 @@ pub struct TerminalSurfaceState {
     pub selecting: bool = false,
     pub sel_anchor: Option<vt.AbsPoint> = Option<vt.AbsPoint>.None,
     pub mouse_btn_down: Option<u8> = Option<u8>.None,
+    pub link_click_active: bool = false,
     pub search_open: bool = false,
     pub search_query: str = "",
     pub search_matches: Vec<vt.SearchMatch> = [],
@@ -164,10 +110,20 @@ pub fn TerminalSurfaceState.set_focused(mut s: TerminalSurfaceState, focused: bo
         return
     }
     s.focused = focused
+    if !focused {
+        s.cancel_pointer()
+    }
     let encoded = s.term.encode_focus(focused)
     if !encoded.is_empty() {
         s.pending_replies.push(std.bytes.Bytes.into_vec(move encoded))
     }
+}
+
+pub fn TerminalSurfaceState.cancel_pointer(mut s: TerminalSurfaceState) {
+    s.selecting = false
+    s.sel_anchor = Option<vt.AbsPoint>.None
+    s.mouse_btn_down = Option<u8>.None
+    s.link_click_active = false
 }
 
 pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
@@ -183,12 +139,13 @@ pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
     s.cwd_subtitle = ""
     s.feed_chunks = 0u64
     s.scroll_accum_pt = 0.0
+    s.wheel_mouse_accum_pt = 0.0
+    s.focused = false
+    s.widget_focused = false
     s.bell_active = false
     s.bell_deadline_ns = 0u64
     s.bell_armed = false
-    s.selecting = false
-    s.sel_anchor = Option<vt.AbsPoint>.None
-    s.mouse_btn_down = Option<u8>.None
+    s.cancel_pointer()
     s.search_open = false
     s.search_query = ""
     s.search_matches.clear()
@@ -292,9 +249,12 @@ pub fn TerminalSurfaceState.refresh_search_matches(mut s: TerminalSurfaceState, 
 }
 
 pub fn TerminalSurfaceState.update_search(mut s: TerminalSurfaceState, query: str) {
+    if s.search_query == query && (query.is_empty() || !s.search_matches.is_empty()) {
+        return
+    }
     s.search_query = query.clone()
     s.search_active_idx = 0u64
-    s.refresh_search_matches(true)
+    s.refresh_search_matches(false)
     if !s.search_matches.is_empty() {
         // Default to the latest (most recent) match near the bottom of terminal output.
         s.search_active_idx = s.search_matches.len() - 1u64
@@ -355,6 +315,66 @@ pub fn TerminalSurfaceState.apply_wheel(mut s: TerminalSurfaceState, dy_pt: f32,
     }
 }
 
+pub fn TerminalSurfaceState.apply_mouse_wheel(
+    mut s: TerminalSurfaceState,
+    dy_pt: f32,
+    precise: bool,
+    x_pt: f32,
+    y_pt: f32,
+    mods_bits: u8,
+) -> Vec<u8> {
+    if !s.connected || !std.f32.is_finite(dy_pt) || dy_pt == 0.0 {
+        return []
+    }
+    let line_h = if s.metrics.line_h > 0.5 { s.metrics.line_h } else { TOK_LINE_HEIGHT_TERMINAL_PT }
+    let steps: u64 = 1u64
+    let up = dy_pt < 0.0
+    if precise {
+        if (s.wheel_mouse_accum_pt > 0.0 && dy_pt < 0.0) || (s.wheel_mouse_accum_pt < 0.0 && dy_pt > 0.0) {
+            s.wheel_mouse_accum_pt = 0.0
+        }
+        let next = s.wheel_mouse_accum_pt + dy_pt
+        let acc = if next > 4096.0 { 4096.0 } else if next < -4096.0 { -4096.0 } else { next }
+        let neg = acc < 0.0
+        let mag = if neg { -acc } else { acc }
+        steps = (mag / line_h).to_u64()
+        let rem = mag - (steps.to_f64().to_f32() * line_h)
+        s.wheel_mouse_accum_pt = if neg { -rem } else { rem }
+        if steps == 0u64 {
+            return []
+        }
+        if steps > 8u64 { steps = 8u64 }
+        up = neg
+    } else {
+        s.wheel_mouse_accum_pt = 0.0
+    }
+    let (vp_row, col) = pixel_to_term_cell(x_pt, y_pt, s.metrics, s.rows.to_u64(), s.cols.to_u64())
+    let px_x = if std.f32.is_finite(x_pt) && x_pt > 0.0 { x_pt.to_u32() } else { 0u32 }
+    let px_y = if std.f32.is_finite(y_pt) && y_pt > 0.0 { y_pt.to_u32() } else { 0u32 }
+    let mev = vt.MouseEvent {
+        button: if up { vt.MouseButton.WheelUp } else { vt.MouseButton.WheelDown },
+        action: vt.MouseAction.Press,
+        mods: vt.KeyMods.from_ui_bits(mods_bits),
+        col,
+        row: vp_row,
+        px_x,
+        px_y,
+    }
+    let one = s.term.encode_mouse(mev)
+    if one.is_empty() {
+        return []
+    }
+    if steps == 1u64 {
+        return std.bytes.Bytes.into_vec(move one)
+    }
+    let out = std.bytes.Bytes.with_capacity(one.len() * steps)
+    let slice = one.view_of()
+    for _i in 0u64..steps {
+        out.push_bytes(slice)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn TerminalSurfaceState.handle_pointer(
     mut s: TerminalSurfaceState,
     action: vt.MouseAction,
@@ -367,8 +387,16 @@ pub fn TerminalSurfaceState.handle_pointer(
     let (vp_row, col) = pixel_to_term_cell(x_pt, y_pt, s.metrics, s.rows.to_u64(), s.cols.to_u64())
     let mods = vt.KeyMods.from_ui_bits(mods_bits)
 
+    // Swallow Release paired with an earlier Cmd+Click hyperlink interaction so app-mouse mode
+    // never receives an unmatched button release.
+    if (action is .Release) && s.link_click_active {
+        s.link_click_active = false
+        return TermPointerOutcome.None
+    }
+
     // Cmd+Click opens strictly validated https:// / http:// OSC 8 hyperlinks.
     if (action is .Press) && btn_code == 0u8 && mods.super_key {
+        s.link_click_active = true
         if s.term.hyperlink_at(vp_row, col) is .Some(link) {
             if is_safe_terminal_url(link.uri) {
                 return TermPointerOutcome.OpenUrl(link.uri.clone())
@@ -376,28 +404,36 @@ pub fn TerminalSurfaceState.handle_pointer(
                 return TermPointerOutcome.BlockedUrl
             }
         }
+        return TermPointerOutcome.None
     }
 
     // Mouse-reporting mode (htop, tmux, vim) unless Shift overrides for local selection.
+    // If an app-mouse press is already in flight, always finish its Release cleanly even if
+    // Shift was pressed mid-drag so `mouse_btn_down` can never stick.
     let modes = s.term.modes()
     let app_mouse = !(modes.mouse_tracking is .None)
-    if app_mouse && !mods.shift && !s.selecting {
-        if s.connected {
-            let vt_btn = match action {
-                .Move => match s.mouse_btn_down {
-                    .Some(bc) => code_to_vt_mouse_button(bc),
-                    .None => vt.MouseButton.None,
-                },
-                _ => code_to_vt_mouse_button(btn_code),
-            }
-            if action is .Press {
-                s.mouse_btn_down = Option<u8>.Some(btn_code)
-            } else if action is .Release {
-                s.mouse_btn_down = Option<u8>.None
-            }
+    let release_in_flight = (action is .Release) && (s.mouse_btn_down is .Some(_))
+    if release_in_flight || (app_mouse && !mods.shift && !mods.super_key && !s.selecting) {
+        let send_btn = match action {
+            .Move => match s.mouse_btn_down {
+                .Some(bc) => code_to_vt_mouse_button(bc),
+                .None => vt.MouseButton.None,
+            },
+            .Release => match s.mouse_btn_down {
+                .Some(bc) => code_to_vt_mouse_button(bc),
+                .None => code_to_vt_mouse_button(btn_code),
+            },
+            .Press => code_to_vt_mouse_button(btn_code),
+        }
+        if action is .Press {
+            s.mouse_btn_down = Option<u8>.Some(btn_code)
+        } else if action is .Release {
+            s.mouse_btn_down = Option<u8>.None
+        }
+        if s.connected && app_mouse {
             let px_x = if std.f32.is_finite(x_pt) && x_pt > 0.0 { x_pt.to_u32() } else { 0u32 }
             let px_y = if std.f32.is_finite(y_pt) && y_pt > 0.0 { y_pt.to_u32() } else { 0u32 }
-            let mev = vt.MouseEvent { button: vt_btn, action, mods, col, row: vp_row, px_x, px_y }
+            let mev = vt.MouseEvent { button: send_btn, action, mods, col, row: vp_row, px_x, px_y }
             let enc = s.term.encode_mouse(mev)
             if !enc.is_empty() {
                 return TermPointerOutcome.SendBytes(std.bytes.Bytes.into_vec(move enc))

@@ -101,11 +101,10 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                     s.term_state.cwd_subtitle = ""
                     s.term_state.feed_chunks = 0u64
                     s.term_state.scroll_accum_pt = 0.0
+                    s.term_state.wheel_mouse_accum_pt = 0.0
                     s.term_state.bell_active = false
                     s.term_state.bell_armed = false
-                    s.term_state.selecting = false
-                    s.term_state.sel_anchor = Option<vt.AbsPoint>.None
-                    s.term_state.mouse_btn_down = Option<u8>.None
+                    s.term_state.cancel_pointer()
                     s.term_state.search_matches.clear()
                     s.term_state.pending_replies.clear()
                 }

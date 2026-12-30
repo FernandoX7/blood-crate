@@ -38,14 +38,19 @@ pub fn build_paste_guard(
         if shown_lines > 0u64 {
             preview_buf.push_byte(10u8)
         }
-        let safe_l = truncate_gui_utf8(std.text.escape_term_hazards(raw_line), 76u64)
+        let capped_raw = truncate_gui_utf8(raw_line, 256u64)
+        let safe_l = truncate_gui_utf8(std.text.escape_term_hazards(capped_raw), 76u64)
         preview_buf.push_str(safe_l)
         shown_lines = shown_lines + 1u64
     }
     let preview = (try std.bytes.Bytes.into_str(move preview_buf)).ok() ?? ""
     PendingPasteGuard {
         text: text.clone(),
-        preview: if preview.is_empty() { truncate_gui_utf8(std.text.escape_term_hazards(text), 120u64) } else { preview },
+        preview: if preview.is_empty() {
+            truncate_gui_utf8(std.text.escape_term_hazards(truncate_gui_utf8(text, 256u64)), 120u64)
+        } else {
+            preview
+        },
         line_count: lines,
         has_newline,
         has_control,
@@ -306,7 +311,7 @@ pub fn draw_paste_guard_overlay(
     let .Some(guard) = state.pending_paste_guard else { return }
     let loc = state.locale
     let title = state.l10n.t(loc, "gui.paste_guard_title")
-    let body = state.l10n.t1(loc, "gui.paste_guard_body", "lines", "${guard.line_count}")
+    let body = state.l10n.format_count(loc, "gui.paste_guard_body", guard.line_count)
     let scrim_st = v.style(ui.Style {
         overlay: true,
         blocks_input: true,

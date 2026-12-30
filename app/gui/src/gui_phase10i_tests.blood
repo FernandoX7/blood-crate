@@ -92,7 +92,7 @@ test "terminal_selection_copy_sgr_mouse_and_shift_override" {
     out_cmds.clear()
     update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
     update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
-    update_app(mut s, GuiMsg.TermMouseWheel { up: true, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermMouseWheel { dy_q16: -16i32 * 16i32, precise: false, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
     assert out_cmds.len() == 3u64
     let sgr_press = match out_cmds[0u64] {
         .TermInput { data } => std.text.from_utf8_lossy(data.view_of()).starts_with("\x1b[<0;3;1M"),

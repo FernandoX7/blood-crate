@@ -17,14 +17,12 @@ priv fn storage_cards_rev(state: AppState) -> u64 {
     rev_mix(h, st.volumes_count)
 }
 
-priv fn rev_mix_str(h: u64, s: str) -> u64 {
-    let acc = rev_mix(h, s.len())
-    let bs: [u8] = s
-    if !bs.is_empty() {
-        acc = rev_mix(acc, bs[0u64].to_u64())
-        acc = rev_mix(acc, bs[bs.len() - 1u64].to_u64())
+priv fn effective_docker_disk_path(state: AppState) -> str {
+    if !state.snap.telemetry.disk_path.is_empty() {
+        state.snap.telemetry.disk_path.clone()
+    } else {
+        state.docker_disk_path.clone()
     }
-    acc
 }
 
 priv fn storage_disks_rev(state: AppState) -> u64 {
@@ -36,7 +34,7 @@ priv fn storage_disks_rev(state: AppState) -> u64 {
     h = rev_mix(h, st.docker_disk_logical)
     h = rev_mix(h, st.docker_disk_allocated)
     h = rev_mix_str(h, state.data_root_dir)
-    h = rev_mix_str(h, state.docker_disk_path)
+    h = rev_mix_str(h, effective_docker_disk_path(state))
     h = rev_mix(h, state.snap.machines.len())
     for i in 0u64..state.snap.machines.len() {
         let m = state.snap.machines[i]
@@ -77,7 +75,7 @@ priv fn draw_storage_disks_tab(
             v.text("sz", bloodcrate_l10n.format_bytes(loc, st.docker_disk_allocated), mono_st)
         }
         attach_row_context_menu(mut v, ContextMenuTarget.StorageDisk {
-            path: state.docker_disk_path.clone(),
+            path: effective_docker_disk_path(state),
             fallback_dir: state.data_root_dir.clone(),
         })
         for i in 0u64..state.snap.machines.len() {

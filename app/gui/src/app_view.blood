@@ -68,6 +68,15 @@ pub fn rev_mix(h: u64, x: u64) -> u64 {
     std.u64.wrapping_mul(h ^ x, 1099511628211u64)
 }
 
+pub fn rev_mix_str(h: u64, s: str) -> u64 {
+    let acc = rev_mix(h, s.len())
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        acc = rev_mix(acc, bs[i].to_u64())
+    }
+    acc
+}
+
 pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     let pal = palette_for(state.theme)
     let loc = state.locale

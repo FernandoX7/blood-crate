@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_l10n
-
 pub const CATALOG_ES_JSON: str = r#"{
   "daemon": {
     "ready": "Servicio BloodCrate listo",
@@ -469,10 +468,11 @@ pub const CATALOG_ES_JSON: str = r#"{
     "a11y_term_search": "Buscar en la salida de terminal",
     "a11y_term_prev_match": "Coincidencia anterior en terminal",
     "a11y_term_next_match": "Siguiente coincidencia en terminal",
+    "a11y_term_search_close": "Cerrar busqueda en terminal",
     "toast_term_sel_copied": "Texto seleccionado copiado al portapapeles",
     "toast_link_blocked": "Enlace de terminal no seguro bloqueado",
-    "paste_guard_title": "Pegar comando multilinea?",
-    "paste_guard_body": "El texto del portapapeles contiene {$lines} lineas o caracteres de control que pueden ejecutarse de inmediato en la terminal.",
+    "paste_guard_title": "Confirmar pegado en terminal?",
+    "paste_guard_body": ".input {$count :number} .match $count one {{El texto del portapapeles contiene {$count} linea con caracteres de control que pueden ejecutarse de inmediato en la terminal.}} many {{El texto del portapapeles contiene {$count} de lineas o caracteres de control que pueden ejecutarse de inmediato en la terminal.}} * {{El texto del portapapeles contiene {$count} lineas o caracteres de control que pueden ejecutarse de inmediato en la terminal.}}",
     "action_paste_anyway": "Pegar",
     "machines_search_placeholder": "Buscar maquinas Linux (nombre, distro, IP)...",
     "machines_filter_empty_title": "Sin maquinas Linux coincidentes",
