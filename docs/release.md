@@ -5,7 +5,7 @@ This runbook documents reproducible Apple Silicon macOS packaging, zero-toolchai
 ## 1. Prerequisites
 
 - Apple Silicon Mac (`arm64`) running macOS 15 (Sequoia) or newer (`codesign`, `security`, `xcrun notarytool`, `xcrun stapler`, `hdiutil`, `ditto`, `plutil`, `otool`, `spctl`, and `syspolicy_check`).
-- Blood `0.0.26` toolchain matching [workspace.blood](../workspace.blood) (build machines only; end-user Macs installing `BloodCrate.app` require zero Blood compiler or musl sysroot).
+- Blood `0.0.28` toolchain matching [workspace.blood](../workspace.blood) (build machines only; end-user Macs installing `BloodCrate.app` require zero Blood compiler or musl sysroot).
 - Hash-pinned Python venv for headless `.DS_Store` DMG layout:
 
 ```sh

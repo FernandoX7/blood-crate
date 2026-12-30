@@ -46,15 +46,16 @@ blood show --docs <symbol>
 ## Step 2: Deterministic Toolchain Upgrade Runbook (Ask First)
 
 When a Blood upgrade is explicitly approved:
-1. Read `~/.blood/toolchains/v<NEW>/share/migrations/UPGRADE.md` and `api-diff.txt` first.
-2. Refresh lockfile pins: `BLOOD_TOOLCHAIN=<NEW> blood pkg update`.
-3. Preview, then apply official rewrites:
+1. Read `~/.blood/toolchains/v<NEW>/share/migrations/UPGRADE.md` and `api-diff.txt` first (and check intermediate release migration notes when jumping multiple pins).
+2. If root manifest schema changed (for example, `Grant { via: [...], source: .Blood | .Git { ... }, caps: [...] }` requiring an explicit `source:`), update `workspace.blood` `Grant` entries first before invoking `<NEW>`.
+3. Refresh lockfile pins: `BLOOD_TOOLCHAIN=<NEW> blood pkg update`.
+4. Preview, then apply official rewrites:
    ```sh
    BLOOD_TOOLCHAIN=<NEW> blood rewrite --to <NEW> --from <OLD> --allow-dirty
    BLOOD_TOOLCHAIN=<NEW> blood rewrite --to <NEW> --from <OLD> --allow-dirty --apply
    ```
-4. Align `ci.yml`, `release.yml`, `README.md`, `docs/release.md`, `docs/stale-claims.txt`, and `Info.plist.in` / Cask `minos`.
-5. Verify every gate under the new native toolchain (no `BLOOD_TOOLCHAIN` override):
+5. Align `ci.yml`, `release.yml`, `README.md`, `docs/release.md`, `docs/stale-claims.txt`, and `Info.plist.in` / Cask `minos`.
+6. Verify every gate under the new native toolchain (no `BLOOD_TOOLCHAIN` override):
    - `python3 scripts/check-toolchain.py --check-upstream`
    - `blood check --all-errors` and `blood lint --dead`
    - `./scripts/gate.sh` (includes native `--release --guard` across ALL tests including `std.Tape` fuzz tests)
@@ -68,8 +69,8 @@ When a Blood upgrade is explicitly approved:
 3. **Traps Exit 101:** Integer overflow, bounds checks, and assertions trap immediately (`exit 101`, skipping `defer`). Guard untrusted lengths before arithmetic (`a > limit || b > limit - a`).
 4. **Silent Pattern Binding (`#7118`):** `{ CONST }` in struct/variant patterns (`match`, `is`, `let`, `catch`, `quote`) always binds a fresh local variable, NEVER a `const` or unit variant. Write `{ CONST: CONST }` to match a constant.
 5. **Strict Dependencies (`#8925`):** Every referenced package must be declared in `package.blood` (`undeclared_dep`), and external `internal/` imports are rejected.
-6. **Current Stdlib & Generics:** Use `std.r#test.TempDir` in tests, add `std.Storable` bounds where generic container/view APIs require them, and use `Vec<u8>` or `std.bytes.Bytes` for byte buffers (the legacy bytes writer was removed; check `api-diff.txt` for renamed or dropped types).
+6. **Current Stdlib & Generics:** Use `std.r#test.TempDir` in tests, add `std.Storable` bounds where generic container/view APIs require them, add `std.Clone` where `std.Vec.filled` / `std.slice.new` require it, and use `Vec<u8>` or `std.bytes.Bytes` for byte buffers (check `api-diff.txt` for renamed or dropped types). `std.Box<T: ?Discard>` + `std.Box.into_inner` supports linear values, service operations allow trailing default arguments, `provide { std.Unsafe, S }` supports combined handlers, and `std.os.UnixPeer.pid()` returns macOS peer PIDs via `LOCAL_PEERPID`.
 7. **Native `std.Tape` & Sanitizers:** Fuzz/property tests using `std.Tape` run natively under `--release --guard`, `--asan`, and `--ubsan` (never pass `--skip-tag fuzz`). Return early immediately after `reject()` or `assume(false)` so non-prop trials skip cleanly instead of trapping.
 8. **FFI Return & Concurrency Safety:** Non-C types are forbidden in `extern` returns. Never move linear/non-`Copy` locals into `fork { ... }` and never block `PoolTasks` worker slots on raw C or blocking vsock I/O (drive I/O on `std.sys.Poll`).
-9. **Unaudited Crypto & TLS Ban:** Never use or directly depend on unaudited Blood crypto/TLS (`std.crypto`, `std.hash` BLAKE3, `crypto`, `crypto.openssl`, `tls`, `tls.io`, `tls.openssl`, `http.tls`, `bls`, `jwt`, `kzg`, `merkle`, `secp256k1`). Public HTTPS registry pulls run inside the guest via audited Go TLS in `dockerd`/`containerd`.
-10. **Lint & Size Discipline:** Name explicit failure variants in `catch` blocks (avoid `catch { _ => () }`), keep zero dead symbols (`blood lint --dead`), and keep every code/script file `<= 500` soft / `<= 650` hard lines.
+9. **Unaudited Crypto & TLS Ban:** Never use or directly depend on unaudited Blood crypto/TLS (`std.crypto`, `std.hash` BLAKE3, `crypto`, `crypto.awslc`, `tls`, `tls.io`, `tls.awslc`, `http.tls`, `bls`, `jwt`, `kzg`, `merkle`, `secp256k1`). Public HTTPS registry pulls run inside the guest via audited Go TLS in `dockerd`/`containerd`.
+10. **Lint & Size Discipline:** Name explicit failure variants in `catch` blocks (avoid `catch { _ => () }`), keep zero dead symbols or unwired `pkg/` exports (`blood lint --dead`), and keep every code/script file `<= 500` soft / `<= 650` hard lines.
