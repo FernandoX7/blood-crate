@@ -188,13 +188,14 @@ priv layer FailingOutStdio(fail_kind: std.sys.IoKind): std.sys.Stdio {
 
 test "cli_report_handles_broken_pipe_zero_and_other_stdout_errors_nonzero" {
     let ver_usage = try {
-        let _ = cli.parse<BcrateCmd>(["--version"])?
+        let _ = cli.parse_versioned<BcrateCmd>("", bloodcrate_core.VERSION, ["--version"])?
         assert false
         return
     } catch {
         u => move u,
     }
     assert ver_usage.code == 0u8
+    assert ver_usage.message.contains(bloodcrate_core.VERSION)
 
     let help_usage = try {
         let _ = cli.parse<BcrateCmd>(["--help"])?
@@ -216,4 +217,69 @@ test "cli_report_handles_broken_pipe_zero_and_other_stdout_errors_nonzero" {
         cli.report(move help_usage)
     }
     assert rc_err == 1u8
+}
+
+priv layer RecordingStdio(out_hits: std.sync.Atomic<u64>, err_hits: std.sync.Atomic<u64>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        let _ = out_hits.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {
+        let _ = err_hits.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn eprintln(_s: str) {
+        let _ = err_hits.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn verify_cli_err_routing(
+    out_c: std.sync.Atomic<u64>,
+    err_c: std.sync.Atomic<u64>,
+) needs { std.test.Asserts } {
+    provide { RecordingStdio(out_c, err_c) } {
+        write_cli_err(OutputMode.Text, "plain error")
+        assert out_c.load(std.sync.Ordering.Acquire) == 0u64
+        assert err_c.load(std.sync.Ordering.Acquire) == 1u64
+        write_cli_err(OutputMode.Json, "json error")
+        assert out_c.load(std.sync.Ordering.Acquire) == 1u64
+        assert err_c.load(std.sync.Ordering.Acquire) == 1u64
+    }
+}
+
+test "cli_completions_chunked_fail_closed_err_routing_and_script_sanitization" {
+    assert (cli.parse<BcrateCmd>(["completions", "zsh"])?) is .Completions { shell: "zsh" }
+    for sh in ["bash", "zsh", "fish", "ZSH"] {
+        let script = render_shell_completions(sh) ?? ""
+        assert !script.is_empty() && script.contains("bcrate")
+    }
+    assert render_shell_completions("csh") is .None
+
+    // HTTP head parser validates status, Content-Length, and body cap.
+    assert parse_http_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 42") is .Ok(ParsedHttpHead { status: 200u16, is_chunked: false, content_length: .Some(42u64) })
+    assert parse_http_response_head(b"HTTP/1.1 000 Bad\r\nContent-Length: 0") is .Err("http_status")
+    assert parse_http_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: abc") is .Err("http_cl")
+    assert parse_http_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6") is .Err("http_cl")
+    assert parse_http_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999") is .Err("body_too_large")
+
+    // Chunked decoder accepts valid chunks + extensions and fails closed on malformed/truncated inputs.
+    match decode_chunked_body(b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n") {
+        .Ok(v) => assert std.text.from_utf8_lossy(v.view_of()) == "hello world",
+        .Err(_) => assert false,
+    }
+    assert decode_chunked_body(b"ZZ\r\nabc\r\n0\r\n\r\n") is .Err("chunk_size")
+    assert decode_chunked_body(b"5\r\nhi") is .Err("chunk_trunc")
+    assert decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n") is .Err("chunk_crlf")
+    assert decode_chunked_body(b"5\r\nhello\r\n") is .Err("chunk_eof")
+    assert decode_chunked_body(b"0\r\n") is .Err("chunk_trailer")
+
+    // Plain CLI errors route to stderr; JSON CLI errors stay on stdout for jq/script parsers.
+    let out_c = std.sync.Atomic.new<u64>(0u64)
+    let err_c = std.sync.Atomic.new<u64>(0u64)
+    verify_cli_err_routing(out_c, err_c)
+
+    // Bootstrap script error extraction escapes ANSI/OSC/Bidi terminal hazards.
+    let evil = extract_script_error_line("err \x1b[31mred\x1b[0m \u{202E}bad\n", "")
+    assert !evil.contains("\x1b") && !evil.contains("\u{202E}")
+    assert evil.contains("\\x1b") && evil.contains("\\u{202e}")
 }

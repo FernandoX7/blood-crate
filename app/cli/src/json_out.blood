@@ -15,7 +15,7 @@ pub fn write_cli_err(mode: OutputMode, msg: str) needs { std.sys.Stdio } {
     if mode == OutputMode.Json {
         write_line(format_error_json(msg))
     } else {
-        write_line(msg)
+        std.sys.Stdio.eprintln(msg)
     }
 }
 

@@ -166,7 +166,12 @@ pub fn unix_http_upgrade_open(
                 std.sys.Net.close_quiet(move conn)
                 return Result<UpgradeOpen, str>.Err("eof")
             },
-            .Ok(_) => (),
+            .Ok(_) => {
+                if find_header_end(head_buf.view_of()) is .Some(pos) {
+                    hend_opt = Option<u64>.Some(pos)
+                    break
+                }
+            },
             .Err(-3i32) => continue,
             .Err(-1i32) => {
                 let now = std.perf.now_ns()

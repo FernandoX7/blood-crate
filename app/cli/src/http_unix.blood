@@ -2,7 +2,14 @@
 namespace bloodcrate_cli
 
 priv const MAX_HTTP_BODY: u64 = 16777216u64
+priv const MAX_HTTP_HEAD: u64 = 65536u64
+priv const MAX_TIMEOUT_MS: u64 = 600000u64
 pub const TOK_SOCK: u64 = 1u64
+
+priv fn clamp_timeout_ns(timeout_ms: u64) -> u64 {
+    let clamped = if timeout_ms > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { timeout_ms }
+    clamped * 1000000u64
+}
 
 pub struct UnixHttpResp {
     pub status: u16,
@@ -66,27 +73,97 @@ priv fn parse_hex_u64(raw: [u8]) -> Option<u64> {
     if digits == 0u64 { Option<u64>.None } else { Option<u64>.Some(val) }
 }
 
-priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+pub fn decode_chunked_body(raw: [u8]) -> Result<Vec<u8>, str> {
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0u64
     while pos < raw.len() {
-        let .Some(eol) = find_crlf(raw, pos) else { break }
-        let .Some(sz) = parse_hex_u64(raw[pos..eol]) else { break }
+        let .Some(eol) = find_crlf(raw, pos) else {
+            return Result<Vec<u8>, str>.Err("chunk_hdr")
+        }
+        let .Some(sz) = parse_hex_u64(raw[pos..eol]) else {
+            return Result<Vec<u8>, str>.Err("chunk_size")
+        }
         pos = eol + 2u64
         if sz == 0u64 {
-            break
+            let empty_trail = pos + 2u64 <= raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8
+            let has_trail = find_header_end(raw[eol..raw.len()]) is .Some(_)
+            if !empty_trail && !has_trail {
+                return Result<Vec<u8>, str>.Err("chunk_trailer")
+            }
+            return Result<Vec<u8>, str>.Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        if sz > MAX_HTTP_BODY || out.len() > MAX_HTTP_BODY - sz {
+            return Result<Vec<u8>, str>.Err("body_too_large")
         }
         if sz > raw.len() - pos {
-            out.push_bytes(raw[pos..raw.len()])
-            break
+            return Result<Vec<u8>, str>.Err("chunk_trunc")
         }
         out.push_bytes(raw[pos..(pos + sz)])
         pos = pos + sz
-        if pos + 2u64 <= raw.len() && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
-            pos = pos + 2u64
+        if pos + 2u64 > raw.len() || raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            return Result<Vec<u8>, str>.Err("chunk_crlf")
+        }
+        pos = pos + 2u64
+    }
+    Result<Vec<u8>, str>.Err("chunk_eof")
+}
+
+@derive(Copy)
+priv struct ParsedHttpHead {
+    status: u16,
+    is_chunked: bool,
+    content_length: Option<u64>,
+}
+
+priv fn parse_http_response_head(head_bytes: [u8]) -> Result<ParsedHttpHead, str> {
+    let .Some(head_str) = bytes_slice_to_str(head_bytes) else {
+        return Result<ParsedHttpHead, str>.Err("http_utf8")
+    }
+    let status: u16 = 0u16
+    let is_chunked = false
+    let content_length = Option<u64>.None
+    let first = true
+    for line in head_str.lines() {
+        let clean = line.trim()
+        if first {
+            first = false
+            status = parse_status_code(clean)
+            if status == 0u16 {
+                return Result<ParsedHttpHead, str>.Err("http_status")
+            }
+            continue
+        }
+        if clean.is_empty() { continue }
+        let colon = (try clean.find(":")).ok() ?? clean.len()
+        if colon < clean.len() {
+            let k = clean[0u64..colon].trim()
+            let v = clean[(colon + 1u64)..clean.len()].trim()
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && std.text.ascii_lower_str(v).contains("chunked")
+            {
+                is_chunked = true
+            } else if k.eq_ignore_ascii_case("content-length") {
+                let cl_opt: Option<u64> = try std.num.parse_u64(v)
+                let .Some(cl) = cl_opt else {
+                    return Result<ParsedHttpHead, str>.Err("http_cl")
+                }
+                if cl > MAX_HTTP_BODY {
+                    return Result<ParsedHttpHead, str>.Err("body_too_large")
+                }
+                if content_length is .Some(prev) {
+                    if prev != cl {
+                        return Result<ParsedHttpHead, str>.Err("http_cl")
+                    }
+                } else {
+                    content_length = Option<u64>.Some(cl)
+                }
+            }
         }
     }
-    std.bytes.Bytes.into_vec(move out)
+    if status == 0u16 {
+        return Result<ParsedHttpHead, str>.Err("http_status")
+    }
+    Result<ParsedHttpHead, str>.Ok(ParsedHttpHead { status, is_chunked, content_length })
 }
 
 pub fn parse_status_code(line: str) -> u16 {
@@ -152,8 +229,23 @@ priv fn poll_fd_wait_ns(fd: std.os.Fd, readable: bool, writable: bool, timeout_n
 }
 
 pub fn send_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let p_res = try {
+        Result<std.sys.Poller, str>.Ok(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Poller, str>.Err("poll")
+    }
+    let .Ok(poller) = move p_res else { return false }
+    defer close_poller_quiet(mut poller)
+    let added = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TOK_SOCK }, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !added { return false }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
     let sent: u64 = 0u64
-    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let deadline = std.perf.now_ns() + clamp_timeout_ns(timeout_ms)
     while sent < data.len() {
         let step = try {
             Result<u64, i32>.Ok(std.sys.Net.send_from(fd, data, sent)?)
@@ -170,12 +262,11 @@ pub fn send_all_nb(fd: std.os.Fd, data: std.bytes.Bytes, timeout_ms: u64) -> boo
             .Err(-3i32) => continue,
             .Err(-1i32) => {
                 let now = std.perf.now_ns()
-                if now >= deadline {
-                    return false
-                }
+                if now >= deadline { return false }
                 let rem = deadline - now
                 let wait_ns = if rem > 100000000u64 { 100000000u64 } else { rem }
-                let _ = poll_fd_wait_ns(fd, false, true, wait_ns)
+                evs.clear()
+                let _ = try { std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
             },
             .Err(_) => return false,
         }
@@ -215,10 +306,32 @@ pub fn unix_http_request(
         return Result<UnixHttpResp, str>.Err("send")
     }
 
+    let p_res = try {
+        Result<std.sys.Poller, str>.Ok(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Poller, str>.Err("poll")
+    }
+    let .Ok(poller) = move p_res else {
+        return Result<UnixHttpResp, str>.Err("poll")
+    }
+    defer close_poller_quiet(mut poller)
+    let added = try {
+        std.sys.Poll.register_fd(mut poller, conn.borrow(), std.sys.Token { raw: TOK_SOCK }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !added {
+        return Result<UnixHttpResp, str>.Err("poll")
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+
     let raw = std.bytes.Bytes.new()
-    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let deadline = std.perf.now_ns() + clamp_timeout_ns(timeout_ms)
+    let head_opt = Option<ParsedHttpHead>.None
+    let hend_val: u64 = 0u64
     let eof = false
-    while !eof && raw.len() < MAX_HTTP_BODY {
+    while !eof {
         let step = try {
             Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut raw, 8192u64)?)
         } catch {
@@ -230,7 +343,33 @@ pub fn unix_http_request(
         }
         match step {
             .Ok(0u64) => eof = true,
-            .Ok(_) => (),
+            .Ok(_) => {
+                if head_opt is .None {
+                    if find_header_end(raw.view_of()) is .Some(hend) {
+                        if hend > MAX_HTTP_HEAD {
+                            return Result<UnixHttpResp, str>.Err("http_head")
+                        }
+                        let parsed = parse_http_response_head(raw.view_range(0u64, hend))?
+                        hend_val = hend
+                        head_opt = Option<ParsedHttpHead>.Some(parsed)
+                    } else if raw.len() > MAX_HTTP_HEAD {
+                        return Result<UnixHttpResp, str>.Err("http_head")
+                    }
+                }
+                if head_opt is .Some(h) {
+                    let body_have = raw.len() - (hend_val + 4u64)
+                    if body_have > MAX_HTTP_BODY {
+                        return Result<UnixHttpResp, str>.Err("body_too_large")
+                    }
+                    if !h.is_chunked {
+                        if h.content_length is .Some(cl) {
+                            if body_have >= cl {
+                                break
+                            }
+                        }
+                    }
+                }
+            },
             .Err(-3i32) => continue,
             .Err(-1i32) => {
                 let now = std.perf.now_ns()
@@ -239,50 +378,35 @@ pub fn unix_http_request(
                 }
                 let rem = deadline - now
                 let wait_ns = if rem > 100000000u64 { 100000000u64 } else { rem }
-                let _ = poll_fd_wait_ns(conn, true, false, wait_ns)
+                evs.clear()
+                let _ = try { std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
             },
             .Err(_) => return Result<UnixHttpResp, str>.Err("recv"),
         }
     }
 
-    let .Some(hend) = find_header_end(raw.view_of()) else {
+    let .Some(head) = head_opt else {
         return Result<UnixHttpResp, str>.Err("http_head")
     }
-    let .Some(head_str) = bytes_slice_to_str(raw.view_range(0u64, hend)) else {
-        return Result<UnixHttpResp, str>.Err("http_utf8")
-    }
-    let status: u16 = 0u16
-    let is_chunked = false
-    let first = true
-    for line in head_str.lines() {
-        let clean = line.trim()
-        if first {
-            first = false
-            status = parse_status_code(clean)
-            continue
+    raw.consume(hend_val + 4u64)
+    let body_out: Vec<u8> = if head.is_chunked {
+        decode_chunked_body(raw.view_of())?
+    } else if head.content_length is .Some(cl) {
+        if raw.len() < cl {
+            return Result<UnixHttpResp, str>.Err("truncated")
         }
-        if clean.is_empty() {
-            continue
+        if raw.len() == cl {
+            std.bytes.Bytes.into_vec(move raw)
+        } else {
+            let trimmed = std.bytes.Bytes.new()
+            trimmed.push_bytes(raw.view_range(0u64, cl))
+            std.bytes.Bytes.into_vec(move trimmed)
         }
-        let colon = (try clean.find(":")).ok() ?? clean.len()
-        if colon < clean.len() {
-            let k = clean[0u64..colon].trim()
-            let v = clean[(colon + 1u64)..clean.len()].trim()
-            if k.eq_ignore_ascii_case("transfer-encoding")
-                && std.text.ascii_lower_str(v).contains("chunked")
-            {
-                is_chunked = true
-            }
-        }
-    }
-
-    let body_slice = raw.view_range(hend + 4u64, raw.len())
-    let body_out: Vec<u8> = if is_chunked {
-        decode_chunked_body(body_slice)
     } else {
-        let b = std.bytes.Bytes.new()
-        b.push_bytes(body_slice)
-        std.bytes.Bytes.into_vec(move b)
+        if raw.len() > MAX_HTTP_BODY {
+            return Result<UnixHttpResp, str>.Err("body_too_large")
+        }
+        std.bytes.Bytes.into_vec(move raw)
     }
-    Result<UnixHttpResp, str>.Ok(UnixHttpResp { status, body: move body_out })
+    Result<UnixHttpResp, str>.Ok(UnixHttpResp { status: head.status, body: move body_out })
 }

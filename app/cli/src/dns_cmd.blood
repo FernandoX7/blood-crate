@@ -86,7 +86,7 @@ priv fn query_dns_info(sock_path: str, timeout_ms: u64) -> Option<DnsInfo> needs
     }
 }
 
-priv fn resolver_file_matches_port(path: str, expected_port: u16) -> bool needs { std.sys.Fs } {
+pub fn resolver_file_matches_port(path: str, expected_port: u16) -> bool needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return false
     }

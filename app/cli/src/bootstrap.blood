@@ -60,10 +60,7 @@ pub fn truncate_utf8_detail(text: str, max_bytes: u64) -> str {
     if text.len() <= max_bytes {
         return text.clone()
     }
-    let end = max_bytes
-    while end > 0u64 && (text.byte(end) & 0xC0u8) == 0x80u8 {
-        end = end - 1u64
-    }
+    let end = std.text.floor_char_boundary(text, max_bytes)
     text[0u64..end].clone()
 }
 
@@ -83,7 +80,7 @@ pub fn extract_script_error_line(stderr: str, stdout: str) -> str {
             }
         }
     }
-    truncate_utf8_detail(last, 220u64)
+    truncate_utf8_detail(std.text.escape_term_hazards(last), 220u64)
 }
 
 priv fn run_bootstrap_script(
