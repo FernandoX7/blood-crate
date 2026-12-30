@@ -134,8 +134,10 @@ class _NotesValidator(HTMLParser):
             elif seen.get("charset", "").lower() != "utf-8":
                 raise AppcastError("Disallowed <meta> tag in release notes")
         elif tl == "a":
-            if not seen.get("href", "").startswith("https://"):
-                raise AppcastError("Release notes hyperlink must use https://")
+            try:
+                validate_feed_url(seen.get("href", ""), allow_loopback=False)
+            except ValueError as exc:
+                raise AppcastError("Release notes hyperlink must be a valid https:// URL") from exc
         elif tl == "style":
             self.in_style = True
             self._css = []
@@ -164,6 +166,8 @@ def validate_release_notes_html(data: bytes) -> None:
     v = _NotesValidator()
     v.feed(text)
     v.close()
+    if v.in_style:
+        raise AppcastError("Unclosed <style> tag in release notes HTML")
     if v.csp_count != 1:
         raise AppcastError("Release notes HTML must declare exact CSP <meta> once")
 
@@ -313,7 +317,11 @@ def parse_appcast_items(content: bytes, *, allow_loopback_urls: bool = False) ->
         parse_semver(version)
         build = validate_build_number(by_tag[_sp("version")].text)
         pub_date = by_tag["pubDate"].text
-        if parsedate_to_datetime(pub_date).tzinfo is None:
+        try:
+            parsed_dt = parsedate_to_datetime(pub_date)
+        except (TypeError, ValueError) as exc:
+            raise AppcastError("Invalid appcast pubDate") from exc
+        if parsed_dt.tzinfo is None:
             raise AppcastError("appcast pubDate missing timezone")
         min_os = by_tag[_sp("minimumSystemVersion")].text
         if min_os != MIN_MACOS_VERSION:

@@ -148,6 +148,7 @@ class SimulatedMacSigningRunner:
         self.corrupt_mounted_dmg_app = corrupt_mounted_dmg_app
         self.interrupt_on_stage = interrupt_on_stage
         self.revoked_identity = revoked_identity
+        self.spoof_identifier = False
         self.zip_store: dict[str, Path] = {}
         self.dmg_store: dict[str, Path] = {}
         self.keychain_deleted = False
@@ -240,6 +241,8 @@ class SimulatedMacSigningRunner:
                 return subprocess.CompletedProcess(cmd, 0, VMM_ENT_XML if name == "bloodcrate-vmm" else "", "")
             if "--display" in cmd:
                 ident = _identifier_for_target(cmd[-1])
+                if self.spoof_identifier and ident == "org.sparkle-project.Sparkle":
+                    ident = "org.sparkle-project.Sparkle.Evil"
                 stderr = (
                     f"Executable={cmd[-1]}\n"
                     f"Identifier={ident}\n"
@@ -290,33 +293,21 @@ class SignMacOSTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="test-sign-macos-"))
         self.app = make_test_app(self.tmp)
         self.out_dir = self.tmp / "out"
-        self.ent = self.tmp / "vmm.entitlements"
-        self.ent.write_text(VMM_ENT_XML, encoding="utf-8")
-        self.icon = self.tmp / "AppIcon.icns"
-        self.icon.write_bytes(b"ICNS")
-        self.bg = self.tmp / "dmg-background.tiff"
-        self.bg.write_bytes(b"TIFF")
-        self.ca_cer = self.tmp / "DeveloperIDG2CA.cer"
-        self.ca_cer.write_bytes(b"FAKE_G2_CA_CERT")
+        self.ent = self.tmp / "vmm.entitlements"; self.ent.write_text(VMM_ENT_XML, encoding="utf-8")
+        self.icon = self.tmp / "AppIcon.icns"; self.icon.write_bytes(b"ICNS")
+        self.bg = self.tmp / "dmg-background.tiff"; self.bg.write_bytes(b"TIFF")
+        self.ca_cer = self.tmp / "DeveloperIDG2CA.cer"; self.ca_cer.write_bytes(b"FAKE_G2_CA_CERT")
         self.ca_sha = ms.sha256_file(self.ca_cer)
-        self.fake_syspolicy = self.tmp / "syspolicy_check"
-        self.fake_syspolicy.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.fake_syspolicy = self.tmp / "syspolicy_check"; self.fake_syspolicy.write_text("#!/bin/sh\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _cfg(self, identity: str = FAKE_SHA1, team_id: str = FAKE_TEAM) -> SM.SignConfig:
         return SM.SignConfig(
-            app_path=self.app,
-            output_dir=self.out_dir,
-            version="0.1.0",
-            identity_sha1=identity,
-            team_id=team_id,
-            entitlements_path=self.ent,
-            icon_path=self.icon,
-            bg_path=self.bg,
-            g2_ca_cert=self.ca_cer,
-            syspolicy_bin=self.fake_syspolicy,
+            app_path=self.app, output_dir=self.out_dir, version="0.1.0",
+            identity_sha1=identity, team_id=team_id, entitlements_path=self.ent,
+            icon_path=self.icon, bg_path=self.bg, g2_ca_cert=self.ca_cer, syspolicy_bin=self.fake_syspolicy,
         )
 
     def test_full_inside_out_sparkle_signing_and_dual_notary(self) -> None:
@@ -333,15 +324,8 @@ class SignMacOSTests(unittest.TestCase):
             self.assertEqual(
                 sim.signed_targets,
                 [
-                    "Autoupdate",
-                    "Updater",
-                    "Updater.app",
-                    "Sparkle.framework",
-                    "bloodcrate-vmm",
-                    "bloodcrate-daemon",
-                    "bcrate",
-                    "BloodCrate.app",
-                    "BloodCrate-0.1.0-arm64.dmg",
+                    "Autoupdate", "Updater", "Updater.app", "Sparkle.framework",
+                    "bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "BloodCrate.app", "BloodCrate-0.1.0-arm64.dmg",
                 ],
             )
             for sc in sim.signed_cmds:
@@ -351,22 +335,78 @@ class SignMacOSTests(unittest.TestCase):
             self.assertIn("org.sparkle-project.Sparkle.Autoupdate", autoupdate_cmd)
 
             self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
+            self.assertGreaterEqual(len(sim.secret_files_seen), 2)
             for sp in sim.secret_files_seen:
                 self.assertFalse(sp.exists())
+            part_cmds = [c for c in sim.calls if len(c) > 1 and c[1] == "set-key-partition-list"]
+            self.assertEqual(len(part_cmds), 1)
+            self.assertIn("apple-tool:,apple:,codesign:", part_cmds[0])
+            submits = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "submit"]
+            logs = [c for c in sim.calls if len(c) > 2 and c[1] == "notarytool" and c[2] == "log"]
+            self.assertEqual(len(submits), 2)
+            self.assertEqual(len(logs), 2)
+            pre_cr = sim.zip_store[submits[0][3]] / "BloodCrate.app/Contents/_CodeSignature/CodeResources"
+            self.assertEqual(os.stat(pre_cr).st_mode & 0o777, 0o644)
+            sums = (self.out_dir / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            self.assertIn("BloodCrate-0.1.0-arm64.dmg", sums)
+            self.assertIn("BloodCrate-0.1.0-arm64.zip", sums)
+            res_text = (self.out_dir / "signing-result.json").read_text(encoding="utf-8")
+            self.assertNotIn("SuperSecretP12Pass!99", res_text)
+            self.assertNotIn(ms.PEM_MARKER, res_text)
+            self.assertNotIn(chr(47) + "Users" + chr(47), res_text)
         finally:
             sim.cleanup()
 
     def test_refuses_sparkle_entitlements_stripped_xpc_and_forbidden_plist_keys(self) -> None:
-        # Entitlements on any Sparkle binary must fail closed.
-        for bad_target in ("Autoupdate", "Updater", "Sparkle", "bloodcrate-vmm", "bloodcrate-daemon"):
+        # Unexpected rogue Mach-O inside Resources must fail closed.
+        rogue = self.app / "Contents/Resources/rogue_macho"
+        rogue.write_bytes(msp.ARM64_MACHO_PREFIX + b"ROGUE")
+        try:
+            with self.assertRaises(ms.SigningError) as ctx:
+                mc.verify_macho_inventory(self.app)
+            self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
+        finally:
+            rogue.unlink(missing_ok=True)
+
+        # Unthinned universal (fat) Sparkle Mach-O and umask-077 0o700 symlink must fail closed.
+        sp_bin = self.app / msp.SPARKLE_BIN
+        orig_sp = sp_bin.read_bytes()
+        sp_bin.write_bytes(b"\xca\xfe\xba\xbe" + b"\x00" * 60)
+        try:
+            with self.assertRaises(ms.SigningError) as ctx:
+                mc.verify_macho_inventory(self.app)
+            self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
+        finally:
+            sp_bin.write_bytes(orig_sp)
+
+        bcr = self.app / "Contents/MacOS/bcr"
+        if os.chmod in os.supports_follow_symlinks:
+            os.chmod(bcr, 0o700, follow_symlinks=False)
+            try:
+                with self.assertRaises(ms.SigningError) as ctx:
+                    mc.verify_macho_inventory(self.app)
+                self.assertEqual(ctx.exception.code, "ERR_UNEXPECTED_MACHO")
+            finally:
+                os.chmod(bcr, 0o755, follow_symlinks=False)
+
+        for bad_target in ("Autoupdate", "Updater", "Sparkle", "bloodcrate-vmm", "bloodcrate-daemon", "bcrate", "bloodcrate-gui"):
             sim = SimulatedMacSigningRunner(bad_entitlement_target=bad_target)
             try:
-                with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha):
-                    with self.assertRaises(ms.SigningError) as ctx:
-                        SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
+                with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha), self.assertRaises(ms.SigningError) as ctx:
+                    SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
                 self.assertEqual(ctx.exception.code, "ERR_ENTITLEMENT_VIOLATION")
+                self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
             finally:
                 sim.cleanup()
+
+        sim_id = SimulatedMacSigningRunner()
+        sim_id.spoof_identifier = True
+        try:
+            with mock.patch.object(ms, "APPLE_G2_CA_SHA256", self.ca_sha), self.assertRaises(ms.SigningError) as ctx:
+                SM.run_signing_pipeline(self._cfg(), env=make_env(), runner=sim_id, dmg_builder=sim_id.fake_dmg_builder)
+            self.assertEqual(ctx.exception.code, "ERR_CODESIGN_VERIFY_FAILED")
+        finally:
+            sim_id.cleanup()
 
         # Leftover XPCServices inside Sparkle.framework must be rejected.
         xpc_dir = self.app / "Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"
@@ -377,7 +417,7 @@ class SignMacOSTests(unittest.TestCase):
         shutil.rmtree(xpc_dir)
 
         # Forbidden Info.plist keys must be rejected.
-        for forbidden in ("SUEnableInstallerLauncherService", "SUEnableDownloaderService", "NSAppTransportSecurity"):
+        for forbidden in ("SUEnableAutomaticChecks", "SUEnableInstallerLauncherService", "SUEnableDownloaderService", "NSAppTransportSecurity"):
             pl = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
             pl[forbidden] = True
             (self.app / "Contents/Info.plist").write_bytes(plistlib.dumps(pl))
@@ -405,7 +445,12 @@ class SignMacOSTests(unittest.TestCase):
                         SM.run_signing_pipeline(cfg, env=make_env(), runner=sim, dmg_builder=sim.fake_dmg_builder)
                 self.assertEqual(ctx.exception.code, expected_code)
                 self.assertTrue(sim.keychain_restored and sim.keychain_deleted)
+                for sp in sim.secret_files_seen:
+                    self.assertFalse(sp.exists())
                 self.assertFalse((out_sub / "BloodCrate-0.1.0-arm64.dmg").exists())
+                self.assertFalse((out_sub / "BloodCrate-0.1.0-arm64.zip").exists())
+                res_json = json.loads((out_sub / "signing-result.json").read_text(encoding="utf-8"))
+                self.assertEqual(res_json["diagnostic_code"], expected_code)
             finally:
                 sim.cleanup()
 

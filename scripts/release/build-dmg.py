@@ -270,6 +270,9 @@ def verify_mounted_dmg(
     apps_link = mountpoint / "Applications"
     if not apps_link.is_symlink() or os.readlink(apps_link) != "/Applications":
         raise DmgBuildError("mounted DMG missing valid Applications -> /Applications symlink")
+    apps_m = stat.S_IMODE(os.lstat(apps_link).st_mode)
+    if (apps_m & 0o555) != 0o555 or (apps_m & 0o002) != 0:
+        raise DmgBuildError(f"mounted DMG Applications symlink bad mode: {oct(apps_m)}")
 
     vol_icon = mountpoint / ".VolumeIcon.icns"
     if not vol_icon.is_file() or sha256_file(vol_icon) != expected_icon_sha:
@@ -311,7 +314,7 @@ def verify_mounted_dmg(
             raise DmgBuildError(f"mounted DMG executable {rel_exec} not world-executable ({oct(mode)})")
 
     try:
-        verify_sparkle_bundle_layout(app_dir)
+        verify_sparkle_bundle_layout(app_dir, check_arm64=True)
     except ValueError as exc:
         raise DmgBuildError(f"mounted DMG Sparkle layout check failed: {exc}") from exc
 
@@ -399,6 +402,7 @@ def build_dmg(
             if apps_link.exists() or apps_link.is_symlink():
                 apps_link.unlink()
             os.symlink("/Applications", apps_link)
+            normalize_symlink_mode(apps_link, 0o755)
 
             vol_icon = rw_mnt / ".VolumeIcon.icns"
             shutil.copyfile(icon_path, vol_icon)

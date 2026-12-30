@@ -95,9 +95,10 @@ def make_fake_app(parent: Path) -> Path:
     guest.mkdir(parents=True)
     vm_scripts.mkdir(parents=True)
     (app / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+    arm64_hdr = b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + b"\x00" * 56
     for name in ("bloodcrate-gui", "bloodcrate-daemon", "bloodcrate-vmm", "bcrate"):
         p = macos / name
-        p.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+        p.write_bytes(arm64_hdr)
         os.chmod(p, 0o700)  # Intentionally restrictive to prove normalization to 0755.
     os.symlink("bcrate", macos / "bcr")
     (res / "Assets.car").write_bytes(b"CTAR_ASSETS_CAR")
@@ -118,7 +119,6 @@ def make_fake_app(parent: Path) -> Path:
     sp_upd = sp_ver / "Updater.app" / "Contents" / "MacOS"
     (sp_ver / "Resources").mkdir(parents=True)
     sp_upd.mkdir(parents=True)
-    arm64_hdr = b"\xcf\xfa\xed\xfe" + (0x0100000C).to_bytes(4, "little") + b"\x00" * 56
     for sp_bin in (sp_ver / "Sparkle", sp_ver / "Autoupdate", sp_upd / "Updater"):
         sp_bin.write_bytes(arm64_hdr)
         os.chmod(sp_bin, 0o700)

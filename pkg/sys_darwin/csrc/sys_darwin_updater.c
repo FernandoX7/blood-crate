@@ -20,6 +20,8 @@
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
 extern void bc_updater_stop_daemon_and_vmm_bounded(const char *data_dir, int max_wait_ms);
+extern int bc_updater_valid_feed_url(const char *s);
+extern int bc_updater_valid_ed_key(const char *s);
 
 #define BC_UPD_DEV_BUILD 0
 #define BC_UPD_READY 1
@@ -35,7 +37,7 @@ static size_t g_upd_q_head = 0, g_upd_q_tail = 0, g_upd_q_count = 0;
 static int g_upd_wake_rfd = -1;
 static _Atomic int g_upd_wake_wfd = -1;
 static int g_upd_prepared = 0, g_upd_can_load = 0, g_upd_started = 0;
-static _Atomic int g_upd_status = BC_UPD_DEV_BUILD, g_upd_relaunching = 0, g_upd_teardown_done = 0;
+static _Atomic int g_upd_status = BC_UPD_DEV_BUILD, g_upd_relaunching = 0, g_upd_teardown_done = 0, g_upd_teardown_in_flight = 0;
 static char g_upd_data_dir[BC_UPD_PATH_MAX], g_upd_feed_url[BC_UPD_FEED_MAX], g_upd_fw_path[BC_UPD_PATH_MAX];
 static id g_upd_delegate = nil, g_upd_controller = nil, g_upd_menu_target = nil, g_app_menu_check_item = nil;
 static Class g_swizzled_delegate_cls = Nil;
@@ -78,29 +80,6 @@ static void bc_upd_enqueue(const char *ev_utf8) {
         ssize_t unused = write(wfd, &byte, 1);
         (void)unused;
     }
-}
-
-static int bc_upd_valid_feed_url(const char *s) {
-    if (s == NULL || s[0] == '\0') return 0;
-    size_t len = strlen(s);
-    if (len >= BC_UPD_FEED_MAX) return 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c <= 0x20u || c >= 0x7Fu) return 0;
-    }
-    if (strncmp(s, "https://", 8) == 0 && len > 8) return 1;
-    if (strncmp(s, "http://127.0.0.1:", 17) == 0 && len > 17) return 1;
-    if (strncmp(s, "http://localhost:", 17) == 0 && len > 17) return 1;
-    return 0;
-}
-
-static int bc_upd_valid_ed_key(const char *s) {
-    if (s == NULL || strlen(s) != 44) return 0;
-    for (size_t i = 0; i < 44; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=')) return 0;
-    }
-    return 1;
 }
 
 static unsigned long bc_swizzled_should_terminate(id self, SEL _cmd, id sender) {
@@ -148,10 +127,14 @@ static void bc_del_will_download(id s, SEL c, id u, id item, id req) {
 static BOOL bc_del_should_postpone_relaunch(id s, SEL c, id u, id item, void (^install_handler)(void)) {
     (void)s; (void)c; (void)u; (void)item;
     if (install_handler == NULL) return NO;
+    if (atomic_exchange_explicit(&g_upd_teardown_in_flight, 1, memory_order_acq_rel) != 0) return NO;
     atomic_store_explicit(&g_upd_teardown_done, 0, memory_order_release);
     bc_upd_enqueue("relaunch_pending");
     void (^copied_handler)(void) = Block_copy(install_handler);
-    if (copied_handler == NULL) return NO;
+    if (copied_handler == NULL) {
+        atomic_store_explicit(&g_upd_teardown_in_flight, 0, memory_order_release);
+        return NO;
+    }
 
     char data_dir_copy[BC_UPD_PATH_MAX];
     pthread_mutex_lock(&g_upd_mu);
@@ -160,13 +143,13 @@ static BOOL bc_del_should_postpone_relaunch(id s, SEL c, id u, id item, void (^i
     char *dir_heap = strdup(data_dir_copy);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        bc_updater_stop_daemon_and_vmm_bounded(dir_heap, 8000);
+        bc_updater_stop_daemon_and_vmm_bounded(dir_heap, 12000);
         atomic_store_explicit(&g_upd_teardown_done, 1, memory_order_release);
+        atomic_store_explicit(&g_upd_teardown_in_flight, 0, memory_order_release);
         free(dir_heap);
         dispatch_async(dispatch_get_main_queue(), ^{
             bc_ensure_terminate_swizzle();
             atomic_store_explicit(&g_upd_relaunching, 1, memory_order_release);
-            bc_darwin_menubar_shutdown();
             copied_handler();
             Block_release(copied_handler);
         });
@@ -188,30 +171,32 @@ static void bc_upd_teardown_once_sync(int wait_ms) {
 
 static void bc_del_will_install(id s, SEL c, id u, id item) {
     (void)s; (void)c; (void)u; (void)item;
-    bc_upd_teardown_once_sync(4000);
+    bc_upd_teardown_once_sync(8000);
 }
 
 static void bc_del_will_relaunch(id s, SEL c, id u) {
     (void)s; (void)c; (void)u;
     bc_ensure_terminate_swizzle();
     atomic_store_explicit(&g_upd_relaunching, 1, memory_order_release);
-    bc_upd_teardown_once_sync(4000);
-    bc_darwin_menubar_shutdown();
+    bc_upd_teardown_once_sync(8000);
 }
 
 static void bc_del_did_abort(id s, SEL c, id u, id err) {
     (void)s; (void)c; (void)u; (void)err;
     atomic_store_explicit(&g_upd_relaunching, 0, memory_order_release);
     atomic_store_explicit(&g_upd_teardown_done, 0, memory_order_release);
-    bc_upd_enqueue("state_changed");
+    atomic_store_explicit(&g_upd_teardown_in_flight, 0, memory_order_release);
+    bc_upd_enqueue("relaunch_cleared");
 }
 
 static void bc_del_did_finish_cycle(id s, SEL c, id u, long ct, id err) {
     (void)s; (void)c; (void)u; (void)ct; (void)err;
     if (atomic_load_explicit(&g_upd_relaunching, memory_order_acquire) == 0) {
         atomic_store_explicit(&g_upd_teardown_done, 0, memory_order_release);
+        bc_upd_enqueue("relaunch_cleared");
+    } else {
+        bc_upd_enqueue("state_changed");
     }
-    bc_upd_enqueue("state_changed");
 }
 
 static void bc_upd_menu_check_imp(id s, SEL c, id sender) { (void)s; (void)c; (void)sender; bc_upd_enqueue("menu_check"); }
@@ -315,7 +300,7 @@ int32_t bc_darwin_updater_prepare(const char *data_dir_utf8, uint8_t *build_out,
                 int fn = snprintf(fw_buf, sizeof(fw_buf), "%s/Contents/Frameworks/Sparkle.framework", bpath_s);
                 struct stat st;
                 if (fn > 0 && fn < (int)sizeof(fw_buf) && lstat(fw_buf, &st) == 0 && S_ISDIR(st.st_mode) &&
-                    bc_upd_valid_feed_url(feed_s) && bc_upd_valid_ed_key(key_s)) {
+                    bc_updater_valid_feed_url(feed_s) && bc_updater_valid_ed_key(key_s)) {
                     memcpy(g_upd_feed_url, feed_s, strlen(feed_s) + 1);
                     memcpy(g_upd_fw_path, fw_buf, strlen(fw_buf) + 1);
                     g_upd_can_load = 1;

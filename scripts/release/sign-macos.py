@@ -267,8 +267,47 @@ def run_signing_pipeline(
             # Mount final .dmg read-only and verify signature, staple, and byte-for-byte .app equality vs .zip.
             _verify_mounted_dmg_and_equality(staged_dmg, staged_zip, work_dir, cfg.team_id, build_dmg_mod, runner)
 
-        # Publish artifacts atomically only after every signature, notary log, staple, and equality check passed.
-        for src_p, dst_p in ((staged_dmg, final_dmg), (staged_zip, final_zip)):
+        # Stage and independently verify appcast.xml + release notes BEFORE publishing any artifact.
+        appcast_meta: dict[str, object] | None = None
+        staged_appcast_dir = work_dir / "appcast"
+        if cfg.generate_appcast:
+            appcast_mod = _load_appcast_module()
+            try:
+                upd_cfg = appcast_mod.read_updater_config(cfg.updater_config)  # type: ignore[attr-defined]
+                sign_upd = cfg.sign_update_bin
+                if sign_upd is None:
+                    cache_root = Path(env_map.get("BLOODCRATE_CACHE_DIR", str(Path.home() / ".cache" / "bloodcrate")))
+                    sign_upd = cache_root / "sparkle" / "2.10.1" / "extracted" / "bin" / "sign_update"
+                seed = None if cfg.sparkle_keychain_account else env_map.get(cfg.sparkle_key_env, "")
+                dl_base = str(upd_cfg["macos"]["download_base_url"])
+                rn_base = str(upd_cfg["macos"]["release_notes_base_url"])
+                appcast_meta = appcast_mod.generate_signed_appcast(  # type: ignore[attr-defined]
+                    version=cfg.version,
+                    build=int(upd_cfg["build_number"]),
+                    zip_path=staged_zip,
+                    output_dir=staged_appcast_dir,
+                    sign_update_bin=sign_upd,
+                    public_key_b64=str(upd_cfg["macos"]["sparkle_public_ed_key"]),
+                    summary=cfg.release_summary,
+                    private_key_seed=seed,
+                    keychain_account=cfg.sparkle_keychain_account,
+                    download_url=f"{dl_base}v{cfg.version}/{zip_name}",
+                    notes_url=f"{rn_base}{cfg.version}.html",
+                    existing_appcast=cfg.existing_appcast,
+                    require_stapled_ticket=True,
+                )
+            except Exception as exc:
+                raise SigningError("ERR_APPCAST_FAILED", "generate_appcast") from exc
+
+        # Publish artifacts atomically only after every signature, notary log, staple, equality, and appcast check passed.
+        publish_pairs: list[tuple[Path, Path]] = [(staged_dmg, final_dmg), (staged_zip, final_zip)]
+        if appcast_meta is not None:
+            notes_dst_dir = cfg.output_dir / "notes"
+            notes_dst_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(notes_dst_dir, 0o755)
+            publish_pairs.append((Path(str(appcast_meta["appcast_path"])), cfg.output_dir / "appcast.xml"))
+            publish_pairs.append((Path(str(appcast_meta["notes_path"])), notes_dst_dir / f"{cfg.version}.html"))
+        for src_p, dst_p in publish_pairs:
             tmp_dst = dst_p.parent / f".{dst_p.name}.publish.{os.getpid()}"
             shutil.copyfile(src_p, tmp_dst)
             os.chmod(tmp_dst, 0o644)
@@ -277,29 +316,6 @@ def run_signing_pipeline(
         dmg_sha = sha256_file(final_dmg)
         zip_sha = sha256_file(final_zip)
         sums_lines = [f"{dmg_sha}  {dmg_name}\n", f"{zip_sha}  {zip_name}\n"]
-        appcast_meta: dict[str, object] | None = None
-        if cfg.generate_appcast:
-            appcast_mod = _load_appcast_module()
-            upd_cfg = appcast_mod.read_updater_config(cfg.updater_config)  # type: ignore[attr-defined]
-            sign_upd = cfg.sign_update_bin
-            if sign_upd is None:
-                cache_root = Path(env_map.get("BLOODCRATE_CACHE_DIR", str(Path.home() / ".cache" / "bloodcrate")))
-                sign_upd = cache_root / "sparkle" / "2.10.1" / "extracted" / "bin" / "sign_update"
-            seed = None if cfg.sparkle_keychain_account else env_map.get(cfg.sparkle_key_env, "")
-            appcast_meta = appcast_mod.generate_signed_appcast(  # type: ignore[attr-defined]
-                version=cfg.version,
-                build=int(upd_cfg["build_number"]),
-                zip_path=final_zip,
-                output_dir=cfg.output_dir,
-                sign_update_bin=sign_upd,
-                public_key_b64=str(upd_cfg["macos"]["sparkle_public_ed_key"]),
-                summary=cfg.release_summary,
-                private_key_seed=seed,
-                keychain_account=cfg.sparkle_keychain_account,
-                existing_appcast=cfg.existing_appcast,
-                require_stapled_ticket=True,
-            )
-            sums_lines.append(f"{appcast_meta['appcast_sha256']}  appcast.xml\n")
         sums_path = cfg.output_dir / "SHA256SUMS.txt"
         tmp_sums = sums_path.parent / f".SHA256SUMS.tmp.{os.getpid()}"
         tmp_sums.write_text("".join(sums_lines), encoding="utf-8")
@@ -324,6 +340,8 @@ def run_signing_pipeline(
             result["artifacts"]["appcast"] = {  # type: ignore[index]
                 "filename": "appcast.xml",
                 "sha256": str(appcast_meta["appcast_sha256"]),
+                "notes_filename": f"notes/{cfg.version}.html",
+                "notes_sha256": str(appcast_meta["notes_sha256"]),
                 "build": int(appcast_meta["build"]),
             }
         write_sanitized_result(result_path, result)

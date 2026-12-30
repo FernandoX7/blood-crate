@@ -44,6 +44,7 @@ test "menubar_and_updater_events_en_es_parity" {
     assert parse_updater_event("menu_check") == UpdaterBridgeEvent.MenuCheck
     assert parse_updater_event("state_changed") == UpdaterBridgeEvent.StateChanged
     assert parse_updater_event("relaunch_pending") == UpdaterBridgeEvent.RelaunchPending
+    assert parse_updater_event("relaunch_cleared") == UpdaterBridgeEvent.RelaunchCleared
     assert parse_updater_event("other") == UpdaterBridgeEvent.Unknown
 
     let u_dev = UpdaterUiState { version_label: "0.1.0", build_label: "" }
@@ -74,6 +75,15 @@ test "updater_state_transitions_dev_ready_and_load_failed" {
     assert s.updater.auto_checks
     assert s.updater.pending_auto_toggle == Option<bool>.Some(true)
 
+    update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
+    assert s.updater.pending_check_now
+
+    // Active relaunch suppresses redundant check requests until relaunch_cleared resets state.
+    s.updater.pending_check_now = false
+    s.updater.relaunch_pending = true
+    update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
+    assert !s.updater.pending_check_now
+    s.updater.relaunch_pending = false
     update_app(mut s, GuiMsg.CheckForUpdates, mut cmds, mut out)
     assert s.updater.pending_check_now
 

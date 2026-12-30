@@ -21,6 +21,7 @@ pub enum UpdaterBridgeEvent {
     MenuCheck,
     StateChanged,
     RelaunchPending,
+    RelaunchCleared,
     Unknown,
 }
 
@@ -31,6 +32,8 @@ pub fn parse_updater_event(raw: str) -> UpdaterBridgeEvent {
         UpdaterBridgeEvent.StateChanged
     } else if raw == "relaunch_pending" {
         UpdaterBridgeEvent.RelaunchPending
+    } else if raw == "relaunch_cleared" {
+        UpdaterBridgeEvent.RelaunchCleared
     } else {
         UpdaterBridgeEvent.Unknown
     }
@@ -50,6 +53,9 @@ pub fn format_updater_version_line(u: UpdaterUiState, loc: bloodcrate_l10n.Local
 }
 
 pub fn request_update_check(mut s: AppState) {
+    if s.updater.relaunch_pending {
+        return
+    }
     match s.updater.availability {
         .Ready => {
             s.updater.pending_check_now = true
@@ -150,6 +156,10 @@ pub fn drain_updater_events(mut s: AppState) -> bool needs { bloodcrate_sys_darw
             },
             .StateChanged => refresh_updater_bridge_props(mut s),
             .RelaunchPending => s.updater.relaunch_pending = true,
+            .RelaunchCleared => {
+                s.updater.relaunch_pending = false
+                refresh_updater_bridge_props(mut s)
+            },
             .Unknown => (),
         }
     }

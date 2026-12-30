@@ -25,6 +25,7 @@ SPARKLE_LICENSE_SHA256="389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c0c
 
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
 CONFIG_PATH="$ROOT/scripts/release/updater-config.json"
+CONFIG_EXPLICIT=0
 OFFLINE="${BLOOD_OFFLINE:-0}"
 PRINT_DIR=0
 
@@ -51,7 +52,7 @@ while [ $# -gt 0 ]; do
       CACHE_ROOT="$2"; shift 2 ;;
     --config)
       [ $# -ge 2 ] || { echo "fetch-sparkle: --config requires a value" >&2; exit 1; }
-      CONFIG_PATH="$2"; shift 2 ;;
+      CONFIG_PATH="$2"; CONFIG_EXPLICIT=1; shift 2 ;;
     --offline) OFFLINE=1; shift ;;
     --print-dir) PRINT_DIR=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -63,6 +64,10 @@ CACHE_ROOT="$(abs_from_caller "$CACHE_ROOT")"
 CONFIG_PATH="$(abs_from_caller "$CONFIG_PATH")"
 
 # When updater-config.json is present, cross-check pinned Sparkle fields fail-closed.
+if [ "$CONFIG_EXPLICIT" = "1" ] && [ ! -f "$CONFIG_PATH" ]; then
+  echo "fetch-sparkle: explicit --config file not found: $CONFIG_PATH" >&2
+  exit 1
+fi
 if [ -f "$CONFIG_PATH" ]; then
   python3 - "$CONFIG_PATH" "$SPARKLE_VERSION" "$SPARKLE_ARCHIVE_URL" "$SPARKLE_ARCHIVE_BYTES" "$SPARKLE_ARCHIVE_SHA256" "$SPARKLE_LICENSE_SHA256" <<'PY'
 import json
@@ -95,7 +100,7 @@ checks = [
 ]
 for key, expected in checks:
     val = sp.get(key)
-    if val is not None and val != expected:
+    if val != expected:
         sys.exit(f"fetch-sparkle: updater-config.json {key} mismatch ({val!r} != {expected!r})")
 PY
 fi

@@ -85,7 +85,7 @@ def verify_macho_inventory(app_path: Path, *, allow_loopback_feed: bool = False)
     if found != EXPECTED_MACHO_RELS:
         raise SigningError("ERR_UNEXPECTED_MACHO", "macho_inventory")
     try:
-        verify_sparkle_bundle_layout(app_path)
+        verify_sparkle_bundle_layout(app_path, check_arm64=True)
         info = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
         validate_info_plist(info, allow_loopback_feed=allow_loopback_feed)
     except (OSError, ValueError, plistlib.InvalidFileException) as exc:
@@ -169,9 +169,10 @@ def _verify_codesign_metadata(
     if disp.returncode != 0:
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_display")
     info = f"{disp.stdout}\n{disp.stderr}"
-    if "Signature=adhoc" in info:
+    info_lines = set(info.splitlines())
+    if "Signature=adhoc" in info_lines:
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_adhoc_forbidden")
-    if f"TeamIdentifier={expected_team_id}" not in info:
+    if f"TeamIdentifier={expected_team_id}" not in info_lines:
         raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_team_id")
     if "Authority=Developer ID Application:" not in info:
         raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_authority")
@@ -179,7 +180,7 @@ def _verify_codesign_metadata(
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_timestamp")
     if require_runtime and not RUNTIME_FLAG_RE.search(info):
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_hardened_runtime")
-    if expected_identifier is not None and f"Identifier={expected_identifier}" not in info:
+    if expected_identifier is not None and f"Identifier={expected_identifier}" not in info_lines:
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_identifier")
 
 
@@ -273,7 +274,10 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
             rel = p.relative_to(root).as_posix()
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
-                entries[rel] = ("symlink", os.readlink(p))
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o555) != 0o555 or (mode & 0o002) != 0:
+                    raise SigningError("ERR_BYTE_EQUALITY_MISMATCH", "app_symlink_mode")
+                entries[rel] = (f"symlink:{oct(mode)}", os.readlink(p))
             else:
                 mode = stat.S_IMODE(st.st_mode)
                 if (mode & 0o555) != 0o555 or (mode & 0o002) != 0:
@@ -284,7 +288,10 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[str, str]]:
             rel = p.relative_to(root).as_posix()
             st = os.lstat(p)
             if stat.S_ISLNK(st.st_mode):
-                entries[rel] = ("symlink", os.readlink(p))
+                mode = stat.S_IMODE(st.st_mode)
+                if (mode & 0o555) != 0o555 or (mode & 0o002) != 0:
+                    raise SigningError("ERR_BYTE_EQUALITY_MISMATCH", "app_symlink_mode")
+                entries[rel] = (f"symlink:{oct(mode)}", os.readlink(p))
             elif stat.S_ISREG(st.st_mode):
                 mode = stat.S_IMODE(st.st_mode)
                 if (mode & 0o444) != 0o444 or (mode & 0o002) != 0:

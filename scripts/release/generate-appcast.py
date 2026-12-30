@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import urllib.parse
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -86,8 +87,10 @@ def _run_sign_update(
     argv.append(str(target))
 
     env = {"PATH": "/usr/bin:/bin", "LANG": "C", "LC_ALL": "C"}
-    if keychain_account and "HOME" in os.environ:
-        env["HOME"] = os.environ["HOME"]
+    if keychain_account:
+        for k in ("HOME", "USER", "LOGNAME", "TMPDIR"):
+            if k in os.environ:
+                env[k] = os.environ[k]
     proc = subprocess.Popen(
         argv,
         stdin=subprocess.PIPE,
@@ -175,6 +178,8 @@ def verify_appcast(
 
     zip_sha = ""
     if zip_path is not None:
+        if not urllib.parse.urlsplit(latest.enclosure_url).path.endswith(f"/{zip_path.name}"):
+            raise AppcastError("appcast.xml enclosure URL filename mismatch")
         enc_sig = decode_canonical_b64(latest.enclosure_signature, 64, "enclosure edSignature")
         ok, zsize, zsha = _ed25519.verify_file(
             pub_raw, zip_path, enc_sig, expected_size=latest.enclosure_length, max_size=MAX_ARCHIVE_BYTES
@@ -245,11 +250,15 @@ def generate_signed_appcast(
     if not zip_path.is_file():
         raise AppcastError(f"Missing macOS update ZIP: {zip_path}")
 
-    moment = (
-        datetime.strptime(published_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        if published_at and RFC3339_UTC_RE.fullmatch(published_at)
-        else datetime.now(timezone.utc)
-    )
+    if published_at is not None:
+        if not RFC3339_UTC_RE.fullmatch(published_at):
+            raise AppcastError("published_at must be an RFC 3339 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)")
+        try:
+            moment = datetime.strptime(published_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise AppcastError("Invalid published_at calendar date or time") from exc
+    else:
+        moment = datetime.now(timezone.utc)
     pub_date = format_datetime(moment, usegmt=False).replace("-0000", "+0000")
     enclosure_url = download_url or f"{DEFAULT_DOWNLOAD_BASE_URL}v{version}/{zip_path.name}"
     notes_link = notes_url or f"{DEFAULT_NOTES_BASE_URL}{version}.html"
@@ -268,6 +277,7 @@ def generate_signed_appcast(
     output_dir.mkdir(parents=True, exist_ok=True)
     notes_out = output_dir / "notes" / f"{version}.html"
     notes_out.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(notes_out.parent, 0o755)
 
     work = Path(tempfile.mkdtemp(prefix="bloodcrate-appcast-"))
     os.chmod(work, 0o700)
@@ -306,28 +316,33 @@ def generate_signed_appcast(
 
         partial_xml = output_dir / f".appcast.xml.tmp.{os.getpid()}"
         partial_notes = notes_out.with_name(f".{notes_out.name}.tmp.{os.getpid()}")
-        partial_xml.write_bytes(signed_xml)
-        partial_notes.write_bytes(notes_bytes)
-        os.chmod(partial_xml, 0o644)
-        os.chmod(partial_notes, 0o644)
-
-        verified = verify_appcast(
-            partial_xml,
-            public_key_b64,
-            zip_path=zip_path,
-            notes_path=partial_notes,
-            expected_version=version,
-            expected_build=build,
-            allow_loopback_urls=allow_loopback_urls,
-            require_stapled_ticket=require_stapled_ticket,
-        )
-        final_xml = output_dir / "appcast.xml"
-        os.replace(partial_xml, final_xml)
-        os.replace(partial_notes, notes_out)
+        try:
+            partial_xml.write_bytes(signed_xml)
+            partial_notes.write_bytes(notes_bytes)
+            os.chmod(partial_xml, 0o644)
+            os.chmod(partial_notes, 0o644)
+            verified = verify_appcast(
+                partial_xml,
+                public_key_b64,
+                zip_path=zip_path,
+                notes_path=partial_notes,
+                expected_version=version,
+                expected_build=build,
+                allow_loopback_urls=allow_loopback_urls,
+                require_stapled_ticket=require_stapled_ticket,
+            )
+            final_xml = output_dir / "appcast.xml"
+            os.replace(partial_xml, final_xml)
+            os.replace(partial_notes, notes_out)
+        except Exception:
+            partial_xml.unlink(missing_ok=True)
+            partial_notes.unlink(missing_ok=True)
+            raise
         return {
             "appcast_path": str(final_xml),
             "notes_path": str(notes_out),
             "appcast_sha256": verified["appcast_sha256"],
+            "notes_sha256": hashlib.sha256(notes_bytes).hexdigest(),
             "zip_sha256": verified["zip_sha256"],
             "version": version,
             "build": build,
@@ -378,6 +393,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "sign":
             build_num = args.build if args.build is not None else int(cfg["build_number"])
             seed = None if args.keychain_account else os.environ.get(args.private_key_env, "")
+            dl_base = str(cfg["macos"]["download_base_url"])
+            rn_base = str(cfg["macos"]["release_notes_base_url"])
+            dl_url = args.download_url or f"{dl_base}v{args.version}/{args.zip.name}"
+            rn_url = args.notes_url or f"{rn_base}{args.version}.html"
             res = generate_signed_appcast(
                 version=args.version,
                 build=build_num,
@@ -389,8 +408,8 @@ def main(argv: list[str] | None = None) -> int:
                 highlights=args.highlight,
                 private_key_seed=seed,
                 keychain_account=args.keychain_account,
-                download_url=args.download_url,
-                notes_url=args.notes_url,
+                download_url=dl_url,
+                notes_url=rn_url,
                 published_at=args.published_at,
                 existing_appcast=args.existing_appcast.resolve() if args.existing_appcast else None,
                 allow_loopback_urls=args.allow_loopback_urls,

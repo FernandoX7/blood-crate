@@ -184,8 +184,10 @@ def read_updater_config(config_path: Path) -> dict[str, Any]:
     if mac.get("minimum_system_version") != MIN_MACOS_VERSION:
         raise ValueError("updater-config.json minimum_system_version mismatch")
     validate_feed_url(mac.get("feed_url"), allow_loopback=False)
-    validate_feed_url(mac.get("release_notes_base_url"), allow_loopback=False)
-    validate_feed_url(mac.get("download_base_url"), allow_loopback=False)
+    for base_key in ("release_notes_base_url", "download_base_url"):
+        base_url = validate_feed_url(mac.get(base_key), allow_loopback=False)
+        if not base_url.endswith("/"):
+            raise ValueError(f"updater-config.json {base_key} must end with '/'")
     validate_public_ed_key(mac.get("sparkle_public_ed_key"))
     for key, expected in (
         ("sparkle_version", SPARKLE_VERSION),
@@ -246,8 +248,8 @@ def verify_sparkle_bundle_layout(
                 if expected is None or target != expected or target.startswith("/") or ".." in target.split("/"):
                     raise ValueError(f"Disallowed symlink {rel} -> {target}")
                 mode = stat.S_IMODE(st.st_mode)
-                if (mode & 0o002) != 0:
-                    raise ValueError(f"World-writable symlink mode on {rel}")
+                if (mode & 0o555) != 0o555 or (mode & 0o002) != 0:
+                    raise ValueError(f"Bad symlink mode on {rel}: {oct(mode)}")
                 seen_symlinks[rel] = target
             elif stat.S_ISDIR(st.st_mode):
                 if p.suffix.lower() in NESTED_BUNDLE_SUFFIXES:
@@ -264,15 +266,13 @@ def verify_sparkle_bundle_layout(
         raise ValueError(f"Bundle symlink set mismatch: {sorted(seen_symlinks)}")
     if seen_bundles != ALLOWED_NESTED_BUNDLES:
         raise ValueError(f"Nested bundle set mismatch: {sorted(seen_bundles)}")
-    for rel in sorted(SPARKLE_MACHO_RELS):
+    for rel in sorted(EXPECTED_MACHO_RELS if check_arm64 else SPARKLE_MACHO_RELS):
         bp = app_path / rel
         if not bp.is_file() or bp.is_symlink():
-            raise ValueError(f"Missing Sparkle binary: {rel}")
-        if check_arm64 or check_arm64_sizes:
-            header = bp.read_bytes()[:8]
-            if header != ARM64_MACHO_PREFIX:
-                raise ValueError(f"Sparkle binary is not pure arm64 Mach-O: {rel}")
-        if check_arm64_sizes:
+            raise ValueError(f"Missing required Mach-O binary: {rel}")
+        if (check_arm64 or check_arm64_sizes) and bp.read_bytes()[:8] != ARM64_MACHO_PREFIX:
+            raise ValueError(f"Binary is not pure arm64 Mach-O: {rel}")
+        if check_arm64_sizes and rel in SPARKLE_MACHO_RELS:
             expected_sz = SPARKLE_ARM64_SIZES[bp.name]
             if bp.lstat().st_size != expected_sz:
                 raise ValueError(f"Sparkle arm64 size mismatch for {bp.name}: {bp.lstat().st_size} != {expected_sz}")
@@ -342,7 +342,9 @@ def embed_sparkle_framework(extracted_dir: Path, app_path: Path) -> None:
                 rel = p.relative_to(app_path).as_posix()
                 os.chmod(p, 0o755 if rel in SPARKLE_MACHO_RELS else 0o644)
 
-    # Copy MIT LICENSE alongside app licenses.
+    bcr_link = app_path / "Contents" / "MacOS" / "bcr"
+    if bcr_link.is_symlink():
+        normalize_symlink_mode(bcr_link, 0o755)
     src_lic = extracted_dir / "LICENSE"
     res_dir = app_path / "Contents" / "Resources"
     if src_lic.is_file() and res_dir.is_dir():

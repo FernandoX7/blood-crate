@@ -246,7 +246,7 @@ if [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
 fi
 python3 "$ROOT/scripts/release/macos_sparkle.py" render-plist "${PLIST_FLAGS[@]}"
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
-printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+printf 'APPL????' > "$APP_DIR/Contents/PkgInfo" && chmod 644 "$APP_DIR/Contents/PkgInfo"
 
 install -m 755 "$ROOT/dist/bloodcrate-gui" "$APP_DIR/Contents/MacOS/bloodcrate-gui"
 install -m 755 "$ROOT/dist/bloodcrate-daemon" "$APP_DIR/Contents/MacOS/bloodcrate-daemon"
