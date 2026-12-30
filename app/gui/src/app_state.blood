@@ -24,6 +24,9 @@ pub struct AppState {
     pub window_visible: bool = true,
     pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
     pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
+    pub data_root_dir: str = "",
+    pub daemon_log_path: str = "",
+    pub docker_disk_path: str = "",
     pub menubar_enabled: bool = false,
     pub wake_read_fd: i32 = -1i32,
     pub menubar_wake_fd: i32 = -1i32,
@@ -34,6 +37,9 @@ pub struct AppState {
     pub snap: DashboardSnapshot = DashboardSnapshot {},
     pub selected_container_id: str = "",
     pub container_search: str = "",
+    pub machine_search: str = "",
+    pub image_search: str = "",
+    pub volume_search: str = "",
     pub selected_machine_name: str = "",
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
     pub detail_custom_h: f32 = TOK_SPACE_NONE,
@@ -45,6 +51,8 @@ pub struct AppState {
     pub tooltip: AnchoredTooltipState = AnchoredTooltipState {},
     pub ctx_menu: ContextMenuState = ContextMenuState {},
     pub confirm_delete: Option<ConfirmDeleteTarget> = Option<ConfirmDeleteTarget>.None,
+    pub pending_paste_guard: Option<PendingPasteGuard> = Option<PendingPasteGuard>.None,
+    pub pending_desktop_ops: Vec<DesktopOp> = [],
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
@@ -88,8 +96,13 @@ pub fn machine_is_running(s: AppState, name: str) -> bool {
     false
 }
 
-priv fn selected_machine_is_running(s: AppState) -> bool {
-    machine_is_running(s, s.selected_machine_name)
+pub fn find_container_name(s: AppState, cid: str) -> str {
+    for i in 0u64..s.snap.containers.len() {
+        if s.snap.containers[i].id == cid {
+            return s.snap.containers[i].name.clone()
+        }
+    }
+    short_hex_id(cid)
 }
 
 pub fn set_toast(mut s: AppState, is_err: bool, text: str) {
@@ -102,59 +115,57 @@ pub fn set_toast(mut s: AppState, is_err: bool, text: str) {
     }
 }
 
-priv fn clear_toast(mut s: AppState) {
+pub fn clear_toast(mut s: AppState) {
     s.toast.visible = false
     s.toast.expire_ns = 0u64
     s.toast.deadline_armed = false
 }
 
-priv fn sync_terminal_grid_for_state(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
-    let panel_h = effective_detail_panel_h(s)
-    let (new_rows, new_cols) = compute_terminal_grid_for_layout(s.window_w, panel_h, s.sidebar_open)
-    if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
-        s.term_state.resize(new_rows, new_cols)
-        if s.term_state.open && (s.term_state.connected || s.term_state.connecting) {
-            out_cmds.push(BackendCmd.TermResize { rows: new_rows, cols: new_cols })
+pub fn flush_term_replies_to_cmds(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    if !s.term_state.connected || s.term_state.pending_replies.is_empty() {
+        return
+    }
+    let replies = s.term_state.take_pending_replies()
+    for data in move replies {
+        if !data.is_empty() {
+            out_cmds.push(BackendCmd.TermInput { data: move data })
         }
     }
 }
 
-priv fn close_active_detail(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
-    s.detail_mode = ContainerDetailMode.None
-    s.detail_expanded = false
-    s.detail_dragging = false
-    s.splitter_hovered = false
-    s.log_stream_id = s.log_stream_id + 1u64
-    s.term_session_id = s.term_session_id + 1u64
-    s.term_state.open = false
-    s.term_state.connecting = false
-    s.term_state.connected = false
-    out_cmds.push(BackendCmd.LogsStop)
-    out_cmds.push(BackendCmd.TermClose)
-}
-
-priv fn open_term_session(mut s: AppState, label: str, move target: TerminalTarget, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
-    s.detail_mode = ContainerDetailMode.Terminal
-    s.detail_dragging = false
-    s.splitter_hovered = false
-    s.log_stream_id = s.log_stream_id + 1u64
-    s.term_session_id = s.term_session_id + 1u64
-    let (rows, cols) = compute_terminal_grid_for_layout(s.window_w, effective_detail_panel_h(s), s.sidebar_open)
-    s.term_state.rows = rows
-    s.term_state.cols = cols
-    s.term_state.reset_for(label)
-    cmds.focus(term_screen_id())
-    out_cmds.push(BackendCmd.LogsStop)
-    out_cmds.push(BackendCmd.TermOpen { session_id: s.term_session_id, target, rows, cols })
-}
-
-priv fn find_container_name(s: AppState, cid: str) -> str {
-    for i in 0u64..s.snap.containers.len() {
-        if s.snap.containers[i].id == cid {
-            return s.snap.containers[i].name.clone()
-        }
+priv fn is_passive_msg(msg: GuiMsg) -> bool {
+    match msg {
+        .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
+        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake
+        | .WindowResized { .. } | .WindowChanged { .. } | .TermPointerMove { .. }
+        | .TermBellClear | .TermFocusChanged(_) => true,
+        _ => false,
     }
-    short_hex_id(cid)
+}
+
+priv fn classify_msg_domain(msg: GuiMsg) -> u8 {
+    match msg {
+        .SelectContainer(_) | .ContainerSearchInput(_) | .ContainerSearchClear
+        | .MachineSearchInput(_) | .MachineSearchClear | .ImageSearchInput(_)
+        | .ImageSearchClear | .VolumeSearchInput(_) | .VolumeSearchClear
+        | .FocusSearchBar | .FocusSearchOrTermFind | .ContainerAct { .. } => 0u8,
+        .SelectMachine(_) | .MachineAct { .. } | .CreateNameInput(_)
+        | .CreateDistroSelect(_) | .CreateMachineSubmit | .CloneTargetInput(_)
+        | .CloneMachineSubmit | .SnapNameInput(_) | .SnapCreateSubmit
+        | .SnapRestore { .. } => 1u8,
+        .OpenContainerLogs(_) | .OpenContainerTerm { .. } | .OpenMachineTerm(_)
+        | .OpenVmTerm | .CloseDetail | .ToggleDetailExpand | .DetailResizeStart
+        | .DetailResizeDrag(_) | .DetailResizeEnd | .DetailResizeStep(_)
+        | .DetailSplitterHover(_) | .ClearLogs | .ExportLogs | .TermSendBytes(_)
+        | .TermScroll(_) | .TermWheel { .. } | .TermPageUp | .TermPageDown
+        | .TermJumpBottom | .TermCopyOutput | .TermCopySelectionOrOutput
+        | .TermPaste | .TermPasteText(_) | .TermSearchOpen | .TermSearchClose
+        | .TermSearchInput(_) | .TermSearchNext | .TermSearchPrev
+        | .TermPointerDown { .. } | .TermPointerMove { .. } | .TermPointerUp { .. }
+        | .TermMouseWheel { .. } | .TermFocusChanged(_) | .TermBellClear
+        | .CancelPasteGuard | .ConfirmPasteGuard => 2u8,
+        _ => 3u8,
+    }
 }
 
 pub fn update_app(
@@ -163,322 +174,18 @@ pub fn update_app(
     mut cmds: ui.Cmds<GuiMsg>,
     mut out_cmds: Vec<BackendCmd>,
 ) {
-    let is_passive = match msg {
-        .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
-        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake | .WindowResized { .. } => true,
-        _ => false,
-    }
-    if !is_passive {
+    if !is_passive_msg(msg) {
         tooltip_on_action(mut s.tooltip)
     }
-    match move msg {
-        .SelectTab(t) => {
-            let changed = t != s.tab
-            s.tab = t
-            s.lang_menu_open = false
-            s.confirm_delete = Option<ConfirmDeleteTarget>.None
-            close_context_menu(mut s.ctx_menu)
-            tooltip_reset(mut s.tooltip)
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            if changed && s.detail_expanded {
-                s.detail_expanded = false
-                sync_terminal_grid_for_state(mut s, mut out_cmds)
-            }
-            if changed && t == GuiTab.Storage {
-                out_cmds.push(BackendCmd.RefreshAll)
-            }
-        },
-        .ToggleSidebar => {
-            s.sidebar_open = !s.sidebar_open
-            close_context_menu(mut s.ctx_menu)
-            tooltip_reset(mut s.tooltip)
-            sync_terminal_grid_for_state(mut s, mut out_cmds)
-        },
-        .SelectContainer(cid) => s.selected_container_id = cid,
-        .ContainerSearchInput(txt) => s.container_search = txt,
-        .ContainerSearchClear => s.container_search = "",
-        .SelectMachine(name) => s.selected_machine_name = name,
-        .SelectStorageSub(ix) => {
-            s.storage_sub_tab = ix
-            close_context_menu(mut s.ctx_menu)
-        },
-        .SetThemePref(pref) => {
-            s.theme_pref = pref
-            let next = resolve_theme_mode(pref, s.system_is_dark)
-            if next != s.theme {
-                s.theme = next
-                s.term_state.sync_theme(next)
-            }
-        },
-        .ToggleLangMenu => s.lang_menu_open = !s.lang_menu_open,
-        .SetLocalePref(pref) => {
-            s.locale_pref = pref
-            s.lang_menu_open = false
-            let next = resolve_locale(pref, s.system_locale)
-            if next != s.locale {
-                s.locale = next
-                s.menubar_dirty = true
-                s.updater.app_menu_dirty = true
-            }
-        },
-        .TooltipEnter { target_id, text, x, y, w, h } => {
-            if !s.ctx_menu.menu.open && s.confirm_delete is .None {
-                let anchor = ui.Rect.new(x.to_f64().to_f32(), y.to_f64().to_f32(), w.to_f64().to_f32(), h.to_f64().to_f32())
-                tooltip_on_enter(mut s.tooltip, target_id, text, anchor, mut cmds)
-            }
-        },
-        .TooltipLeave { target_id } => tooltip_on_leave(mut s.tooltip, target_id, mut cmds),
-        .TooltipTimer { gen } => tooltip_on_timer(mut s.tooltip, gen),
-        .OpenContextMenu { target, x, y } => {
-            s.lang_menu_open = false
-            tooltip_reset(mut s.tooltip)
-            open_context_menu(mut s.ctx_menu, move target, x, y)
-        },
-        .CloseContextMenu => close_context_menu(mut s.ctx_menu),
-        .ContextMenuMoveNext => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 0u8),
-        .ContextMenuMovePrev => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 1u8),
-        .ContextMenuMoveFirst => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 2u8),
-        .ContextMenuMoveLast => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 3u8),
-        .ContextMenuActivateHighlighted => {
-            let act_opt = context_menu_activate_highlighted(s.ctx_menu, s.locale, s.l10n)
-            close_context_menu(mut s.ctx_menu)
-            if move act_opt is .Some(act) {
-                update_app(mut s, move act, mut cmds, mut out_cmds)
-            }
-        },
-        .ContextMenuPick(idx) => {
-            let act_opt = context_menu_pick_msg(s.ctx_menu, s.locale, s.l10n, idx)
-            close_context_menu(mut s.ctx_menu)
-            if move act_opt is .Some(act) {
-                update_app(mut s, move act, mut cmds, mut out_cmds)
-            }
-        },
-        .CopyText(txt) => {
-            if !txt.is_empty() {
-                s.pending_clipboard_write = Option<str>.Some(txt)
-                let toast = s.l10n.t(s.locale, "gui.toast_copied")
-                set_toast(mut s, false, toast)
-            }
-        },
-        .OpenContainerLogs(cid) => {
-            let cname = find_container_name(s, cid)
-            s.selected_container_id = cid.clone()
-            s.detail_mode = ContainerDetailMode.Logs
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            s.log_stream_id = s.log_stream_id + 1u64
-            s.term_session_id = s.term_session_id + 1u64
-            s.term_state.open = false
-            s.term_state.connecting = false
-            s.term_state.connected = false
-            s.logs.reset(cid.clone(), cname)
-            out_cmds.push(BackendCmd.TermClose)
-            out_cmds.push(BackendCmd.LogsStart { stream_id: s.log_stream_id, container_id: cid })
-        },
-        .OpenContainerTerm { id, name } => {
-            s.selected_container_id = id.clone()
-            open_term_session(mut s, name.clone(), move TerminalTarget.ContainerShell { id, name }, mut cmds, mut out_cmds)
-        },
-        .OpenMachineTerm(name) => {
-            s.selected_machine_name = name.clone()
-            open_term_session(mut s, name.clone(), move TerminalTarget.MachineShell { name }, mut cmds, mut out_cmds)
-        },
-        .OpenVmTerm => if s.snap.telemetry.vm_running {
-            open_term_session(mut s, "vm", move TerminalTarget.VmShell, mut cmds, mut out_cmds)
-        },
-        .CloseDetail => close_active_detail(mut s, mut out_cmds),
-        .ToggleDetailExpand => {
-            if s.detail_mode == ContainerDetailMode.None { return }
-            s.detail_expanded = !s.detail_expanded
-            s.detail_dragging = false
-            s.splitter_hovered = false
-            sync_terminal_grid_for_state(mut s, mut out_cmds)
-            if s.detail_mode == ContainerDetailMode.Terminal {
-                cmds.focus(term_screen_id())
-            }
-        },
-        .DetailResizeStart => {
-            if s.detail_mode == ContainerDetailMode.None { return }
-            s.detail_dragging = true
-            s.detail_drag_start_h = effective_detail_panel_h(s)
-        },
-        .DetailResizeDrag(dy_pt) => {
-            if !s.detail_dragging || s.detail_mode == ContainerDetailMode.None { return }
-            let target_h = s.detail_drag_start_h - dy_pt.to_f64().to_f32()
-            s.detail_custom_h = clamp_detail_panel_h(target_h, s.window_h)
-            sync_terminal_grid_for_state(mut s, mut out_cmds)
-        },
-        .DetailResizeEnd => s.detail_dragging = false,
-        .DetailResizeStep(grow) => {
-            if s.detail_mode == ContainerDetailMode.None || s.detail_expanded { return }
-            let cur = effective_detail_panel_h(s)
-            let next = if grow { cur + TOK_SPACE_XXL } else { cur - TOK_SPACE_XXL }
-            s.detail_custom_h = clamp_detail_panel_h(next, s.window_h)
-            sync_terminal_grid_for_state(mut s, mut out_cmds)
-        },
-        .DetailSplitterHover(hov) => s.splitter_hovered = hov && s.detail_mode != ContainerDetailMode.None,
-        .ClearLogs => {
-            s.logs.lines.clear()
-            s.logs.partial = ""
-        },
-        .TermSendBytes(bytes) => {
-            if s.term_state.connected && !bytes.is_empty() {
-                if s.term_state.snap.scroll.viewport_offset > 0u64 {
-                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
-                }
-                out_cmds.push(BackendCmd.TermInput { data: move bytes })
-            }
-        },
-        .TermScroll(delta) => s.term_state.scroll_viewport(vt.ScrollTarget.Delta(delta)),
-        .TermWheel { dy_q16, precise } => s.term_state.apply_wheel(dy_q16.to_f64().to_f32() / 16.0, precise),
-        .TermPageUp => s.term_state.scroll_viewport(vt.ScrollTarget.PageUp),
-        .TermPageDown => s.term_state.scroll_viewport(vt.ScrollTarget.PageDown),
-        .TermJumpBottom => s.term_state.scroll_viewport(vt.ScrollTarget.Bottom),
-        .TermCopyOutput => {
-            s.pending_clipboard_write = Option<str>.Some(s.term_state.plain_output())
-            let toast = s.l10n.t(s.locale, "gui.toast_term_copied")
-            set_toast(mut s, false, toast)
-        },
-        .TermPaste => {
-            if s.term_state.connected {
-                if s.term_state.snap.scroll.viewport_offset > 0u64 {
-                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
-                }
-                s.pending_clipboard_paste = true
-            }
-        },
-        .EscapeKey => {
-            if s.confirm_delete is .Some(_) {
-                s.confirm_delete = Option<ConfirmDeleteTarget>.None
-            } else if s.ctx_menu.menu.open {
-                close_context_menu(mut s.ctx_menu)
-            } else if s.lang_menu_open {
-                s.lang_menu_open = false
-            } else if s.detail_mode != ContainerDetailMode.None && s.detail_expanded {
-                s.detail_expanded = false
-                s.detail_dragging = false
-                s.splitter_hovered = false
-                sync_terminal_grid_for_state(mut s, mut out_cmds)
-            } else if s.detail_mode != ContainerDetailMode.None {
-                close_active_detail(mut s, mut out_cmds)
-            } else if s.toast.visible {
-                clear_toast(mut s)
-            } else if !s.container_search.is_empty() {
-                s.container_search = ""
-            }
-        },
-        .WindowResized { w, h } => {
-            if w < 100u64 || h < 100u64 { return }
-            let next_w = w.to_f64().to_f32()
-            let next_h = h.to_f64().to_f32()
-            let size_changed = (next_w - s.window_w).abs() > 0.5 || (next_h - s.window_h).abs() > 0.5
-            s.window_w = next_w
-            s.window_h = next_h
-            if size_changed {
-                close_context_menu(mut s.ctx_menu)
-                tooltip_reset(mut s.tooltip)
-                if s.detail_custom_h > TOK_SPACE_NONE {
-                    s.detail_custom_h = clamp_detail_panel_h(s.detail_custom_h, s.window_h)
-                }
-                sync_terminal_grid_for_state(mut s, mut out_cmds)
-            }
-        },
-        .ContainerAct { id, op } => if op == ContainerOp.Delete {
-            update_app(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: id.clone(), name: find_container_name(s, id) }), mut cmds, mut out_cmds)
-        } else { out_cmds.push(BackendCmd.ContainerAction { id, op }) },
-        .MachineAct { name, op } => if op == MachineOp.Delete {
-            update_app(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name }), mut cmds, mut out_cmds)
-        } else { out_cmds.push(BackendCmd.MachineAction { name, op }) },
-        .CreateNameInput(txt) => s.create_name_input = txt,
-        .CreateDistroSelect(ix) => s.create_distro_idx = ix,
-        .CreateMachineSubmit => {
-            if !s.snap.telemetry.connected { return }
-            let clean = s.create_name_input.trim()
-            if clean.is_empty() {
-                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
-                set_toast(mut s, true, toast)
-            } else {
-                let distro = distro_from_index(s.create_distro_idx)
-                s.create_name_input = ""
-                out_cmds.push(BackendCmd.MachineCreate { name: clean, distro, cpus: 2u32, memory_mib: 1024u64 })
-            }
-        },
-        .CloneTargetInput(txt) => s.clone_target_input = txt,
-        .CloneMachineSubmit => {
-            if selected_machine_is_running(s) { return }
-            let clean = s.clone_target_input.trim()
-            if clean.is_empty() || s.selected_machine_name.is_empty() {
-                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
-                set_toast(mut s, true, toast)
-            } else {
-                s.clone_target_input = ""
-                out_cmds.push(BackendCmd.MachineClone { source: s.selected_machine_name.clone(), target: clean })
-            }
-        },
-        .SnapNameInput(txt) => s.snap_name_input = txt,
-        .SnapCreateSubmit => {
-            if selected_machine_is_running(s) { return }
-            let clean = s.snap_name_input.trim()
-            if clean.is_empty() || s.selected_machine_name.is_empty() {
-                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
-                set_toast(mut s, true, toast)
-            } else {
-                s.snap_name_input = ""
-                out_cmds.push(BackendCmd.MachineSnapshotCreate { name: s.selected_machine_name.clone(), snapshot: clean })
-            }
-        },
-        .SnapRestore { name, snapshot } => {
-            if !machine_is_running(s, name) && !name.is_empty() && !snapshot.is_empty() {
-                out_cmds.push(BackendCmd.MachineSnapshotRestore { name, snapshot })
-            }
-        },
-        .RequestDelete(target) => {
-            if can_request_delete(s, target) {
-                s.lang_menu_open = false
-                close_context_menu(mut s.ctx_menu)
-                tooltip_reset(mut s.tooltip)
-                s.confirm_delete = Option<ConfirmDeleteTarget>.Some(move target)
-                cmds.focus(confirm_cancel_btn_id())
-            }
-        },
-        .CancelDelete => s.confirm_delete = Option<ConfirmDeleteTarget>.None,
-        .ConfirmDelete => exec_confirm_delete(mut s, mut out_cmds),
-        .CompactStorage => {
-            if !s.compacting && s.snap.telemetry.connected {
-                s.compacting = true
-                out_cmds.push(BackendCmd.RunCompact { target: "all" })
-            }
-        },
-        .StartRuntime => {
-            if !s.bootstrapping {
-                s.bootstrapping = true
-                s.bootstrap_stage_key = "gui.bootstrap_stage_starting"
-                out_cmds.push(BackendCmd.StartRuntime)
-            }
-        },
-        .StopRuntime => out_cmds.push(BackendCmd.StopRuntime),
-        .RestartVm => out_cmds.push(BackendCmd.RestartVm),
-        .ToggleClipboard => {
-            let next = !s.snap.telemetry.clipboard_enabled
-            s.snap.telemetry.clipboard_enabled = next
-            out_cmds.push(BackendCmd.SetClipboard { enabled: next })
-        },
-        .ToggleRosetta => {
-            let next = !s.snap.telemetry.rosetta_configured
-            s.snap.telemetry.rosetta_configured = next
-            if s.snap.telemetry.vm_running {
-                s.snap.telemetry.rosetta_restart_required = next != s.snap.telemetry.rosetta_enabled
-            }
-            out_cmds.push(BackendCmd.SetRosetta { enabled: next, restart: false })
-        },
-        .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
-        .CheckForUpdates => request_update_check(mut s),
-        .ToggleAutoUpdates => toggle_auto_update_checks(mut s),
-        .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
-        .BackendWake | .MenuBarWake | .UpdaterWake => (),
-        .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },
-        .DismissToast => clear_toast(mut s),
-        .SmokeQuit | .QuitApp => cmds.quit(),
+    let domain = classify_msg_domain(msg)
+    if domain == 0u8 {
+        update_containers_and_search(mut s, move msg, mut cmds, mut out_cmds)
+    } else if domain == 1u8 {
+        update_machines(mut s, move msg, mut cmds, mut out_cmds)
+    } else if domain == 2u8 {
+        update_terminal_and_detail(mut s, move msg, mut cmds, mut out_cmds)
+    } else {
+        update_settings_and_overlays(mut s, move msg, mut cmds, mut out_cmds)
     }
+    flush_term_replies_to_cmds(mut s, mut out_cmds)
 }

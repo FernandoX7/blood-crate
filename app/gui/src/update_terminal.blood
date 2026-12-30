@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn sync_terminal_grid_for_state(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    let panel_h = effective_detail_panel_h(s)
+    let search_h = if s.term_state.search_open {
+        TOK_BUTTON_HEIGHT_SM + TOK_SPACE_MD
+    } else {
+        TOK_SPACE_NONE
+    }
+    let (new_rows, new_cols) = compute_terminal_grid_for_metrics(
+        s.window_w,
+        panel_h,
+        s.sidebar_open,
+        s.term_state.metrics,
+        search_h,
+    )
+    if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
+        s.term_state.resize(new_rows, new_cols)
+        if s.term_state.open && (s.term_state.connected || s.term_state.connecting) {
+            out_cmds.push(BackendCmd.TermResize { rows: new_rows, cols: new_cols })
+        }
+    }
+}
+
+pub fn close_active_detail(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
+    s.detail_mode = ContainerDetailMode.None
+    s.detail_expanded = false
+    s.detail_dragging = false
+    s.splitter_hovered = false
+    s.pending_paste_guard = Option<PendingPasteGuard>.None
+    s.log_stream_id = s.log_stream_id + 1u64
+    s.term_session_id = s.term_session_id + 1u64
+    s.term_state.open = false
+    s.term_state.connecting = false
+    s.term_state.connected = false
+    s.term_state.search_open = false
+    s.term_state.search_query = ""
+    s.term_state.search_matches.clear()
+    s.term_state.bell_active = false
+    s.term_state.bell_armed = false
+    s.term_state.selecting = false
+    s.term_state.sel_anchor = Option<vt.AbsPoint>.None
+    s.term_state.mouse_btn_down = Option<u8>.None
+    out_cmds.push(BackendCmd.LogsStop)
+    out_cmds.push(BackendCmd.TermClose)
+}
+
+pub fn open_term_session(
+    mut s: AppState,
+    label: str,
+    move target: TerminalTarget,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.detail_dragging = false
+    s.splitter_hovered = false
+    s.pending_paste_guard = Option<PendingPasteGuard>.None
+    s.log_stream_id = s.log_stream_id + 1u64
+    s.term_session_id = s.term_session_id + 1u64
+    let (rows, cols) = compute_terminal_grid_for_metrics(
+        s.window_w,
+        effective_detail_panel_h(s),
+        s.sidebar_open,
+        s.term_state.metrics,
+        TOK_SPACE_NONE,
+    )
+    s.term_state.rows = rows
+    s.term_state.cols = cols
+    s.term_state.reset_for(label)
+    cmds.focus(term_screen_id())
+    out_cmds.push(BackendCmd.LogsStop)
+    out_cmds.push(BackendCmd.TermOpen { session_id: s.term_session_id, target, rows, cols })
+}
+
+pub fn handle_term_paste_text(
+    mut s: AppState,
+    clip_txt: str,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    if !s.term_state.connected || clip_txt.is_empty() {
+        return
+    }
+    let check = s.term_state.term.check_paste(clip_txt)
+    match check {
+        .Safe => {
+            let bytes = s.term_state.encode_paste_bytes(clip_txt)
+            if !bytes.is_empty() {
+                out_cmds.push(BackendCmd.TermInput { data: move bytes })
+            }
+        },
+        .Unsafe { .. } => {
+            s.lang_menu_open = false
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            s.pending_paste_guard = Option<PendingPasteGuard>.Some(build_paste_guard(clip_txt, check))
+            cmds.focus(paste_guard_cancel_btn_id())
+        },
+    }
+}
+
+priv fn apply_term_pointer_outcome(
+    mut s: AppState,
+    move outcome: TermPointerOutcome,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move outcome {
+        .None => (),
+        .SendBytes(bytes) => {
+            if s.term_state.connected && !bytes.is_empty() {
+                out_cmds.push(BackendCmd.TermInput { data: move bytes })
+            }
+        },
+        .OpenUrl(url) => {
+            s.pending_desktop_ops.push(DesktopOp.OpenUrl { url })
+        },
+        .BlockedUrl => {
+            let msg = s.l10n.t(s.locale, "gui.toast_link_blocked")
+            set_toast(mut s, true, msg)
+        },
+    }
+}
+
+priv fn handle_term_mouse_wheel(
+    mut s: AppState,
+    up: bool,
+    x_q16: i32,
+    y_q16: i32,
+    mods_bits: u8,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    if !s.term_state.connected {
+        return
+    }
+    let x_pt = x_q16.to_f64().to_f32() / 16.0
+    let y_pt = y_q16.to_f64().to_f32() / 16.0
+    let (vp_row, col) = pixel_to_term_cell(x_pt, y_pt, s.term_state.metrics, s.term_state.rows.to_u64(), s.term_state.cols.to_u64())
+    let px_x = if x_pt > 0.0 { x_pt.to_u32() } else { 0u32 }
+    let px_y = if y_pt > 0.0 { y_pt.to_u32() } else { 0u32 }
+    let mev = vt.MouseEvent {
+        button: if up { vt.MouseButton.WheelUp } else { vt.MouseButton.WheelDown },
+        action: vt.MouseAction.Press,
+        mods: vt.KeyMods.from_ui_bits(mods_bits),
+        col,
+        row: vp_row,
+        px_x,
+        px_y,
+    }
+    let enc = s.term_state.term.encode_mouse(mev)
+    if !enc.is_empty() {
+        out_cmds.push(BackendCmd.TermInput { data: std.bytes.Bytes.into_vec(move enc) })
+    }
+}
+
+pub fn update_terminal_and_detail(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .OpenContainerLogs(cid) => {
+            let cname = find_container_name(s, cid)
+            s.selected_container_id = cid.clone()
+            s.detail_mode = ContainerDetailMode.Logs
+            s.detail_dragging = false
+            s.splitter_hovered = false
+            s.pending_paste_guard = Option<PendingPasteGuard>.None
+            s.log_stream_id = s.log_stream_id + 1u64
+            s.term_session_id = s.term_session_id + 1u64
+            s.term_state.open = false
+            s.term_state.connecting = false
+            s.term_state.connected = false
+            s.logs.reset(cid.clone(), cname)
+            out_cmds.push(BackendCmd.TermClose)
+            out_cmds.push(BackendCmd.LogsStart { stream_id: s.log_stream_id, container_id: cid })
+        },
+        .OpenContainerTerm { id, name } => {
+            s.selected_container_id = id.clone()
+            open_term_session(mut s, name.clone(), move TerminalTarget.ContainerShell { id, name }, mut cmds, mut out_cmds)
+        },
+        .OpenMachineTerm(name) => {
+            s.selected_machine_name = name.clone()
+            open_term_session(mut s, name.clone(), move TerminalTarget.MachineShell { name }, mut cmds, mut out_cmds)
+        },
+        .OpenVmTerm => if s.snap.telemetry.vm_running {
+            open_term_session(mut s, "vm", move TerminalTarget.VmShell, mut cmds, mut out_cmds)
+        },
+        .CloseDetail => close_active_detail(mut s, mut out_cmds),
+        .ToggleDetailExpand => {
+            if s.detail_mode == ContainerDetailMode.None { return }
+            s.detail_expanded = !s.detail_expanded
+            s.detail_dragging = false
+            s.splitter_hovered = false
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+            if s.detail_mode == ContainerDetailMode.Terminal {
+                cmds.focus(term_screen_id())
+            }
+        },
+        .DetailResizeStart => {
+            if s.detail_mode == ContainerDetailMode.None { return }
+            s.detail_dragging = true
+            s.detail_drag_start_h = effective_detail_panel_h(s)
+        },
+        .DetailResizeDrag(dy_pt) => {
+            if !s.detail_dragging || s.detail_mode == ContainerDetailMode.None { return }
+            let target_h = s.detail_drag_start_h - dy_pt.to_f64().to_f32()
+            s.detail_custom_h = clamp_detail_panel_h(target_h, s.window_h)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
+        .DetailResizeEnd => s.detail_dragging = false,
+        .DetailResizeStep(grow) => {
+            if s.detail_mode == ContainerDetailMode.None || s.detail_expanded { return }
+            let cur = effective_detail_panel_h(s)
+            let next = if grow { cur + TOK_SPACE_XXL } else { cur - TOK_SPACE_XXL }
+            s.detail_custom_h = clamp_detail_panel_h(next, s.window_h)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
+        .DetailSplitterHover(hov) => s.splitter_hovered = hov && s.detail_mode != ContainerDetailMode.None,
+        .ClearLogs => s.logs.clear(),
+        .ExportLogs => {
+            let content = s.logs.format_export_text()
+            let base = if s.logs.container_name.is_empty() { "container" } else { s.logs.container_name }
+            s.pending_desktop_ops.push(DesktopOp.SaveLogs { default_name: base.clone(), content })
+        },
+        .TermSendBytes(bytes) => {
+            if s.term_state.connected && !bytes.is_empty() {
+                if s.term_state.snap.scroll.viewport_offset > 0u64 {
+                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
+                }
+                out_cmds.push(BackendCmd.TermInput { data: move bytes })
+            }
+        },
+        .TermScroll(delta) => s.term_state.scroll_viewport(vt.ScrollTarget.Delta(delta)),
+        .TermWheel { dy_q16, precise } => s.term_state.apply_wheel(dy_q16.to_f64().to_f32() / 16.0, precise),
+        .TermPageUp => s.term_state.scroll_viewport(vt.ScrollTarget.PageUp),
+        .TermPageDown => s.term_state.scroll_viewport(vt.ScrollTarget.PageDown),
+        .TermJumpBottom => s.term_state.scroll_viewport(vt.ScrollTarget.Bottom),
+        .TermCopyOutput => {
+            s.pending_clipboard_write = Option<str>.Some(s.term_state.plain_output())
+            let toast = s.l10n.t(s.locale, "gui.toast_term_copied")
+            set_toast(mut s, false, toast)
+        },
+        .TermCopySelectionOrOutput => {
+            let sel_txt = s.term_state.term.selected_text()
+            if !sel_txt.is_empty() {
+                s.pending_clipboard_write = Option<str>.Some(sel_txt)
+                let toast = s.l10n.t(s.locale, "gui.toast_term_sel_copied")
+                set_toast(mut s, false, toast)
+            } else {
+                s.pending_clipboard_write = Option<str>.Some(s.term_state.plain_output())
+                let toast = s.l10n.t(s.locale, "gui.toast_term_copied")
+                set_toast(mut s, false, toast)
+            }
+        },
+        .TermPaste => {
+            if s.term_state.connected {
+                if s.term_state.snap.scroll.viewport_offset > 0u64 {
+                    s.term_state.scroll_viewport(vt.ScrollTarget.Bottom)
+                }
+                s.pending_clipboard_paste = true
+            }
+        },
+        .TermPasteText(txt) => handle_term_paste_text(mut s, txt, mut cmds, mut out_cmds),
+        .TermSearchOpen => {
+            if s.detail_mode != ContainerDetailMode.Terminal { return }
+            if !s.term_state.search_open {
+                s.term_state.search_open = true
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
+            if !s.term_state.search_query.is_empty() {
+                s.term_state.refresh_search_matches(true)
+            }
+            cmds.focus(term_find_field_id())
+        },
+        .TermSearchClose => {
+            if s.term_state.search_open {
+                s.term_state.search_open = false
+                s.term_state.search_query = ""
+                s.term_state.search_matches.clear()
+                s.term_state.search_active_idx = 0u64
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+                cmds.focus(term_screen_id())
+            }
+        },
+        .TermSearchInput(q) => s.term_state.update_search(q),
+        .TermSearchNext => s.term_state.step_search(true),
+        .TermSearchPrev => s.term_state.step_search(false),
+        .TermPointerDown { button, clicks, x_q16, y_q16, mods_bits } => {
+            cmds.focus(term_screen_id())
+            let out = s.term_state.handle_pointer(
+                vt.MouseAction.Press,
+                button,
+                clicks,
+                x_q16.to_f64().to_f32() / 16.0,
+                y_q16.to_f64().to_f32() / 16.0,
+                mods_bits,
+            )
+            apply_term_pointer_outcome(mut s, move out, mut out_cmds)
+        },
+        .TermPointerMove { x_q16, y_q16, mods_bits } => {
+            let out = s.term_state.handle_pointer(
+                vt.MouseAction.Move,
+                0u8,
+                1u32,
+                x_q16.to_f64().to_f32() / 16.0,
+                y_q16.to_f64().to_f32() / 16.0,
+                mods_bits,
+            )
+            apply_term_pointer_outcome(mut s, move out, mut out_cmds)
+        },
+        .TermPointerUp { button, x_q16, y_q16, mods_bits } => {
+            let out = s.term_state.handle_pointer(
+                vt.MouseAction.Release,
+                button,
+                1u32,
+                x_q16.to_f64().to_f32() / 16.0,
+                y_q16.to_f64().to_f32() / 16.0,
+                mods_bits,
+            )
+            apply_term_pointer_outcome(mut s, move out, mut out_cmds)
+        },
+        .TermMouseWheel { up, x_q16, y_q16, mods_bits } => {
+            handle_term_mouse_wheel(mut s, up, x_q16, y_q16, mods_bits, mut out_cmds)
+        },
+        .TermFocusChanged(focused) => s.term_state.set_focused(focused),
+        .TermBellClear => {
+            s.term_state.bell_active = false
+            s.term_state.bell_deadline_ns = 0u64
+            s.term_state.bell_armed = false
+        },
+        .CancelPasteGuard => {
+            s.pending_paste_guard = Option<PendingPasteGuard>.None
+            if s.detail_mode == ContainerDetailMode.Terminal {
+                cmds.focus(term_screen_id())
+            }
+        },
+        .ConfirmPasteGuard => exec_confirm_paste_guard(mut s, mut cmds, mut out_cmds),
+        _ => (),
+    }
+}

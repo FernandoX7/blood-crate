@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn focus_active_search_bar(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
+    if s.detail_expanded {
+        s.detail_expanded = false
+        sync_terminal_grid_for_state(mut s, mut out_cmds)
+    }
+    if search_field_id_for_view(s.tab, s.storage_sub_tab) is .Some(fid) {
+        cmds.focus(fid)
+    }
+}
+
+pub fn update_containers_and_search(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .SelectContainer(cid) => s.selected_container_id = cid,
+        .ContainerSearchInput(txt) => s.container_search = txt,
+        .ContainerSearchClear => s.container_search = "",
+        .MachineSearchInput(txt) => s.machine_search = txt,
+        .MachineSearchClear => s.machine_search = "",
+        .ImageSearchInput(txt) => s.image_search = txt,
+        .ImageSearchClear => s.image_search = "",
+        .VolumeSearchInput(txt) => s.volume_search = txt,
+        .VolumeSearchClear => s.volume_search = "",
+        .FocusSearchBar => focus_active_search_bar(mut s, mut cmds, mut out_cmds),
+        .FocusSearchOrTermFind => {
+            if s.detail_mode == ContainerDetailMode.Terminal && s.term_state.open {
+                update_terminal_and_detail(mut s, GuiMsg.TermSearchOpen, mut cmds, mut out_cmds)
+            } else {
+                focus_active_search_bar(mut s, mut cmds, mut out_cmds)
+            }
+        },
+        .ContainerAct { id, op } => {
+            if op == ContainerOp.Delete {
+                let target = ConfirmDeleteTarget.Container { id: id.clone(), name: find_container_name(s, id) }
+                update_settings_and_overlays(mut s, GuiMsg.RequestDelete(move target), mut cmds, mut out_cmds)
+            } else {
+                out_cmds.push(BackendCmd.ContainerAction { id, op })
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn update_machines(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .SelectMachine(name) => s.selected_machine_name = name,
+        .MachineAct { name, op } => {
+            if op == MachineOp.Delete {
+                update_settings_and_overlays(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name }), mut cmds, mut out_cmds)
+            } else {
+                out_cmds.push(BackendCmd.MachineAction { name, op })
+            }
+        },
+        .CreateNameInput(txt) => s.create_name_input = txt,
+        .CreateDistroSelect(ix) => s.create_distro_idx = ix,
+        .CreateMachineSubmit => {
+            if !s.snap.telemetry.connected { return }
+            let clean = s.create_name_input.trim()
+            if clean.is_empty() {
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
+            } else {
+                let distro = distro_from_index(s.create_distro_idx)
+                s.create_name_input = ""
+                out_cmds.push(BackendCmd.MachineCreate { name: clean, distro, cpus: 2u32, memory_mib: 1024u64 })
+            }
+        },
+        .CloneTargetInput(txt) => s.clone_target_input = txt,
+        .CloneMachineSubmit => {
+            if machine_is_running(s, s.selected_machine_name) { return }
+            let clean = s.clone_target_input.trim()
+            if clean.is_empty() || s.selected_machine_name.is_empty() {
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
+            } else {
+                s.clone_target_input = ""
+                out_cmds.push(BackendCmd.MachineClone { source: s.selected_machine_name.clone(), target: clean })
+            }
+        },
+        .SnapNameInput(txt) => s.snap_name_input = txt,
+        .SnapCreateSubmit => {
+            if machine_is_running(s, s.selected_machine_name) { return }
+            let clean = s.snap_name_input.trim()
+            if clean.is_empty() || s.selected_machine_name.is_empty() {
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
+            } else {
+                s.snap_name_input = ""
+                out_cmds.push(BackendCmd.MachineSnapshotCreate { name: s.selected_machine_name.clone(), snapshot: clean })
+            }
+        },
+        .SnapRestore { name, snapshot } => {
+            if !machine_is_running(s, name) && !name.is_empty() && !snapshot.is_empty() {
+                out_cmds.push(BackendCmd.MachineSnapshotRestore { name, snapshot })
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
+    if s.confirm_delete is .Some(_) {
+        s.confirm_delete = Option<ConfirmDeleteTarget>.None
+    } else if s.pending_paste_guard is .Some(_) {
+        s.pending_paste_guard = Option<PendingPasteGuard>.None
+        if s.detail_mode == ContainerDetailMode.Terminal {
+            cmds.focus(term_screen_id())
+        }
+    } else if s.term_state.search_open {
+        update_terminal_and_detail(mut s, GuiMsg.TermSearchClose, mut cmds, mut out_cmds)
+    } else if s.ctx_menu.menu.open {
+        close_context_menu(mut s.ctx_menu)
+    } else if s.lang_menu_open {
+        s.lang_menu_open = false
+    } else if s.detail_mode != ContainerDetailMode.None && s.detail_expanded {
+        s.detail_expanded = false
+        s.detail_dragging = false
+        s.splitter_hovered = false
+        sync_terminal_grid_for_state(mut s, mut out_cmds)
+    } else if s.detail_mode != ContainerDetailMode.None {
+        close_active_detail(mut s, mut out_cmds)
+    } else if s.toast.visible {
+        clear_toast(mut s)
+    } else if s.tab == GuiTab.Containers && !s.container_search.is_empty() {
+        s.container_search = ""
+    } else if s.tab == GuiTab.Machines && !s.machine_search.is_empty() {
+        s.machine_search = ""
+    } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 1u64 && !s.image_search.is_empty() {
+        s.image_search = ""
+    } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 2u64 && !s.volume_search.is_empty() {
+        s.volume_search = ""
+    } else if !s.container_search.is_empty() {
+        s.container_search = ""
+    }
+}
+
+pub fn handle_window_resize(mut s: AppState, w: u64, h: u64, mut out_cmds: Vec<BackendCmd>) {
+    if w < 100u64 || h < 100u64 { return }
+    let next_w = w.to_f64().to_f32()
+    let next_h = h.to_f64().to_f32()
+    let size_changed = (next_w - s.window_w).abs() > 0.5 || (next_h - s.window_h).abs() > 0.5
+    s.window_w = next_w
+    s.window_h = next_h
+    if size_changed {
+        close_context_menu(mut s.ctx_menu)
+        tooltip_reset(mut s.tooltip)
+        if s.detail_custom_h > TOK_SPACE_NONE {
+            s.detail_custom_h = clamp_detail_panel_h(s.detail_custom_h, s.window_h)
+        }
+        sync_terminal_grid_for_state(mut s, mut out_cmds)
+    }
+}
+
+priv fn update_overlays_and_desktop(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .TooltipEnter { target_id, text, x, y, w, h } => {
+            if !s.ctx_menu.menu.open && s.confirm_delete is .None && s.pending_paste_guard is .None {
+                let anchor = ui.Rect.new(x.to_f64().to_f32(), y.to_f64().to_f32(), w.to_f64().to_f32(), h.to_f64().to_f32())
+                tooltip_on_enter(mut s.tooltip, target_id, text, anchor, mut cmds)
+            }
+        },
+        .TooltipLeave { target_id } => tooltip_on_leave(mut s.tooltip, target_id, mut cmds),
+        .TooltipTimer { gen } => tooltip_on_timer(mut s.tooltip, gen),
+        .OpenContextMenu { target, x, y } => {
+            s.lang_menu_open = false
+            tooltip_reset(mut s.tooltip)
+            open_context_menu(mut s.ctx_menu, move target, x, y)
+        },
+        .CloseContextMenu => close_context_menu(mut s.ctx_menu),
+        .ContextMenuMoveNext => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 0u8),
+        .ContextMenuMovePrev => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 1u8),
+        .ContextMenuMoveFirst => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 2u8),
+        .ContextMenuMoveLast => context_menu_nav(mut s.ctx_menu, s.locale, s.l10n, 3u8),
+        .ContextMenuActivateHighlighted => {
+            let act_opt = context_menu_activate_highlighted(s.ctx_menu, s.locale, s.l10n)
+            close_context_menu(mut s.ctx_menu)
+            if move act_opt is .Some(act) {
+                update_app(mut s, move act, mut cmds, mut out_cmds)
+            }
+        },
+        .ContextMenuPick(idx) => {
+            let act_opt = context_menu_pick_msg(s.ctx_menu, s.locale, s.l10n, idx)
+            close_context_menu(mut s.ctx_menu)
+            if move act_opt is .Some(act) {
+                update_app(mut s, move act, mut cmds, mut out_cmds)
+            }
+        },
+        .CopyText(txt) => {
+            if !txt.is_empty() {
+                s.pending_clipboard_write = Option<str>.Some(txt)
+                let toast = s.l10n.t(s.locale, "gui.toast_copied")
+                set_toast(mut s, false, toast)
+            }
+        },
+        .RequestDelete(target) => {
+            if can_request_delete(s, target) {
+                s.lang_menu_open = false
+                close_context_menu(mut s.ctx_menu)
+                tooltip_reset(mut s.tooltip)
+                s.confirm_delete = Option<ConfirmDeleteTarget>.Some(move target)
+                cmds.focus(confirm_cancel_btn_id())
+            }
+        },
+        .CancelDelete => s.confirm_delete = Option<ConfirmDeleteTarget>.None,
+        .ConfirmDelete => exec_confirm_delete(mut s, mut out_cmds),
+        .RevealPath { path, fallback_dir } => {
+            s.pending_desktop_ops.push(DesktopOp.RevealFile { path, fallback_dir })
+        },
+        .RevealMachineDisk(name) => {
+            let disk = resolve_machine_disk_path(s.data_root_dir, name)
+            let fallback = if s.data_root_dir.is_empty() { "" } else { std.path.join(s.data_root_dir, "machines") }
+            s.pending_desktop_ops.push(DesktopOp.RevealFile { path: disk, fallback_dir: fallback })
+        },
+        .RevealDataDir => {
+            s.pending_desktop_ops.push(DesktopOp.RevealFile { path: s.data_root_dir.clone(), fallback_dir: "" })
+        },
+        .RevealDaemonLog => {
+            s.pending_desktop_ops.push(DesktopOp.RevealFile {
+                path: s.daemon_log_path.clone(),
+                fallback_dir: s.data_root_dir.clone(),
+            })
+        },
+        _ => (),
+    }
+}
+
+pub fn update_settings_and_overlays(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .SelectTab(t) => {
+            let changed = t != s.tab
+            s.tab = t
+            s.lang_menu_open = false
+            s.confirm_delete = Option<ConfirmDeleteTarget>.None
+            s.pending_paste_guard = Option<PendingPasteGuard>.None
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            s.detail_dragging = false
+            s.splitter_hovered = false
+            if changed && s.detail_expanded {
+                s.detail_expanded = false
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
+            if changed && t == GuiTab.Storage {
+                out_cmds.push(BackendCmd.RefreshAll)
+            }
+        },
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            sync_terminal_grid_for_state(mut s, mut out_cmds)
+        },
+        .SelectStorageSub(ix) => {
+            s.storage_sub_tab = ix
+            close_context_menu(mut s.ctx_menu)
+        },
+        .SetThemePref(pref) => {
+            s.theme_pref = pref
+            let next = resolve_theme_mode(pref, s.system_is_dark)
+            if next != s.theme {
+                s.theme = next
+                s.term_state.sync_theme(next)
+            }
+        },
+        .ToggleLangMenu => s.lang_menu_open = !s.lang_menu_open,
+        .SetLocalePref(pref) => {
+            s.locale_pref = pref
+            s.lang_menu_open = false
+            let next = resolve_locale(pref, s.system_locale)
+            if next != s.locale {
+                s.locale = next
+                s.menubar_dirty = true
+                s.updater.app_menu_dirty = true
+            }
+        },
+        .CompactStorage => {
+            if !s.compacting && s.snap.telemetry.connected {
+                s.compacting = true
+                out_cmds.push(BackendCmd.RunCompact { target: "all" })
+            }
+        },
+        .StartRuntime => {
+            if !s.bootstrapping {
+                s.bootstrapping = true
+                s.bootstrap_stage_key = "gui.bootstrap_stage_starting"
+                out_cmds.push(BackendCmd.StartRuntime)
+            }
+        },
+        .StopRuntime => out_cmds.push(BackendCmd.StopRuntime),
+        .RestartVm => out_cmds.push(BackendCmd.RestartVm),
+        .ToggleClipboard => {
+            let next = !s.snap.telemetry.clipboard_enabled
+            s.snap.telemetry.clipboard_enabled = next
+            out_cmds.push(BackendCmd.SetClipboard { enabled: next })
+        },
+        .ToggleRosetta => {
+            let next = !s.snap.telemetry.rosetta_configured
+            s.snap.telemetry.rosetta_configured = next
+            if s.snap.telemetry.vm_running {
+                s.snap.telemetry.rosetta_restart_required = next != s.snap.telemetry.rosetta_enabled
+            }
+            out_cmds.push(BackendCmd.SetRosetta { enabled: next, restart: false })
+        },
+        .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
+        .CheckForUpdates => request_update_check(mut s),
+        .ToggleAutoUpdates => toggle_auto_update_checks(mut s),
+        .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
+        .EscapeKey => handle_escape_key(mut s, mut cmds, mut out_cmds),
+        .WindowResized { w, h } => handle_window_resize(mut s, w, h, mut out_cmds),
+        .WindowChanged { w, h, focused } => {
+            handle_window_resize(mut s, w, h, mut out_cmds)
+            if s.detail_mode == ContainerDetailMode.Terminal && s.term_state.open {
+                s.term_state.set_focused(focused)
+            }
+        },
+        .BackendWake | .MenuBarWake | .UpdaterWake => (),
+        .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },
+        .DismissToast => clear_toast(mut s),
+        .SmokeQuit | .QuitApp => cmds.quit(),
+        other => update_overlays_and_desktop(mut s, move other, mut cmds, mut out_cmds),
+    }
+}

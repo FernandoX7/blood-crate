@@ -103,6 +103,13 @@ pub struct ThemePalette {
     pub term_ansi_13: ui.Color,
     pub term_ansi_14: ui.Color,
     pub term_ansi_15: ui.Color,
+    pub term_selection_bg: ui.Color,
+    pub term_match_bg: ui.Color,
+    pub term_match_active_bg: ui.Color,
+    pub term_match_active_fg: ui.Color,
+    pub term_bell_bg: ui.Color,
+    pub term_link_accent: ui.Color,
+    pub term_search_bg: ui.Color,
 }
 
 pub fn dark_palette() -> ThemePalette {
@@ -194,6 +201,13 @@ pub fn dark_palette() -> ThemePalette {
         term_ansi_13: ui.Color.srgb(216u8, 180u8, 254u8, 1.0),
         term_ansi_14: ui.Color.srgb(125u8, 211u8, 252u8, 1.0),
         term_ansi_15: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
+        term_selection_bg: ui.Color.srgb(56u8, 189u8, 248u8, 0.2588),
+        term_match_bg: ui.Color.srgb(251u8, 191u8, 36u8, 0.2196),
+        term_match_active_bg: ui.Color.srgb(245u8, 158u8, 11u8, 0.6),
+        term_match_active_fg: ui.Color.srgb(12u8, 14u8, 19u8, 1.0),
+        term_bell_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.0863),
+        term_link_accent: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
+        term_search_bg: ui.Color.srgb(21u8, 25u8, 34u8, 1.0),
     }
 }
 
@@ -286,6 +300,13 @@ pub fn light_palette() -> ThemePalette {
         term_ansi_13: ui.Color.srgb(216u8, 180u8, 254u8, 1.0),
         term_ansi_14: ui.Color.srgb(125u8, 211u8, 252u8, 1.0),
         term_ansi_15: ui.Color.srgb(248u8, 250u8, 252u8, 1.0),
+        term_selection_bg: ui.Color.srgb(56u8, 189u8, 248u8, 0.2902),
+        term_match_bg: ui.Color.srgb(251u8, 191u8, 36u8, 0.2588),
+        term_match_active_bg: ui.Color.srgb(245u8, 158u8, 11u8, 0.651),
+        term_match_active_fg: ui.Color.srgb(12u8, 14u8, 19u8, 1.0),
+        term_bell_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.1098),
+        term_link_accent: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
+        term_search_bg: ui.Color.srgb(27u8, 32u8, 43u8, 1.0),
     }
 }
 
@@ -412,6 +433,14 @@ pub const TOK_TERM_CHAR_ADVANCE_PT: f32 = 7.2
 pub const TOK_TERM_CHROME_OVERHEAD_PT: f32 = 84.0
 pub const TOK_TERM_HEIGHT_RATIO: f32 = 0.38
 pub const TOK_TERM_UNDERLINE_H: f32 = 1.0
+pub const TOK_TERM_UNDERLINE_DOT_W: f32 = 1.5
+pub const TOK_TERM_UNDERLINE_DOT_STEP: f32 = 3.5
+pub const TOK_TERM_UNDERLINE_DASH_W: f32 = 4.0
+pub const TOK_TERM_UNDERLINE_DASH_STEP: f32 = 6.5
+pub const TOK_TERM_UNDERLINE_CURL_STEP: f32 = 2.0
+pub const TOK_TERM_UNDERLINE_CURL_AMP: f32 = 1.5
+pub const TOK_TERM_SEARCH_W: f32 = 216.0
+pub const TOK_PASTE_PREVIEW_MAX_H: f32 = 120.0
 pub const TOK_TERM_CURSOR_BAR_W: f32 = 2.0
 pub const TOK_SNAP_LIST_MAX_H: f32 = 156.0
 pub const TOK_SHADOW_CARD_BLUR: f32 = 10.0
@@ -443,3 +472,4 @@ pub const TOK_POLL_IDLE_MS: u64 = 4000u64
 pub const TOK_TOAST_TTL_MS: u64 = 4000u64
 pub const TOK_TOOLTIP_OPEN_DELAY_MS: u64 = 450u64
 pub const TOK_TOOLTIP_COOLDOWN_MS: u64 = 300u64
+pub const TOK_TERM_BELL_MS: u64 = 140u64

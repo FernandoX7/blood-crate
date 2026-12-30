@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn emit_toast_ev(
+    ev_sink: std.sync.Sink<BackendEvent>,
+    wake_fd: i32,
+    is_err: bool,
+    key: str,
+    detail: str,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    emit_backend_event(ev_sink, wake_fd, BackendEvent.Toast { is_err, key: key.clone(), detail: detail.clone() })
+}
+
+priv fn run_http_toast_mutation(
+    cfg: BackendConfig,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    method: str,
+    path: str,
+    body: [u8],
+    timeout_ms: u64,
+    ok_min: u16,
+    ok_max: u16,
+    ok_key: str,
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match gui_http_request(cfg.docker_sock, method, path, body, timeout_ms) {
+        .Ok(r) => if r.status >= ok_min && r.status <= ok_max {
+            emit_toast_ev(ev_sink, cfg.wake_write_fd, false, ok_key, "")
+        } else {
+            emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", extract_err_detail(r))
+        },
+        .Err(e) => emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", e),
+    }
+}
+
+priv fn json_single_str(field: str, value: str) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(field, value)
+    w.end_object()
+    w.finish_bytes()
+}
+
+priv fn exec_start_runtime_mutation(
+    cfg: BackendConfig,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    mut last_snap: DashboardSnapshot,
+    stop_flag: std.sync.Atomic<bool>,
+) -> bool needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match handle_start_runtime(cfg, ev_sink, mut last_snap, stop_flag) {
+        .Ok(ran_boot) => {
+            let k = if ran_boot { "gui.toast_bootstrap_ready" } else { "gui.toast_ok" }
+            emit_toast_ev(ev_sink, cfg.wake_write_fd, false, k, "")
+            false
+        },
+        .Err(d) => {
+            if d.starts_with("bootstrap:") && d.len() > 10u64 {
+                emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_bootstrap_failed", d[10u64..d.len()].clone())
+            } else {
+                emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", d)
+            }
+            true
+        },
+    }
+}
+
+priv fn exec_machine_mutation(
+    cfg: BackendConfig,
+    cmd: BackendCmd,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match cmd {
+        .MachineCreate { name, distro, cpus, memory_mib } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("name", name)
+            w.field_str("distro", distro)
+            w.field_u64("cpus", cpus.to_u64())
+            w.field_u64("memory_mib", memory_mib)
+            w.end_object()
+            let body = w.finish_bytes()
+            run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/machines", body.view_of(), 60000u64, 200u16, 201u16, "gui.toast_ok")
+        },
+        .MachineAction { name, op } => {
+            let (m, path): (str, str) = match op {
+                .Start => ("POST", "/_bloodcrate/machines/$name/start"),
+                .Stop => ("POST", "/_bloodcrate/machines/$name/stop"),
+                .Delete => ("DELETE", "/_bloodcrate/machines/$name"),
+            }
+            run_http_toast_mutation(cfg, ev_sink, m, path, b"", 30000u64, 200u16, 200u16, "gui.toast_ok")
+        },
+        .MachineClone { source, target } => {
+            let body = json_single_str("target", target)
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/machines/$source/clone", body.view_of(), 30000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.MachineCloned {
+                        source: source.clone(),
+                        target: target.clone(),
+                    })
+                } else {
+                    emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", extract_err_detail(r))
+                },
+                .Err(e) => emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", e),
+            }
+        },
+        .MachineSnapshotCreate { name, snapshot } => {
+            let body = json_single_str("snapshot", snapshot)
+            run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/machines/$name/snapshots", body.view_of(), 30000u64, 200u16, 200u16, "gui.toast_ok")
+        },
+        .MachineSnapshotRestore { name, snapshot } => {
+            let body = json_single_str("snapshot", snapshot)
+            run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/machines/$name/snapshots/restore", body.view_of(), 30000u64, 200u16, 200u16, "gui.toast_ok")
+        },
+        .MachineSnapshotDelete { name, snapshot } => {
+            run_http_toast_mutation(cfg, ev_sink, "DELETE", "/_bloodcrate/machines/$name/snapshots/$snapshot", b"", 15000u64, 200u16, 200u16, "gui.toast_ok")
+        },
+        _ => (),
+    }
+}
+
+priv fn exec_storage_mutation(
+    cfg: BackendConfig,
+    cmd: BackendCmd,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match cmd {
+        .ImageDelete { id } => {
+            run_http_toast_mutation(cfg, ev_sink, "DELETE", "/images/$id?force=1", b"", 20000u64, 200u16, 200u16, "gui.toast_ok")
+        },
+        .VolumeDelete { name } => {
+            run_http_toast_mutation(cfg, ev_sink, "DELETE", "/volumes/$name", b"", 15000u64, 200u16, 204u16, "gui.toast_ok")
+        },
+        .RunCompact { target } => {
+            let body = json_single_str("target", target)
+            match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/compact", body.view_of(), 120000u64) {
+                .Ok(r) => if r.status == 200u16 {
+                    let cur = std.json.Cursor.new(r.body.view_of())
+                    let rec = (try cur.u64_or("total_reclaimed_bytes", 0u64)).ok() ?? 0u64
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                        ok: true,
+                        reclaimed_bytes: rec,
+                        err_detail: "",
+                    })
+                } else {
+                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                        ok: false,
+                        reclaimed_bytes: 0u64,
+                        err_detail: extract_err_detail(r),
+                    })
+                },
+                .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.CompactDone {
+                    ok: false,
+                    reclaimed_bytes: 0u64,
+                    err_detail: e,
+                }),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn exec_settings_mutation(
+    cfg: BackendConfig,
+    cmd: BackendCmd,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    match cmd {
+        .SetClipboard { enabled } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", enabled)
+            w.end_object()
+            let body = w.finish_bytes()
+            let key = if enabled { "gui.toast_clipboard_on" } else { "gui.toast_clipboard_off" }
+            run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/clipboard", body.view_of(), 5000u64, 200u16, 200u16, key)
+        },
+        .SetRosetta { enabled, restart } => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("enabled", enabled)
+            w.field_bool("restart", restart)
+            w.end_object()
+            let body = w.finish_bytes()
+            run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/rosetta", body.view_of(), 25000u64, 200u16, 200u16, "gui.toast_rosetta_updated")
+        },
+        .SetupSshConfig => {
+            let snap = fetch_dashboard_snapshot(cfg, false, DashboardSnapshot {})
+            match install_ssh_config(cfg, snap.machines.view_of()) {
+                .Ok(()) => emit_toast_ev(ev_sink, cfg.wake_write_fd, false, "gui.toast_ssh_ready", ""),
+                .Err(e) => emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "gui.toast_failed", e),
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn exec_backend_mutation(
+    config: BackendConfig,
+    cmd: BackendCmd,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    mut last_snap: DashboardSnapshot,
+    stop_flag: std.sync.Atomic<bool>,
+) -> bool needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Process,
+    bloodcrate_sys_darwin.DarwinNative,
+} {
+    let cfg = config
+    match cmd {
+        .StartRuntime => return exec_start_runtime_mutation(cfg, ev_sink, mut last_snap, stop_flag),
+        .StopRuntime => run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/vm/stop", b"", 15000u64, 200u16, 200u16, "gui.toast_ok"),
+        .RestartVm => run_http_toast_mutation(cfg, ev_sink, "POST", "/_bloodcrate/vm/restart", b"", 25000u64, 200u16, 200u16, "gui.toast_ok"),
+        .ContainerAction { id, op } => {
+            let (m, path): (str, str) = match op {
+                .Start => ("POST", "/containers/$id/start"),
+                .Stop => ("POST", "/containers/$id/stop?t=3"),
+                .Restart => ("POST", "/containers/$id/restart?t=3"),
+                .Delete => ("DELETE", "/containers/$id?force=1"),
+            }
+            run_http_toast_mutation(cfg, ev_sink, m, path, b"", 20000u64, 200u16, 399u16, "gui.toast_ok")
+        },
+        .MachineCreate { .. } | .MachineAction { .. } | .MachineClone { .. }
+        | .MachineSnapshotCreate { .. } | .MachineSnapshotRestore { .. }
+        | .MachineSnapshotDelete { .. } => exec_machine_mutation(cfg, cmd, ev_sink),
+        .ImageDelete { .. } | .VolumeDelete { .. } | .RunCompact { .. } => exec_storage_mutation(cfg, cmd, ev_sink),
+        .SetClipboard { .. } | .SetRosetta { .. } | .SetupSshConfig => exec_settings_mutation(cfg, cmd, ev_sink),
+        _ => return false,
+    }
+    true
+}

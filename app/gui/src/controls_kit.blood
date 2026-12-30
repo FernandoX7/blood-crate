@@ -370,10 +370,12 @@ pub fn draw_hud_overlays(
     mut cursor: HoverCursorSink,
 ) {
     let show_confirm = state.confirm_delete is .Some(_)
-    let show_ctx = !show_confirm && state.ctx_menu.menu.open
-    let show_tip = !show_confirm && !show_ctx && state.tooltip.sm.is_visible() && !state.tooltip.text.is_empty()
+    let show_paste = !show_confirm && (state.pending_paste_guard is .Some(_))
+    let show_modal = show_confirm || show_paste
+    let show_ctx = !show_modal && state.ctx_menu.menu.open
+    let show_tip = !show_modal && !show_ctx && state.tooltip.sm.is_visible() && !state.tooltip.text.is_empty()
     let show_toast = state.toast.visible
-    if !show_confirm && !show_ctx && !show_tip && !show_toast {
+    if !show_modal && !show_ctx && !show_tip && !show_toast {
         return
     }
     let hud_st = v.style(ui.Style {
@@ -446,6 +448,9 @@ pub fn draw_hud_overlays(
         }
         if show_confirm {
             draw_confirm_dialog_overlay(mut v, state, pal, mut cursor)
+        }
+        if show_paste {
+            draw_paste_guard_overlay(mut v, state, pal, mut cursor)
         }
     }
 }

@@ -26,6 +26,15 @@ Lock {
       path: "pkg/decimal"
     }
     LockedDep {
+      name: "fuzzy"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:9b1da89e8ab1cf56b0e166590a424734f07b3bafb26c4a55d5375e49a6de2237"
+      path: "pkg/fuzzy"
+    }
+    LockedDep {
       name: "gpu"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -130,6 +139,16 @@ Lock {
       commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
       hash: "blake3:03a9a861fa9041a69aee4f439762f7b5bbb8444fdbf477a6d15b9d01f0764974"
       path: "pkg/ui/authority"
+    }
+    LockedDep {
+      name: "ui.desktop"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e4e07d8590da911b14f8192064170dc51ec9303924499fd6263daef58aa12a50"
+      path: "pkg/ui/desktop"
+      allow_ffi: true
     }
     LockedDep {
       name: "ui.doc"

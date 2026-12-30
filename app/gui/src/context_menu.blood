@@ -70,6 +70,7 @@ pub fn build_context_menu_spec(
             if !dns_host.is_empty() {
                 push_ctx_action(mut spec, "copy_dns", l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
             }
+            push_ctx_action(mut spec, "reveal_disk", l10n.t(loc, "gui.ctx_reveal_disk"), "folder", false, false)
             push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", running, true)
         },
@@ -89,6 +90,13 @@ pub fn build_context_menu_spec(
             push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_snapshot_name"), "doc.on.doc", false, false)
             push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", machine_running, true)
+        },
+        .LogsDrawer => {
+            push_ctx_action(mut spec, "export_logs", l10n.t(loc, "gui.tip_export_logs"), "square.and.arrow.up", false, false)
+            push_ctx_action(mut spec, "clear_logs", l10n.t(loc, "gui.tip_clear_logs"), "trash", false, false)
+        },
+        .StorageDisk { .. } => {
+            push_ctx_action(mut spec, "reveal_disk", l10n.t(loc, "gui.ctx_reveal_disk"), "folder", false, false)
         },
     }
     spec
@@ -136,6 +144,8 @@ pub fn resolve_context_menu_action(
                 Option<GuiMsg>.Some(GuiMsg.CopyText("bcrate ssh $name"))
             } else if action_id == "copy_dns" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(dns_host.clone()))
+            } else if action_id == "reveal_disk" {
+                Option<GuiMsg>.Some(GuiMsg.RevealMachineDisk(name.clone()))
             } else if action_id == "delete" && !running {
                 Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Machine { name: name.clone() }))
             } else {
@@ -172,6 +182,22 @@ pub fn resolve_context_menu_action(
                     machine_name: machine_name.clone(),
                     snapshot_name: snapshot_name.clone(),
                 }))
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .LogsDrawer => {
+            if action_id == "export_logs" {
+                Option<GuiMsg>.Some(GuiMsg.ExportLogs)
+            } else if action_id == "clear_logs" {
+                Option<GuiMsg>.Some(GuiMsg.ClearLogs)
+            } else {
+                Option<GuiMsg>.None
+            }
+        },
+        .StorageDisk { path, fallback_dir } => {
+            if action_id == "reveal_disk" {
+                Option<GuiMsg>.Some(GuiMsg.RevealPath { path: path.clone(), fallback_dir: fallback_dir.clone() })
             } else {
                 Option<GuiMsg>.None
             }

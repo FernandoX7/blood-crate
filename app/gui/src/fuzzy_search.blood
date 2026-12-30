@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct SearchBarSpec {
+    pub well_key: str,
+    pub field_key: str,
+    pub query: str,
+    pub placeholder: str,
+    pub a11y_label: str,
+    pub shown: u64,
+    pub total: u64,
+    pub fixed_w: f32 = TOK_SPACE_NONE,
+}
+
+priv fn identity_indices(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        out.push(i)
+    }
+    out
+}
+
+priv fn rank_search_lines(lines: [str], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(lines.len())
+    }
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let ranked = m.rank_lines(q, lines, 0u64, fuzzy.QueryMode.Fuzzy)
+    let out: Vec<u64> = Vec.with_capacity<u64>(ranked.len())
+    for hit in ranked {
+        if hit.index < lines.len() {
+            out.push(hit.index)
+        }
+    }
+    out
+}
+
+priv fn push_search_field(mut buf: std.bytes.Bytes, part: str) {
+    if part.is_empty() {
+        return
+    }
+    if !buf.is_empty() {
+        buf.push_byte(32u8)
+    }
+    buf.push_str(part)
+}
+
+priv fn finish_search_buf(move buf: std.bytes.Bytes) -> str {
+    (try std.bytes.Bytes.into_str(move buf)).ok() ?? ""
+}
+
+priv fn container_search_haystack(c: ContainerItem) -> str {
+    let buf = std.bytes.Bytes.new()
+    push_search_field(mut buf, c.name)
+    push_search_field(mut buf, c.image)
+    push_search_field(mut buf, c.state)
+    push_search_field(mut buf, c.dns_host)
+    push_search_field(mut buf, c.short_id)
+    finish_search_buf(move buf)
+}
+
+pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() {
+        return true
+    }
+    let hay = container_search_haystack(c)
+    let lines: [str; 1] = [hay]
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    !m.rank_lines(q, lines, 1u64, fuzzy.QueryMode.Fuzzy).is_empty()
+}
+
+pub fn rank_containers_fuzzy(items: [ContainerItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    if items.len() == 1u64 {
+        return if container_matches_filter(items[0u64], q) { [0u64] } else { [] }
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for c in items {
+        lines.push(container_search_haystack(c))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
+pub fn rank_machines_fuzzy(items: [MachineItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for m in items {
+        let buf = std.bytes.Bytes.new()
+        push_search_field(mut buf, m.name)
+        push_search_field(mut buf, m.distro)
+        push_search_field(mut buf, m.guest_ip)
+        push_search_field(mut buf, m.dns_host)
+        push_search_field(mut buf, if m.running { "running" } else { "stopped" })
+        lines.push(finish_search_buf(move buf))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
+pub fn rank_images_fuzzy(items: [ImageItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for img in items {
+        let arch = if img.arch.is_empty() { "" } else { normalize_image_arch(img.arch) }
+        let buf = std.bytes.Bytes.new()
+        push_search_field(mut buf, "${img.repo}:${img.tag}")
+        push_search_field(mut buf, img.short_id)
+        push_search_field(mut buf, arch)
+        lines.push(finish_search_buf(move buf))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
+pub fn rank_volumes_fuzzy(items: [VolumeItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for vol in items {
+        let buf = std.bytes.Bytes.new()
+        push_search_field(mut buf, vol.name)
+        push_search_field(mut buf, vol.driver)
+        push_search_field(mut buf, vol.mountpoint)
+        lines.push(finish_search_buf(move buf))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
+pub fn search_field_id_for_view(tab: GuiTab, storage_sub_tab: u64) -> Option<ui.Id> {
+    let body = app_root_id().child("main").child("body")
+    match tab {
+        .Containers => Option<ui.Id>.Some(body.child("c_filter").child("c_search")),
+        .Machines => Option<ui.Id>.Some(body.child("m_hdr").child("m_rhs").child("m_filter").child("m_search")),
+        .Storage => if storage_sub_tab == 1u64 {
+            Option<ui.Id>.Some(body.child("img_filter").child("img_search"))
+        } else if storage_sub_tab == 2u64 {
+            Option<ui.Id>.Some(body.child("vol_filter").child("vol_search"))
+        } else {
+            Option<ui.Id>.None
+        },
+        .Settings => Option<ui.Id>.None,
+    }
+}
+
+pub fn draw_resource_search_bar(
+    mut v: ui.View<GuiMsg>,
+    spec: SearchBarSpec,
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+    on_input: (move str) -> GuiMsg,
+    move on_clear: GuiMsg,
+) {
+    let well_st = search_well_style(mut v, pal)
+    let fld_st = search_inner_field_style(mut v, pal)
+    let q = spec.query.trim()
+    let bar_w = if spec.fixed_w > TOK_SPACE_NONE {
+        ui.Sizing.Fixed { pt: spec.fixed_w }
+    } else {
+        ui.Sizing.Fill
+    }
+    let filter_box = ui.Box {
+        style: well_st,
+        w: bar_w,
+        h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT },
+        gap: TOK_SPACE_SM,
+        align: ui.Align.Center,
+    }
+    v.row(spec.well_key, filter_box) { mut v =>
+        v.system_symbol("ic", "magnifyingglass", TOK_ICON_SIZE_SM, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+        v.decorative()
+        v.field(
+            spec.field_key,
+            spec.placeholder,
+            spec.query,
+            ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: fld_st },
+            on_input,
+        )
+        v.describe_label(spec.a11y_label)
+        if !q.is_empty() {
+            let filt_lbl = l10n.t_args(loc, "gui.containers_filter_count", [
+                bloodcrate_l10n.arg("shown", "${spec.shown}"),
+                bloodcrate_l10n.arg("total", "${spec.total}"),
+            ])
+            draw_section_count(mut v, "f_cnt", filt_lbl, pal)
+            draw_square_icon_btn(
+                mut v,
+                "clr",
+                IconBtnSpec {
+                    symbol: "xmark.circle.fill",
+                    a11y: l10n.t(loc, "gui.a11y_clear_search"),
+                    tooltip: l10n.t(loc, "gui.tip_clear_search"),
+                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                },
+                pal,
+                move on_clear,
+                mut cursor,
+            )
+        }
+    }
+}

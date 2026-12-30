@@ -1,39 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
-    if needle.is_empty() { return true }
-    let hb: [u8] = hay
-    let nb: [u8] = needle
-    let hn = hb.len()
-    let nn = nb.len()
-    if nn > hn { return false }
-    let limit = hn - nn
-    for i in 0u64..=limit {
-        let matched = for j in 0u64..nn {
-            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
-                break false
-            }
-        } else { true }
-        if matched { return true }
-    }
-    false
-}
-
-pub fn container_matches_filter(c: ContainerItem, query: str) -> bool {
-    let q = query.trim()
-    if q.is_empty() { return true }
-    contains_ignore_ascii_case(c.name, q)
-        || contains_ignore_ascii_case(c.image, q)
-        || contains_ignore_ascii_case(c.state, q)
-        || contains_ignore_ascii_case(c.dns_host, q)
-        || contains_ignore_ascii_case(c.short_id, q)
-}
-
 priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, detail: str) -> str {
     if detail == "connect" { return l10n.t(loc, "cli.err_shell_connect") }
     if detail == "send" { return l10n.t(loc, "cli.err_shell_send") }
@@ -91,6 +58,9 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                 s.l10n.t1(loc, key, "detail", localize_gui_err_detail(loc, s.l10n, detail))
             }
             set_toast(mut s, is_err, txt)
+            if !is_err && key == "gui.toast_bootstrap_ready" {
+                queue_background_notification(mut s, "gui.notif_bootstrap_title", txt, "bc.bootstrap")
+            }
         },
         .CompactDone { ok, reclaimed_bytes, err_detail } => {
             s.compacting = false
@@ -101,12 +71,22 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                 s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err_detail))
             }
             set_toast(mut s, !ok, txt)
+            if ok {
+                queue_background_notification(mut s, "gui.notif_compact_title", txt, "bc.compact")
+            }
+        },
+        .MachineCloned { source, target } => {
+            let body = s.l10n.t_args(loc, "gui.notif_machine_cloned_body", [
+                bloodcrate_l10n.arg("source", source),
+                bloodcrate_l10n.arg("target", target),
+            ])
+            set_toast(mut s, false, body)
+            queue_background_notification(mut s, "gui.notif_machine_cloned_title", body, "bc.clone")
         },
         .LogChunk { stream_id, container_id, reset, text } => {
             if stream_id == s.log_stream_id && container_id == s.logs.container_id {
                 if reset {
-                    s.logs.lines.clear()
-                    s.logs.partial = ""
+                    s.logs.clear()
                 }
                 s.logs.push_chunk(text)
             }
@@ -117,8 +97,17 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                     s.term_state.term = vt.Terminal.new(s.term_state.rows.to_u64(), s.term_state.cols.to_u64())
                     s.term_state.sync_theme(s.theme)
                     s.term_state.snap = vt.Snapshot.empty()
+                    s.term_state.title_subtitle = ""
+                    s.term_state.cwd_subtitle = ""
                     s.term_state.feed_chunks = 0u64
                     s.term_state.scroll_accum_pt = 0.0
+                    s.term_state.bell_active = false
+                    s.term_state.bell_armed = false
+                    s.term_state.selecting = false
+                    s.term_state.sel_anchor = Option<vt.AbsPoint>.None
+                    s.term_state.mouse_btn_down = Option<u8>.None
+                    s.term_state.search_matches.clear()
+                    s.term_state.pending_replies.clear()
                 }
                 if bytes.is_empty() {
                     if reset { s.term_state.sync_snapshot() }
@@ -142,6 +131,7 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                 s.detail_expanded = false
                 s.detail_dragging = false
                 s.splitter_hovered = false
+                s.pending_paste_guard = Option<PendingPasteGuard>.None
             }
         },
         .SystemAppearanceChanged { dark } => {

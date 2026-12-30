@@ -108,6 +108,8 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, GuiMsg.SelectTab(GuiTab.Storage))
     v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { cmd: true }, GuiMsg.SelectTab(GuiTab.Settings))
     v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, GuiMsg.RefreshNow)
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, GuiMsg.FocusSearchBar)
+    v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true }, GuiMsg.FocusSearchOrTermFind)
     v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true, cmd: true }, GuiMsg.ToggleSidebar)
     v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { cmd: true }, GuiMsg.WindowCloseReq)
     v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, GuiMsg.SelectTab(GuiTab.Settings))
@@ -128,7 +130,11 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
                 v.col("sidebar", ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
                     let brand_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
                     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
-                    v.col("brand", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM) }) { mut v =>
+                    let brand_rev = rev_mix(
+                        if state.theme == ThemeMode.Dark { 1u64 } else { 2u64 },
+                        if loc == bloodcrate_l10n.Locale.En { 1u64 } else { 2u64 },
+                    )
+                    v.col_rev("brand", brand_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_SM) }) { mut v =>
                         v.text("t", state.l10n.t(loc, "gui.app_title"), brand_st)
                         v.text("s", state.l10n.t(loc, "gui.app_subtitle"), sub_st)
                     }

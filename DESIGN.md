@@ -111,6 +111,13 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `term_ansi_13` | `#D8B4FEFF` | `#D8B4FEFF` | ANSI 13 terminal bright magenta |
 | `term_ansi_14` | `#7DD3FCFF` | `#7DD3FCFF` | ANSI 14 terminal bright cyan |
 | `term_ansi_15` | `#F8FAFCFF` | `#F8FAFCFF` | ANSI 15 terminal bright white |
+| `term_selection_bg` | `#38BDF842` | `#38BDF84A` | Translucent cyan-blue cell selection highlight inside terminal grid |
+| `term_match_bg` | `#FBBF2438` | `#FBBF2442` | Subtle amber highlight for non-active in-terminal search matches |
+| `term_match_active_bg` | `#F59E0B99` | `#F59E0BA6` | Emphasized amber highlight for active focused in-terminal search match |
+| `term_match_active_fg` | `#0C0E13FF` | `#0C0E13FF` | High-contrast dark ink over active focused in-terminal search match |
+| `term_bell_bg` | `#FFFFFF16` | `#FFFFFF1C` | Subtle transient visual bell flash tint inside terminal grid |
+| `term_link_accent` | `#60A5FAFF` | `#60A5FAFF` | Subtle sky-blue underline accent for clickable OSC 8 terminal hyperlinks |
+| `term_search_bg` | `#151922FF` | `#1B202BFF` | Compact recessed search well fill inside dark terminal drawer |
 <!-- TOKENS:COLORS:END -->
 
 ## Typography Scale
@@ -220,6 +227,14 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `term_chrome_overhead_pt` | `84.0` | Combined terminal drawer splitter, header, padding, and gaps |
 | `term_height_ratio` | `0.38` | Responsive terminal drawer fraction of desktop window height |
 | `term_underline_h` | `1.0` | Underline and strikethrough stroke height inside terminal grid |
+| `term_underline_dot_w` | `1.5` | Dotted underline dot segment width inside terminal grid |
+| `term_underline_dot_step` | `3.5` | Dotted underline horizontal pitch inside terminal grid |
+| `term_underline_dash_w` | `4.0` | Dashed underline dash segment width inside terminal grid |
+| `term_underline_dash_step` | `6.5` | Dashed underline horizontal pitch inside terminal grid |
+| `term_underline_curl_step` | `2.0` | Curly underline wave step width inside terminal grid |
+| `term_underline_curl_amp` | `1.5` | Curly underline vertical wave amplitude inside terminal grid |
+| `term_search_w` | `216.0` | Compact in-terminal Cmd+F search input width |
+| `paste_preview_max_h` | `120.0` | Scrollable preview box max height inside safe multi-line paste sheet |
 | `term_cursor_bar_w` | `2.0` | Bar and underline cursor stroke thickness inside terminal grid |
 | `snap_list_max_h` | `156.0` | Maximum vertical height of inline machine snapshot list before scrolling |
 <!-- TOKENS:METRICS:END -->
@@ -266,4 +281,5 @@ Timings are expressed in milliseconds (`ms`). Motion respects macOS Reduce Motio
 | `toast_ttl_ms` | `4000` | Auto-dismiss duration for transient action confirmations |
 | `tooltip_open_delay_ms` | `450` | Native macOS cold hover delay before showing icon-only hover tooltip |
 | `tooltip_cooldown_ms` | `300` | Warm sweep window across adjacent icon-only controls |
+| `term_bell_ms` | `140` | Brief terminal visual bell flash duration (suppressed under Reduce Motion) |
 <!-- TOKENS:MOTION:END -->

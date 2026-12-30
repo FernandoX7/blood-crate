@@ -157,7 +157,7 @@ pub fn draw_machines_pane(
         dragging: state.detail_dragging,
     }
     if state.detail_expanded && state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor)
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, state.reduced_motion, pal, loc, state.l10n, mut cursor)
         return
     }
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
@@ -166,26 +166,52 @@ pub fn draw_machines_pane(
     let in_st = input_style(mut v, pal)
     let bar_st = card_style(mut v, pal, state.theme, true)
     let scroll_st = scroll_list_style(mut v)
+    let total_machines = state.snap.machines.len()
+    let m_query = state.machine_search.trim()
+    let filtered_ix = rank_machines_fuzzy(state.snap.machines.view_of(), m_query)
 
     v.row("m_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.row("m_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
             v.text("t", state.l10n.t(loc, "gui.machines_title"), title_st)
-            let cnt_lbl = state.l10n.format_count(loc, "gui.machines_count", state.snap.machines.len())
+            let cnt_lbl = state.l10n.format_count(loc, "gui.machines_count", total_machines)
             draw_section_count(mut v, "cnt", cnt_lbl, pal)
         }
-        draw_square_icon_btn(
-            mut v,
-            "ref",
-            IconBtnSpec {
-                symbol: "arrow.clockwise",
-                a11y: state.l10n.t(loc, "gui.a11y_refresh_view"),
-                tooltip: state.l10n.t(loc, "gui.tip_refresh"),
-                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
-            },
-            pal,
-            GuiMsg.RefreshNow,
-            mut cursor,
-        )
+        v.row("m_rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            if total_machines > 0u64 || !state.machine_search.is_empty() {
+                draw_resource_search_bar(
+                    mut v,
+                    SearchBarSpec {
+                        well_key: "m_filter",
+                        field_key: "m_search",
+                        query: state.machine_search.clone(),
+                        placeholder: state.l10n.t(loc, "gui.machines_search_placeholder"),
+                        a11y_label: state.l10n.t(loc, "gui.a11y_machine_search"),
+                        shown: filtered_ix.len(),
+                        total: total_machines,
+                        fixed_w: TOK_TERM_SEARCH_W,
+                    },
+                    pal,
+                    loc,
+                    state.l10n,
+                    mut cursor,
+                    |move s| GuiMsg.MachineSearchInput(move s),
+                    GuiMsg.MachineSearchClear,
+                )
+            }
+            draw_square_icon_btn(
+                mut v,
+                "ref",
+                IconBtnSpec {
+                    symbol: "arrow.clockwise",
+                    a11y: state.l10n.t(loc, "gui.a11y_refresh_view"),
+                    tooltip: state.l10n.t(loc, "gui.tip_refresh"),
+                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                },
+                pal,
+                GuiMsg.RefreshNow,
+                mut cursor,
+            )
+        }
     }
 
     let distros: Vec<str> = [
@@ -215,7 +241,7 @@ pub fn draw_machines_pane(
         )
     }
 
-    if state.snap.machines.is_empty() {
+    if total_machines == 0u64 {
         draw_empty_card(
             mut v,
             "m_empty",
@@ -227,12 +253,25 @@ pub fn draw_machines_pane(
             pal,
             state.theme,
         )
+    } else if filtered_ix.is_empty() {
+        draw_empty_card(
+            mut v,
+            "m_fempty",
+            EmptyCardSpec {
+                symbol: "magnifyingglass",
+                title: state.l10n.t(loc, "gui.machines_filter_empty_title"),
+                detail: "",
+            },
+            pal,
+            state.theme,
+        )
     } else {
         v.scroll("m_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
-            for i in 0u64..state.snap.machines.len() {
+            for k in 0u64..filtered_ix.len() {
+                let i = filtered_ix[k]
                 let m = state.snap.machines[i]
                 let selected = m.name == state.selected_machine_name
-                let row_id = v.id_at("mrow", i)
+                let row_id = v.id_at("mrow", k)
                 let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
                 let info_id = row_id.child("info")
                 if v.is_hovered(info_id) || v.hover_within(info_id) {
@@ -286,7 +325,7 @@ pub fn draw_machines_pane(
                     dns_host: m.dns_host.clone(),
                     running: m.running,
                 }
-                v.row_at("mrow", i, mrow_box) { mut v =>
+                v.row_at("mrow", k, mrow_box) { mut v =>
                     v.row("info", minfo_box) { mut v =>
                         v.on_click(GuiMsg.SelectMachine(m.name.clone()))
                         if selected {
@@ -305,7 +344,7 @@ pub fn draw_machines_pane(
                             v.text("meta", meta_line, meta_st)
                         }
                     }
-                    attach_row_context_menu(mut v, ctx_target.clone())
+                    attach_row_context_menu(mut v, move ctx_target)
                     v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center, pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM) }) { mut v =>
                         if m.running {
                             draw_icon_action_btn(
@@ -360,7 +399,6 @@ pub fn draw_machines_pane(
                         }
                     }
                 }
-                attach_row_context_menu(mut v, move ctx_target)
             }
         }
     }
@@ -373,6 +411,6 @@ pub fn draw_machines_pane(
     }
 
     if state.detail_mode == ContainerDetailMode.Terminal {
-        draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor)
+        draw_terminal_pane(mut v, state.term_state, drawer_layout, state.reduced_motion, pal, loc, state.l10n, mut cursor)
     }
 }

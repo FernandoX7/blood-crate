@@ -1,290 +1,118 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-priv const TERM_COMPRESS_EVERY_CHUNKS: u64 = 32u64
-priv const TERM_COMPRESS_MAX_PAGES: u64 = 8u64
-priv const TERM_COPY_SCROLLBACK_ROWS: u64 = 2000u64
-
-pub struct TerminalSurfaceState {
-    pub term: vt.Terminal,
-    pub snap: vt.Snapshot = vt.Snapshot.empty(),
-    pub rows: u16,
-    pub cols: u16,
-    pub open: bool = false,
-    pub connecting: bool = false,
-    pub connected: bool = false,
-    pub label: str = "",
-    pub feed_chunks: u64 = 0u64,
-    pub color_scheme: vt.ColorScheme = vt.ColorScheme.Dark,
-    pub scroll_accum_pt: f32 = 0.0,
-}
-
-pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
-    let (rows, cols) = compute_terminal_grid(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
-    let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
-    term.set_color_scheme(vt.ColorScheme.Dark)
-    let snap = vt.Snapshot.empty()
-    term.snapshot_into(mut snap)
-    TerminalSurfaceState {
-        term: move term,
-        snap: move snap,
-        rows,
-        cols,
-    }
-}
-
-pub fn TerminalSurfaceState.sync_snapshot(mut s: TerminalSurfaceState) {
-    s.term.snapshot_into(mut s.snap)
-}
-
-pub fn TerminalSurfaceState.sync_theme(mut s: TerminalSurfaceState, mode: ThemeMode) {
-    let scheme = match mode {
-        .Dark => vt.ColorScheme.Dark,
-        .Light => vt.ColorScheme.Light,
-    }
-    s.color_scheme = scheme
-    s.term.set_color_scheme(scheme)
-}
-
-pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
-    s.term = vt.Terminal.new(s.rows.to_u64(), s.cols.to_u64())
-    s.term.set_color_scheme(s.color_scheme)
-    s.snap = vt.Snapshot.empty()
-    s.term.snapshot_into(mut s.snap)
-    s.open = true
-    s.connecting = true
-    s.connected = false
-    s.label = label.clone()
-    s.feed_chunks = 0u64
-    s.scroll_accum_pt = 0.0
-}
-
-pub fn TerminalSurfaceState.resize(mut s: TerminalSurfaceState, rows: u16, cols: u16) {
-    if rows == 0u16 || cols == 0u16 {
-        return
-    }
-    s.rows = rows
-    s.cols = cols
-    s.term.resize(rows.to_u64(), cols.to_u64())
-    s.sync_snapshot()
-}
-
-pub fn TerminalSurfaceState.feed_bytes(mut s: TerminalSurfaceState, bytes: [u8]) {
-    if bytes.is_empty() {
-        return
-    }
-    s.term.feed(bytes)
-    s.feed_chunks = s.feed_chunks + 1u64
-    if (s.feed_chunks % TERM_COMPRESS_EVERY_CHUNKS) == 0u64 {
-        let _ = s.term.compress_cold_scrollback(TERM_COMPRESS_MAX_PAGES)
-    }
-    s.sync_snapshot()
-}
-
-pub fn TerminalSurfaceState.scroll_viewport(mut s: TerminalSurfaceState, target: vt.ScrollTarget) {
-    if s.term.is_alt_screen() {
-        s.scroll_accum_pt = 0.0
-        return
-    }
-    match target {
-        .Delta(_) => (),
-        _ => s.scroll_accum_pt = 0.0,
-    }
-    s.term.scroll(target)
-    s.sync_snapshot()
-    if s.snap.scroll.viewport_offset == 0u64 || s.snap.scroll.viewport_offset >= s.snap.scroll.scrollback_len {
-        s.scroll_accum_pt = 0.0
-    }
-}
-
-/// Applies wheel/trackpad scroll deltas to terminal scrollback:
-/// - `precise == true` (Apple trackpad / Magic Mouse) accumulates fractional points against
-///   `TOK_LINE_HEIGHT_TERMINAL_PT` for smooth 1:1 line stepping and resets immediately on reversal.
-/// - `precise == false` (notched wheel / page wheel) scales proportionally to `dy_pt` (stepping
-///   a full viewport page when `|dy_pt|` spans >= 80% of the visible terminal height).
-pub fn TerminalSurfaceState.apply_wheel(mut s: TerminalSurfaceState, dy_pt: f32, precise: bool) {
-    if s.term.is_alt_screen() || s.snap.scroll.scrollback_len == 0u64 || !std.f32.is_finite(dy_pt) || dy_pt == 0.0 {
-        if s.term.is_alt_screen() {
-            s.scroll_accum_pt = 0.0
-        }
-        return
-    }
-    let line_h = TOK_LINE_HEIGHT_TERMINAL_PT
-    if precise {
-        if (s.scroll_accum_pt > 0.0 && dy_pt < 0.0) || (s.scroll_accum_pt < 0.0 && dy_pt > 0.0) {
-            s.scroll_accum_pt = 0.0
-        }
-        let next = s.scroll_accum_pt + dy_pt
-        let acc = if next > 4096.0 { 4096.0 } else if next < -4096.0 { -4096.0 } else { next }
-        let neg = acc < 0.0
-        let mag = if neg { -acc } else { acc }
-        let steps = (mag / line_h).to_u64()
-        let rem = mag - (steps.to_f64().to_f32() * line_h)
-        s.scroll_accum_pt = if neg { -rem } else { rem }
-        if steps > 0u64 {
-            let capped = if steps > 64u64 { 64u64 } else { steps }
-            let delta: i64 = if neg { capped.to_i64() } else { -(capped.to_i64()) }
-            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
-        }
+priv fn draw_terminal_search_bar(
+    mut v: ui.View<GuiMsg>,
+    ts: TerminalSurfaceState,
+    pal: ThemePalette,
+    locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.term_search_bg),
+        border: Option<ui.Color>.Some(pal.border_term_hover),
+    })
+    let fld_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XS),
+        border_w: TOK_SPACE_NONE,
+        bg: Option<ui.Color>.Some(ui.Color.clear()),
+        color: Option<ui.Color>.Some(pal.text_terminal),
+        font: font_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let cnt_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_terminal_muted),
+        font: font_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let n_matches = ts.search_matches.len()
+    let has_matches = n_matches > 0u64
+    let cnt_lbl = if ts.search_query.is_empty() {
+        ""
+    } else if has_matches {
+        let cur_1 = ts.search_active_idx + 1u64
+        l10n.t_args(locale, "gui.term_search_count", [
+            bloodcrate_l10n.arg("current", "$cur_1"),
+            bloodcrate_l10n.arg("total", "$n_matches"),
+        ])
     } else {
-        s.scroll_accum_pt = 0.0
-        let neg = dy_pt < 0.0
-        let mag = if neg { -dy_pt } else { dy_pt }
-        let page_thresh = s.rows.to_f64().to_f32() * line_h * 0.8
-        if page_thresh > line_h && mag >= page_thresh {
-            s.scroll_viewport(if neg { vt.ScrollTarget.PageUp } else { vt.ScrollTarget.PageDown })
-        } else {
-            let raw = ((mag + (line_h * 0.5)) / line_h).to_u64()
-            let lines = if raw < 1u64 { 1u64 } else if raw > 32u64 { 32u64 } else { raw }
-            let delta: i64 = if neg { lines.to_i64() } else { -(lines.to_i64()) }
-            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+        l10n.t(locale, "gui.term_search_none")
+    }
+    v.row("term_find_bar", ui.Box { style: bar_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("lhs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.system_symbol("ic", "magnifyingglass", TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_terminal_muted })
+            v.decorative()
+            v.field(
+                "term_find",
+                l10n.t(locale, "gui.term_search_placeholder"),
+                ts.search_query,
+                ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_TERM_SEARCH_W }, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM }, style: fld_st },
+                |move s| GuiMsg.TermSearchInput(move s),
+            )
+            v.describe_label(l10n.t(locale, "gui.a11y_term_search"))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.TermSearchNext)
+            v.on_key(ui.KeyIn.Enter, ui.Mods { shift: true }, GuiMsg.TermSearchPrev)
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.TermSearchClose)
+            if !cnt_lbl.is_empty() {
+                v.text("cnt", cnt_lbl, cnt_st)
+            }
+        }
+        v.row("rhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+            draw_square_icon_btn(
+                mut v,
+                "prev",
+                IconBtnSpec {
+                    symbol: "chevron.up",
+                    a11y: l10n.t(locale, "gui.a11y_term_prev_match"),
+                    tooltip: l10n.t(locale, "gui.tip_term_prev_match"),
+                    btn: BtnSpec { variant: ActionVariant.TerminalGhost, disabled: !has_matches },
+                },
+                pal,
+                GuiMsg.TermSearchPrev,
+                mut cursor,
+            )
+            draw_square_icon_btn(
+                mut v,
+                "next",
+                IconBtnSpec {
+                    symbol: "chevron.down",
+                    a11y: l10n.t(locale, "gui.a11y_term_next_match"),
+                    tooltip: l10n.t(locale, "gui.tip_term_next_match"),
+                    btn: BtnSpec { variant: ActionVariant.TerminalGhost, disabled: !has_matches },
+                },
+                pal,
+                GuiMsg.TermSearchNext,
+                mut cursor,
+            )
+            draw_square_icon_btn(
+                mut v,
+                "cls_f",
+                IconBtnSpec {
+                    symbol: "xmark",
+                    a11y: l10n.t(locale, "gui.a11y_close_terminal"),
+                    tooltip: l10n.t(locale, "gui.tip_close_drawer"),
+                    btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                },
+                pal,
+                GuiMsg.TermSearchClose,
+                mut cursor,
+            )
         }
     }
 }
 
-pub fn TerminalSurfaceState.plain_output(s: TerminalSurfaceState) -> str {
-    s.term.format_plain(TERM_COPY_SCROLLBACK_ROWS)
-}
-
-pub fn TerminalSurfaceState.encode_paste_bytes(s: TerminalSurfaceState, text: str) -> Vec<u8> {
-    if text.is_empty() {
-        return []
-    }
-    std.bytes.Bytes.into_vec(s.term.encode_paste(text))
-}
-
-priv fn font_terminal_styled(bold: bool, italic: bool) -> ui.Font {
-    let face = if bold && italic {
-        FACE_TERM_BOLD_ITALIC
-    } else if bold {
-        FACE_TERM_BOLD
-    } else if italic {
-        FACE_TERM_ITALIC
+priv fn format_term_header_subtitle(ts: TerminalSurfaceState) -> str {
+    if !ts.title_subtitle.is_empty() && !ts.cwd_subtitle.is_empty() && ts.title_subtitle != ts.cwd_subtitle {
+        truncate_gui_utf8("${ts.title_subtitle} \u{00B7} ${ts.cwd_subtitle}", 72u64)
+    } else if !ts.cwd_subtitle.is_empty() {
+        ts.cwd_subtitle.clone()
     } else {
-        FACE_TERM_REGULAR
-    }
-    let f = ui.Font.sized(TOK_FONT_TERMINAL_PT, face)
-    ui.Font { line_height: TOK_LINE_HEIGHT_TERMINAL_PT, ..f }
-}
-
-priv fn paint_terminal_snapshot(mut v: ui.View<GuiMsg>, ts: TerminalSurfaceState, pal: ThemePalette) {
-    let snap = ts.snap
-    let measured_w = v.measure_text("MMMMMMMMMM", font_terminal()) / 10.0
-    let cell_w = if std.f32.is_finite(measured_w) && measured_w >= 4.0 && measured_w <= 20.0 {
-        measured_w
-    } else {
-        TOK_TERM_CHAR_ADVANCE_PT
-    }
-    let row_h = TOK_LINE_HEIGHT_TERMINAL_PT
-    let cur_vis = false
-    let cur_r: u64 = 0u64
-    let cur_c: u64 = 0u64
-    let cur_shape = vt.CursorShape.Block
-    if ts.connected {
-        if snap.cursor is .Visible { row, col, shape, .. } {
-            cur_vis = true
-            cur_r = row
-            cur_c = col
-            cur_shape = shape
-        }
-    }
-
-    // Pass 1: Background spans, reverse-video fills, and cursor highlight.
-    for r in 0u64..snap.rows.len() {
-        let ry = r.to_f64().to_f32() * row_h
-        let row = snap.rows[r]
-        for bgs in row.bg_spans {
-            if bgs.end_col > bgs.start_col {
-                let x = bgs.start_col.to_f64().to_f32() * cell_w
-                let w = (bgs.end_col - bgs.start_col).to_f64().to_f32() * cell_w
-                let fill = resolve_vt_color(ts.term, bgs.color, pal.bg_terminal, pal)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: ry, w, h: row_h }, fill })
-            }
-        }
-        for run in row.runs {
-            if run.end_col <= run.start_col { continue }
-            if run.style.has_attr(vt.ATTR_REVERSE) {
-                let rs = resolve_run_style(ts.term, run.style, pal)
-                if rs.bg_opt is .Some(fill) {
-                    let x = run.start_col.to_f64().to_f32() * cell_w
-                    let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: ry, w, h: row_h }, fill })
-                }
-            }
-        }
-    }
-    let cur_sc = cur_c
-    let cur_ec = cur_c + 1u64
-    if cur_vis && cur_r < snap.rows.len() {
-        for run in snap.rows[cur_r].runs {
-            if cur_c >= run.start_col && cur_c < run.end_col {
-                let sp = split_run_at_col(run, cur_c)
-                if sp.mid_end_col > sp.mid_start_col {
-                    cur_sc = sp.mid_start_col
-                    cur_ec = sp.mid_end_col
-                }
-                break
-            }
-        }
-    }
-    if cur_vis {
-        let cx = cur_sc.to_f64().to_f32() * cell_w
-        let cw = (cur_ec - cur_sc).to_f64().to_f32() * cell_w
-        let cy = cur_r.to_f64().to_f32() * row_h
-        let c_rect = match cur_shape {
-            .Block => ui.Rect { x: cx, y: cy, w: cw, h: row_h },
-            .Underline => ui.Rect { x: cx, y: cy + row_h - TOK_TERM_CURSOR_BAR_W, w: cw, h: TOK_TERM_CURSOR_BAR_W },
-            .Bar => ui.Rect { x: cx, y: cy, w: TOK_TERM_CURSOR_BAR_W, h: row_h },
-        }
-        let _ = v.paint_rect(ui.PaintRect { at: c_rect, fill: pal.term_cursor_bg })
-    }
-
-    // Pass 2: Styled ANSI 16/256/TrueColor text runs (wide-char safe cursor split) + foreground decorations.
-    for r in 0u64..snap.rows.len() {
-        let ry = r.to_f64().to_f32() * row_h
-        let row = snap.rows[r]
-        for run in row.runs {
-            if run.text.is_empty() || run.end_col <= run.start_col { continue }
-            let rs = resolve_run_style(ts.term, run.style, pal)
-            if rs.hidden { continue }
-            let fnt = font_terminal_styled(rs.bold, rs.italic)
-            let hit_block_cur = cur_vis && cur_shape == vt.CursorShape.Block && r == cur_r && cur_c >= run.start_col && cur_c < run.end_col
-            if hit_block_cur {
-                let sp = split_run_at_col(run, cur_c)
-                if !sp.before.is_empty() && sp.mid_start_col > run.start_col {
-                    let x0 = run.start_col.to_f64().to_f32() * cell_w
-                    let w0 = (sp.mid_start_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.before, ui.PaintText { at: ui.Rect { x: x0, y: ry, w: w0, h: row_h }, color: rs.fg, font: fnt })
-                }
-                if !sp.mid.is_empty() && sp.mid_end_col > sp.mid_start_col {
-                    let xm = sp.mid_start_col.to_f64().to_f32() * cell_w
-                    let wm = (sp.mid_end_col - sp.mid_start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.mid, ui.PaintText { at: ui.Rect { x: xm, y: ry, w: wm, h: row_h }, color: pal.term_cursor_fg, font: fnt })
-                }
-                if !sp.after.is_empty() && sp.mid_end_col < run.end_col {
-                    let xa = sp.mid_end_col.to_f64().to_f32() * cell_w
-                    let wa = (run.end_col - sp.mid_end_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.after, ui.PaintText { at: ui.Rect { x: xa, y: ry, w: wa, h: row_h }, color: rs.fg, font: fnt })
-                }
-            } else {
-                let x = run.start_col.to_f64().to_f32() * cell_w
-                let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect { x, y: ry, w, h: row_h }, color: rs.fg, font: fnt })
-            }
-            if rs.underline || rs.strike {
-                let rx = run.start_col.to_f64().to_f32() * cell_w
-                let rw = (run.end_col - run.start_col).to_f64().to_f32() * cell_w
-                if rs.underline {
-                    let ul_c = resolve_vt_color(ts.term, run.style.underline_color(), rs.fg, pal)
-                    let uy = ry + row_h - TOK_TERM_UNDERLINE_H - TOK_TERM_UNDERLINE_H
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx, y: uy, w: rw, h: TOK_TERM_UNDERLINE_H }, fill: ul_c })
-                }
-                if rs.strike {
-                    let sy = ry + row_h / 2.0
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: rx, y: sy, w: rw, h: TOK_TERM_UNDERLINE_H }, fill: rs.fg })
-                }
-            }
-        }
+        ts.title_subtitle.clone()
     }
 }
 
@@ -292,6 +120,7 @@ pub fn draw_terminal_pane(
     mut v: ui.View<GuiMsg>,
     ts: TerminalSurfaceState,
     layout: DrawerLayoutSpec,
+    reduced_motion: bool,
     pal: ThemePalette,
     locale: bloodcrate_l10n.Locale,
     l10n: bloodcrate_l10n.L10n,
@@ -316,6 +145,7 @@ pub fn draw_terminal_pane(
         clip_children: true,
     })
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_mono(), text_trim: ui.TextTrim.Cap })
     let div_st = v.style(ui.Style { radius: TOK_RADIUS_NONE, bg: Option<ui.Color>.Some(pal.border_term_subtle) })
 
     let disp_label = if ts.label == "vm" || ts.label.is_empty() {
@@ -324,6 +154,7 @@ pub fn draw_terminal_pane(
         ts.label.clone()
     }
     let heading = l10n.t1(locale, "gui.term_title", "name", disp_label)
+    let subtitle = format_term_header_subtitle(ts)
     let (status_sym, status_lbl, status_tone): (str, str, StatusTone) = if ts.connected {
         ("bolt.fill", l10n.t(locale, "gui.status_running"), StatusTone.Running)
     } else if ts.connecting {
@@ -334,16 +165,8 @@ pub fn draw_terminal_pane(
     let scroll_off = ts.snap.scroll.viewport_offset
     let drawer_h = if layout.expanded { ui.Sizing.Fill } else { ui.Sizing.Fixed { pt: layout.panel_h } }
     let exp_sym = if layout.expanded { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }
-    let exp_tip = if layout.expanded {
-        l10n.t(locale, "gui.tip_restore_split")
-    } else {
-        l10n.t(locale, "gui.tip_expand_drawer")
-    }
-    let exp_a11y = if layout.expanded {
-        l10n.t(locale, "gui.a11y_restore_drawer")
-    } else {
-        l10n.t(locale, "gui.a11y_expand_drawer")
-    }
+    let exp_tip = if layout.expanded { l10n.t(locale, "gui.tip_restore_split") } else { l10n.t(locale, "gui.tip_expand_drawer") }
+    let exp_a11y = if layout.expanded { l10n.t(locale, "gui.a11y_restore_drawer") } else { l10n.t(locale, "gui.a11y_expand_drawer") }
 
     v.col("term_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_SM }) { mut v =>
         if !layout.expanded {
@@ -353,6 +176,9 @@ pub fn draw_terminal_pane(
             v.row("lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
                 v.text("ttl", heading, title_st)
                 draw_status_indicator(mut v, "st", status_sym, status_lbl, status_tone, pal, false)
+                if !subtitle.is_empty() {
+                    v.text("sub", subtitle, sub_st)
+                }
                 if scroll_off > 0u64 {
                     draw_chip(mut v, "sb_pos", l10n.t1(locale, "gui.term_scrollback_pos", "lines", "$scroll_off"), pal)
                 }
@@ -370,6 +196,19 @@ pub fn draw_terminal_pane(
                     )
                     v.describe_label(l10n.t(locale, "gui.a11y_jump_bottom"))
                 }
+                draw_square_icon_btn(
+                    mut v,
+                    "find",
+                    IconBtnSpec {
+                        symbol: "magnifyingglass",
+                        a11y: l10n.t(locale, "gui.a11y_term_search"),
+                        tooltip: l10n.t(locale, "gui.tip_term_search"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    if ts.search_open { GuiMsg.TermSearchClose } else { GuiMsg.TermSearchOpen },
+                    mut cursor,
+                )
                 draw_square_icon_btn(
                     mut v,
                     "cpy",
@@ -411,20 +250,52 @@ pub fn draw_terminal_pane(
                 )
             }
         }
+        if ts.search_open {
+            draw_terminal_search_bar(mut v, ts, pal, locale, l10n, mut cursor)
+        }
         v.rect("hdiv", ui.Box { style: div_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE } })
         v.col("screen_wrap", ui.Box { style: grid_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-            paint_terminal_snapshot(mut v, ts, pal)
+            paint_terminal_snapshot(mut v, ts, reduced_motion, pal)
         }
+        let modes = ts.term.modes()
         let alt_scr = ts.term.is_alt_screen()
-        let can_wheel = !alt_scr && ts.snap.scroll.scrollback_len > 0u64
-        let base_mask = ui.InputMask.of(ui.InputMask.Flag.Down)
+        let app_mouse = !(modes.mouse_tracking is .None)
+        let mouse_wants_move = (modes.mouse_tracking is .Any) || ((modes.mouse_tracking is .Button) && (ts.mouse_btn_down is .Some(_)))
+        let can_wheel = (!alt_scr && ts.snap.scroll.scrollback_len > 0u64) || app_mouse || (alt_scr && modes.alt_scroll)
+        let term_mask = ui.InputMask.of(ui.InputMask.Flag.Down)
             .with(ui.InputMask.Flag.Up)
             .with(ui.InputMask.Flag.Key)
             .with(ui.InputMask.Flag.Text)
-        let term_mask = if can_wheel { base_mask.with(ui.InputMask.Flag.Wheel) } else { base_mask }
+            .with(ui.InputMask.Flag.Focus)
+            .with(ui.InputMask.Flag.Blur)
+        if ts.selecting || mouse_wants_move {
+            term_mask = term_mask.with(ui.InputMask.Flag.Move)
+        }
+        if can_wheel {
+            term_mask = term_mask.with(ui.InputMask.Flag.Wheel)
+        }
         v.on_input_masked(term_mask, |move ev| {
             match ev.kind {
-                .Down { .. } | .Up { .. } => ui.Reply<GuiMsg>.Take,
+                .Down { button, clicks } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerDown {
+                    button: ui_button_to_code(button),
+                    clicks,
+                    x_q16: pt_to_q16_clamped(ev.x),
+                    y_q16: pt_to_q16_clamped(ev.y),
+                    mods_bits: pack_ui_mods_bits(ev.mods),
+                }),
+                .Move => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerMove {
+                    x_q16: pt_to_q16_clamped(ev.x),
+                    y_q16: pt_to_q16_clamped(ev.y),
+                    mods_bits: pack_ui_mods_bits(ev.mods),
+                }),
+                .Up { button } => ui.Reply<GuiMsg>.Send(GuiMsg.TermPointerUp {
+                    button: ui_button_to_code(button),
+                    x_q16: pt_to_q16_clamped(ev.x),
+                    y_q16: pt_to_q16_clamped(ev.y),
+                    mods_bits: pack_ui_mods_bits(ev.mods),
+                }),
+                .Focus => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(true)),
+                .Blur => ui.Reply<GuiMsg>.Send(GuiMsg.TermFocusChanged(false)),
                 .Wheel { dy, precise, .. } => {
                     if !can_wheel || !std.f32.is_finite(dy) || dy == 0.0 {
                         ui.Reply<GuiMsg>.Pass
@@ -436,12 +307,27 @@ pub fn draw_terminal_pane(
                             ((clamped * 16.0) + 0.5).to_i32()
                         }
                         let q_nz = if q != 0i32 { q } else if clamped < 0.0 { -1i32 } else { 1i32 }
-                        ui.Reply<GuiMsg>.Send(GuiMsg.TermWheel { dy_q16: q_nz, precise })
+                        if (app_mouse && !ev.mods.shift) || (alt_scr && modes.alt_scroll) {
+                            ui.Reply<GuiMsg>.Send(GuiMsg.TermMouseWheel {
+                                up: dy < 0.0,
+                                x_q16: pt_to_q16_clamped(ev.x),
+                                y_q16: pt_to_q16_clamped(ev.y),
+                                mods_bits: pack_ui_mods_bits(ev.mods),
+                            })
+                        } else {
+                            ui.Reply<GuiMsg>.Send(GuiMsg.TermWheel { dy_q16: q_nz, precise })
+                        }
                     }
                 },
                 .Key { key, .. } => {
                     if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 118u32 }) && ts.connected {
                         return ui.Reply<GuiMsg>.Send(GuiMsg.TermPaste)
+                    }
+                    if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 99u32 }) {
+                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermCopySelectionOrOutput)
+                    }
+                    if ev.mods.cmd && key == (ui.KeyIn.Char { ch: 102u32 }) {
+                        return ui.Reply<GuiMsg>.Send(GuiMsg.TermSearchOpen)
                     }
                     if !alt_scr && !ev.mods.cmd && key == ui.KeyIn.PageUp {
                         return ui.Reply<GuiMsg>.Send(GuiMsg.TermPageUp)

@@ -43,8 +43,8 @@ pub fn draw_containers_pane(
     }
     if state.detail_expanded && state.detail_mode != ContainerDetailMode.None {
         match state.detail_mode {
-            .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, state.l10n, mut cursor),
-            .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor),
+            .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, state.theme, loc, state.l10n, mut cursor),
+            .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, state.reduced_motion, pal, loc, state.l10n, mut cursor),
             .None => (),
         }
         return
@@ -52,17 +52,10 @@ pub fn draw_containers_pane(
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
-    let well_st = search_well_style(mut v, pal)
-    let fld_st = search_inner_field_style(mut v, pal)
     let scroll_st = scroll_list_style(mut v)
     let query = state.container_search.trim()
     let total_ctrs = state.snap.containers.len()
-    let filtered_ix: Vec<u64> = []
-    for i in 0u64..total_ctrs {
-        if container_matches_filter(state.snap.containers[i], query) {
-            filtered_ix.push(i)
-        }
-    }
+    let filtered_ix = rank_containers_fuzzy(state.snap.containers.view_of(), query)
 
     v.row("c_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.row("c_lhs", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
@@ -99,45 +92,24 @@ pub fn draw_containers_pane(
     }
 
     if total_ctrs > 0u64 || !state.container_search.is_empty() {
-        let filter_box = ui.Box {
-            style: well_st,
-            w: ui.Sizing.Fill,
-            h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT },
-            gap: TOK_SPACE_SM,
-            align: ui.Align.Center,
-        }
-        v.row("c_filter", filter_box) { mut v =>
-            v.system_symbol("ic", "magnifyingglass", TOK_ICON_SIZE_SM, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
-            v.decorative()
-            v.field(
-                "c_search",
-                state.l10n.t(loc, "gui.containers_search_placeholder"),
-                state.container_search,
-                ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: fld_st },
-                |move s| GuiMsg.ContainerSearchInput(move s),
-            )
-            v.describe_label(state.l10n.t(loc, "gui.a11y_container_search"))
-            if !query.is_empty() {
-                let filt_lbl = state.l10n.t_args(loc, "gui.containers_filter_count", [
-                    bloodcrate_l10n.arg("shown", "${filtered_ix.len()}"),
-                    bloodcrate_l10n.arg("total", "$total_ctrs"),
-                ])
-                draw_section_count(mut v, "f_cnt", filt_lbl, pal)
-                draw_square_icon_btn(
-                    mut v,
-                    "clr",
-                    IconBtnSpec {
-                        symbol: "xmark.circle.fill",
-                        a11y: state.l10n.t(loc, "gui.a11y_clear_search"),
-                        tooltip: state.l10n.t(loc, "gui.tip_clear_search"),
-                        btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
-                    },
-                    pal,
-                    GuiMsg.ContainerSearchClear,
-                    mut cursor,
-                )
-            }
-        }
+        draw_resource_search_bar(
+            mut v,
+            SearchBarSpec {
+                well_key: "c_filter",
+                field_key: "c_search",
+                query: state.container_search.clone(),
+                placeholder: state.l10n.t(loc, "gui.containers_search_placeholder"),
+                a11y_label: state.l10n.t(loc, "gui.a11y_container_search"),
+                shown: filtered_ix.len(),
+                total: total_ctrs,
+            },
+            pal,
+            loc,
+            state.l10n,
+            mut cursor,
+            |move s| GuiMsg.ContainerSearchInput(move s),
+            GuiMsg.ContainerSearchClear,
+        )
     }
 
     if total_ctrs == 0u64 {
@@ -270,7 +242,7 @@ pub fn draw_containers_pane(
                             v.text("meta", meta_line, meta_st)
                         }
                     }
-                    attach_row_context_menu(mut v, ctx_target.clone())
+                    attach_row_context_menu(mut v, move ctx_target)
                     v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center, pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM) }) { mut v =>
                         if is_run {
                             draw_icon_action_btn(
@@ -360,14 +332,13 @@ pub fn draw_containers_pane(
                         )
                     }
                 }
-                attach_row_context_menu(mut v, move ctx_target)
             }
         }
     }
 
     match state.detail_mode {
-        .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, loc, state.l10n, mut cursor),
-        .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, pal, loc, state.l10n, mut cursor),
+        .Logs => draw_log_viewer_pane(mut v, state.logs, drawer_layout, pal, state.theme, loc, state.l10n, mut cursor),
+        .Terminal => draw_terminal_pane(mut v, state.term_state, drawer_layout, state.reduced_motion, pal, loc, state.l10n, mut cursor),
         .None => (),
     }
 }

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+@derive(std.Eq, std.Show)
+pub enum DesktopOp {
+    RevealFile { path: str, fallback_dir: str },
+    SaveLogs { default_name: str, content: str },
+    OpenUrl { url: str },
+    Notify { title: str, body: str, identifier: str },
+}
+
+/// Strictly validates OSC 8 terminal hyperlinks: ONLY `https://` and `http://` schemes
+/// with a non-empty host are allowed (rejects `file://`, `javascript:`, `mailto:`, controls,
+/// whitespace, backslashes, and oversized URLs).
+pub fn is_safe_terminal_url(url: str) -> bool {
+    if url.is_empty() || url.len() > ui.desktop.MAX_URL_BYTES {
+        return false
+    }
+    let bs: [u8] = url
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == 0x5Cu8 {
+            return false
+        }
+    }
+    let parsed = try {
+        std.url.parse_view(url)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let ok_scheme = std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+        || std.text.eq_ignore_ascii_case(parsed.scheme, "http")
+    if !ok_scheme || parsed.host.is_empty() {
+        return false
+    }
+    let slen = parsed.scheme.len()
+    if url.len() < slen + 3u64
+        || url.byte(slen) != ':'
+        || url.byte(slen + 1u64) != '/'
+        || url.byte(slen + 2u64) != '/'
+    {
+        return false
+    }
+    try {
+        ui.desktop.validate_open_url(url)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported
+        | ui.desktop.Error.InvalidUrl { .. }
+        | ui.desktop.Error.InvalidInput { .. }
+        | ui.desktop.Error.Failed { .. } => false,
+    }
+}
+
+pub fn sanitize_export_filename(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = raw
+    for i in 0u64..bs.len() {
+        if out.len() >= 64u64 { break }
+        let b = bs[i]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if ok {
+            out.push_byte(b)
+        } else if !out.is_empty() {
+            out.push_byte(45u8)
+        }
+    }
+    let stem = ((try std.bytes.Bytes.into_str(move out)).ok() ?? "").trim()
+    let clean = if stem.is_empty() || stem == "." || stem == ".." {
+        "container"
+    } else {
+        stem
+    }
+    "$clean.log"
+}
+
+pub fn resolve_machine_disk_path(data_root: str, machine_name: str) -> str {
+    if data_root.is_empty() || machine_name.is_empty() {
+        return ""
+    }
+    bloodcrate_core.machine_paths(data_root, machine_name).disk_path
+}
+
+pub fn queue_background_notification(
+    mut s: AppState,
+    title_key: str,
+    body: str,
+    identifier: str,
+) {
+    if s.window_visible || body.is_empty() {
+        return
+    }
+    let title = s.l10n.t(s.locale, title_key)
+    s.pending_desktop_ops.push(DesktopOp.Notify {
+        title,
+        body: body.clone(),
+        identifier: identifier.clone(),
+    })
+}
+
+priv fn try_desktop_reveal(path: str) -> bool needs { ui.desktop.Host } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        ui.desktop.reveal_file(path)?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported
+        | ui.desktop.Error.InvalidUrl { .. }
+        | ui.desktop.Error.InvalidInput { .. }
+        | ui.desktop.Error.Failed { .. } => false,
+    }
+}
+
+priv fn exec_save_logs_op(
+    mut s: AppState,
+    default_name: str,
+    content: str,
+) needs { ui.desktop.Host, std.sys.Fs } {
+    let loc = s.locale
+    let opts = ui.desktop.SaveFileOptions {
+        title: Option<str>.Some(s.l10n.t(loc, "gui.save_logs_title")),
+        prompt: Option<str>.Some(s.l10n.t(loc, "gui.save_logs_prompt")),
+        directory: Option<str>.None,
+        default_name: Option<str>.Some(sanitize_export_filename(default_name)),
+        allowed_extensions: ["log", "txt"],
+    }
+    let chosen = try {
+        Result<Option<str>, str>.Ok(ui.desktop.save_file(opts)?)
+    } catch {
+        ui.desktop.Error.Unsupported => Result<Option<str>, str>.Err("unsupported"),
+        ui.desktop.Error.InvalidUrl { message } => Result<Option<str>, str>.Err(message),
+        ui.desktop.Error.InvalidInput { message } => Result<Option<str>, str>.Err(message),
+        ui.desktop.Error.Failed { message } => Result<Option<str>, str>.Err(message),
+    }
+    match move chosen {
+        .Ok(.Some(dest)) => {
+            let wrote = try {
+                std.sys.write_text(dest, content)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if wrote {
+                let msg = s.l10n.t1(loc, "gui.toast_logs_exported", "path", dest)
+                set_toast(mut s, false, msg)
+            } else {
+                let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", dest)
+                set_toast(mut s, true, msg)
+            }
+        },
+        .Ok(.None) => (),
+        .Err(err) => {
+            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", err)
+            set_toast(mut s, true, msg)
+        },
+    }
+}
+
+/// Executes queued native macOS desktop operations (Finder reveal, Save Logs dialog,
+/// safe OSC 8 URL opening, and hidden-window completion notifications) through `ui.desktop.Host`.
+pub fn flush_desktop_ops(mut s: AppState) needs { ui.desktop.Host, std.sys.Fs } {
+    if s.pending_desktop_ops.is_empty() {
+        return
+    }
+    let ops = std.mem.replace<Vec<DesktopOp>>(mut s.pending_desktop_ops, [])
+    let loc = s.locale
+    for op in move ops {
+        match move op {
+            .RevealFile { path, fallback_dir } => {
+                let ok = try_desktop_reveal(path)
+                if !ok && !fallback_dir.is_empty() && fallback_dir != path {
+                    ok = try_desktop_reveal(fallback_dir)
+                }
+                if !ok {
+                    let msg = s.l10n.t(loc, "gui.toast_reveal_failed")
+                    set_toast(mut s, true, msg)
+                }
+            },
+            .SaveLogs { default_name, content } => {
+                exec_save_logs_op(mut s, default_name, content)
+            },
+            .OpenUrl { url } => {
+                if !is_safe_terminal_url(url) {
+                    let msg = s.l10n.t(loc, "gui.toast_link_blocked")
+                    set_toast(mut s, true, msg)
+                } else {
+                    let opened = try {
+                        ui.desktop.open_url(url)?
+                        true
+                    } catch {
+                        ui.desktop.Error.Unsupported
+                        | ui.desktop.Error.InvalidUrl { .. }
+                        | ui.desktop.Error.InvalidInput { .. }
+                        | ui.desktop.Error.Failed { .. } => false,
+                    }
+                    if !opened {
+                        let msg = s.l10n.t(loc, "gui.toast_link_blocked")
+                        set_toast(mut s, true, msg)
+                    }
+                }
+            },
+            .Notify { title, body, identifier } => {
+                let note = ui.desktop.Notification {
+                    title,
+                    body,
+                    subtitle: Option<str>.None,
+                    identifier: if identifier.is_empty() { Option<str>.None } else { Option<str>.Some(identifier) },
+                }
+                let _ = try {
+                    ui.desktop.notify(note)?
+                    true
+                } catch {
+                    ui.desktop.Error.Unsupported
+                    | ui.desktop.Error.InvalidUrl { .. }
+                    | ui.desktop.Error.InvalidInput { .. }
+                    | ui.desktop.Error.Failed { .. } => false,
+                }
+            },
+        }
+    }
+}

@@ -6,6 +6,39 @@ priv const MAX_TERM_ROWS: u64 = 120u64
 priv const MIN_TERM_COLS: u64 = 40u64
 priv const MAX_TERM_COLS: u64 = 240u64
 
+@derive(Copy, std.Eq, std.Show)
+pub struct TermCellMetrics {
+    pub cell_w: f32 = TOK_TERM_CHAR_ADVANCE_PT,
+    pub line_h: f32 = TOK_LINE_HEIGHT_TERMINAL_PT,
+    pub measured: bool = false,
+}
+
+pub fn measure_terminal_cell_metrics(win: ui.Window) -> TermCellMetrics needs { ui.WindowHost } {
+    let cell_w = TOK_TERM_CHAR_ADVANCE_PT
+    let line_h = TOK_LINE_HEIGHT_TERMINAL_PT
+    let got_any = false
+    let raw_w = win.measure_text("MMMMMMMMMM", TOK_FONT_TERMINAL_PT, FACE_TERM_REGULAR, "") / 10.0
+    if std.f32.is_finite(raw_w) && raw_w >= 4.0 && raw_w <= 20.0 {
+        cell_w = raw_w
+        got_any = true
+    }
+    if win.font_metrics(TOK_FONT_TERMINAL_PT, FACE_TERM_REGULAR) is .Some(fm) {
+        let sum = fm.ascent + fm.descent + fm.leading
+        if std.f32.is_finite(sum) && sum >= TOK_FONT_TERMINAL_PT && sum <= 28.0 {
+            let rounded = (sum + 0.99).to_u64().to_f64().to_f32()
+            line_h = if rounded < TOK_FONT_TERMINAL_PT + 1.0 {
+                TOK_FONT_TERMINAL_PT + 1.0
+            } else if rounded > 28.0 {
+                28.0
+            } else {
+                rounded
+            }
+            got_any = true
+        }
+    }
+    TermCellMetrics { cell_w, line_h, measured: got_any }
+}
+
 pub fn app_root_id() -> ui.Id {
     ui.Id.root().child("stage").child("root")
 }
@@ -16,6 +49,16 @@ pub fn term_screen_id() -> ui.Id {
         .child("body")
         .child("term_drawer")
         .child("screen_wrap")
+}
+
+pub fn term_find_field_id() -> ui.Id {
+    app_root_id()
+        .child("main")
+        .child("body")
+        .child("term_drawer")
+        .child("term_find_bar")
+        .child("lhs")
+        .child("term_find")
 }
 
 pub fn max_detail_panel_h(win_h: f32) -> f32 {
@@ -72,7 +115,23 @@ pub fn effective_detail_panel_h(state: AppState) -> f32 {
     }
 }
 
-pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: bool) -> (u16, u16) {
+pub fn compute_terminal_grid_for_metrics(
+    win_w: f32,
+    panel_h: f32,
+    sidebar_open: bool,
+    metrics: TermCellMetrics,
+    extra_chrome_h: f32,
+) -> (u16, u16) {
+    let cell_w = if std.f32.is_finite(metrics.cell_w) && metrics.cell_w >= 4.0 && metrics.cell_w <= 20.0 {
+        metrics.cell_w
+    } else {
+        TOK_TERM_CHAR_ADVANCE_PT
+    }
+    let line_h = if std.f32.is_finite(metrics.line_h) && metrics.line_h >= TOK_FONT_TERMINAL_PT && metrics.line_h <= 28.0 {
+        metrics.line_h
+    } else {
+        TOK_LINE_HEIGHT_TERMINAL_PT
+    }
     let side_w = if sidebar_open { TOK_SIDEBAR_WIDTH + TOK_BORDER_HAIRLINE } else { TOK_SPACE_NONE }
     let h_chrome = side_w
         + TOK_SPACE_WORKSPACE_X + TOK_SPACE_WORKSPACE_X
@@ -83,7 +142,7 @@ pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: 
     } else {
         TOK_WINDOW_MIN_W - h_chrome
     }
-    let raw_cols = (eff_w / TOK_TERM_CHAR_ADVANCE_PT).to_u64()
+    let raw_cols = (eff_w / cell_w).to_u64()
     let cols = if raw_cols < MIN_TERM_COLS {
         MIN_TERM_COLS
     } else if raw_cols > MAX_TERM_COLS {
@@ -97,12 +156,9 @@ pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: 
     } else {
         TOK_DETAIL_MIN_H
     }
-    let usable_h = if eff_panel > TOK_TERM_CHROME_OVERHEAD_PT {
-        eff_panel - TOK_TERM_CHROME_OVERHEAD_PT
-    } else {
-        TOK_LINE_HEIGHT_TERMINAL_PT
-    }
-    let raw_rows = (usable_h / TOK_LINE_HEIGHT_TERMINAL_PT).to_u64()
+    let overhead = TOK_TERM_CHROME_OVERHEAD_PT + (if std.f32.is_finite(extra_chrome_h) && extra_chrome_h > 0.0 { extra_chrome_h } else { 0.0 })
+    let usable_h = if eff_panel > overhead { eff_panel - overhead } else { line_h }
+    let raw_rows = (usable_h / line_h).to_u64()
     let rows = if raw_rows < MIN_TERM_ROWS {
         MIN_TERM_ROWS
     } else if raw_rows > MAX_TERM_ROWS {
@@ -113,6 +169,10 @@ pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: 
     (rows.to_u16(), cols.to_u16())
 }
 
+pub fn compute_terminal_grid_for_layout(win_w: f32, panel_h: f32, sidebar_open: bool) -> (u16, u16) {
+    compute_terminal_grid_for_metrics(win_w, panel_h, sidebar_open, TermCellMetrics {}, TOK_SPACE_NONE)
+}
+
 pub fn compute_terminal_grid_for_panel(win_w: f32, panel_h: f32) -> (u16, u16) {
     compute_terminal_grid_for_layout(win_w, panel_h, true)
 }
@@ -121,13 +181,70 @@ pub fn compute_terminal_grid(win_w: f32, win_h: f32) -> (u16, u16) {
     compute_terminal_grid_for_panel(win_w, compute_detail_panel_h(win_h))
 }
 
-priv fn ui_mods_to_vt(m: ui.Mods) -> vt.KeyMods {
+pub fn pack_ui_mods_bits(m: ui.Mods) -> u8 {
     let bits: u8 = 0u8
     if m.shift { bits = bits | ui.tokens.MOD_SHIFT }
     if m.opt { bits = bits | ui.tokens.MOD_ALT }
     if m.ctrl { bits = bits | ui.tokens.MOD_CTRL }
     if m.cmd { bits = bits | ui.tokens.MOD_SUPER }
-    vt.KeyMods.from_ui_bits(bits)
+    bits
+}
+
+pub fn ui_mods_to_vt(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods.from_ui_bits(pack_ui_mods_bits(m))
+}
+
+pub fn ui_button_to_code(btn: ui.Button) -> u8 {
+    match btn {
+        .Left => 0u8,
+        .Middle => 1u8,
+        .Right => 2u8,
+    }
+}
+
+pub fn code_to_vt_mouse_button(code: u8) -> vt.MouseButton {
+    if code == 0u8 {
+        vt.MouseButton.Left
+    } else if code == 1u8 {
+        vt.MouseButton.Middle
+    } else if code == 2u8 {
+        vt.MouseButton.Right
+    } else if code == 3u8 {
+        vt.MouseButton.WheelUp
+    } else if code == 4u8 {
+        vt.MouseButton.WheelDown
+    } else {
+        vt.MouseButton.None
+    }
+}
+
+pub fn pt_to_q16_clamped(v: f32) -> i32 {
+    if !std.f32.is_finite(v) { return 0i32 }
+    let c = if v < -16384.0 { -16384.0 } else if v > 16384.0 { 16384.0 } else { v }
+    (c * 16.0).to_i32()
+}
+
+pub fn pixel_to_term_cell(x_pt: f32, y_pt: f32, metrics: TermCellMetrics, rows: u64, cols: u64) -> (u64, u64) {
+    let max_r = if rows > 0u64 { rows - 1u64 } else { 0u64 }
+    let max_c = if cols > 0u64 { cols - 1u64 } else { 0u64 }
+    let cw = if metrics.cell_w > 0.5 { metrics.cell_w } else { TOK_TERM_CHAR_ADVANCE_PT }
+    let lh = if metrics.line_h > 0.5 { metrics.line_h } else { TOK_LINE_HEIGHT_TERMINAL_PT }
+    let cx = if std.f32.is_finite(x_pt) && x_pt > 0.0 { x_pt } else { 0.0 }
+    let cy = if std.f32.is_finite(y_pt) && y_pt > 0.0 { y_pt } else { 0.0 }
+    let col = (cx / cw).to_u64()
+    let row = (cy / lh).to_u64()
+    (
+        if row > max_r { max_r } else { row },
+        if col > max_c { max_c } else { col },
+    )
+}
+
+pub fn viewport_base_abs_row(scroll: vt.ScrollInfo) -> u64 {
+    if scroll.viewport_offset >= scroll.scrollback_len {
+        0u64
+    } else {
+        scroll.scrollback_len - scroll.viewport_offset
+    }
 }
 
 pub fn encode_ui_input_for_vt(term: vt.Terminal, ev: ui.InputEvent) -> Option<Vec<u8>> {
@@ -214,6 +331,7 @@ pub struct ResolvedRunStyle {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub underline_kind: vt.Underline,
     pub strike: bool,
     pub hidden: bool,
 }
@@ -225,7 +343,8 @@ pub fn resolve_run_style(term: vt.Terminal, st: vt.Style, pal: ThemePalette) -> 
     let rev = st.has_attr(vt.ATTR_REVERSE)
     let hidden = st.has_attr(vt.ATTR_HIDDEN)
     let strike = st.has_attr(vt.ATTR_STRIKE)
-    let underline = st.underline() != vt.Underline.None
+    let underline_kind = st.underline()
+    let underline = underline_kind != vt.Underline.None
 
     let raw_fg = st.fg()
     let eff_fg_c = match raw_fg {
@@ -245,7 +364,7 @@ pub fn resolve_run_style(term: vt.Terminal, st: vt.Style, pal: ThemePalette) -> 
     if dim {
         fg = ui.Color.with_alpha(fg, TOK_OPACITY_TERM_DIM)
     }
-    ResolvedRunStyle { fg, bg_opt, bold, italic, underline, strike, hidden }
+    ResolvedRunStyle { fg, bg_opt, bold, italic, underline, underline_kind, strike, hidden }
 }
 
 pub struct CursorRunSplit {

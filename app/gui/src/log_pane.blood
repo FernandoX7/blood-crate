@@ -9,6 +9,7 @@ pub struct LogViewerState {
     pub container_name: str = "",
     pub lines: std.VecDeque<str> = std.VecDeque.new<str>(),
     pub partial: str = "",
+    pub rev: u64 = 0u64,
 }
 
 pub fn LogViewerState.line_at(lv: LogViewerState, idx: u64) -> Option<view str> from { lv } {
@@ -20,6 +21,28 @@ pub fn LogViewerState.reset(mut lv: LogViewerState, cid: str, name: str) {
     lv.container_name = name.clone()
     lv.lines.clear()
     lv.partial = ""
+    lv.rev = lv.rev + 1u64
+}
+
+pub fn LogViewerState.clear(mut lv: LogViewerState) {
+    lv.lines.clear()
+    lv.partial = ""
+    lv.rev = lv.rev + 1u64
+}
+
+pub fn LogViewerState.format_export_text(lv: LogViewerState) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..lv.lines.len() {
+        if lv.line_at(i) is .Some(line) {
+            out.push_str(line)
+            out.push_byte(10u8)
+        }
+    }
+    if !lv.partial.is_empty() {
+        out.push_str(std.text.escape_term_hazards(lv.partial))
+        out.push_byte(10u8)
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
 }
 
 pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
@@ -49,6 +72,16 @@ pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
     while lv.lines.len() > MAX_LOG_LINES {
         let _ = lv.lines.pop_front()
     }
+    lv.rev = lv.rev + 1u64
+}
+
+priv fn log_lines_rev(lv: LogViewerState, locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> u64 {
+    let h = 14695981039346656037u64
+    h = rev_mix(h, lv.rev)
+    h = rev_mix(h, lv.lines.len())
+    h = rev_mix(h, lv.partial.len())
+    h = rev_mix(h, if theme == ThemeMode.Dark { 1u64 } else { 2u64 })
+    rev_mix(h, if locale == bloodcrate_l10n.Locale.En { 1u64 } else { 2u64 })
 }
 
 pub fn draw_log_viewer_pane(
@@ -56,6 +89,7 @@ pub fn draw_log_viewer_pane(
     lv: LogViewerState,
     layout: DrawerLayoutSpec,
     pal: ThemePalette,
+    theme: ThemeMode,
     locale: bloodcrate_l10n.Locale,
     l10n: bloodcrate_l10n.L10n,
     mut cursor: HoverCursorSink,
@@ -92,6 +126,7 @@ pub fn draw_log_viewer_pane(
     } else {
         l10n.t(locale, "gui.a11y_expand_drawer")
     }
+    let rows_rev = log_lines_rev(lv, locale, theme)
 
     v.col("log_drawer", ui.Box { style: shell_st, w: ui.Sizing.Fill, h: drawer_h, gap: TOK_SPACE_SM }) { mut v =>
         if !layout.expanded {
@@ -100,6 +135,19 @@ pub fn draw_log_viewer_pane(
         v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.text("ttl", heading, title_st)
             v.row("btns", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                draw_square_icon_btn(
+                    mut v,
+                    "export",
+                    IconBtnSpec {
+                        symbol: "square.and.arrow.up",
+                        a11y: l10n.t(locale, "gui.a11y_export_logs"),
+                        tooltip: l10n.t(locale, "gui.tip_export_logs"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost },
+                    },
+                    pal,
+                    GuiMsg.ExportLogs,
+                    mut cursor,
+                )
                 draw_square_icon_btn(
                     mut v,
                     "clr",
@@ -143,18 +191,21 @@ pub fn draw_log_viewer_pane(
         }
         v.rect("hdiv", ui.Box { style: div_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BORDER_HAIRLINE } })
         v.scroll("lines", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
-            if lv.lines.is_empty() && lv.partial.is_empty() {
-                v.text("empty", l10n.t(locale, "gui.logs_empty"), muted_st)
-            } else {
-                for i in 0u64..lv.lines.len() {
-                    if lv.line_at(i) is .Some(line) {
-                        v.item_styled(i, line, row_st)
+            v.col_rev("log_rows", rows_rev, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+                if lv.lines.is_empty() && lv.partial.is_empty() {
+                    v.text("empty", l10n.t(locale, "gui.logs_empty"), muted_st)
+                } else {
+                    for i in 0u64..lv.lines.len() {
+                        if lv.line_at(i) is .Some(line) {
+                            v.item_styled(i, line, row_st)
+                        }
                     }
-                }
-                if !lv.partial.is_empty() {
-                    v.item_styled(lv.lines.len(), std.text.escape_term_hazards(lv.partial), row_st)
+                    if !lv.partial.is_empty() {
+                        v.item_styled(lv.lines.len(), std.text.escape_term_hazards(lv.partial), row_st)
+                    }
                 }
             }
         }
+        attach_row_context_menu(mut v, ContextMenuTarget.LogsDrawer)
     }
 }

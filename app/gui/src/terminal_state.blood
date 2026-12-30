@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const TERM_COMPRESS_EVERY_CHUNKS: u64 = 32u64
+priv const TERM_COMPRESS_MAX_PAGES: u64 = 8u64
+priv const TERM_COPY_SCROLLBACK_ROWS: u64 = 2000u64
+priv const TERM_MAX_SEARCH_MATCHES: u64 = 2000u64
+
+@derive(std.Eq, std.Show)
+pub enum TermPointerOutcome {
+    None,
+    SendBytes(Vec<u8>),
+    OpenUrl(str),
+    BlockedUrl,
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option<u8>.Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option<u8>.Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option<u8>.Some(b - 87u8)
+    } else {
+        Option<u8>.None
+    }
+}
+
+priv fn percent_decode_path(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == 37u8 && i + 2u64 < n {
+            if hex_nibble_val(bs[i + 1u64]) is .Some(hi) {
+                if hex_nibble_val(bs[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i = i + 1u64
+    }
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? raw.clone()
+}
+
+pub fn sanitize_osc7_cwd(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let path_part = if trimmed.starts_with("file://") && trimmed.len() > 7u64 {
+        let rest = trimmed[7u64..trimmed.len()]
+        let rb: [u8] = rest
+        let slash = std.bytes.find_byte(rb, 0u64, rb.len(), 47u8)
+        if slash < rb.len() { rest[slash..rest.len()].clone() } else { trimmed.clone() }
+    } else {
+        trimmed.clone()
+    }
+    let decoded = percent_decode_path(path_part)
+    truncate_gui_utf8(std.text.escape_term_hazards(decoded), 96u64)
+}
+
+pub fn sanitize_osc_title(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    truncate_gui_utf8(std.text.escape_term_hazards(trimmed), 72u64)
+}
+
+pub struct TerminalSurfaceState {
+    pub term: vt.Terminal,
+    pub snap: vt.Snapshot = vt.Snapshot.empty(),
+    pub rows: u16,
+    pub cols: u16,
+    pub open: bool = false,
+    pub connecting: bool = false,
+    pub connected: bool = false,
+    pub label: str = "",
+    pub title_subtitle: str = "",
+    pub cwd_subtitle: str = "",
+    pub feed_chunks: u64 = 0u64,
+    pub color_scheme: vt.ColorScheme = vt.ColorScheme.Dark,
+    pub metrics: TermCellMetrics = TermCellMetrics {},
+    pub scroll_accum_pt: f32 = 0.0,
+    pub focused: bool = false,
+    pub bell_active: bool = false,
+    pub bell_deadline_ns: u64 = 0u64,
+    pub bell_armed: bool = false,
+    pub bell_count: u64 = 0u64,
+    pub selecting: bool = false,
+    pub sel_anchor: Option<vt.AbsPoint> = Option<vt.AbsPoint>.None,
+    pub mouse_btn_down: Option<u8> = Option<u8>.None,
+    pub search_open: bool = false,
+    pub search_query: str = "",
+    pub search_matches: Vec<vt.SearchMatch> = [],
+    pub search_active_idx: u64 = 0u64,
+    pub pending_replies: Vec<Vec<u8>> = [],
+}
+
+pub fn TerminalSurfaceState.new() -> TerminalSurfaceState {
+    let (rows, cols) = compute_terminal_grid(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let term = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+    term.set_color_scheme(vt.ColorScheme.Dark)
+    let snap = vt.Snapshot.empty()
+    term.snapshot_into(mut snap)
+    TerminalSurfaceState {
+        term: move term,
+        snap: move snap,
+        rows,
+        cols,
+    }
+}
+
+pub fn TerminalSurfaceState.sync_snapshot(mut s: TerminalSurfaceState) {
+    s.term.snapshot_into(mut s.snap)
+}
+
+pub fn TerminalSurfaceState.drain_vt_events(mut s: TerminalSurfaceState) {
+    let evs: Vec<vt.Event> = []
+    s.term.drain_events(mut evs)
+    for ev in move evs {
+        match move ev {
+            .Reply(bytes) => {
+                if !bytes.is_empty() {
+                    s.pending_replies.push(std.bytes.Bytes.into_vec(move bytes))
+                }
+            },
+            .Title(t) => s.title_subtitle = sanitize_osc_title(t),
+            .Cwd(c) => s.cwd_subtitle = sanitize_osc7_cwd(c),
+            .Bell => {
+                s.bell_count = s.bell_count + 1u64
+                s.bell_active = true
+                s.bell_armed = false
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn TerminalSurfaceState.take_pending_replies(mut s: TerminalSurfaceState) -> Vec<Vec<u8>> {
+    if s.pending_replies.is_empty() {
+        return []
+    }
+    std.mem.replace<Vec<Vec<u8>>>(mut s.pending_replies, [])
+}
+
+pub fn TerminalSurfaceState.sync_theme(mut s: TerminalSurfaceState, mode: ThemeMode) {
+    let scheme = match mode {
+        .Dark => vt.ColorScheme.Dark,
+        .Light => vt.ColorScheme.Light,
+    }
+    s.color_scheme = scheme
+    s.term.set_color_scheme(scheme)
+    s.drain_vt_events()
+}
+
+pub fn TerminalSurfaceState.set_focused(mut s: TerminalSurfaceState, focused: bool) {
+    if s.focused == focused {
+        return
+    }
+    s.focused = focused
+    let encoded = s.term.encode_focus(focused)
+    if !encoded.is_empty() {
+        s.pending_replies.push(std.bytes.Bytes.into_vec(move encoded))
+    }
+}
+
+pub fn TerminalSurfaceState.reset_for(mut s: TerminalSurfaceState, label: str) {
+    s.term = vt.Terminal.new(s.rows.to_u64(), s.cols.to_u64())
+    s.term.set_color_scheme(s.color_scheme)
+    s.snap = vt.Snapshot.empty()
+    s.term.snapshot_into(mut s.snap)
+    s.open = true
+    s.connecting = true
+    s.connected = false
+    s.label = label.clone()
+    s.title_subtitle = ""
+    s.cwd_subtitle = ""
+    s.feed_chunks = 0u64
+    s.scroll_accum_pt = 0.0
+    s.bell_active = false
+    s.bell_deadline_ns = 0u64
+    s.bell_armed = false
+    s.selecting = false
+    s.sel_anchor = Option<vt.AbsPoint>.None
+    s.mouse_btn_down = Option<u8>.None
+    s.search_open = false
+    s.search_query = ""
+    s.search_matches.clear()
+    s.search_active_idx = 0u64
+    s.pending_replies.clear()
+}
+
+pub fn TerminalSurfaceState.resize(mut s: TerminalSurfaceState, rows: u16, cols: u16) {
+    if rows == 0u16 || cols == 0u16 {
+        return
+    }
+    s.rows = rows
+    s.cols = cols
+    s.term.resize(rows.to_u64(), cols.to_u64())
+    s.drain_vt_events()
+    s.sync_snapshot()
+    if s.search_open && !s.search_query.is_empty() {
+        s.refresh_search_matches(false)
+    }
+}
+
+pub fn TerminalSurfaceState.feed_bytes(mut s: TerminalSurfaceState, bytes: [u8]) {
+    if bytes.is_empty() {
+        return
+    }
+    s.term.feed(bytes)
+    s.drain_vt_events()
+    s.feed_chunks = s.feed_chunks + 1u64
+    if (s.feed_chunks % TERM_COMPRESS_EVERY_CHUNKS) == 0u64 {
+        let _ = s.term.compress_cold_scrollback(TERM_COMPRESS_MAX_PAGES)
+    }
+    s.sync_snapshot()
+    if s.search_open && !s.search_query.is_empty() {
+        s.refresh_search_matches(false)
+    }
+}
+
+pub fn TerminalSurfaceState.scroll_viewport(mut s: TerminalSurfaceState, target: vt.ScrollTarget) {
+    if s.term.is_alt_screen() {
+        s.scroll_accum_pt = 0.0
+        return
+    }
+    match target {
+        .Delta(_) => (),
+        _ => s.scroll_accum_pt = 0.0,
+    }
+    s.term.scroll(target)
+    s.sync_snapshot()
+    if s.snap.scroll.viewport_offset == 0u64 || s.snap.scroll.viewport_offset >= s.snap.scroll.scrollback_len {
+        s.scroll_accum_pt = 0.0
+    }
+}
+
+pub fn TerminalSurfaceState.scroll_to_abs_row(mut s: TerminalSurfaceState, abs_row: u64) {
+    if s.term.is_alt_screen() {
+        return
+    }
+    let scr = s.snap.scroll
+    let base = viewport_base_abs_row(scr)
+    let vp_rows = if scr.viewport_rows > 0u64 { scr.viewport_rows } else { s.rows.to_u64() }
+    if abs_row >= base && abs_row < base + vp_rows {
+        return
+    }
+    let half = vp_rows / 2u64
+    let want_base = if abs_row > half { abs_row - half } else { 0u64 }
+    let want_off = if scr.scrollback_len > want_base { scr.scrollback_len - want_base } else { 0u64 }
+    let delta: i64 = want_off.to_i64() - scr.viewport_offset.to_i64()
+    if delta != 0i64 {
+        s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+    }
+}
+
+pub fn TerminalSurfaceState.refresh_search_matches(mut s: TerminalSurfaceState, jump_to_match: bool) {
+    if s.search_query.is_empty() {
+        s.search_matches.clear()
+        s.search_active_idx = 0u64
+        return
+    }
+    let all = s.term.find_all(s.search_query)
+    if all.len() > TERM_MAX_SEARCH_MATCHES {
+        let trimmed: Vec<vt.SearchMatch> = Vec.with_capacity<vt.SearchMatch>(TERM_MAX_SEARCH_MATCHES)
+        let start = all.len() - TERM_MAX_SEARCH_MATCHES
+        for i in start..all.len() {
+            trimmed.push(all[i])
+        }
+        s.search_matches = move trimmed
+    } else {
+        s.search_matches = move all
+    }
+    if s.search_matches.is_empty() {
+        s.search_active_idx = 0u64
+        return
+    }
+    if s.search_active_idx >= s.search_matches.len() {
+        s.search_active_idx = s.search_matches.len() - 1u64
+    }
+    if jump_to_match {
+        let target_row = s.search_matches[s.search_active_idx].abs_row
+        s.scroll_to_abs_row(target_row)
+    }
+}
+
+pub fn TerminalSurfaceState.update_search(mut s: TerminalSurfaceState, query: str) {
+    s.search_query = query.clone()
+    s.search_active_idx = 0u64
+    s.refresh_search_matches(true)
+    if !s.search_matches.is_empty() {
+        // Default to the latest (most recent) match near the bottom of terminal output.
+        s.search_active_idx = s.search_matches.len() - 1u64
+        s.scroll_to_abs_row(s.search_matches[s.search_active_idx].abs_row)
+    }
+}
+
+pub fn TerminalSurfaceState.step_search(mut s: TerminalSurfaceState, forward: bool) {
+    let n = s.search_matches.len()
+    if n == 0u64 {
+        return
+    }
+    if forward {
+        s.search_active_idx = (s.search_active_idx + 1u64) % n
+    } else {
+        s.search_active_idx = if s.search_active_idx == 0u64 { n - 1u64 } else { s.search_active_idx - 1u64 }
+    }
+    s.scroll_to_abs_row(s.search_matches[s.search_active_idx].abs_row)
+}
+
+pub fn TerminalSurfaceState.apply_wheel(mut s: TerminalSurfaceState, dy_pt: f32, precise: bool) {
+    if s.term.is_alt_screen() || s.snap.scroll.scrollback_len == 0u64 || !std.f32.is_finite(dy_pt) || dy_pt == 0.0 {
+        if s.term.is_alt_screen() {
+            s.scroll_accum_pt = 0.0
+        }
+        return
+    }
+    let line_h = if s.metrics.line_h > 0.5 { s.metrics.line_h } else { TOK_LINE_HEIGHT_TERMINAL_PT }
+    if precise {
+        if (s.scroll_accum_pt > 0.0 && dy_pt < 0.0) || (s.scroll_accum_pt < 0.0 && dy_pt > 0.0) {
+            s.scroll_accum_pt = 0.0
+        }
+        let next = s.scroll_accum_pt + dy_pt
+        let acc = if next > 4096.0 { 4096.0 } else if next < -4096.0 { -4096.0 } else { next }
+        let neg = acc < 0.0
+        let mag = if neg { -acc } else { acc }
+        let steps = (mag / line_h).to_u64()
+        let rem = mag - (steps.to_f64().to_f32() * line_h)
+        s.scroll_accum_pt = if neg { -rem } else { rem }
+        if steps > 0u64 {
+            let capped = if steps > 64u64 { 64u64 } else { steps }
+            let delta: i64 = if neg { capped.to_i64() } else { -(capped.to_i64()) }
+            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+        }
+    } else {
+        s.scroll_accum_pt = 0.0
+        let neg = dy_pt < 0.0
+        let mag = if neg { -dy_pt } else { dy_pt }
+        let page_thresh = s.rows.to_f64().to_f32() * line_h * 0.8
+        if page_thresh > line_h && mag >= page_thresh {
+            s.scroll_viewport(if neg { vt.ScrollTarget.PageUp } else { vt.ScrollTarget.PageDown })
+        } else {
+            let raw = ((mag + (line_h * 0.5)) / line_h).to_u64()
+            let lines = if raw < 1u64 { 1u64 } else if raw > 32u64 { 32u64 } else { raw }
+            let delta: i64 = if neg { lines.to_i64() } else { -(lines.to_i64()) }
+            s.scroll_viewport(vt.ScrollTarget.Delta(delta))
+        }
+    }
+}
+
+pub fn TerminalSurfaceState.handle_pointer(
+    mut s: TerminalSurfaceState,
+    action: vt.MouseAction,
+    btn_code: u8,
+    clicks: u32,
+    x_pt: f32,
+    y_pt: f32,
+    mods_bits: u8,
+) -> TermPointerOutcome {
+    let (vp_row, col) = pixel_to_term_cell(x_pt, y_pt, s.metrics, s.rows.to_u64(), s.cols.to_u64())
+    let mods = vt.KeyMods.from_ui_bits(mods_bits)
+
+    // Cmd+Click opens strictly validated https:// / http:// OSC 8 hyperlinks.
+    if (action is .Press) && btn_code == 0u8 && mods.super_key {
+        if s.term.hyperlink_at(vp_row, col) is .Some(link) {
+            if is_safe_terminal_url(link.uri) {
+                return TermPointerOutcome.OpenUrl(link.uri.clone())
+            } else {
+                return TermPointerOutcome.BlockedUrl
+            }
+        }
+    }
+
+    // Mouse-reporting mode (htop, tmux, vim) unless Shift overrides for local selection.
+    let modes = s.term.modes()
+    let app_mouse = !(modes.mouse_tracking is .None)
+    if app_mouse && !mods.shift && !s.selecting {
+        if s.connected {
+            let vt_btn = match action {
+                .Move => match s.mouse_btn_down {
+                    .Some(bc) => code_to_vt_mouse_button(bc),
+                    .None => vt.MouseButton.None,
+                },
+                _ => code_to_vt_mouse_button(btn_code),
+            }
+            if action is .Press {
+                s.mouse_btn_down = Option<u8>.Some(btn_code)
+            } else if action is .Release {
+                s.mouse_btn_down = Option<u8>.None
+            }
+            let px_x = if std.f32.is_finite(x_pt) && x_pt > 0.0 { x_pt.to_u32() } else { 0u32 }
+            let px_y = if std.f32.is_finite(y_pt) && y_pt > 0.0 { y_pt.to_u32() } else { 0u32 }
+            let mev = vt.MouseEvent { button: vt_btn, action, mods, col, row: vp_row, px_x, px_y }
+            let enc = s.term.encode_mouse(mev)
+            if !enc.is_empty() {
+                return TermPointerOutcome.SendBytes(std.bytes.Bytes.into_vec(move enc))
+            }
+        }
+        return TermPointerOutcome.None
+    }
+
+    // Local drag text selection (and double-click Word / triple-click Line selection).
+    let abs_row = viewport_base_abs_row(s.snap.scroll) + vp_row
+    let pt = vt.AbsPoint.new(abs_row, col)
+    match action {
+        .Press => if btn_code == 0u8 {
+            if clicks >= 3u32 {
+                s.selecting = false
+                s.sel_anchor = Option<vt.AbsPoint>.None
+                s.term.set_selection(vt.Selection { anchor: pt, focus: pt, kind: vt.SelectionKind.Line })
+            } else if clicks == 2u32 {
+                s.selecting = false
+                s.sel_anchor = Option<vt.AbsPoint>.None
+                s.term.set_selection(vt.Selection { anchor: pt, focus: pt, kind: vt.SelectionKind.Word })
+            } else {
+                s.term.clear_selection()
+                s.selecting = true
+                s.sel_anchor = Option<vt.AbsPoint>.Some(pt)
+            }
+        },
+        .Move => if s.selecting {
+            if s.sel_anchor is .Some(anc) {
+                s.term.set_selection(vt.Selection { anchor: anc, focus: pt, kind: vt.SelectionKind.Char })
+            }
+        },
+        .Release => if btn_code == 0u8 && s.selecting {
+            if s.sel_anchor is .Some(anc) {
+                if anc != pt {
+                    s.term.set_selection(vt.Selection { anchor: anc, focus: pt, kind: vt.SelectionKind.Char })
+                }
+            }
+            s.selecting = false
+            s.sel_anchor = Option<vt.AbsPoint>.None
+        },
+    }
+    TermPointerOutcome.None
+}
+
+pub fn TerminalSurfaceState.plain_output(s: TerminalSurfaceState) -> str {
+    s.term.format_plain(TERM_COPY_SCROLLBACK_ROWS)
+}
+
+pub fn TerminalSurfaceState.encode_paste_bytes(s: TerminalSurfaceState, text: str) -> Vec<u8> {
+    if text.is_empty() {
+        return []
+    }
+    std.bytes.Bytes.into_vec(s.term.encode_paste(text))
+}

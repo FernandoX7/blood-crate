@@ -1,6 +1,71 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
+@derive(std.Eq, std.Show)
+pub struct PendingPasteGuard {
+    pub text: str,
+    pub preview: str,
+    pub line_count: u64,
+    pub has_newline: bool,
+    pub has_control: bool,
+    pub has_bracket_end: bool,
+}
+
+pub fn build_paste_guard(
+    text: str,
+    check: vt.PasteCheck,
+) -> PendingPasteGuard {
+    let (has_newline, has_control, has_bracket_end): (bool, bool, bool) = match check {
+        .Unsafe { has_newline, has_control, has_bracket_end } => (has_newline, has_control, has_bracket_end),
+        .Safe => (false, false, false),
+    }
+    let lines: u64 = 1u64
+    let bs: [u8] = text
+    for i in 0u64..bs.len() {
+        if bs[i] == 10u8 {
+            lines = lines + 1u64
+        } else if bs[i] == 13u8 && (i + 1u64 >= bs.len() || bs[i + 1u64] != 10u8) {
+            lines = lines + 1u64
+        }
+    }
+    let preview_buf = std.bytes.Bytes.new()
+    let shown_lines: u64 = 0u64
+    for raw_line in text.lines() {
+        if shown_lines >= 6u64 {
+            preview_buf.push_str("\n...")
+            break
+        }
+        if shown_lines > 0u64 {
+            preview_buf.push_byte(10u8)
+        }
+        let safe_l = truncate_gui_utf8(std.text.escape_term_hazards(raw_line), 76u64)
+        preview_buf.push_str(safe_l)
+        shown_lines = shown_lines + 1u64
+    }
+    let preview = (try std.bytes.Bytes.into_str(move preview_buf)).ok() ?? ""
+    PendingPasteGuard {
+        text: text.clone(),
+        preview: if preview.is_empty() { truncate_gui_utf8(std.text.escape_term_hazards(text), 120u64) } else { preview },
+        line_count: lines,
+        has_newline,
+        has_control,
+        has_bracket_end,
+    }
+}
+
+/// Stable `ui.Id` of the safe default `Cancel` button inside the multi-line paste confirmation sheet.
+pub fn paste_guard_cancel_btn_id() -> ui.Id {
+    ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("paste_layer")
+        .child("paste_center")
+        .child("mid")
+        .child("paste_card")
+        .child("btns")
+        .child("cancel")
+}
+
 /// Stable `ui.Id` of the safe default `Cancel` button inside the delete confirmation alert sheet.
 pub fn confirm_cancel_btn_id() -> ui.Id {
     ui.Id.root()
@@ -207,6 +272,139 @@ pub fn draw_confirm_dialog_overlay(
                             BtnSpec { variant: ActionVariant.Primary, compact: false },
                             pal,
                             GuiMsg.ConfirmDelete,
+                            mut cursor,
+                        )
+                    }
+                }
+                v.spacer("right", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+            }
+            v.spacer("bottom", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+        }
+    }
+}
+
+/// Clears the active multi-line paste confirmation modal and forwards bracketed paste bytes to PTY.
+pub fn exec_confirm_paste_guard(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmds: Vec<BackendCmd>) {
+    let pending = std.mem.replace<Option<PendingPasteGuard>>(mut s.pending_paste_guard, Option<PendingPasteGuard>.None)
+    let .Some(guard) = move pending else { return }
+    if s.term_state.connected && !guard.text.is_empty() {
+        let bytes = s.term_state.encode_paste_bytes(guard.text)
+        if !bytes.is_empty() {
+            out_cmds.push(BackendCmd.TermInput { data: move bytes })
+        }
+        cmds.focus(term_screen_id())
+    }
+}
+
+/// Renders the native macOS matte-frosted safe paste confirmation sheet for multi-line or control pastes.
+pub fn draw_paste_guard_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let .Some(guard) = state.pending_paste_guard else { return }
+    let loc = state.locale
+    let title = state.l10n.t(loc, "gui.paste_guard_title")
+    let body = state.l10n.t1(loc, "gui.paste_guard_body", "lines", "${guard.line_count}")
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: Option<ui.Color>.Some(pal.bg_modal_scrim),
+    })
+    let clear_modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets.all(TOK_SPACE_WORKSPACE_X),
+        radius: TOK_RADIUS_XL,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+        border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+        glass: ui.Glass.Flat,
+        frost: TOK_GLASS_FROST_OVERLAY,
+        shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+        shadow_dy: TOK_SHADOW_POPOVER_DY,
+        shadow_alpha: shadow_popover_alpha_for(state.theme),
+        enter_dy: TOK_TOOLTIP_ENTER_DY,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let badge_st = v.style(ui.Style {
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        bg: Option<ui.Color>.Some(pal.status_warning_bg),
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+    let body_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_body() })
+    let preview_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+        clip_children: true,
+    })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono() })
+
+    v.stack("paste_layer", ui.Box { style: scrim_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        v.rect("paste_backdrop", ui.Box { style: clear_modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| match ev.kind {
+            .Down { .. } => ui.Reply<GuiMsg>.Send(GuiMsg.CancelPasteGuard),
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+
+        v.col("paste_center", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("top", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+            v.row("mid", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+                v.spacer("left", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+                v.col("paste_card", ui.Box { style: card_st, w: ui.Sizing.Fixed { pt: TOK_CONFIRM_DIALOG_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+                    v.describe_dialog()
+                    v.describe_label(title)
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CancelPasteGuard)
+                    v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start }) { mut v =>
+                        v.row("icon_box", ui.Box {
+                            style: badge_st,
+                            w: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                            h: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                            align: ui.Align.Center,
+                            justify: ui.Justify.Center,
+                        }) { mut v =>
+                            v.decorative()
+                            v.system_symbol("ic", "exclamationmark.triangle.fill", TOK_ICON_SIZE_MD, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.status_warning })
+                        }
+                        v.col("copy", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                            v.text("ttl", title, title_st)
+                            v.text("msg", body, body_st)
+                        }
+                    }
+                    v.scroll("preview", ui.Box { style: preview_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, max_h: TOK_PASTE_PREVIEW_MAX_H, gap: TOK_SPACE_XXS }) { mut v =>
+                        let idx: u64 = 0u64
+                        for line in guard.preview.lines() {
+                            v.item_styled(idx, line, mono_st)
+                            idx = idx + 1u64
+                        }
+                    }
+                    v.row("btns", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, justify: ui.Justify.End, align: ui.Align.Center }) { mut v =>
+                        draw_action_btn(
+                            mut v,
+                            "cancel",
+                            state.l10n.t(loc, "gui.action_cancel"),
+                            BtnSpec { variant: ActionVariant.Secondary, compact: false },
+                            pal,
+                            GuiMsg.CancelPasteGuard,
+                            mut cursor,
+                        )
+                        draw_action_btn(
+                            mut v,
+                            "confirm",
+                            state.l10n.t(loc, "gui.action_paste_anyway"),
+                            BtnSpec { variant: ActionVariant.Primary, compact: false },
+                            pal,
+                            GuiMsg.ConfirmPasteGuard,
                             mut cursor,
                         )
                     }

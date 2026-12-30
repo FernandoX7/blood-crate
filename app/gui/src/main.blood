@@ -1,179 +1,78 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-pub struct GuiOptions {
-    pub data_dir: str = "",
-    pub locale_override: Option<bloodcrate_l10n.Locale> = Option<bloodcrate_l10n.Locale>.None,
-    pub theme_pref: ThemePref = ThemePref.System,
-    pub initial_tab: GuiTab = GuiTab.Containers,
-    pub window_w: f32 = TOK_WINDOW_DEFAULT_W,
-    pub window_h: f32 = TOK_WINDOW_DEFAULT_H,
-    pub smoke_ms: u64 = 0u64,
-    pub enable_menubar: bool = true,
-    pub start_runtime: bool = false,
-    pub show_help: bool = false,
-}
-
-pub fn parse_gui_args(args: Vec<str>) -> GuiOptions {
-    let opts = GuiOptions {}
-    let i: u64 = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--help" || a == "-h" {
-            opts.show_help = true
-            return opts
-        } else if a == "--no-menubar" {
-            opts.enable_menubar = false
-            i = i + 1u64
-        } else if a == "--start-runtime" {
-            opts.start_runtime = true
-            i = i + 1u64
-        } else if (a == "--data-dir" || a == "--locale" || a == "--theme" || a == "--smoke-ms" || a == "--tab" || a == "--width" || a == "--height") && i + 1u64 < args.len() {
-            let v = args[i + 1u64]
-            if a == "--data-dir" {
-                opts.data_dir = v.clone()
-            } else if a == "--locale" {
-                opts.locale_override = Option<bloodcrate_l10n.Locale>.Some(bloodcrate_l10n.negotiate_locale(v))
-            } else if a == "--theme" {
-                opts.theme_pref = if v == "light" {
-                    ThemePref.Light
-                } else if v == "dark" {
-                    ThemePref.Dark
-                } else {
-                    ThemePref.System
-                }
-            } else if a == "--tab" {
-                if v == "machines" {
-                    opts.initial_tab = GuiTab.Machines
-                } else if v == "storage" {
-                    opts.initial_tab = GuiTab.Storage
-                } else if v == "settings" {
-                    opts.initial_tab = GuiTab.Settings
-                } else {
-                    opts.initial_tab = GuiTab.Containers
-                }
-            } else if a == "--width" {
-                let n = (try std.num.parse_u64(v)).ok() ?? 0u64
-                if n > 0u64 && n <= 4096u64 {
-                    let wf = n.to_f64().to_f32()
-                    opts.window_w = if wf < TOK_WINDOW_MIN_W { TOK_WINDOW_MIN_W } else { wf }
-                }
-            } else if a == "--height" {
-                let n = (try std.num.parse_u64(v)).ok() ?? 0u64
-                if n > 0u64 && n <= 4096u64 {
-                    let hf = n.to_f64().to_f32()
-                    opts.window_h = if hf < TOK_WINDOW_MIN_H { TOK_WINDOW_MIN_H } else { hf }
-                }
-            } else if a == "--smoke-ms" {
-                opts.smoke_ms = (try std.num.parse_u64(v)).ok() ?? 0u64
-            }
-            i = i + 2u64
-        } else {
-            i = i + 1u64
-        }
-    }
-    opts
-}
-
-priv fn detect_system_gui_locale() -> bloodcrate_l10n.Locale needs {
-    std.sys.Env,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
-    resolve_system_locale(
-        std.sys.Env.var("LC_ALL"),
-        std.sys.Env.var("LC_MESSAGES"),
-        std.sys.Env.var("LANG"),
-        bloodcrate_sys_darwin.preferred_language(),
-    )
-}
-
-pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
-    if state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {
-        ui.PointerCursor.ResizeNS
-    } else if state.pointer_hot.load(std.sync.Ordering.Acquire) {
-        ui.PointerCursor.Pointer
-    } else {
-        ui.PointerCursor.Default
-    }
-}
-
-priv fn sync_pointer_cursor(
-    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
-    state: AppState,
-    mut last_cursor: ui.PointerCursor,
-) needs { ui.WindowHost } {
-    let want = desired_pointer_cursor(state)
-    if want != last_cursor {
-        let _ = runner.with_window(ui.app.MAIN, |mut win| {
-            let _ = win.set_cursor(want)
-        })
-        last_cursor = want
-    }
-}
-
-priv fn trim_scene_on_hide(
-    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
-) needs { bloodcrate_sys_darwin.DarwinNative } {
-    if runner.find_slot(ui.app.MAIN) is .Some(ix) {
-        if runner.take_slot(ix) is .Some(slot) {
-            slot.session.scene.trim()
-            runner.restore_slot(ix, move slot)
-        }
-    }
-    bloodcrate_sys_darwin.relieve_malloc_pressure()
-}
-
-pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
-    let sb_w = if state.sidebar_open { TOK_SIDEBAR_WIDTH } else { TOK_SPACE_NONE }
-    ui.app.WindowSpec {
-        kind: ui.app.WindowKind.Standard {
-            initial_size: ui.Size.new(state.window_w, state.window_h),
-            min: Option<ui.Size>.Some(ui.Size.new(TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)),
-            toolbar: ui.app.Toolbar.Unified { sidebar_w: sb_w },
-            close: ui.app.ClosePolicy.Ask,
-            visible: state.window_visible,
-            tabbed: false,
-        },
-        theme: ui_theme_for(state.theme),
-        motion: if state.reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full },
-        capacity: 512u64,
-    }
-}
-
-pub fn shell_app(state: AppState, mut sh: ui.app.Shell<ui.app.Main, GuiMsg>) {
-    let title = state.l10n.t(state.locale, "gui.app_title")
-    sh.window_with(ui.app.MAIN, title, build_window_spec(state))
-    sh.on_change(|info| GuiMsg.WindowResized {
-        w: if std.f32.is_finite(info.w) && info.w > 0.0 && info.w <= 32768.0 { info.w.to_u64() } else { 0u64 },
-        h: if std.f32.is_finite(info.h) && info.h > 0.0 && info.h <= 32768.0 { info.h.to_u64() } else { 0u64 },
-    })
-    sh.on_close(GuiMsg.WindowCloseReq)
-    sh.on_quit(GuiMsg.QuitApp)
-
-    if state.wake_read_fd >= 0i32 {
-        sh.fd(state.wake_read_fd, GuiMsg.BackendWake)
-    }
-    if state.menubar_wake_fd >= 0i32 {
-        sh.fd(state.menubar_wake_fd, GuiMsg.MenuBarWake)
-    }
-    if state.updater_wake_fd >= 0i32 {
-        sh.fd(state.updater_wake_fd, GuiMsg.UpdaterWake)
-    }
-    if state.toast.visible && state.toast.deadline_armed && state.toast.expire_ns > 0u64 {
-        sh.at("toast_expire", state.toast.expire_ns, GuiMsg.DismissToast)
-    }
-    if state.smoke_ms > 0u64 {
-        let dur_ns = (state.smoke_ms * 1000000u64).to_i64()
-        sh.every("smoke_exit", std.time.Duration { ns: dur_ns }, GuiMsg.SmokeQuit)
-    }
-}
-
 priv fn sync_toast_deadline(mut s: AppState) needs { ui.WindowHost } {
     if s.toast.visible && !s.toast.deadline_armed {
         let now_h = ui.WindowHost.now_ns()
         if now_h > 0u64 {
             s.toast.expire_ns = now_h + TOK_TOAST_TTL_MS * 1000000u64
             s.toast.deadline_armed = true
+        }
+    }
+}
+
+priv fn sync_term_bell_deadline(mut s: AppState) needs { ui.WindowHost } {
+    if !s.term_state.bell_active {
+        return
+    }
+    if s.reduced_motion {
+        s.term_state.bell_active = false
+        s.term_state.bell_deadline_ns = 0u64
+        s.term_state.bell_armed = false
+        return
+    }
+    if !s.term_state.bell_armed {
+        let now_h = ui.WindowHost.now_ns()
+        if now_h > 0u64 {
+            s.term_state.bell_deadline_ns = now_h + TOK_TERM_BELL_MS * 1000000u64
+            s.term_state.bell_armed = true
+        }
+    }
+}
+
+priv fn flush_term_replies(
+    mut state: AppState,
+    term_sink: std.sync.Sink<TermWorkerCmd>,
+    term_wake: GuiWakeSlot,
+) {
+    if (!state.term_state.connected && !state.term_state.connecting) || state.term_state.pending_replies.is_empty() {
+        return
+    }
+    let replies = state.term_state.take_pending_replies()
+    let sent = false
+    for data in move replies {
+        if !data.is_empty() {
+            let _ = term_sink.try_send(TermWorkerCmd.Input { data: move data })
+            sent = true
+        }
+    }
+    if sent {
+        term_wake.wake()
+    }
+}
+
+priv fn sync_terminal_metrics_once(
+    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
+    mut state: AppState,
+    term_sink: std.sync.Sink<TermWorkerCmd>,
+    term_wake: GuiWakeSlot,
+) needs { ui.WindowHost } {
+    if state.term_state.metrics.measured {
+        return
+    }
+    let measured = state.term_state.metrics
+    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+        measured = measure_terminal_cell_metrics(win)
+    })
+    if measured.measured {
+        state.term_state.metrics = measured
+        let out_cmds: Vec<BackendCmd> = []
+        sync_terminal_grid_for_state(mut state, mut out_cmds)
+        for c in move out_cmds {
+            if move c is .TermResize { rows, cols } {
+                let _ = term_sink.try_send(TermWorkerCmd.Resize { rows, cols })
+                term_wake.wake()
+            }
         }
     }
 }
@@ -247,6 +146,9 @@ priv fn flush_backend_cmds(
 priv fn flush_clipboard_io(
     mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
     mut state: AppState,
+    cmd_sink: std.sync.Sink<BackendCmd>,
+    log_sink: std.sync.Sink<LogWorkerCmd>,
+    log_wake: GuiWakeSlot,
     term_sink: std.sync.Sink<TermWorkerCmd>,
     term_wake: GuiWakeSlot,
 ) needs { ui.WindowHost } {
@@ -266,11 +168,11 @@ priv fn flush_clipboard_io(
             })
             if pasted is .Some(clip_txt) {
                 if !clip_txt.is_empty() {
-                    let bytes = state.term_state.encode_paste_bytes(clip_txt)
-                    if !bytes.is_empty() {
-                        let _ = term_sink.try_send(TermWorkerCmd.Input { data: move bytes })
-                        term_wake.wake()
-                    }
+                    let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.TermPasteText(move clip_txt), |mut s, move msg, mut cmds| {
+                        let out_cmds: Vec<BackendCmd> = []
+                        update_app(mut s, move msg, mut cmds, mut out_cmds)
+                        flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
+                    })
                 }
             }
         }
@@ -278,7 +180,7 @@ priv fn flush_clipboard_io(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative, ui.WindowHost, ui.desktop.Host.Live, ui.desktop.DesktopSys } {
         let opts = parse_gui_args(std.os.args())
         let sys_locale = detect_system_gui_locale()
         let locale_pref = match opts.locale_override {
@@ -355,6 +257,9 @@ pub fn main() -> u8 {
         state.tab = opts.initial_tab
         state.window_w = opts.window_w
         state.window_h = opts.window_h
+        state.data_root_dir = paths.root_dir.clone()
+        state.daemon_log_path = paths.daemon_log.clone()
+        state.docker_disk_path = std.path.join(std.path.join(cfg.cache_root, "rootfs"), "rootfs.raw")
         state.wake_read_fd = wp.read_fd
         state.smoke_ms = opts.smoke_ms
         prepare_updater_state(mut state, paths.root_dir)
@@ -430,10 +335,12 @@ pub fn main() -> u8 {
                     let out_cmds: Vec<BackendCmd> = []
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
                     let _ = drain_backend_events(mut s, ev_ch, stream_ch)
+                    flush_term_replies(mut s, term_sink, term_wake)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
                     let _ = drain_updater_events(mut s)
                     let _ = sync_updater_runtime(mut s, auto_schedule_updates)
                     sync_toast_deadline(mut s)
+                    sync_term_bell_deadline(mut s)
                     win_visible.store(s.window_visible, std.sync.Ordering.Release)
                     let tab_ix: u64 = match s.tab {
                         .Containers => 0u64,
@@ -446,19 +353,28 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut s)
                 },
             ) {
+                sync_terminal_metrics_once(mut runner, mut state, term_sink, term_wake)
                 let ui_dirty = drain_backend_events(mut state, ev_ch, stream_ch)
+                flush_term_replies(mut state, term_sink, term_wake)
                 if drain_updater_events(mut state) { ui_dirty = true }
                 if sync_updater_runtime(mut state, auto_schedule_updates) { ui_dirty = true }
                 if prev_visible && !state.window_visible {
                     trim_scene_on_hide(mut runner)
                 }
                 prev_visible = state.window_visible
+                if !state.pending_desktop_ops.is_empty() {
+                    flush_desktop_ops(mut state)
+                    if state.toast.visible && !state.toast.deadline_armed {
+                        ui_dirty = true
+                    }
+                }
                 if ui_dirty {
                     runner.invalidate(ui.app.MAIN)
                     runner.wake_now()
                 }
                 sync_toast_deadline(mut state)
-                flush_clipboard_io(mut runner, mut state, term_sink, term_wake)
+                sync_term_bell_deadline(mut state)
+                flush_clipboard_io(mut runner, mut state, cmd_sink, log_sink, log_wake, term_sink, term_wake)
                 sync_pointer_cursor(mut runner, state, mut last_cursor)
                 sync_menubar_if_needed(mut state)
             }
