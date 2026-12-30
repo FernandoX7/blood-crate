@@ -57,6 +57,23 @@ test "fuzz_gui_chunk_demux_http_and_json_parsers" (_seed: u64, mut t: std.Tape) 
     let lv = LogViewerState {}
     lv.push_chunk(u)
     lv.push_chunk(t.utf8(64u64))
+
+    // 5. Phase 10I sanitizers, URL allowlist, and fuzzy search invariants on arbitrary UTF-8.
+    let safe_url = is_safe_terminal_url(u)
+    if safe_url {
+        assert !u.contains(" ") && !u.contains("\\")
+    }
+    let cwd_s = sanitize_osc7_cwd(u)
+    assert !cwd_s.contains("\x1b")
+    let ttl_s = sanitize_osc_title(u)
+    assert !ttl_s.contains("\x1b")
+    let fname = sanitize_export_filename(u)
+    assert fname.ends_with(".log") && !fname.contains("/") && !fname.contains("\\")
+    let snap = sample_snapshot()
+    assert rank_containers_fuzzy(snap.containers.view_of(), u).len() <= snap.containers.len()
+    assert rank_machines_fuzzy(snap.machines.view_of(), u).len() <= snap.machines.len()
+    assert rank_images_fuzzy(snap.images.view_of(), u).len() <= snap.images.len()
+    assert rank_volumes_fuzzy(snap.volumes.view_of(), u).len() <= snap.volumes.len()
 }
 
 test "regression_utf8_http_status_line_short_id_and_oversized_chunk_line" {
@@ -106,7 +123,7 @@ test "fuzz_gui_app_state_reducer_logs_and_terminal_ansi_snapshot_invariants" (_s
 
     let steps = 6u64 + t.pick(20u64)
     for _step in 0u64..steps {
-        let op = t.pick(15u64)
+        let op = t.pick(18u64)
         if op == 0u64 {
             let tabs: Vec<GuiTab> = [GuiTab.Containers, GuiTab.Machines, GuiTab.Storage, GuiTab.Settings]
             update_app(mut st, GuiMsg.SelectTab(tabs[t.pick(4u64)]), mut cmds, mut out)
@@ -184,6 +201,24 @@ test "fuzz_gui_app_state_reducer_logs_and_terminal_ansi_snapshot_invariants" (_s
         } else if op == 13u64 {
             update_app(mut st, GuiMsg.ToggleLangMenu, mut cmds, mut out)
             apply_backend_event(mut st, BackendEvent.SystemAppearanceChanged { dark: t.bool() })
+        } else if op == 15u64 {
+            update_app(mut st, GuiMsg.TermSearchOpen, mut cmds, mut out)
+            update_app(mut st, GuiMsg.TermSearchInput(t.utf8(16u64)), mut cmds, mut out)
+            update_app(mut st, if t.bool() { GuiMsg.TermSearchNext } else { GuiMsg.TermSearchPrev }, mut cmds, mut out)
+        } else if op == 16u64 {
+            let xq = (t.pick(8000u64)).to_i32() - 1000i32
+            let yq = (t.pick(4000u64)).to_i32() - 500i32
+            let mb = (t.pick(16u64)).to_u8()
+            update_app(mut st, GuiMsg.TermPointerDown { button: (t.pick(3u64)).to_u8(), clicks: 1u32 + (t.pick(3u64)).to_u32(), x_q16: xq, y_q16: yq, mods_bits: mb }, mut cmds, mut out)
+            update_app(mut st, GuiMsg.TermPointerMove { x_q16: xq + 256i32, y_q16: yq + 128i32, mods_bits: mb }, mut cmds, mut out)
+            update_app(mut st, GuiMsg.TermPointerUp { button: 0u8, x_q16: xq + 256i32, y_q16: yq + 128i32, mods_bits: mb }, mut cmds, mut out)
+        } else if op == 17u64 {
+            update_app(mut st, GuiMsg.TermPasteText(t.utf8(48u64)), mut cmds, mut out)
+            if t.bool() {
+                update_app(mut st, GuiMsg.CancelPasteGuard, mut cmds, mut out)
+            } else {
+                update_app(mut st, GuiMsg.ConfirmPasteGuard, mut cmds, mut out)
+            }
         } else {
             // Mutate snapshot container/machine membership and verify selection reconciliation.
             let next_snap = sample_snapshot()

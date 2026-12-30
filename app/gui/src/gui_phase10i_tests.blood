@@ -1,0 +1,494 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn pop_last_focus(mut cmds: ui.Cmds<GuiMsg>) -> Option<ui.Id> {
+    let last = Option<ui.Id>.None
+    cmds.drain(|move eff| match move eff {
+        .Focus { key } => last = Option<ui.Id>.Some(key),
+        _ => (),
+    })
+    last
+}
+
+priv fn open_connected_term_state() -> AppState {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.term_session_id = 1u64
+    s.term_state.reset_for("web")
+    s.term_state.connecting = false
+    s.term_state.connected = true
+    s
+}
+
+test "terminal_drain_events_replies_sanitized_title_cwd_and_bell" {
+    let s = open_connected_term_state()
+
+    // Feed DA1 (\x1b[c), DSR/CPR (\x1b[6n), hazardous OSC 2 title (BiDi override), OSC 7 CWD with %20, and BEL (\x07).
+    s.term_state.feed_bytes(b"\x1b[c\x1b[6n\x1b]2;vim \xE2\x80\xAEdoc\x07\x1b]7;file://mac.local/workspace/my%20repo\x07\x07")
+    assert s.term_state.bell_active
+    assert s.term_state.bell_count == 1u64
+    assert !s.term_state.title_subtitle.is_empty()
+    assert !s.term_state.title_subtitle.contains("\x1b")
+    assert !s.term_state.title_subtitle.contains("\u{202E}")
+    assert s.term_state.title_subtitle.contains("vim")
+    assert !sanitize_osc_title("\x1b[31m\u{202E}bad").contains("\x1b")
+    assert s.term_state.cwd_subtitle == "/workspace/my repo"
+
+    let out_cmds: Vec<BackendCmd> = []
+    flush_term_replies_to_cmds(mut s, mut out_cmds)
+    assert out_cmds.len() >= 2u64
+    let saw_da1 = false
+    let saw_cpr = false
+    for c in out_cmds {
+        if c is .TermInput { data } {
+            let txt = std.text.from_utf8_lossy(data.view_of())
+            if txt.starts_with("\x1b[?") && txt.ends_with("c") { saw_da1 = true }
+            if txt.starts_with("\x1b[") && txt.ends_with("R") { saw_cpr = true }
+        }
+    }
+    assert saw_da1 && saw_cpr
+    assert s.term_state.pending_replies.is_empty()
+
+    // Bell clear message resets bell_active.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    update_app(mut s, GuiMsg.TermBellClear, mut cmds, mut out_cmds)
+    assert !s.term_state.bell_active
+}
+
+test "terminal_selection_copy_sgr_mouse_and_shift_override" {
+    let s = open_connected_term_state()
+    s.term_state.metrics = TermCellMetrics { cell_w: 8.0, line_h: 16.0, measured: true }
+    s.term_state.feed_bytes(b"alpha beta gamma\r\nsecond line here\r\n")
+
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    // Drag across "alpha" (cols 0..4 on row 0).
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 4i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerMove { x_q16: 36i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 36i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert !s.term_state.selecting
+    assert s.term_state.term.selected_text() == "alpha"
+
+    // Cmd+C copies ONLY the active selection.
+    update_app(mut s, GuiMsg.TermCopySelectionOrOutput, mut cmds, mut out_cmds)
+    assert s.pending_clipboard_write == Option<str>.Some("alpha")
+
+    // Double-click selects word "beta"; triple-click selects entire line.
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 2u32, x_q16: 56i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert s.term_state.term.selected_text() == "beta"
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 3u32, x_q16: 56i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert s.term_state.term.selected_text().contains("alpha beta gamma")
+
+    // Unselected Cmd+C falls back to full terminal plain output.
+    s.term_state.term.clear_selection()
+    s.pending_clipboard_write = Option<str>.None
+    update_app(mut s, GuiMsg.TermCopySelectionOrOutput, mut cmds, mut out_cmds)
+    assert s.pending_clipboard_write is .Some(full) && full.contains("second line here")
+
+    // Enable SGR mouse tracking (DEC 1000 + 1006): click & wheel encode SGR bytes; Shift-drag overrides to local selection.
+    s.term_state.feed_bytes(b"\x1b[?1000h\x1b[?1006h")
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermMouseWheel { up: true, x_q16: 16i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: 0u8 }, mut cmds, mut out_cmds)
+    assert out_cmds.len() == 3u64
+    let sgr_press = match out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()).starts_with("\x1b[<0;3;1M"),
+        _ => false,
+    }
+    let sgr_rel = match out_cmds[1u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()).starts_with("\x1b[<0;3;1m"),
+        _ => false,
+    }
+    let sgr_wheel = match out_cmds[2u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()).starts_with("\x1b[<64;3;1M"),
+        _ => false,
+    }
+    assert sgr_press && sgr_rel && sgr_wheel
+
+    // Shift-drag bypasses app mouse tracking for local selection.
+    out_cmds.clear()
+    let shift = ui.tokens.MOD_SHIFT
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 4i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: shift }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerMove { x_q16: 36i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: shift }, mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermPointerUp { button: 0u8, x_q16: 36i32 * 16i32, y_q16: 4i32 * 16i32, mods_bits: shift }, mut cmds, mut out_cmds)
+    assert out_cmds.is_empty()
+    assert s.term_state.term.selected_text() == "alpha"
+}
+
+test "terminal_find_all_navigation_and_escape_lifecycle" {
+    let s = open_connected_term_state()
+    s.term_state.resize(6u16, 40u16)
+    for i in 0u64..15u64 {
+        let line = if i == 1u64 || i == 12u64 { "hit-$i target_needle end\r\n" } else { "filler-row-$i\r\n" }
+        s.term_state.feed_bytes(std.bytes.of_str(line).view_of())
+    }
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    // Cmd+F while terminal open opens in-terminal search bar and focuses term_find field.
+    update_app(mut s, GuiMsg.FocusSearchOrTermFind, mut cmds, mut out_cmds)
+    assert s.term_state.search_open
+    assert pop_last_focus(mut cmds) == Option<ui.Id>.Some(term_find_field_id())
+
+    update_app(mut s, GuiMsg.TermSearchInput("target_needle"), mut cmds, mut out_cmds)
+    assert s.term_state.search_matches.len() == 2u64
+    assert s.term_state.search_active_idx == 1u64
+
+    // Prev jumps to older scrollback match (index 0) and scrolls viewport up!
+    update_app(mut s, GuiMsg.TermSearchPrev, mut cmds, mut out_cmds)
+    assert s.term_state.search_active_idx == 0u64
+    assert s.term_state.snap.scroll.viewport_offset > 0u64
+
+    // Next cycles back to index 1.
+    update_app(mut s, GuiMsg.TermSearchNext, mut cmds, mut out_cmds)
+    assert s.term_state.search_active_idx == 1u64
+
+    // Escape closes terminal search bar first WITHOUT closing the terminal drawer.
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert !s.term_state.search_open
+    assert s.term_state.search_matches.is_empty()
+    assert s.detail_mode == ContainerDetailMode.Terminal
+    assert pop_last_focus(mut cmds) == Option<ui.Id>.Some(term_screen_id())
+}
+
+test "terminal_paste_guard_safe_vs_unsafe_and_cancel_confirm" {
+    let s = open_connected_term_state()
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    // Safe single-line paste forwards immediately without modal.
+    update_app(mut s, GuiMsg.TermPasteText("echo safe-only"), mut cmds, mut out_cmds)
+    assert s.pending_paste_guard is .None
+    assert out_cmds.len() == 1u64
+    let safe_ok = match out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "echo safe-only",
+        _ => false,
+    }
+    assert safe_ok
+
+    // Multi-line paste triggers matte-frosted confirmation modal with default focus on Cancel.
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.TermPasteText("echo line1\nrm -rf /tmp/x\n"), mut cmds, mut out_cmds)
+    assert out_cmds.is_empty()
+    assert s.pending_paste_guard is .Some(g) && g.has_newline && g.line_count == 3u64
+    assert pop_last_focus(mut cmds) == Option<ui.Id>.Some(paste_guard_cancel_btn_id())
+
+    // Escape cancels safely with zero PTY writes.
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert s.pending_paste_guard is .None
+    assert out_cmds.is_empty()
+    assert s.detail_mode == ContainerDetailMode.Terminal
+
+    // Control sequence paste triggers modal; ConfirmPasteGuard writes to PTY and closes modal.
+    update_app(mut s, GuiMsg.TermPasteText("cmd\x1b[201~injected"), mut cmds, mut out_cmds)
+    assert s.pending_paste_guard is .Some(g2) && (g2.has_control || g2.has_bracket_end)
+    update_app(mut s, GuiMsg.ConfirmPasteGuard, mut cmds, mut out_cmds)
+    assert s.pending_paste_guard is .None
+    assert out_cmds.len() == 1u64
+}
+
+test "terminal_focus_dec1004_and_theme_mode2031_reports" {
+    let s = open_connected_term_state()
+    s.term_state.feed_bytes(b"\x1b[?1004h\x1b[?2031h")
+
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    update_app(mut s, GuiMsg.TermFocusChanged(true), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.TermFocusChanged(false), mut cmds, mut out_cmds)
+    assert out_cmds.len() == 2u64
+    let foc_in = match out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "\x1b[I",
+        _ => false,
+    }
+    let foc_out = match out_cmds[1u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "\x1b[O",
+        _ => false,
+    }
+    assert foc_in && foc_out
+
+    // Theme switch Dark -> Light -> Dark emits CSI ? 997 ; 2 n then CSI ? 997 ; 1 n.
+    out_cmds.clear()
+    update_app(mut s, GuiMsg.SetThemePref(ThemePref.Light), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.SetThemePref(ThemePref.Dark), mut cmds, mut out_cmds)
+    assert out_cmds.len() == 2u64
+    let rep_light = match out_cmds[0u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "\x1b[?997;2n",
+        _ => false,
+    }
+    let rep_dark = match out_cmds[1u64] {
+        .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "\x1b[?997;1n",
+        _ => false,
+    }
+    assert rep_light && rep_dark
+}
+
+test "terminal_rich_underlines_and_osc8_hyperlink_scheme_allowlist" {
+    let s = open_connected_term_state()
+    s.term_state.metrics = TermCellMetrics { cell_w: 8.0, line_h: 16.0, measured: true }
+    s.term_state.feed_bytes(b"\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE\x1b[0m\r\n")
+    s.term_state.feed_bytes(b"\x1b]8;;https://bloodcrate.com/docs\x07safe\x1b]8;;\x07 \x1b]8;;javascript:alert(1)\x07evil\x1b]8;;\x07\r\n")
+
+    let pal = palette_for(ThemeMode.Dark)
+    let row0 = s.term_state.snap.rows[0u64]
+    let saw_s = false
+    let saw_d = false
+    let saw_c = false
+    let saw_dot = false
+    let saw_dash = false
+    for run in row0.runs {
+        let rs = resolve_run_style(s.term_state.term, run.style, pal)
+        match rs.underline_kind {
+            .Single => saw_s = true,
+            .Double => saw_d = true,
+            .Curly => saw_c = true,
+            .Dotted => saw_dot = true,
+            .Dashed => saw_dash = true,
+            .None => (),
+        }
+    }
+    assert saw_s && saw_d && saw_c && saw_dot && saw_dash
+
+    assert is_safe_terminal_url("https://bloodcrate.com/docs")
+    assert is_safe_terminal_url("http://127.0.0.1:8080/healthz")
+    assert !is_safe_terminal_url("file:///etc/passwd")
+    assert !is_safe_terminal_url("javascript:alert(1)")
+    assert !is_safe_terminal_url("mailto:user@bloodcrate.com")
+    assert !is_safe_terminal_url("https://bloodcrate.com/a b")
+    assert !is_safe_terminal_url("https://bloodcrate.com\\bad")
+    assert !is_safe_terminal_url("")
+
+    // Cmd+Click on safe OSC 8 link (row 1, col 1 -> "safe") queues OpenUrl.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+    let super_mod = ui.tokens.MOD_SUPER
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 12i32 * 16i32, y_q16: 20i32 * 16i32, mods_bits: super_mod }, mut cmds, mut out_cmds)
+    assert s.pending_desktop_ops.len() == 1u64
+    let opened_safe = match s.pending_desktop_ops[0u64] {
+        .OpenUrl { url } => url == "https://bloodcrate.com/docs",
+        _ => false,
+    }
+    assert opened_safe
+
+    // Cmd+Click on unsafe OSC 8 link (row 1, col 6 -> "evil") blocks link and raises error toast.
+    s.pending_desktop_ops.clear()
+    s.toast.visible = false
+    update_app(mut s, GuiMsg.TermPointerDown { button: 0u8, clicks: 1u32, x_q16: 52i32 * 16i32, y_q16: 20i32 * 16i32, mods_bits: super_mod }, mut cmds, mut out_cmds)
+    assert s.pending_desktop_ops.is_empty()
+    assert s.toast.visible && s.toast.is_err
+}
+
+test "fuzzy_ranked_search_across_all_views_shortcuts_and_escape" {
+    let snap = sample_snapshot()
+    // Empty query preserves exact original order.
+    let c_empty = rank_containers_fuzzy(snap.containers.view_of(), "   ")
+    assert c_empty.len() == 2u64 && c_empty[0u64] == 0u64 && c_empty[1u64] == 1u64
+
+    // Fuzzy subsequence matching across Containers, Machines, Images, Volumes.
+    let c_hit = rank_containers_fuzzy(snap.containers.view_of(), "ngx")
+    assert c_hit.len() == 1u64 && c_hit[0u64] == 0u64
+
+    let m_hit = rank_machines_fuzzy(snap.machines.view_of(), "ddb")
+    assert !m_hit.is_empty() && m_hit[0u64] == 1u64
+    let m_exact = rank_machines_fuzzy(snap.machines.view_of(), "debian")
+    assert m_exact.len() == 1u64 && m_exact[0u64] == 1u64
+
+    snap.images.push(ImageItem {
+        id: "sha256:9988776655443322",
+        short_id: "998877665544",
+        repo: "nginx",
+        tag: "1.27",
+        size: 64000000u64,
+        arch: "amd64",
+    })
+    let img_hit = rank_images_fuzzy(snap.images.view_of(), "ng127")
+    assert img_hit.len() == 1u64 && img_hit[0u64] == 1u64
+    let img_arch = rank_images_fuzzy(snap.images.view_of(), "x86")
+    assert img_arch.len() == 1u64 && img_arch[0u64] == 1u64
+    let img_alp = rank_images_fuzzy(snap.images.view_of(), "alplt")
+    assert img_alp.len() == 1u64 && img_alp[0u64] == 0u64
+
+    let vol_hit = rank_volumes_fuzzy(snap.volumes.view_of(), "pgd")
+    assert vol_hit.len() == 1u64 && vol_hit[0u64] == 0u64
+
+    // Cmd+K focuses the active tab's search bar; Escape clears the active tab's search query.
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = move snap
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out_cmds: Vec<BackendCmd> = []
+
+    s.tab = GuiTab.Machines
+    update_app(mut s, GuiMsg.FocusSearchBar, mut cmds, mut out_cmds)
+    assert pop_last_focus(mut cmds) == search_field_id_for_view(GuiTab.Machines, 0u64)
+    update_app(mut s, GuiMsg.MachineSearchInput("deb"), mut cmds, mut out_cmds)
+    assert s.machine_search == "deb"
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert s.machine_search.is_empty()
+
+    s.tab = GuiTab.Storage
+    s.storage_sub_tab = 1u64
+    update_app(mut s, GuiMsg.FocusSearchBar, mut cmds, mut out_cmds)
+    assert pop_last_focus(mut cmds) == search_field_id_for_view(GuiTab.Storage, 1u64)
+    update_app(mut s, GuiMsg.ImageSearchInput("nginx"), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert s.image_search.is_empty()
+
+    s.storage_sub_tab = 2u64
+    update_app(mut s, GuiMsg.FocusSearchBar, mut cmds, mut out_cmds)
+    assert pop_last_focus(mut cmds) == search_field_id_for_view(GuiTab.Storage, 2u64)
+    update_app(mut s, GuiMsg.VolumeSearchInput("pgdata"), mut cmds, mut out_cmds)
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out_cmds)
+    assert s.volume_search.is_empty()
+}
+
+test "desktop_host_memory_reveal_save_logs_open_url_and_hidden_notifications" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.reset()
+        let .Ok(td) = try std.r#test.TempDir.with_prefix("bc-gui-desktop-") else { assert false; return }
+        let base = td.path().clone()
+        defer {
+            let _ = try { td.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let export_path = std.path.join(base, "web-export.log")
+
+        let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        s.snap = sample_snapshot()
+        s.data_root_dir = base.clone()
+        s.daemon_log_path = std.path.join(base, "daemon.log")
+        s.logs.reset("c1", "web/prod")
+        s.logs.push_chunk("\x1b[32mok\x1b[0m line 1\nline 2\n")
+
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let out_cmds: Vec<BackendCmd> = []
+
+        // 1. Reveal machine disk, data dir, and daemon log.
+        update_app(mut s, GuiMsg.RevealMachineDisk("dev-alp"), mut cmds, mut out_cmds)
+        update_app(mut s, GuiMsg.RevealDataDir, mut cmds, mut out_cmds)
+        update_app(mut s, GuiMsg.RevealDaemonLog, mut cmds, mut out_cmds)
+        flush_desktop_ops(mut s)
+        let revealed = ui.desktop.MemoryDesktopCtrl.revealed_files()
+        assert revealed.len() == 3u64
+        assert revealed[0u64] == resolve_machine_disk_path(base, "dev-alp")
+        assert revealed[1u64] == base
+        assert revealed[2u64] == std.path.join(base, "daemon.log")
+
+        // 2. Native Save dialog exports sanitized logs to disk.
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some(export_path.clone()))
+        update_app(mut s, GuiMsg.ExportLogs, mut cmds, mut out_cmds)
+        flush_desktop_ops(mut s)
+        let save_calls = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert save_calls.len() == 1u64
+        assert save_calls[0u64].default_name == Option<str>.Some("web-prod.log")
+        let written = (try std.sys.Fs.read_text(export_path)).ok() ?? ""
+        assert !written.contains("\x1b")
+        assert written.contains("ok") && written.contains("line 1") && written.contains("line 2")
+
+        // 3. Safe URL opens; unsafe URL is blocked before touching Host.
+        s.pending_desktop_ops.push(DesktopOp.OpenUrl { url: "https://bloodcrate.com" })
+        s.pending_desktop_ops.push(DesktopOp.OpenUrl { url: "file:///etc/passwd" })
+        flush_desktop_ops(mut s)
+        let urls = ui.desktop.MemoryDesktopCtrl.opened_urls()
+        assert urls.len() == 1u64 && urls[0u64] == "https://bloodcrate.com"
+
+        // 4. Background completion notifications fire ONLY when main window is hidden in menu bar.
+        s.window_visible = true
+        apply_backend_event(mut s, BackendEvent.CompactDone { ok: true, reclaimed_bytes: 1048576u64, err_detail: "" })
+        apply_backend_event(mut s, BackendEvent.MachineCloned { source: "dev-alp", target: "dev-copy" })
+        apply_backend_event(mut s, BackendEvent.Toast { is_err: false, key: "gui.toast_bootstrap_ready", detail: "" })
+        flush_desktop_ops(mut s)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
+
+        s.window_visible = false
+        apply_backend_event(mut s, BackendEvent.CompactDone { ok: true, reclaimed_bytes: 2097152u64, err_detail: "" })
+        apply_backend_event(mut s, BackendEvent.MachineCloned { source: "dev-alp", target: "dev-copy" })
+        apply_backend_event(mut s, BackendEvent.Toast { is_err: false, key: "gui.toast_bootstrap_ready", detail: "" })
+        flush_desktop_ops(mut s)
+        let notes = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert notes.len() == 3u64
+        assert notes[0u64].identifier == Option<str>.Some("bc.compact")
+        assert notes[1u64].identifier == Option<str>.Some("bc.clone")
+        assert notes[2u64].identifier == Option<str>.Some("bc.bootstrap")
+    }
+}
+
+priv fn capture_phase10i_png(
+    out_dir: str,
+    file_name: str,
+    mode: ThemeMode,
+    mut state: AppState,
+) -> TermCellMetrics needs { ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main, GuiMsg>()
+    defer runner.close()
+    runner.font(FACE_TERM_REGULAR, "Menlo-Regular", 0u8)
+    runner.font(FACE_TERM_BOLD, "Menlo-Bold", 3u8)
+    runner.font(FACE_TERM_ITALIC, "Menlo-Italic", 0u8)
+    runner.font(FACE_TERM_BOLD_ITALIC, "Menlo-BoldItalic", 3u8)
+    state.theme = mode
+    state.theme_pref = if mode == ThemeMode.Dark { ThemePref.Dark } else { ThemePref.Light }
+    let _ = runner.next(
+        mut state,
+        |s, mut sh| shell_app(s, mut sh),
+        |_id, s, mut v| draw_app(s, mut v),
+        |mut s, move msg, mut cmds| {
+            let out: Vec<BackendCmd> = []
+            update_app(mut s, move msg, mut cmds, mut out)
+        },
+    )
+    let measured = state.term_state.metrics
+    let _ = runner.with_window(ui.app.MAIN, |mut win| {
+        measured = measure_terminal_cell_metrics(win)
+    })
+    if !out_dir.is_empty() {
+        let h = runner.window_handle(ui.app.MAIN)
+        let p = "$out_dir/$file_name"
+        let _ = ui.WindowHost.screenshot(h, std.bytes.of_str(p).view_of())
+    }
+    measured
+}
+
+test "headless_metal_measures_font_metrics_and_renders_phase10i_surfaces" {
+    provide { std.sys.Env.Snapshot, ui.WindowHost } {
+        let out_dir = std.sys.Env.var("BLOODCRATE_GUI_SCREENSHOT_DIR") ?? ""
+        for mode in [ThemeMode.Dark, ThemeMode.Light] {
+            let tag = if mode == ThemeMode.Dark { "dark" } else { "light" }
+            let st_term = open_connected_term_state()
+            st_term.theme = mode
+            st_term.term_state.sync_theme(mode)
+            st_term.term_state.feed_bytes(b"\x1b]2;nvim\x07\x1b]7;file://mac/workspace/blood-crate\x07")
+            st_term.term_state.feed_bytes(b"\x1b[4:1mSingle\x1b[0m \x1b[4:2mDouble\x1b[0m \x1b[4:3;58;2;225;29;72mCurly\x1b[0m \x1b[4:4mDotted\x1b[0m \x1b[4:5mDashed\x1b[0m\r\n")
+            st_term.term_state.feed_bytes(b"Docs: \x1b]8;;https://bloodcrate.com\x07bloodcrate.com\x1b]8;;\x07  match: bloodcrate ready\r\n")
+            st_term.term_state.term.set_selection(vt.Selection {
+                anchor: vt.AbsPoint.new(0u64, 0u64),
+                focus: vt.AbsPoint.new(0u64, 12u64),
+                kind: vt.SelectionKind.Char,
+            })
+            st_term.term_state.search_open = true
+            st_term.term_state.update_search("bloodcrate")
+            let m = capture_phase10i_png(out_dir, "phase10i-term-$tag.png", mode, mut st_term)
+            assert m.measured && m.cell_w >= 6.0 && m.cell_w <= 10.0 && m.line_h >= TOK_FONT_TERMINAL_PT
+
+            if !out_dir.is_empty() {
+                let st_paste = open_connected_term_state()
+                let chk = st_paste.term_state.term.check_paste("docker compose pull\ndocker compose up -d\n")
+                st_paste.pending_paste_guard = Option<PendingPasteGuard>.Some(build_paste_guard("docker compose pull\ndocker compose up -d\n", chk))
+                let _ = capture_phase10i_png(out_dir, "phase10i-paste-$tag.png", mode, mut st_paste)
+
+                let st_mach = AppState.new(bloodcrate_l10n.Locale.En, mode)
+                st_mach.snap = sample_snapshot()
+                st_mach.tab = GuiTab.Machines
+                st_mach.machine_search = "deb"
+                let _ = capture_phase10i_png(out_dir, "phase10i-machines-$tag.png", mode, mut st_mach)
+
+                let st_set = AppState.new(bloodcrate_l10n.Locale.En, mode)
+                st_set.snap = sample_snapshot()
+                st_set.tab = GuiTab.Settings
+                st_set.data_root_dir = "/tmp/bloodcrate-demo"
+                st_set.daemon_log_path = "/tmp/bloodcrate-demo/logs/daemon.log"
+                let _ = capture_phase10i_png(out_dir, "phase10i-settings-$tag.png", mode, mut st_set)
+            }
+        }
+    }
+}

@@ -72,8 +72,46 @@ test "headless_ui_layout_and_contrast_lint_sweep_all_tabs_themes_locales_and_ove
             st_term.detail_mode = ContainerDetailMode.Terminal
             st_term.term_state.reset_for("vm")
             st_term.term_state.connected = true
-            st_term.term_state.feed_bytes(b"bloodcrate# ls -la\r\n")
-            audit_gui_scene_state(st_term, "term th=$th loc=$loc")
+            st_term.term_state.feed_bytes(b"\x1b]2;nvim\x07\x1b]7;file://mac/workspace/app\x07\x1b[4:3mcurly\x1b[4:2mdbl\x1b[4:4mdot\x1b[4:5mdash\x1b[0m \x1b]8;;https://bloodcrate.com\x07docs\x1b]8;;\x07\r\nbloodcrate# ls -la\r\n")
+            st_term.term_state.search_open = true
+            st_term.term_state.update_search("blood")
+            audit_gui_scene_state(st_term, "term_search th=$th loc=$loc")
+
+            let st_paste = AppState.new(loc, th)
+            st_paste.snap = sample_snapshot()
+            st_paste.detail_mode = ContainerDetailMode.Terminal
+            st_paste.term_state.reset_for("web")
+            st_paste.term_state.connected = true
+            let chk = st_paste.term_state.term.check_paste("echo one\necho two\n")
+            st_paste.pending_paste_guard = Option<PendingPasteGuard>.Some(build_paste_guard("echo one\necho two\n", chk))
+            audit_gui_scene_state(st_paste, "paste_guard th=$th loc=$loc")
+
+            let st_m_filt = AppState.new(loc, th)
+            st_m_filt.snap = sample_snapshot()
+            st_m_filt.tab = GuiTab.Machines
+            st_m_filt.machine_search = "deb"
+            audit_gui_scene_state(st_m_filt, "machines_fuzzy th=$th loc=$loc")
+
+            let st_img_filt = AppState.new(loc, th)
+            st_img_filt.snap = sample_snapshot()
+            st_img_filt.tab = GuiTab.Storage
+            st_img_filt.storage_sub_tab = 1u64
+            st_img_filt.image_search = "ng"
+            audit_gui_scene_state(st_img_filt, "images_fuzzy th=$th loc=$loc")
+
+            let st_vol_filt = AppState.new(loc, th)
+            st_vol_filt.snap = sample_snapshot()
+            st_vol_filt.tab = GuiTab.Storage
+            st_vol_filt.storage_sub_tab = 2u64
+            st_vol_filt.volume_search = "pg"
+            audit_gui_scene_state(st_vol_filt, "volumes_fuzzy th=$th loc=$loc")
+
+            let st_set = AppState.new(loc, th)
+            st_set.snap = sample_snapshot()
+            st_set.tab = GuiTab.Settings
+            st_set.data_root_dir = "/tmp/bloodcrate-data"
+            st_set.daemon_log_path = "/tmp/bloodcrate-data/logs/daemon.log"
+            audit_gui_scene_state(st_set, "settings_finder th=$th loc=$loc")
 
             let st_dlg = AppState.new(loc, th)
             st_dlg.snap = sample_snapshot()
