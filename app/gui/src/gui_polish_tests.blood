@@ -140,10 +140,10 @@ test "relative_age_formatter_rfc3339_parser_and_image_arch_metadata" {
     let sa = DashboardSnapshot { fetched_unix: 1798500005u64 }
     let sb = DashboardSnapshot { fetched_unix: 1798500050u64 }
     let sc = DashboardSnapshot { fetched_unix: 1798500065u64 }
-    assert snapshot_visually_eq(sa, sb, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
-    assert snapshot_visually_eq(sa, sb, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
-    assert snapshot_visually_eq(sa, sc, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
-    assert !snapshot_visually_eq(sa, sc, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
+    assert snapshot_visually_eq(sa, sb, SnapshotDiffOptions { on_settings_tab: false, include_status_text: false })
+    assert snapshot_visually_eq(sa, sb, SnapshotDiffOptions { on_settings_tab: false, include_status_text: true })
+    assert snapshot_visually_eq(sa, sc, SnapshotDiffOptions { on_settings_tab: false, include_status_text: false })
+    assert !snapshot_visually_eq(sa, sc, SnapshotDiffOptions { on_settings_tab: false, include_status_text: true })
 }
 
 test "mandatory_delete_confirmation_modal_guards_all_five_resources_and_cancels_safely" {

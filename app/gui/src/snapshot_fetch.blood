@@ -39,7 +39,7 @@ priv fn containers_materially_eq(a: [ContainerItem], b: [ContainerItem]) -> bool
 }
 
 @derive(Copy)
-pub struct SnapshotDiffOpts {
+pub struct SnapshotDiffOptions {
     pub on_settings_tab: bool = false,
     pub include_status_text: bool = false,
 }
@@ -78,8 +78,9 @@ priv fn telemetry_core_eq(a: RuntimeTelemetry, b: RuntimeTelemetry) -> bool {
 pub fn snapshot_visually_eq(
     a: DashboardSnapshot,
     b: DashboardSnapshot,
-    opts: SnapshotDiffOpts,
+    options: SnapshotDiffOptions,
 ) -> bool {
+    let opts = options
     if !telemetry_core_eq(a.telemetry, b.telemetry) {
         return false
     }
@@ -176,7 +177,7 @@ priv fn preserve_prev_on_transient(
 }
 
 pub fn fetch_dashboard_snapshot_tracked(
-    cfg: BackendConfig,
+    config: BackendConfig,
     include_storage_assets: bool,
     prev: DashboardSnapshot,
     mut status_transient_misses: u64,
@@ -188,6 +189,7 @@ pub fn fetch_dashboard_snapshot_tracked(
     std.sys.Unix,
     std.sys.Poll,
 } {
+    let cfg = config
     let snap = DashboardSnapshot { fetched_unix: wall_unix_s() }
     let dns_installed = file_exists_quiet_snap(bloodcrate_core.DEFAULT_RESOLVER_PATH)
     let ssh_installed = if include_storage_assets || !prev.telemetry.connected {
@@ -318,7 +320,7 @@ pub fn fetch_dashboard_snapshot_tracked(
 }
 
 pub fn fetch_dashboard_snapshot(
-    cfg: BackendConfig,
+    config: BackendConfig,
     include_storage_assets: bool,
     prev: DashboardSnapshot,
 ) -> DashboardSnapshot needs {
@@ -330,5 +332,5 @@ pub fn fetch_dashboard_snapshot(
 } {
     let misses: u64 = 0u64
     let cache = ImageArchCache {}
-    fetch_dashboard_snapshot_tracked(cfg, include_storage_assets, prev, mut misses, mut cache)
+    fetch_dashboard_snapshot_tracked(config, include_storage_assets, prev, mut misses, mut cache)
 }

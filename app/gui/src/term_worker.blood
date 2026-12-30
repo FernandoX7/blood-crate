@@ -56,13 +56,14 @@ priv const MAX_TERM_TX_BYTES: u64 = 262144u64
 /// Dedicated persistent-`Poller` worker driving interactive VM, Linux machine, and
 /// Docker container PTY sessions over `101 Switching Protocols` with zero-FD `std.sys.Waker`.
 pub fn run_term_streamer(
-    cfg: BackendConfig,
+    config: BackendConfig,
     cmd_ch: std.sync.Channel<TermWorkerCmd>,
     cmd_wake: GuiWakeSlot,
     ctrl_sink: std.sync.Sink<BackendEvent>,
     stream_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
     let active_reg = Option<std.sys.Interest>.None
     let active_fd: i32 = -1i32

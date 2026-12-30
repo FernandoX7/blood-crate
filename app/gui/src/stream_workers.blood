@@ -184,13 +184,14 @@ priv fn process_log_bytes(
 /// Dedicated persistent-`Poller` worker streaming container logs (`follow=1`) off the UI thread
 /// with zero-FD `std.sys.Waker` wakeups and zero idle polling when closed.
 pub fn run_log_streamer(
-    cfg: BackendConfig,
+    config: BackendConfig,
     cmd_ch: std.sync.Channel<LogWorkerCmd>,
     cmd_wake: GuiWakeSlot,
     ctrl_sink: std.sync.Sink<BackendEvent>,
     stream_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
     let active_reg = Option<std.sys.Interest>.None
     let active_fd: i32 = -1i32

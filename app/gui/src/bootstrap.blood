@@ -202,10 +202,11 @@ priv fn run_gui_bootstrap_script(
 /// Polls `stop_flag` so quitting the app mid-bootstrap cleanly terminates the child process group.
 /// Returns `Ok(true)` if first-run bootstrap ran, `Ok(false)` if already cached.
 pub fn ensure_gui_runtime_bootstrapped(
-    cfg: BackendConfig,
+    config: BackendConfig,
     ev_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) -> Result<bool, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
     let cache = cfg.cache_root
     if cache.is_empty() {
         return Result<bool, str>.Ok(false)
@@ -315,7 +316,7 @@ priv fn finish_start_runtime_ready(
 }
 
 pub fn handle_start_runtime(
-    cfg: BackendConfig,
+    config: BackendConfig,
     ev_sink: std.sync.Sink<BackendEvent>,
     mut last_snap: DashboardSnapshot,
     stop_flag: std.sync.Atomic<bool>,
@@ -328,6 +329,7 @@ pub fn handle_start_runtime(
     std.sys.Process,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let cfg = config
     let ran_bootstrap = false
     if gui_http_request(cfg.docker_sock, "GET", "/_bloodcrate/status", b"", 1500u64) is .Ok(st_r) {
         if st_r.status == 200u16 {

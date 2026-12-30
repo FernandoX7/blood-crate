@@ -7,8 +7,8 @@ priv const MAX_CONSOLE_WINDOW: u64 = 65536u64
 priv const MAX_BALLOON_WAIT_MS: u64 = 600000u64
 priv const MAX_POLL_WAIT_MS: u64 = 3600000u64
 
-pub struct CliOpts {
-    pub cfg: bloodcrate_core.VmConfig,
+pub struct CliOptions {
+    pub config: bloodcrate_core.VmConfig,
     pub spike_proof: bool = false,
     pub check_rosetta: bool = false,
     pub wait_marker: str = "BLOODCRATE_GUEST_READY",
@@ -75,14 +75,14 @@ priv fn is_value_flag(flag: str) -> bool {
         || flag == "--vsock-port"
 }
 
-priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
-    let opts = CliOpts { cfg: bloodcrate_core.VmConfig { memory_mib: 1024u64 } }
+priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
+    let opts = CliOptions { config: bloodcrate_core.VmConfig { memory_mib: 1024u64 } }
     let balloon_target_set = false
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
-            return Result<CliOpts, str>.Err("help")
+            return Result<CliOptions, str>.Err("help")
         } else if a == "--spike-proof" {
             opts.spike_proof = true
             i = i + 1u64
@@ -90,40 +90,40 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             opts.check_rosetta = true
             i = i + 1u64
         } else if a == "--disk-ro" {
-            opts.cfg.disk_read_only = true
+            opts.config.disk_read_only = true
             i = i + 1u64
         } else if a == "--nat" {
-            opts.cfg.enable_nat = true
+            opts.config.enable_nat = true
             i = i + 1u64
         } else if a == "--rosetta" {
-            opts.cfg.enable_rosetta = true
+            opts.config.enable_rosetta = true
             i = i + 1u64
         } else if !is_value_flag(a) {
-            return Result<CliOpts, str>.Err("unknown argument: $a")
+            return Result<CliOptions, str>.Err("unknown argument: $a")
         } else if i + 1u64 < args.len() {
             let v = args[i + 1u64].clone()
             if a == "--kernel" {
-                opts.cfg.kernel_path = v
+                opts.config.kernel_path = v
             } else if a == "--initrd" {
-                opts.cfg.initrd_path = v
+                opts.config.initrd_path = v
             } else if a == "--cmdline" {
-                opts.cfg.cmdline = v
+                opts.config.cmdline = v
             } else if a == "--share-dir" {
-                opts.cfg.share_dir = v
+                opts.config.share_dir = v
             } else if a == "--share-tag" {
-                opts.cfg.share_tag = v
+                opts.config.share_tag = v
             } else if a == "--disk" {
-                opts.cfg.disk_path = v
+                opts.config.disk_path = v
             } else if a == "--home-dir" {
-                opts.cfg.home_dir = v
+                opts.config.home_dir = v
             } else if a == "--tmp-dir" {
-                opts.cfg.tmp_dir = v
+                opts.config.tmp_dir = v
             } else if a == "--tmpdir-dir" {
-                opts.cfg.tmpdir_dir = v
+                opts.config.tmpdir_dir = v
             } else if a == "--control-sock" {
-                opts.cfg.control_sock = v
+                opts.config.control_sock = v
             } else if a == "--console-log" {
-                opts.cfg.console_log = v
+                opts.config.console_log = v
             } else if a == "--wait-marker" {
                 opts.wait_marker = v
             } else if a == "--wait-timeout-ms" {
@@ -132,11 +132,11 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             } else if a == "--checkpoint-dir" {
                 opts.checkpoint_dir = v
             } else if a == "--cpus" {
-                opts.cfg.cpus = parse_u32_opt(v, "--cpus")?
+                opts.config.cpus = parse_u32_opt(v, "--cpus")?
             } else if a == "--memory-mib" {
-                opts.cfg.memory_mib = parse_u64_opt(v, "--memory-mib")?
+                opts.config.memory_mib = parse_u64_opt(v, "--memory-mib")?
             } else if a == "--balloon-min-mib" {
-                opts.cfg.balloon_min_mib = parse_u64_opt(v, "--balloon-min-mib")?
+                opts.config.balloon_min_mib = parse_u64_opt(v, "--balloon-min-mib")?
             } else if a == "--balloon-target-mib" {
                 opts.balloon_target_mib = parse_u64_opt(v, "--balloon-target-mib")?
                 balloon_target_set = true
@@ -145,21 +145,21 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOpts, str> {
             } else if a == "--balloon-wait-ms" {
                 let wait_ms = parse_u64_opt(v, "--balloon-wait-ms")?
                 if wait_ms > MAX_BALLOON_WAIT_MS {
-                    return Result<CliOpts, str>.Err("out-of-range --balloon-wait-ms")
+                    return Result<CliOptions, str>.Err("out-of-range --balloon-wait-ms")
                 }
                 opts.balloon_wait_ms = wait_ms
             } else if a == "--vsock-port" {
-                opts.cfg.vsock_port = parse_u32_opt(v, "--vsock-port")?
+                opts.config.vsock_port = parse_u32_opt(v, "--vsock-port")?
             }
             i = i + 2u64
         } else {
-            return Result<CliOpts, str>.Err("missing value for $a")
+            return Result<CliOptions, str>.Err("missing value for $a")
         }
     }
     if !balloon_target_set {
-        opts.balloon_target_mib = opts.cfg.balloon_min_mib
+        opts.balloon_target_mib = opts.config.balloon_min_mib
     }
-    Result<CliOpts, str>.Ok(move opts)
+    Result<CliOptions, str>.Ok(move opts)
 }
 
 priv fn wait_for_console_marker(
@@ -259,7 +259,7 @@ pub fn sleep_poll_ms(ms: u64) needs { std.sys.Poll } {
     }
 }
 
-priv fn run_vmm(opts: CliOpts) -> u8 needs {
+priv fn run_vmm(opts: CliOptions) -> u8 needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -269,7 +269,7 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     bloodcrate_vz_mac.VzNative,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    let val_ok = try { opts.cfg.validate()?; true } catch {
+    let val_ok = try { opts.config.validate()?; true } catch {
         e => {
             print_line("vmm: invalid config: $e")
             false
@@ -278,13 +278,13 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     if !val_ok {
         return 2u8
     }
-    let mem_bytes = try { bloodcrate_core.mib_to_bytes(opts.cfg.memory_mib)? } catch {
+    let mem_bytes = try { bloodcrate_core.mib_to_bytes(opts.config.memory_mib)? } catch {
         e => {
             print_line("vmm: invalid memory: $e")
             return 2u8
         }
     }
-    let balloon_bytes = try { bloodcrate_core.compute_balloon_target_bytes(opts.cfg, opts.balloon_target_mib)? } catch {
+    let balloon_bytes = try { bloodcrate_core.compute_balloon_target_bytes(opts.config, opts.balloon_target_mib)? } catch {
         e => {
             print_line("vmm: invalid balloon target: $e")
             return 2u8
@@ -294,20 +294,20 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     let t0 = std.perf.now_ns()
     let vm = try {
         bloodcrate_vz_mac.VzVm.create(bloodcrate_vz_mac.VzCreateSpec {
-            cpus: opts.cfg.cpus,
+            cpus: opts.config.cpus,
             memory_bytes: mem_bytes,
-            kernel_path: opts.cfg.kernel_path.clone(),
-            initrd_path: opts.cfg.initrd_path.clone(),
-            cmdline: opts.cfg.cmdline.clone(),
-            share_dir: opts.cfg.share_dir.clone(),
-            share_tag: opts.cfg.share_tag.clone(),
-            disk_path: opts.cfg.disk_path.clone(),
-            disk_read_only: opts.cfg.disk_read_only,
-            enable_nat: opts.cfg.enable_nat,
-            enable_rosetta: opts.cfg.enable_rosetta,
-            home_dir: opts.cfg.home_dir.clone(),
-            tmp_dir: opts.cfg.tmp_dir.clone(),
-            tmpdir_dir: opts.cfg.tmpdir_dir.clone(),
+            kernel_path: opts.config.kernel_path.clone(),
+            initrd_path: opts.config.initrd_path.clone(),
+            cmdline: opts.config.cmdline.clone(),
+            share_dir: opts.config.share_dir.clone(),
+            share_tag: opts.config.share_tag.clone(),
+            disk_path: opts.config.disk_path.clone(),
+            disk_read_only: opts.config.disk_read_only,
+            enable_nat: opts.config.enable_nat,
+            enable_rosetta: opts.config.enable_rosetta,
+            home_dir: opts.config.home_dir.clone(),
+            tmp_dir: opts.config.tmp_dir.clone(),
+            tmpdir_dir: opts.config.tmpdir_dir.clone(),
         })?
     } catch {
         bloodcrate_vz_mac.VzError { code, message } => {
@@ -326,8 +326,8 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     defer bloodcrate_sys_darwin.close_owned_fd(move console_fd)
 
     let boot_log_raw: i32 = -1i32
-    if !opts.cfg.console_log.is_empty() {
-        match bloodcrate_sys_darwin.open_log_append(opts.cfg.console_log) {
+    if !opts.config.console_log.is_empty() {
+        match bloodcrate_sys_darwin.open_log_append(opts.config.console_log) {
             .Ok(lfd) => boot_log_raw = std.os.into_raw(move lfd),
             .Err(_) => boot_log_raw = -1i32,
         }
@@ -360,8 +360,8 @@ priv fn run_vmm(opts: CliOpts) -> u8 needs {
     }
     print_line("METRIC boot_ms=$total_boot_ms console_ready_ms=$console_ms")
 
-    if !opts.cfg.control_sock.is_empty() {
-        return serve_vmm_control_loop(vm, console_fd, opts.cfg, t0, boot_log_raw)
+    if !opts.config.control_sock.is_empty() {
+        return serve_vmm_control_loop(vm, console_fd, opts.config, t0, boot_log_raw)
     }
     if !opts.spike_proof {
         return 0u8

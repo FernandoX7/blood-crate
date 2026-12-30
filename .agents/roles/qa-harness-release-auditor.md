@@ -2,6 +2,7 @@
 name: qa-harness-release-auditor
 owns:
   - AGENTS.md
+  - blood-lint.json
   - .agents/
   - .github/
   - .githooks/

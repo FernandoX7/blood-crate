@@ -393,18 +393,11 @@ priv fn handle_control_client(
 pub fn serve_vmm_control_loop(
     vm: bloodcrate_vz_mac.VzVm,
     console_fd: std.os.Fd,
-    cfg: bloodcrate_core.VmConfig,
+    config: bloodcrate_core.VmConfig,
     boot_ns: u64,
     log_raw: i32,
-) -> u8 needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Stdio,
-    bloodcrate_vz_mac.VzNative,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
     match prepare_control_sock(cfg.control_sock) {
         .Ok(()) => (),
         .Err(msg) => {

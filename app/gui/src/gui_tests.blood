@@ -476,11 +476,11 @@ test "snapshot_visually_eq throttles cosmetic relative-time ticks but never hide
     let b = a.clone()
     b.telemetry.vm_uptime_ms = 2500u64
     b.containers[0u64].status = "Up 12 seconds"
-    assert snapshot_visually_eq(a, b, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
-    assert !snapshot_visually_eq(a, b, SnapshotDiffOpts { on_settings_tab: false, include_status_text: true })
+    assert snapshot_visually_eq(a, b, SnapshotDiffOptions { on_settings_tab: false, include_status_text: false })
+    assert !snapshot_visually_eq(a, b, SnapshotDiffOptions { on_settings_tab: false, include_status_text: true })
     let c = a.clone()
     c.containers[0u64].state = "exited"
-    assert !snapshot_visually_eq(a, c, SnapshotDiffOpts { on_settings_tab: false, include_status_text: false })
+    assert !snapshot_visually_eq(a, c, SnapshotDiffOptions { on_settings_tab: false, include_status_text: false })
 
     assert should_poll_storage_assets(true, false, 0u64, 1000u64, 1000u64)
     assert !should_poll_storage_assets(false, true, 0u64, 30000000000u64, 0u64)

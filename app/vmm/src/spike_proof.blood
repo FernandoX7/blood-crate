@@ -30,7 +30,7 @@ priv fn sync_checkpoint(dir: str, stage: str, pid: i32) needs { std.sys.Fs, std.
 
 pub fn run_spike_proof(
     vm: bloodcrate_vz_mac.VzVm,
-    opts: CliOpts,
+    options: CliOptions,
     balloon_bytes: u64,
 ) -> u8 needs {
     std.sys.Fs,
@@ -39,7 +39,8 @@ pub fn run_spike_proof(
     bloodcrate_vz_mac.VzNative,
     bloodcrate_sys_darwin.DarwinNative,
 } {
-    let vsock_fd = try { vm.connect_vsock(opts.cfg.vsock_port, 5000u32)? } catch {
+    let opts = options
+    let vsock_fd = try { vm.connect_vsock(opts.config.vsock_port, 5000u32)? } catch {
         bloodcrate_vz_mac.VzError { code, message } => {
             print_line("vmm: connect_vsock failed ($code): $message")
             return 1u8
@@ -101,7 +102,7 @@ pub fn run_spike_proof(
     let p99_us = samples[98u64]
     print_line("METRIC vsock_rtt_us min=$min_us avg=$avg_us p50=$p50_us p99=$p99_us max=$max_us rounds=$rounds")
 
-    if !opts.cfg.share_dir.is_empty() {
+    if !opts.config.share_dir.is_empty() {
         let vfs = try {
             client.call(bloodcrate_wire.GuestRequest.VirtioFsProbe { path: "/mnt/host/probe.txt" }, 3000u64)?
         } catch {

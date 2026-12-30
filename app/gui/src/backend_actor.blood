@@ -367,7 +367,7 @@ priv fn should_emit_cosmetic_status(
 /// Drives periodic background polling itself and suppresses duplicate Snapshot events when
 /// visible state has not changed, keeping Metal UI idle CPU near zero.
 pub fn run_daemon_worker(
-    cfg: BackendConfig,
+    config: BackendConfig,
     cmd_ch: std.sync.Channel<BackendCmd>,
     ev_sink: std.sync.Sink<BackendEvent>,
     win_visible: std.sync.Atomic<bool>,
@@ -382,6 +382,7 @@ pub fn run_daemon_worker(
     std.sys.Process,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let cfg = config
     let status_misses: u64 = 0u64
     let arch_cache = ImageArchCache {}
     let last_sys_dark = bloodcrate_sys_darwin.system_is_dark()
@@ -475,7 +476,7 @@ pub fn run_daemon_worker(
             if need_assets {
                 last_assets_ns = last_poll_ns
             }
-            let diff_opts = SnapshotDiffOpts {
+            let diff_opts = SnapshotDiffOptions {
                 on_settings_tab: on_settings,
                 include_status_text: allow_cosmetic,
             }

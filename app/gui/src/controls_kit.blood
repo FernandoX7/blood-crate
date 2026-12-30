@@ -275,11 +275,12 @@ pub fn draw_icon_action_btn(
 pub fn draw_square_icon_btn(
     mut v: ui.View<GuiMsg>,
     key: str,
-    cfg: IconBtnSpec,
+    config: IconBtnSpec,
     pal: ThemePalette,
     move msg: GuiMsg,
     mut cursor: HoverCursorSink,
 ) {
+    let cfg = config
     let bp = resolve_btn_palette(pal, cfg.btn.variant)
     let side = if cfg.btn.compact { TOK_BUTTON_HEIGHT_SM } else { TOK_BUTTON_HEIGHT_MD }
     if cfg.btn.disabled {
