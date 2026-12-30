@@ -98,47 +98,49 @@ pub fn L10n.load() -> L10n {
     L10n { compiled: move compiled, en: move en, es: move es }
 }
 
-priv fn L10n.resolve_locale(l: L10n, locale: Locale) -> i18n.Locale {
-    match locale {
-        Locale.En => l.en.clone(),
-        Locale.Es => l.es.clone(),
-    }
-}
-
 pub fn L10n.t(l: L10n, locale: Locale, key: str) -> str {
-    let loc = l.resolve_locale(locale)
+    let empty: [i18n.ArgEntry; 0] = []
     match l.compiled {
-        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key),
+        .Some(cc) => match locale {
+            Locale.En => cc.format_or_key(l.en, key, empty),
+            Locale.Es => cc.format_or_key(l.es, key, empty),
+        },
         .None => key.clone(),
     }
 }
 
 pub fn L10n.t1(l: L10n, locale: Locale, key: str, name: str, val: str) -> str {
-    let loc = l.resolve_locale(locale)
-    let args: Vec<i18n.ArgEntry> = [i18n.arg_str(name, val)]
+    let args: [i18n.ArgEntry; 1] = [i18n.arg_str(name, val)]
     match l.compiled {
-        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .Some(cc) => match locale {
+            Locale.En => cc.format_or_key(l.en, key, args),
+            Locale.Es => cc.format_or_key(l.es, key, args),
+        },
         .None => key.clone(),
     }
 }
 
 pub fn L10n.t_args(l: L10n, locale: Locale, key: str, entries: [L10nArg]) -> str {
-    let loc = l.resolve_locale(locale)
     let args: Vec<i18n.ArgEntry> = Vec.with_capacity<i18n.ArgEntry>(entries.len())
     for e in entries {
         args.push(i18n.arg_str(e.name, e.value))
     }
     match l.compiled {
-        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .Some(cc) => match locale {
+            Locale.En => cc.format_or_key(l.en, key, args.view_of()),
+            Locale.Es => cc.format_or_key(l.es, key, args.view_of()),
+        },
         .None => key.clone(),
     }
 }
 
 pub fn L10n.format_count(l: L10n, locale: Locale, key: str, count: u64) -> str {
-    let loc = l.resolve_locale(locale)
-    let args: Vec<i18n.ArgEntry> = [i18n.arg_u64("count", count)]
+    let args: [i18n.ArgEntry; 1] = [i18n.arg_u64("count", count)]
     match l.compiled {
-        .Some(cc) => i18n.Translator.from_compiled(loc, cc).t_or_key(key, args.view_of()),
+        .Some(cc) => match locale {
+            Locale.En => cc.format_or_key(l.en, key, args),
+            Locale.Es => cc.format_or_key(l.es, key, args),
+        },
         .None => key.clone(),
     }
 }
@@ -159,22 +161,10 @@ pub fn negotiate_locale(tag: str) -> Locale {
 }
 
 pub fn detect_locale(lc_all: Option<str>, lc_messages: Option<str>, lang: Option<str>) -> Locale {
-    if lc_all is .Some(v) {
-        if !v.trim().is_empty() {
-            return negotiate_locale(v)
-        }
+    match i18n.detect_locale_from_vars(lc_all, lc_messages, lang) {
+        .Some(loc) => if loc.language_code() == "es" { Locale.Es } else { Locale.En },
+        .None => Locale.En,
     }
-    if lc_messages is .Some(v) {
-        if !v.trim().is_empty() {
-            return negotiate_locale(v)
-        }
-    }
-    if lang is .Some(v) {
-        if !v.trim().is_empty() {
-            return negotiate_locale(v)
-        }
-    }
-    Locale.En
 }
 
 pub fn message_key_str(key: MessageKey) -> str {
@@ -197,7 +187,7 @@ pub fn arg(name: str, value: str) -> L10nArg {
 }
 
 pub fn format_bytes(locale: Locale, bytes: u64) -> str {
-    i18n.Translator.for_locale(to_i18n_locale(locale)).bytes(bytes)
+    i18n.format_bytes(to_i18n_locale(locale), bytes)
 }
 
 /// Returns the native autonym for a supported locale (invariant across UI languages).

@@ -56,10 +56,10 @@ Lock {
     LockedDep {
       name: "i18n"
       url: "https://github.com/FernandoX7/blood-i18n.git"
-      version: "1.3.0"
-      ref: "refs/tags/v1.3.0"
-      commit: "f153c97eecda9ce22564e278a60df1e113ecd368"
-      hash: "blake3:17a00af9fdb592f2c3044fde2376d4200eeaf08b7c99b3d151a8e84f89322b83"
+      version: "1.3.1"
+      ref: "refs/tags/v1.3.1"
+      commit: "1bc364bb8ac85bc705f9261c4dd553ac90b092f9"
+      hash: "blake3:b0bf3dd67f66f20f6a9d5c8b66514ca07b03a11c02cabd180686748186098177"
       path: "pkg/i18n"
       deps: ["decimal", "html"]
     }
