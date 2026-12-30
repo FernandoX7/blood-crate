@@ -264,8 +264,21 @@ def generate_blood(
 
 
 def strip_comment(line: str) -> str:
-    idx = line.find("//")
-    return line[:idx] if idx >= 0 else line
+    in_str = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+    return line
 
 
 def audit_gui_sources(errors: list[str]) -> int:

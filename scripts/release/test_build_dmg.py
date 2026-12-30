@@ -107,6 +107,8 @@ def make_fake_app(parent: Path) -> Path:
     os.chmod(res / "AppIcon.icns", 0o600)
     (res / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     os.chmod(res / "MenuBarTemplate.pdf", 0o600)
+    (res / "LICENSE-SPARKLE").write_text("MIT License (Sparkle)\n", encoding="utf-8")
+    os.chmod(res / "LICENSE-SPARKLE", 0o600)
     (guest / "guest_init").write_bytes(b"\x7fELF\x02\x01\x01\x00GUEST")
     os.chmod(guest / "guest_init", 0o700)
     for sc in ("fetch-kernel.sh", "pack-initramfs.sh", "build-rootfs.sh", "fetch-distro-rootfs.sh"):

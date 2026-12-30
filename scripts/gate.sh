@@ -33,8 +33,8 @@ if [ -d scripts/release ]; then
   python3 -B -m unittest discover -s scripts/release -p 'test_*.py'
 fi
 
-echo "==> [2/7] blood check"
-blood check
+echo "==> [2/7] blood check --all-errors"
+blood check --all-errors
 
 echo "==> [3/7] blood lint --dead"
 blood lint --dead \

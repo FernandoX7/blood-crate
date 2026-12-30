@@ -54,8 +54,8 @@ import pathlib, re, subprocess, sys
 
 HOME_PREFIXES = (chr(47) + "Users" + chr(47), chr(47) + "home" + chr(47))
 KEY_RE = re.compile("BEGIN" + r" ([A-Z0-9 ]+ )?" + "PRIVATE KEY")
-CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
-SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
+CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".swift", ".rb"}
+SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml", ".swift", ".rb"}
 SPDX_TAG = "SPDX-License-Identifier: MIT OR Apache-2.0"
 BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi", ".dmg")
 LINE_SOFT_LIMIT = 500
@@ -147,7 +147,7 @@ for h in .githooks/*; do
         sh -n "$h"
     fi
 done
-for s in scripts/*.sh scripts/vm/*.sh; do
+for s in scripts/*.sh scripts/vm/*.sh scripts/release/*.sh; do
     if [ -f "$s" ]; then
         bash -n "$s"
     fi

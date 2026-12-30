@@ -174,9 +174,9 @@ def _verify_codesign_metadata(
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_adhoc_forbidden")
     if f"TeamIdentifier={expected_team_id}" not in info_lines:
         raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_team_id")
-    if "Authority=Developer ID Application:" not in info:
+    if not any(ln.startswith("Authority=Developer ID Application:") for ln in info_lines):
         raise SigningError("ERR_IDENTITY_MISMATCH", f"{stage}_authority")
-    if "Timestamp=" not in info:
+    if not any(ln.startswith("Timestamp=") for ln in info_lines):
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_timestamp")
     if require_runtime and not RUNTIME_FLAG_RE.search(info):
         raise SigningError("ERR_CODESIGN_VERIFY_FAILED", f"{stage}_hardened_runtime")

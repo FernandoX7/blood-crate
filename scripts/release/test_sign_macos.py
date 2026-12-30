@@ -107,6 +107,7 @@ def make_test_app(parent: Path) -> Path:
     (app / "Contents" / "Resources" / "Assets.car").write_bytes(b"CTAR_ASSETS_CAR")
     (app / "Contents" / "Resources" / "AppIcon.icns").write_bytes(b"ICNS")
     (app / "Contents" / "Resources" / "MenuBarTemplate.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (app / "Contents" / "Resources" / "LICENSE-SPARKLE").write_text("MIT License (Sparkle)\n", encoding="utf-8")
     (vm_scripts / "pack-initramfs.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
     os.chmod(vm_scripts / "pack-initramfs.sh", 0o755)
     return app

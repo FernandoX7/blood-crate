@@ -156,14 +156,18 @@ def validate_public_ed_key(value: Any) -> str:
 
 
 def validate_feed_url(url: Any, *, allow_loopback: bool = False) -> str:
-    if not isinstance(url, str) or not url or not url.isascii() or any(ord(c) <= 0x20 for c in url):
+    if not isinstance(url, str) or not url or not url.isascii() or "\\" in url or any(ord(c) <= 0x20 for c in url):
         raise ValueError("SUFeedURL must be a non-empty ASCII URL")
     parsed = urllib.parse.urlsplit(url)
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("SUFeedURL has an invalid port") from None
     if parsed.query or parsed.fragment or "@" in parsed.netloc:
         raise ValueError("SUFeedURL must not contain query, fragment, or userinfo")
     if parsed.scheme == "https" and parsed.hostname and parsed.path.startswith("/"):
         return url
-    if allow_loopback and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+    if allow_loopback and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost") and parsed.path.startswith("/"):
         return url
     raise ValueError(f"SUFeedURL must use https:// (got {url!r})")
 
@@ -276,6 +280,9 @@ def verify_sparkle_bundle_layout(
             expected_sz = SPARKLE_ARM64_SIZES[bp.name]
             if bp.lstat().st_size != expected_sz:
                 raise ValueError(f"Sparkle arm64 size mismatch for {bp.name}: {bp.lstat().st_size} != {expected_sz}")
+    lic_p = app_path / "Contents" / "Resources" / "LICENSE-SPARKLE"
+    if not lic_p.is_file() or lic_p.is_symlink() or lic_p.lstat().st_size == 0:
+        raise ValueError("Missing required Sparkle license: Contents/Resources/LICENSE-SPARKLE")
 
 
 def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
@@ -347,10 +354,12 @@ def embed_sparkle_framework(extracted_dir: Path, app_path: Path) -> None:
         normalize_symlink_mode(bcr_link, 0o755)
     src_lic = extracted_dir / "LICENSE"
     res_dir = app_path / "Contents" / "Resources"
-    if src_lic.is_file() and res_dir.is_dir():
-        dst_lic = res_dir / "LICENSE-SPARKLE"
-        shutil.copyfile(src_lic, dst_lic)
-        os.chmod(dst_lic, 0o644)
+    if not src_lic.is_file() or src_lic.is_symlink():
+        raise ValueError(f"Missing Sparkle LICENSE in {extracted_dir}")
+    res_dir.mkdir(parents=True, exist_ok=True)
+    dst_lic = res_dir / "LICENSE-SPARKLE"
+    shutil.copyfile(src_lic, dst_lic)
+    os.chmod(dst_lic, 0o644)
 
 
 def validate_info_plist(
@@ -450,46 +459,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.cmd == "print-config":
         cfg = read_updater_config(args.config)
-        print(
-            json.dumps(
-                {
-                    "build_number": cfg["build_number"],
-                    "feed_url": cfg["macos"]["feed_url"],
-                    "release_notes_base_url": cfg["macos"]["release_notes_base_url"],
-                    "sparkle_public_ed_key": cfg["macos"]["sparkle_public_ed_key"],
-                }
-            )
-        )
+        print(json.dumps({"build_number": cfg["build_number"], "feed_url": cfg["macos"]["feed_url"], "release_notes_base_url": cfg["macos"]["release_notes_base_url"], "sparkle_public_ed_key": cfg["macos"]["sparkle_public_ed_key"]}))
         return 0
     if args.cmd == "embed":
         embed_sparkle_framework(args.sparkle_dir, args.app)
         return 0
     if args.cmd == "render-plist":
-        render_info_plist(
-            args.template,
-            args.output,
-            version=args.version,
-            build_number=validate_build_number(args.build_number),
-            feed_url=args.feed_url,
-            public_ed_key=args.public_ed_key,
-            allow_loopback_feed=args.allow_loopback_feed,
-        )
+        render_info_plist(args.template, args.output, version=args.version, build_number=validate_build_number(args.build_number), feed_url=args.feed_url, public_ed_key=args.public_ed_key, allow_loopback_feed=args.allow_loopback_feed)
         return 0
     if args.cmd == "verify-bundle":
-        verify_sparkle_bundle_layout(
-            args.app,
-            check_arm64=True,
-            check_arm64_sizes=(not args.signed),
-        )
+        verify_sparkle_bundle_layout(args.app, check_arm64=True, check_arm64_sizes=(not args.signed))
         info = plistlib.loads((args.app / "Contents" / "Info.plist").read_bytes())
-        validate_info_plist(
-            info,
-            version=args.version,
-            build_number=validate_build_number(args.build_number) if args.build_number else None,
-            expected_feed_url=args.feed_url,
-            expected_public_ed_key=args.public_ed_key,
-            allow_loopback_feed=args.allow_loopback_feed,
-        )
+        validate_info_plist(info, version=args.version, build_number=validate_build_number(args.build_number) if args.build_number else None, expected_feed_url=args.feed_url, expected_public_ed_key=args.public_ed_key, allow_loopback_feed=args.allow_loopback_feed)
         return 0
     return 1
 

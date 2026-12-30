@@ -35,7 +35,7 @@ python3 "$ROOT/scripts/audit-l10n.py" --check
 
 echo "==> [E2E-GUI 2/4] Verifying live Metal desktop window + menu bar smoke (en Dark + es Light)"
 if [ ! -x "$GUI_BIN" ]; then
-  blood build --release --opt 3 bloodcrate_gui.main -o "$GUI_BIN"
+  blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$GUI_BIN"
 fi
 LANG=en_US.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Apple Silicon Linux & Containers"
 LANG=es_MX.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Linux y contenedores en Apple Silicon"

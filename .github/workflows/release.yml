@@ -14,6 +14,11 @@ on:
         required: false
         default: false
         type: boolean
+      existing_appcast:
+        description: "Optional repo-relative path to prior appcast.xml for v0.1.1+ incremental feeds"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -48,8 +53,8 @@ jobs:
             INSTALL_DIR="${RUNNER_TEMP}/blood-${BLOOD_VERSION}"
             TMP_DIR="$(mktemp -d)"
             trap 'rm -rf "$TMP_DIR"' EXIT
-            curl -fsSL --retry 3 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-            curl -fsSL --retry 3 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
             (
               cd "$TMP_DIR"
               awk -v f="${ARCHIVE}" '$2 == f { print $1 "  " $2; found=1 } END { exit !found }' SHA256SUMS.txt > archive.sha256
@@ -119,6 +124,7 @@ jobs:
       - name: Run fail-closed ephemeral keychain signing, dual notarization & optional appcast
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_EXISTING_APPCAST: ${{ inputs.existing_appcast }}
           BLOODCRATE_SIGNING_P12_BASE64: ${{ secrets.BLOODCRATE_SIGNING_P12_BASE64 }}
           BLOODCRATE_SIGNING_P12_PASSWORD: ${{ secrets.BLOODCRATE_SIGNING_P12_PASSWORD }}
           BLOODCRATE_NOTARY_KEY_BASE64: ${{ secrets.BLOODCRATE_NOTARY_KEY_BASE64 }}
@@ -132,6 +138,9 @@ jobs:
           if [ -n "${BLOODCRATE_SPARKLE_PRIVATE_KEY:-}" ]; then
             SPARKLE_DIR="$(./scripts/release/fetch-sparkle.sh --print-dir)"
             APPCAST_FLAGS+=(--generate-appcast --sign-update "$SPARKLE_DIR/bin/sign_update")
+            if [ -n "${INPUT_EXISTING_APPCAST:-}" ]; then
+              APPCAST_FLAGS+=(--existing-appcast "$INPUT_EXISTING_APPCAST")
+            fi
           fi
           .dmg-venv/bin/python scripts/release/sign-macos.py \
             --app dist/unsigned/BloodCrate.app \
@@ -219,13 +228,24 @@ jobs:
           xcrun stapler validate "$VERIFY_TMP/BloodCrate.app"
           spctl --assess --type execute --verbose=4 "$VERIFY_TMP/BloodCrate.app"
           /usr/bin/syspolicy_check distribution "$VERIFY_TMP/BloodCrate.app"
-          python3 scripts/release/macos_sparkle.py verify-bundle --signed --app "$VERIFY_TMP/BloodCrate.app" --version "$INPUT_VERSION"
+          UPD_CFG="$(python3 scripts/release/macos_sparkle.py print-config --config scripts/release/updater-config.json)"
+          CFG_BUILD="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["build_number"])' "$UPD_CFG")"
+          CFG_FEED="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["feed_url"])' "$UPD_CFG")"
+          CFG_KEY="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["sparkle_public_ed_key"])' "$UPD_CFG")"
+          python3 scripts/release/macos_sparkle.py verify-bundle \
+            --signed \
+            --app "$VERIFY_TMP/BloodCrate.app" \
+            --version "$INPUT_VERSION" \
+            --build-number "$CFG_BUILD" \
+            --feed-url "$CFG_FEED" \
+            --public-ed-key "$CFG_KEY"
           if [ -f dist/signed/appcast.xml ]; then
             python3 scripts/release/generate-appcast.py verify \
               --appcast dist/signed/appcast.xml \
               --zip "$ZIP" \
               --notes "dist/signed/notes/${INPUT_VERSION}.html" \
               --expected-version "$INPUT_VERSION" \
+              --expected-build "$CFG_BUILD" \
               --require-stapled-ticket
           fi
 

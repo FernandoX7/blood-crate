@@ -276,7 +276,9 @@ def run_signing_pipeline(
                 upd_cfg = appcast_mod.read_updater_config(cfg.updater_config)  # type: ignore[attr-defined]
                 sign_upd = cfg.sign_update_bin
                 if sign_upd is None:
-                    cache_root = Path(env_map.get("BLOODCRATE_CACHE_DIR", str(Path.home() / ".cache" / "bloodcrate")))
+                    xdg_cache = env_map.get("XDG_CACHE_HOME", "")
+                    default_cache = (Path(xdg_cache) / "bloodcrate") if xdg_cache else (Path.home() / ".cache" / "bloodcrate")
+                    cache_root = Path(env_map.get("BLOODCRATE_CACHE_DIR") or str(default_cache))
                     sign_upd = cache_root / "sparkle" / "2.10.1" / "extracted" / "bin" / "sign_update"
                 seed = None if cfg.sparkle_keychain_account else env_map.get(cfg.sparkle_key_env, "")
                 dl_base = str(upd_cfg["macos"]["download_base_url"])

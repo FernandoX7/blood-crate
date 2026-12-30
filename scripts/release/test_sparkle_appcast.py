@@ -155,10 +155,18 @@ class SparkleAppcastTests(unittest.TestCase):
             mutated[bad_key] = True
             with self.assertRaises(ValueError):
                 msp.validate_info_plist(mutated)
-        # Disallow insecure HTTP feed without loopback opt-in.
+        # Disallow insecure HTTP feed without loopback opt-in, bad ports, backslashes, and missing loopback path.
         bad_feed = dict(valid, SUFeedURL="http://bloodcrate.com/appcast.xml")
         with self.assertRaises(ValueError):
             msp.validate_info_plist(bad_feed)
+        for bad_url in (
+            "https://bloodcrate.com:99999/appcast.xml",
+            "https://bloodcrate.com\\evil.com/appcast.xml",
+            "http://127.0.0.1:8080",
+        ):
+            with self.assertRaises(ValueError):
+                msp.validate_feed_url(bad_url, allow_loopback=True)
+        msp.validate_feed_url("http://127.0.0.1:8080/appcast.xml", allow_loopback=True)
 
     def test_csp_release_notes_blocks_scripts_comments_and_css_urls(self) -> None:
         html = ax.render_release_notes_html("0.1.0", "Initial release", ["Fast Apple Silicon VM"])
@@ -179,7 +187,10 @@ class SparkleAppcastTests(unittest.TestCase):
         out_v1 = self.tmp / "out-v1"
 
         # Use real cached Sparkle 2.10.1 sign_update if present, else deterministic mock sign_update.
-        cached_sign = Path.home() / ".cache/bloodcrate/sparkle/2.10.1/extracted/bin/sign_update"
+        xdg_c = os.environ.get("XDG_CACHE_HOME", "")
+        def_cache = (Path(xdg_c) / "bloodcrate") if xdg_c else (Path.home() / ".cache/bloodcrate")
+        cache_root = Path(os.environ.get("BLOODCRATE_CACHE_DIR") or str(def_cache))
+        cached_sign = cache_root / "sparkle/2.10.1/extracted/bin/sign_update"
         sign_bin = cached_sign if (cached_sign.is_file() and os.access(cached_sign, os.X_OK)) else _write_fake_sign_update(self.tmp / "sign_update")
 
         res1 = GA.generate_signed_appcast(

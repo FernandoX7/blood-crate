@@ -12,7 +12,7 @@ VMM_BIN="$ROOT/dist/bloodcrate-vmm"
 echo "==> [Spike Proof 1/4] Build & sign macOS VMM binary"
 cd "$ROOT"
 mkdir -p "$ROOT/dist"
-blood build --release --opt 3 bloodcrate_vmm.main -o "$VMM_BIN"
+blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$VMM_BIN"
 "$ROOT/scripts/codesign-vmm.sh" "$VMM_BIN"
 
 echo "==> [Spike Proof 2/4] Cross-compile static musl guest_init + pack initramfs"

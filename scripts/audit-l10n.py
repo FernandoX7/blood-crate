@@ -21,20 +21,26 @@ RAW_STR_RE = re.compile(r'r#"(.*?)"#', re.DOTALL)
 L10N_CALL_RE = re.compile(
     r'\b(?:bloodcrate_l10n\.)?(?:t|t1|t2|t3|t_args|format_count)\s*\([^,]+,\s*"([^"]+)"'
 )
+INDIRECT_KEY_PATTERNS = (
+    re.compile(r'\bdocker_json_error\s*\([^,]+,\s*[^,]+,\s*"([^"]+)"'),
+    re.compile(r'\bToast\s*\{[^}]*\bkey\s*:\s*"([^"]+)"'),
+    re.compile(r'\b(?:bootstrap_stage_key\s*=|stage_key\s*:)\s*"([^"]+)"'),
+)
 OUTPUT_SINK_RE = re.compile(
     r'\b(?:write_line|print_line|write_err|eprintln|std\.sys\.Stdio\.eprintln|std\.sys\.Stdio\.write_out|lines\.push)\s*\(\s*"([^"]*)"'
 )
+CLI_ERR_SINK_RE = re.compile(r'\bwrite_cli_err\s*\([^,]+,\s*"([^"]*)"')
 HTTP_TEXT_SINK_RE = re.compile(
     r'\bhttp\.Response\.(?:text|ok|error_json)\s*\([^)]*"([^"]+)"\s*\)'
 )
 GUI_2ARG_SINK_RE = re.compile(
-    r'\bv\.(?:text|text_box|button|button_styled|button_box|field)\s*\(\s*"[^"]*"\s*,\s*"([^"]+)"'
+    r'\bv\.(?:text|text_box|button|button_styled|button_box|field|item_styled)\s*\([^,]+,\s*"([^"]+)"'
 )
 GUI_3ARG_SINK_RE = re.compile(
     r'\b(?:draw_action_btn|draw_status_badge|ui\.kit\.switch)\s*\(\s*mut\s+v\s*,\s*"[^"]*"\s*,\s*"([^"]+)"'
 )
 GUI_LABEL_SINK_RE = re.compile(
-    r'\bv\.(?:label|label_styled|describe_label|describe_click_label)\s*\(\s*"([^"]+)"'
+    r'\bv\.(?:label|label_styled|paint_text|describe_label|describe_click_label|describe_heading)\s*\(\s*"([^"]+)"'
 )
 ALPHA_RE = re.compile(r"[A-Za-z]{2,}")
 EM_DASH = "\u2014"
@@ -109,8 +115,21 @@ def audit_catalogs(errors: list[str]) -> set[str]:
 
 
 def strip_comments(line: str) -> str:
-    idx = line.find("//")
-    return line[:idx] if idx >= 0 else line
+    in_str = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+        elif in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+    return line
 
 
 def audit_source_tree(valid_keys: set[str], errors: list[str]) -> tuple[int, int]:
@@ -127,14 +146,17 @@ def audit_source_tree(valid_keys: set[str], errors: list[str]) -> tuple[int, int
             raw_lines = path.read_text(encoding="utf-8").splitlines()
             cleaned_lines = [strip_comments(l) for l in raw_lines]
             cleaned_text = "\n".join(cleaned_lines)
-            for m in L10N_CALL_RE.finditer(cleaned_text):
-                key = m.group(1)
-                checked_calls += 1
-                if key not in valid_keys:
-                    lineno = cleaned_text.count("\n", 0, m.start()) + 1
-                    errors.append(f"{rel}:{lineno}: unknown l10n catalog key '{key}'")
+            for rx in (L10N_CALL_RE, *INDIRECT_KEY_PATTERNS):
+                for m in rx.finditer(cleaned_text):
+                    key = m.group(1)
+                    if not key:
+                        continue
+                    checked_calls += 1
+                    if key not in valid_keys:
+                        lineno = cleaned_text.count("\n", 0, m.start()) + 1
+                        errors.append(f"{rel}:{lineno}: unknown l10n catalog key '{key}'")
             for lineno, line in enumerate(cleaned_lines, 1):
-                for rx in (OUTPUT_SINK_RE, HTTP_TEXT_SINK_RE, GUI_2ARG_SINK_RE, GUI_3ARG_SINK_RE, GUI_LABEL_SINK_RE):
+                for rx in (OUTPUT_SINK_RE, CLI_ERR_SINK_RE, HTTP_TEXT_SINK_RE, GUI_2ARG_SINK_RE, GUI_3ARG_SINK_RE, GUI_LABEL_SINK_RE):
                     for m in rx.finditer(line):
                         lit = m.group(1)
                         if lit in PROTOCOL_LITERALS:

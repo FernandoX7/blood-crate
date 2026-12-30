@@ -226,7 +226,7 @@ if ! is_exec_file "$VMM_BIN"; then
   (
     cd "$ROOT"
     mkdir -p "$ROOT/dist"
-    blood build --release --opt 3 bloodcrate_vmm.main -o "$VMM_BIN"
+    blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$VMM_BIN"
     "$ROOT/scripts/codesign-vmm.sh" "$VMM_BIN"
   )
 fi

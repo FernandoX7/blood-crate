@@ -13,7 +13,7 @@ Use this skill when modifying `pkg/sys_linux/`, `app/guest_init/`, or `scripts/v
 - Always pin SHA-256 checksums in `scripts/vm/setup-musl-sysroot.sh` and `scripts/vm/fetch-kernel.sh`, caching outside the workspace under `${BLOODCRATE_CACHE_DIR:-$HOME/.cache/bloodcrate}`.
 - Static ELF cross-linking on macOS requires `ld.lld` (`brew install lld`) alongside `BLOOD_MUSL_SYSROOT`:
   ```sh
-  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z \
+  BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto thin \
     bloodcrate_guest_init.main --target aarch64-unknown-linux-musl -o guest_init
   ```
 - Verify the output is `ARM aarch64 ... statically linked` via `file`.

@@ -17,7 +17,7 @@ fi
 
 codesign --force --sign - --entitlements "$ENTITLEMENTS" "$BIN"
 codesign --verify --strict "$BIN"
-if ! codesign -d --entitlements :- "$BIN" 2>/dev/null | grep -q "com.apple.security.virtualization"; then
+if ! codesign -d --entitlements - --xml "$BIN" 2>/dev/null | grep -q "com.apple.security.virtualization"; then
   echo "codesign-vmm: missing com.apple.security.virtualization entitlement on $BIN" >&2
   exit 1
 fi

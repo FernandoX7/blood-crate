@@ -32,6 +32,8 @@ Run the complete local verification suite on a clean `main` working tree before 
 ./scripts/gate.sh
 blood test --asan
 blood test --ubsan
+blood test --tsan pkg/ app/vmm/ app/guest_init/ app/daemon/ app/cli/
+blood test --release --guard=underflow
 blood test --tag fuzz --fuzz 5s
 ./scripts/run-spike-proofs.sh
 ./scripts/verify-e2e.sh
@@ -146,8 +148,8 @@ vmmap -summary "$VMM_PID" | grep DefaultMallocZone
 
 ## 6. GitHub Release & Homebrew Cask Publishing
 
-1. Verify `pkg/core/src/core.blood` `VERSION` matches the release tag (`vX.Y.Z`).
-2. Run the manual `workflow_dispatch` [.github/workflows/release.yml](../.github/workflows/release.yml) workflow (or run `sign-macos.py` locally) and verify `signing-result.json` reports `"status": "ok"` and `"diagnostic_code": "OK"`.
+1. Verify `pkg/core/src/core.blood` `VERSION` matches the release tag (`vX.Y.Z`), and increment `build_number` monotonically in [scripts/release/updater-config.json](../scripts/release/updater-config.json) (strictly greater than the previous published build so Sparkle recognizes the update).
+2. Run the manual `workflow_dispatch` [.github/workflows/release.yml](../.github/workflows/release.yml) workflow (passing `existing_appcast` for `v0.1.1+` incremental feeds, or running `sign-macos.py` locally) and verify `signing-result.json` reports `"status": "ok"` and `"diagnostic_code": "OK"`.
 3. Tag the release commit (`git tag -s v0.1.0 -m "BloodCrate v0.1.0"`), push the tag, attach `BloodCrate-0.1.0-arm64.dmg`, `BloodCrate-0.1.0-arm64.zip`, and `SHA256SUMS.txt` to the GitHub Release, and publish the signed `appcast.xml` + `notes/0.1.0.html` at `https://bloodcrate.com/updates/macos/`.
 4. Update [packaging/homebrew/bloodcrate.rb](../packaging/homebrew/bloodcrate.rb) (`auto_updates true` + Sparkle `livecheck`) and your Homebrew tap `Casks/bloodcrate.rb` with `version` and exact DMG `sha256` from `SHA256SUMS.txt`, then validate:
 

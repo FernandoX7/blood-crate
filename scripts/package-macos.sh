@@ -118,8 +118,8 @@ if [ -n "$SIGN_IDENTITY" ]; then
 fi
 
 if [ "$SIGN_MODE" = "developer-id" ]; then
-  if [ -n "$FEED_URL" ] || [ -n "$PUBLIC_ED_KEY" ] || [ "$ALLOW_LOOPBACK_FEED" = "1" ]; then
-    echo "package-macos: updater test overrides are forbidden under developer-id signing" >&2
+  if [ -n "$FEED_URL" ] || [ -n "$PUBLIC_ED_KEY" ] || [ "$ALLOW_LOOPBACK_FEED" = "1" ] || { [ -n "$BUILD_VERSION" ] && [ "$BUILD_VERSION" != "$CFG_BUILD" ]; }; then
+    echo "package-macos: updater/build test overrides are forbidden under developer-id signing" >&2
     exit 1
   fi
 fi
@@ -147,12 +147,12 @@ trap cleanup EXIT
 echo "==> [Package 1/6] Building release Apple Silicon host binaries, static ARM64 guest_init & verifying Sparkle 2.10.1 (version=${VERSION}, build=${BUILD_VERSION})"
 mkdir -p "$ROOT/dist" "$OUT_DIR"
 if [ "$SKIP_BUILD" = "0" ]; then
+  export BLOOD_CPU="${BLOOD_CPU:-apple-m1}"
   blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
   blood build --release --opt 3 --lto thin bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
   blood build --release --opt 3 --lto thin bloodcrate_cli.main -o "$ROOT/dist/bcrate"
   ln -sf bcrate "$ROOT/dist/bcr"
   blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
-
   "$ROOT/scripts/vm/setup-musl-sysroot.sh"
   SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
   BLOOD_MUSL_SYSROOT="$SYSROOT" blood build --release --opt z --lto thin \

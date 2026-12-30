@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 
 sys.dont_write_bytecode = True
 
@@ -30,6 +31,11 @@ CASK_VER_RE = re.compile(r'^\s*version\s+"([^"]+)"\s*$', re.MULTILINE)
 CORE_VERSION_RE = re.compile(r'^pub\s+const\s+VERSION\s*:\s*str\s*=\s*"([^"]+)"\s*$', re.MULTILINE)
 PKG_VERSION_RE = re.compile(r'^\s*version\s*:\s*"([^"]+)"\s*$', re.MULTILINE)
 CLI_VERSION_RE = re.compile(r'@cli\.Command\([^\n]*\bversion\s*:\s*"([^"]+)"')
+CLI_RUN_AS_CORE_VER_RE = re.compile(r'\bcli\.run_as\b[^\n]*bloodcrate_core\.VERSION\b')
+LOCK_URL_RE = re.compile(r'^\s*url\s*:\s*"([^"]+)"\s*$', re.MULTILINE)
+LOCK_COMMIT_RE = re.compile(r'^\s*commit\s*:\s*"([0-9a-f]{7,64})"\s*$', re.MULTILINE)
+LOCK_VER_RE = re.compile(r'^\s*version\s*:\s*"([^"]+)"\s*$', re.MULTILINE)
+L10N_I18N_TAG_RE = re.compile(r'\bname\s*:\s*"i18n"[^}]*\btag\s*:\s*"v(\d+\.\d+\.\d+)"', re.DOTALL)
 WORKSPACE_MEMBERS_RE = re.compile(r'\bmembers\s*:\s*\[([^\]]*)\]', re.DOTALL)
 WORKFLOW_BLOOD_VER_RE = re.compile(r'^\s*BLOOD_VERSION\s*:\s*["\']?(\d+\.\d+\.\d+)["\']?\s*$', re.MULTILINE)
 BLOOD_CLI_VER_RE = re.compile(r"\bblood\s+(\d+\.\d+\.\d+)\b")
@@ -63,6 +69,23 @@ def read_workspace_pin(root: Path, errors: list[str]) -> str | None:
     return m.group(1)
 
 
+def _is_github_repo_url(raw_url: str, owner: str, repo: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() == "https"
+        and parsed.hostname == "github.com"
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.port is None
+        and parsed.path in (f"/{owner}/{repo}.git", f"/{owner}/{repo}")
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
 def check_package_lock(root: Path, pin: str, errors: list[str]) -> None:
     lock_path = root / "package.lock"
     if not lock_path.is_file():
@@ -72,21 +95,57 @@ def check_package_lock(root: Path, pin: str, errors: list[str]) -> None:
     blocks = text.split("LockedDep {")[1:]
     expected_ref = f"refs/tags/v{pin}"
     blood_ref_count = 0
+    blood_commits: dict[str, str] = {}
+    i18n_lock: tuple[str | None, str | None] | None = None
     for block in blocks:
         body = block.split("}", 1)[0]
-        if 'url: "https://github.com/anomalyco/blood.git"' not in body:
+        m_url = LOCK_URL_RE.search(body)
+        if not m_url:
             continue
-        m_name = re.search(r'name\s*:\s*"([^"]+)"', body)
+        dep_url = m_url.group(1)
+        m_name = re.search(r'^\s*name\s*:\s*"([^"]+)"\s*$', body, re.MULTILINE)
         dep_name = m_name.group(1) if m_name else "<unknown>"
-        m_ref = re.search(r'ref\s*:\s*"([^"]+)"', body)
-        if m_ref:
-            blood_ref_count += 1
-            if m_ref.group(1) != expected_ref:
-                errors.append(
-                    f"package.lock: Blood dep `{dep_name}` ref `{m_ref.group(1)}` != `{expected_ref}`"
-                )
+        m_ref = re.search(r'^\s*ref\s*:\s*"([^"]+)"\s*$', body, re.MULTILINE)
+        m_commit = LOCK_COMMIT_RE.search(body)
+        m_ver = LOCK_VER_RE.search(body)
+        if _is_github_repo_url(dep_url, "anomalyco", "blood"):
+            if m_commit:
+                blood_commits[dep_name] = m_commit.group(1)
+            if m_ref:
+                blood_ref_count += 1
+                if m_ref.group(1) != expected_ref:
+                    errors.append(
+                        f"package.lock: Blood dep `{dep_name}` ref `{m_ref.group(1)}` != `{expected_ref}`"
+                    )
+        elif dep_name == "i18n" and _is_github_repo_url(dep_url, "FernandoX7", "blood-i18n"):
+            i18n_lock = (m_ver.group(1) if m_ver else None, m_ref.group(1) if m_ref else None)
     if blood_ref_count == 0:
         errors.append("package.lock: found zero pinned Blood dependency `ref:` entries")
+    unique_commits = set(blood_commits.values())
+    if len(unique_commits) > 1:
+        summary = ", ".join(f"{k}={v[:12]}" for k, v in sorted(blood_commits.items()))
+        errors.append(f"package.lock: Blood dependency commit drift detected ({summary})")
+
+    l10n_pkg = root / "pkg" / "l10n" / "package.blood"
+    if l10n_pkg.is_file():
+        m_tag = L10N_I18N_TAG_RE.search(l10n_pkg.read_text(encoding="utf-8"))
+        if not m_tag:
+            errors.append("pkg/l10n/package.blood: missing `i18n` git tag pin `vX.Y.Z`")
+        else:
+            want_ver = m_tag.group(1)
+            want_ref = f"refs/tags/v{want_ver}"
+            if i18n_lock is None:
+                errors.append("package.lock: missing locked `i18n` entry from FernandoX7/blood-i18n")
+            else:
+                lock_ver, lock_ref = i18n_lock
+                if lock_ver != want_ver:
+                    errors.append(
+                        f"package.lock: `i18n` version `{lock_ver}` != pkg/l10n/package.blood tag `v{want_ver}`"
+                    )
+                if lock_ref != want_ref:
+                    errors.append(
+                        f"package.lock: `i18n` ref `{lock_ref}` != `{want_ref}`"
+                    )
 
 
 def check_workflows(root: Path, pin: str, errors: list[str]) -> None:
@@ -186,6 +245,17 @@ def check_macos_deployment_target(root: Path, errors: list[str]) -> str | None:
             errors.append(
                 f"docs/release.md: expected `{expected_phrase}` matching Info.plist LSMinimumSystemVersion `{minos}`"
             )
+    upd_cfg = root / "scripts" / "release" / "updater-config.json"
+    if upd_cfg.is_file():
+        try:
+            cfg_data = json.loads(upd_cfg.read_text(encoding="utf-8"))
+            upd_minos = cfg_data.get("macos", {}).get("minimum_system_version")
+        except (OSError, ValueError, AttributeError):
+            upd_minos = None
+        if upd_minos != minos:
+            errors.append(
+                f"scripts/release/updater-config.json: macos.minimum_system_version `{upd_minos}` != Info.plist `{minos}`"
+            )
     return minos
 
 
@@ -223,11 +293,14 @@ def check_app_version_parity(root: Path, errors: list[str]) -> str | None:
     if not cli_main.is_file():
         errors.append("app/cli/src/main.blood: missing CLI entrypoint")
     else:
-        m_cli = CLI_VERSION_RE.search(cli_main.read_text(encoding="utf-8"))
-        if not m_cli:
-            errors.append("app/cli/src/main.blood: missing `@cli.Command(..., version: \"...\")`")
-        elif m_cli.group(1) != ver:
-            errors.append(f"app/cli/src/main.blood: @cli.Command version `{m_cli.group(1)}` != pkg/core VERSION `{ver}`")
+        cli_text = cli_main.read_text(encoding="utf-8")
+        m_cli = CLI_VERSION_RE.search(cli_text)
+        uses_core_ver = CLI_RUN_AS_CORE_VER_RE.search(cli_text) is not None
+        if m_cli:
+            if m_cli.group(1) != ver:
+                errors.append(f"app/cli/src/main.blood: @cli.Command version `{m_cli.group(1)}` != pkg/core VERSION `{ver}`")
+        elif not uses_core_ver:
+            errors.append("app/cli/src/main.blood: missing `@cli.Command(..., version: \"...\")` or `cli.run_as(..., bloodcrate_core.VERSION, ...)`")
 
     cask_path = root / "packaging" / "homebrew" / "bloodcrate.rb"
     if cask_path.is_file():

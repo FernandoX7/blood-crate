@@ -50,6 +50,12 @@ def make_fixture(
         f'@cli.Command(name: "bcrate", version: "{app_ver}", about: "CLI")\npub enum BcrateCmd {{}}\n',
         encoding="utf-8",
     )
+    (root / "pkg" / "l10n").mkdir(parents=True)
+    (root / "pkg" / "l10n" / "package.blood").write_text(
+        'Package {\n    name: "bloodcrate_l10n"\n    version: "' + app_ver + '"\n    caps: []\n'
+        '    deps: [\n        Dep { name: "i18n", source: .Git { url: "https://github.com/FernandoX7/blood-i18n.git", tag: "v1.3.1", path: "pkg/i18n" }, caps: [] }\n    ]\n}\n',
+        encoding="utf-8",
+    )
     (root / "package.lock").write_text(
         f'''Lock {{
   deps: [
@@ -58,16 +64,29 @@ def make_fixture(
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
       ref: "refs/tags/v{pin}"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+    }}
+    LockedDep {{
+      name: "schedule"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
     }}
     LockedDep {{
       name: "i18n"
-      url: "https://github.com/example/blood-i18n.git"
-      version: "0.2.2"
-      ref: "refs/tags/v0.2.2"
+      url: "https://github.com/FernandoX7/blood-i18n.git"
+      version: "1.3.1"
+      ref: "refs/tags/v1.3.1"
+      commit: "1bc364bb8ac85bc705f9261c4dd553ac90b092f9"
     }}
   ]
 }}
 ''',
+        encoding="utf-8",
+    )
+    (root / "scripts" / "release").mkdir(parents=True)
+    (root / "scripts" / "release" / "updater-config.json").write_text(
+        json.dumps({"macos": {"minimum_system_version": minos}}),
         encoding="utf-8",
     )
     wf = root / ".github" / "workflows"
@@ -228,6 +247,50 @@ class TestCheckToolchain(unittest.TestCase):
             )
             self.assertEqual(errors, [])
             self.assertEqual(warnings, [])
+
+    def test_rejects_transitive_commit_i18n_and_updater_minos_drift_and_spoofed_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, pin="0.0.28", minos="15.0")
+            lock_txt = (root / "package.lock").read_text(encoding="utf-8")
+            lock_txt = lock_txt.replace(
+                'name: "schedule"\n      url: "https://github.com/anomalyco/blood.git"\n      version: "0.1.0"\n      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"',
+                'name: "schedule"\n      url: "https://github.com/anomalyco/blood.git"\n      version: "0.1.0"\n      commit: "5e39bf1df33b0000000000000000000000000000"',
+            )
+            lock_txt = lock_txt.replace('version: "1.3.1"', 'version: "1.3.0"').replace('v1.3.1', 'v1.3.0')
+            (root / "package.lock").write_text(lock_txt, encoding="utf-8")
+            (root / "scripts" / "release" / "updater-config.json").write_text(
+                json.dumps({"macos": {"minimum_system_version": "14.0"}}),
+                encoding="utf-8",
+            )
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner(active="0.0.28", default="0.0.28"))
+            joined = "\n".join(errors)
+            self.assertIn("commit drift", joined)
+            self.assertIn("`i18n` version", joined)
+            self.assertIn("updater-config.json", joined)
+
+        self.assertTrue(MOD._is_github_repo_url("https://github.com/anomalyco/blood.git", "anomalyco", "blood"))
+        for spoof in (
+            "https://evil.example/github.com/anomalyco/blood.git",
+            "https://github.com.evil.example/anomalyco/blood.git",
+            "https://github.com@evil.example/anomalyco/blood.git",
+            "http://github.com/anomalyco/blood.git",
+            "https://github.com:443/anomalyco/blood.git",
+            "https://github.com/anomalyco/blood.git?next=evil",
+        ):
+            self.assertFalse(MOD._is_github_repo_url(spoof, "anomalyco", "blood"), spoof)
+
+    def test_accepts_cli_run_as_core_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root, pin="0.0.28", app_ver="0.1.0")
+            (root / "app" / "cli" / "src" / "main.blood").write_text(
+                '@cli.Command(name: "bcrate", about: "CLI")\npub enum BcrateCmd {}\n'
+                'pub fn main() -> u8 { cli.run_as<BcrateCmd>("", bloodcrate_core.VERSION) { move c => 0u8 } }\n',
+                encoding="utf-8",
+            )
+            errors, _, _, _ = MOD.run_checks(root=root, offline=True, runner=fake_runner(active="0.0.28", default="0.0.28"))
+            self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

@@ -40,14 +40,14 @@ fi
 echo "==> [1/10] Ensuring release binaries and persistent rootfs image"
 mkdir -p "$ROOT/dist"
 if [ ! -x "$ROOT/dist/bloodcrate-vmm" ]; then
-  blood build --release --opt 3 bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
+  blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
   ./scripts/codesign-vmm.sh "$ROOT/dist/bloodcrate-vmm"
 fi
 if [ ! -x "$ROOT/dist/bloodcrate-daemon" ]; then
-  blood build --release --opt 3 bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
+  blood build --release --opt 3 --lto thin bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
 fi
 if [ ! -x "$ROOT/dist/bcrate" ]; then
-  blood build --release --opt 3 bloodcrate_cli.main -o "$ROOT/dist/bcrate"
+  blood build --release --opt 3 --lto thin bloodcrate_cli.main -o "$ROOT/dist/bcrate"
 fi
 ln -sf bcrate "$ROOT/dist/bcr"
 

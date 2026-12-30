@@ -54,8 +54,8 @@ FORBIDDEN_VENDOR_DIRS = (
 PURE_PKGS = ("pkg/wire", "pkg/core", "pkg/l10n")
 NATIVE_FFI_PREFIXES = ("pkg/vz_mac/", "pkg/sys_darwin/", "pkg/sys_linux/")
 NATIVE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".s", ".S"}
-CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh"}
-SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml"}
+CODE_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".swift", ".rb"}
+SPDX_EXTS = {".blood", ".c", ".m", ".h", ".py", ".sh", ".yml", ".yaml", ".swift", ".rb"}
 FORBIDDEN_BIN_EXTS = (".cpio", ".cpio.gz", ".img", ".raw", ".qcow2", ".apk", ".deb", ".ko", ".ko.gz", ".iso", ".vmdk", ".vdi", ".dmg")
 
 EM_DASH = "\u2014"

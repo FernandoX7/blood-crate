@@ -26,12 +26,12 @@ blood bench --samples 10 pkg/wire/ pkg/core/ pkg/l10n/ app/daemon/ app/gui/
 
 echo "==> [Perf 2/4] Ensuring release binaries are built and codesigned"
 mkdir -p "$ROOT/dist"
-blood build --release --opt 3 bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
+blood build --release --opt 3 --lto thin bloodcrate_vmm.main -o "$ROOT/dist/bloodcrate-vmm"
 ./scripts/codesign-vmm.sh "$ROOT/dist/bloodcrate-vmm" >/dev/null
-blood build --release --opt 3 bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
-blood build --release --opt 3 bloodcrate_cli.main -o "$ROOT/dist/bcrate"
+blood build --release --opt 3 --lto thin bloodcrate_daemon.main -o "$ROOT/dist/bloodcrate-daemon"
+blood build --release --opt 3 --lto thin bloodcrate_cli.main -o "$ROOT/dist/bcrate"
 ln -sf bcrate "$ROOT/dist/bcr"
-blood build --release --opt 3 bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
+blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$ROOT/dist/bloodcrate-gui"
 
 echo "==> [Perf 3/4] Measuring cold boot (<= 250 ms), AF_VSOCK p99 RTT (<= 150 us), and idle VMM footprint (<= 10 MiB)"
 "$ROOT/scripts/run-spike-proofs.sh"
