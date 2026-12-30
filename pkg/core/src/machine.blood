@@ -59,20 +59,21 @@ priv fn is_ascii_alnum(b: u8) -> bool {
 
 /// Validates and normalizes a Linux machine name (`[a-z0-9]`, internal `-`, 1..=32 chars).
 pub fn validate_machine_name(raw: str) -> Result<str, MachineError> {
-    let low = std.text.ascii_lower_str(raw.trim())
-    if low.is_empty() || low.len() > MAX_MACHINE_NAME_LEN {
+    let s = std.text.trim_view(raw)
+    if s.is_empty() || s.len() > MAX_MACHINE_NAME_LEN {
         return Result<str, MachineError>.Err(MachineError.InvalidName)
     }
-    let first = low.byte(0u64)
-    let last = low.byte(low.len() - 1u64)
-    if !is_lower_alnum(first) || !is_lower_alnum(last) {
-        return Result<str, MachineError>.Err(MachineError.InvalidName)
-    }
-    for i in 0u64..low.len() {
-        let b = low.byte(i)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
         if !is_lower_alnum(b) && b != 45u8 {
             return Result<str, MachineError>.Err(MachineError.InvalidName)
         }
+        out.push_byte(b)
+    }
+    let low = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    if low.is_empty() || !is_lower_alnum(low.byte(0u64)) || !is_lower_alnum(low.byte(low.len() - 1u64)) {
+        return Result<str, MachineError>.Err(MachineError.InvalidName)
     }
     if is_reserved_machine_name(low) {
         return Result<str, MachineError>.Err(MachineError.ReservedName)
@@ -82,7 +83,7 @@ pub fn validate_machine_name(raw: str) -> Result<str, MachineError> {
 
 /// Validates a snapshot name (`[a-zA-Z0-9._-]`, starts with alphanumeric, 1..=32 chars, no `..`).
 pub fn validate_snapshot_name(raw: str) -> Result<str, MachineError> {
-    let s = raw.trim()
+    let s = std.text.trim_view(raw)
     if s.is_empty() || s.len() > MAX_SNAPSHOT_NAME_LEN || s.contains("..") {
         return Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
     }
@@ -96,19 +97,19 @@ pub fn validate_snapshot_name(raw: str) -> Result<str, MachineError> {
             return Result<str, MachineError>.Err(MachineError.InvalidSnapshotName)
         }
     }
-    Result<str, MachineError>.Ok(s.clone())
+    Result<str, MachineError>.Ok(s.to_owned())
 }
 
 /// Normalizes supported Linux machine distribution identifiers (`alpine`, `debian`, `ubuntu`).
 pub fn normalize_distro(raw: str) -> Result<str, MachineError> {
-    let low = std.text.ascii_lower_str(raw.trim())
-    if low == "alpine" || low == "alpine-3.22" {
+    let s = std.text.trim_view(raw)
+    if s.eq_ignore_ascii_case("alpine") || s.eq_ignore_ascii_case("alpine-3.22") {
         return Result<str, MachineError>.Ok("alpine")
     }
-    if low == "debian" || low == "debian-12" || low == "bookworm" {
+    if s.eq_ignore_ascii_case("debian") || s.eq_ignore_ascii_case("debian-12") || s.eq_ignore_ascii_case("bookworm") {
         return Result<str, MachineError>.Ok("debian")
     }
-    if low == "ubuntu" || low == "ubuntu-24.04" || low == "noble" {
+    if s.eq_ignore_ascii_case("ubuntu") || s.eq_ignore_ascii_case("ubuntu-24.04") || s.eq_ignore_ascii_case("noble") {
         return Result<str, MachineError>.Ok("ubuntu")
     }
     Result<str, MachineError>.Err(MachineError.InvalidDistro)
@@ -141,7 +142,7 @@ priv fn fnv1a_32_hex(s: str) -> str {
         let nib = ((h >> shift) & 0xFu32).to_u64()
         out.push_byte(hex.byte(nib))
     }
-    (try out.to_str()).ok() ?? "00000000"
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "00000000"
 }
 
 /// Computes canonical machine directory, disk, snapshot, log, and short (`<= 100` bytes) Unix control socket paths.
@@ -231,7 +232,7 @@ pub fn extract_iana_timezone_from_localtime_link(link_target: str) -> str {
     if start >= link_target.len() {
         return ""
     }
-    let tz = link_target[start..link_target.len()].trim()
+    let tz = std.text.trim_view(link_target[start..link_target.len()])
     if tz.is_empty() || tz.len() > 64u64 || tz.contains("..") || tz.starts_with("/") {
         return ""
     }
@@ -245,7 +246,7 @@ pub fn extract_iana_timezone_from_localtime_link(link_target: str) -> str {
             return ""
         }
     }
-    tz.clone()
+    tz.to_owned()
 }
 
 @overflow(wrap)
@@ -293,7 +294,7 @@ pub fn format_ssh_config_entries(machines: [str], bcrate_bin: str, data_dir: str
             out.push_str("    ProxyCommand \"$bin\" machine proxy $m --data-dir \"$data_dir\"\n")
         }
     }
-    (try out.to_str()).ok() ?? "# Managed by BloodCrate\n"
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "# Managed by BloodCrate\n"
 }
 
 /// Builds the kernel cmdline for a BloodCrate Linux distro machine VM (preserving `init_on_alloc=0`).

@@ -49,12 +49,20 @@ test "parse_upstream_head_preserves_upgrade_and_docker_headers" {
     let raw = "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.51\r\n\r\n"
     let end_opt = find_header_end(raw)
     let .Some(end_idx) = end_opt else { assert false }
-    let res = parse_upstream_head(raw[0u64..end_idx])
+    let res = parse_upstream_head(raw[0u64..(end_idx + 4u64)])
     let .Ok(head) = res else { assert false }
     assert head.status == 101u16
     assert head.content_type == "application/vnd.docker.raw-stream"
     assert head.upgrade_proto == "tcp"
     assert head.headers.len() == 1u64
+
+    // Reject Transfer-Encoding + Content-Length smuggling via http.parse_reply_head_span.
+    let smuggled = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+    assert parse_upstream_head(smuggled) is .Err(_)
+
+    // URL-decoded query param extraction via http.parse_query_pairs.
+    assert extract_query_name_param(b"foo=1&name=my%20web&bar=2") == "my web"
+    assert extract_query_name_param(b"name=%ZZ") == ""
 }
 
 test "relay_mux_multiplexes_two_concurrent_sessions" {
@@ -154,7 +162,7 @@ test "relay_mux_multiplexes_two_concurrent_sessions" {
     }
 }
 
-priv fn send_and_close_peer(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn send_and_close_peer(move fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move fd)
     send_all_blocking(fd, data)?
 }
@@ -191,20 +199,22 @@ test "upstream_read_full_body_rejects_truncated_and_malformed_streams" {
 }
 
 test "pending_upgrade_table_reaps_abandoned_slots_without_exhaustion" {
-    let tbl = PendingUpgradeTable.new()
-    defer tbl.release()
-    let tty_cache = ContainerTtyCache.new()
-    defer tty_cache.release()
-    for _i in 0u64..64u64 {
-        let inserted = tbl.insert(true, "", [], tty_cache)
-        assert inserted is .Some(_)
+    provide { std.sys.Random.Live } {
+        let tbl = PendingUpgradeTable.new()
+        defer tbl.release()
+        let tty_cache = ContainerTtyCache.new()?
+        defer tty_cache.release()
+        for _i in 0u64..64u64 {
+            let inserted = tbl.insert(true, "", [], tty_cache)
+            assert inserted is .Some(_)
+        }
+        // Reap all entries with 0 ns max age -> simulates TTL expiry after aborted handshakes.
+        let reaped = tbl.reap_stale(0u64)
+        assert reaped.len() == 64u64
+        let next_flight = tbl.insert(true, "", [], tty_cache)
+        assert next_flight is .Some(_)
+        tbl.close_all()
     }
-    // Reap all entries with 0 ns max age -> simulates TTL expiry after aborted handshakes.
-    let reaped = tbl.reap_stale(0u64)
-    assert reaped.len() == 64u64
-    let next_flight = tbl.insert(true, "", [], tty_cache)
-    assert next_flight is .Some(_)
-    tbl.close_all()
 }
 
 test "pipe_preopened_cancel_reclaims_slot_and_closes_fd" {
@@ -251,7 +261,7 @@ test "port_forward_store_wait_flag_wakes_immediately_on_trigger_and_shutdown" {
             let waker_t = fork {
                 let s = store.share()
                 defer s.release()
-                poll_sleep_ms(15u64)
+                sleep_ms(15u64)
                 s.trigger_sync()
             }
             store.wait_sync_or_timeout(g0, 5000000000u64)
@@ -268,7 +278,7 @@ test "port_forward_store_wait_flag_wakes_immediately_on_trigger_and_shutdown" {
             let shut_t = fork {
                 let s = store.share()
                 defer s.release()
-                poll_sleep_ms(15u64)
+                sleep_ms(15u64)
                 s.notify_shutdown()
             }
             store.wait_sync_or_timeout(g1, 5000000000u64)
@@ -381,7 +391,7 @@ test "pipe_table_cancel_and_clear_semantics_stay_bounded" {
 
 test "parse_upstream_head_strips_rfc9110_hop_by_hop_headers" {
     let raw = std.bytes.of_str(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nUpgrade: h2c\r\nTE: trailers\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: secret\r\nTrailer: X-End\r\nX-Docker-Api: 1.47\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nUpgrade: h2c\r\nTE: trailers\r\nProxy-Authenticate: Basic\r\nProxy-Authorization: secret\r\nTrailer: X-End\r\nX-Docker-Api: 1.47\r\n\r\n"
     )
     let res = parse_upstream_head(raw.view_of())
     let .Ok(head) = move res else { assert false; return }
@@ -424,7 +434,7 @@ test "relay_mux_exits_immediately_on_notify_shutdown_with_active_unclosed_sessio
                 .Ok(()) => mux_wake.wake(),
                 .Err(.Full { item }) | .Err(.Closed { item }) => { close_mux_session(move item); assert false },
             }
-            poll_sleep_ms(20u64)
+            sleep_ms(20u64)
             let t0 = std.perf.now_ns()
             std.sync.Channel.close(ch)
             mux_wake.notify_shutdown()

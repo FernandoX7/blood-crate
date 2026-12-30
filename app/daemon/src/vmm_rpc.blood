@@ -1,19 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-pub fn poll_sleep_ms(ms: u64) needs { std.sys.Poll } {
-    let poller = try { std.sys.Poll.open()? } catch {
-        std.sys.IoError { .. } => return
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 {
+        return
     }
-    defer {
-        let _ = close_poller_quiet(mut poller)
-    }
-    let evs: Vec<std.sys.PollEvent> = []
-    let _ = try {
-        std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(ms * 1000000u64))?
-    } catch {
-        std.sys.IoError { .. } => 0u64
-    }
+    let capped = if ms > 3600000u64 { 3600000i64 } else { ms.to_i64() }
+    std.sys.Clock.sleep(std.time.millis(capped))
 }
 
 pub fn close_opt_fd(move opt_f: Option<std.os.Fd>) needs { bloodcrate_sys_darwin.DarwinNative } {

@@ -5,7 +5,7 @@ priv fn read_hostsvc_frame_wait(
     fd: std.os.Fd,
     mut rx: std.bytes.Bytes,
     timeout_ms: u64,
-) -> Option<bloodcrate_wire.HostSvcFrame> needs { std.sys.Net, std.sys.Poll } {
+) -> Option<bloodcrate_wire.HostSvcFrame> needs { std.sys.Clock, std.sys.Net } {
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
     while std.perf.now_ns() < deadline {
         let dec = try { bloodcrate_wire.try_decode_hostsvc_frame(mut rx)? } catch {
@@ -26,7 +26,7 @@ priv fn read_hostsvc_frame_wait(
         match step {
             .Ok(0u64) => return Option<bloodcrate_wire.HostSvcFrame>.None,
             .Ok(_) => (),
-            .Err(1u8) => poll_sleep_ms(5u64),
+            .Err(1u8) => sleep_ms(5u64),
             .Err(_) => return Option<bloodcrate_wire.HostSvcFrame>.None,
         }
     }

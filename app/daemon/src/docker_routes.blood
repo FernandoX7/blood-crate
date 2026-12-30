@@ -115,6 +115,7 @@ priv fn forward_docker_request(
     hostsvc_cfg: HostSvcConfig,
     l10n: DaemonL10n,
 ) -> http.Outcome needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -138,7 +139,7 @@ priv fn forward_docker_request(
                 if !tty_cache.has_pending_attach(start_cid) {
                     break
                 }
-                poll_sleep_ms(5u64)
+                sleep_ms(5u64)
             }
         }
     }
@@ -218,7 +219,7 @@ priv fn forward_docker_request(
                         } else if is_container_lifecycle_route(meta.route_id) && head.status >= 200u16 && head.status < 300u16 {
                             sync_network_once(sup, ports_store, dns_store, false)
                             ports_store.trigger_sync()
-                            poll_sleep_ms(60u64)
+                            sleep_ms(60u64)
                         }
                         http.Outcome.Reply(build_reply_from_upstream(head, move body))
                     },
@@ -390,6 +391,7 @@ pub layer DockerWorkerHandler(
     server_handle: http.ServerHandle,
     l10n: DaemonL10n,
 ): http.WorkerHandler needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -419,6 +421,7 @@ pub layer DockerExchange(
     server_handle: http.ServerHandle,
     l10n: DaemonL10n,
 ): http.Exchange needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,

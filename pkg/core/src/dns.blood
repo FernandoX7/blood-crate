@@ -24,10 +24,12 @@ pub struct DnsContainerRecord {
     pub ipv4_be: u32,
 }
 
-pub struct DnsZoneSnapshot {
-    pub guest_ipv4_be: u32 = IPV4_LOOPBACK_BE,
-    pub containers: Vec<DnsContainerRecord> = [],
-    pub machines: Vec<DnsContainerRecord> = [],
+@derive(std.Eq, std.Show)
+pub enum DnsHostTarget {
+    HostLoopback,
+    GuestVm,
+    Label { raw: str, norm: str },
+    Refused,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -38,20 +40,9 @@ pub enum DnsLookup {
     Refused,
 }
 
-priv fn read_u16_be(data: [u8], at: u64) -> u16 {
-    let hi = data[at].to_u16()
-    let lo = data[at + 1u64].to_u16()
-    (hi << 8u16) | lo
-}
-
-priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
-    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
-    out.push_byte((v & 0xFFu16).to_u8())
-}
-
 /// Parses dotted IPv4 text (e.g. `"192.168.64.5"`) into big-endian `u32`.
 pub fn parse_ipv4_be(text: str) -> Option<u32> {
-    let clean = text.trim()
+    let clean = std.text.trim_view(text)
     if clean.is_empty() {
         return Option<u32>.None
     }
@@ -105,7 +96,7 @@ pub fn sanitize_dns_label(raw: str) -> str {
             out.push_byte(45u8)
         }
     }
-    let s = (try out.to_str()).ok() ?? ""
+    let s = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
     let start: u64 = 0u64
     let end = s.len()
     while start < end && s.byte(start) == 45u8 {
@@ -122,12 +113,12 @@ pub fn parse_dns_query(packet: [u8]) -> Option<DnsQuery> {
     if packet.len() < 17u64 || packet.len() > 512u64 {
         return Option<DnsQuery>.None
     }
-    let id = read_u16_be(packet, 0u64)
-    let flags = read_u16_be(packet, 2u64)
+    let id = std.bytes.load_u16_be(packet, 0u64)
+    let flags = std.bytes.load_u16_be(packet, 2u64)
     let qr = (flags >> 15u16) & 1u16
     let opcode = (flags >> 11u16) & 0xFu16
     let rd = ((flags >> 8u16) & 1u16) != 0u16
-    let qdcount = read_u16_be(packet, 4u64)
+    let qdcount = std.bytes.load_u16_be(packet, 4u64)
     if qr != 0u16 || opcode != 0u16 || qdcount == 0u16 {
         return Option<DnsQuery>.None
     }
@@ -168,10 +159,10 @@ pub fn parse_dns_query(packet: [u8]) -> Option<DnsQuery> {
     if packet.len() - pos < 4u64 {
         return Option<DnsQuery>.None
     }
-    let qtype = read_u16_be(packet, pos)
-    let qclass = read_u16_be(packet, pos + 2u64)
+    let qtype = std.bytes.load_u16_be(packet, pos)
+    let qclass = std.bytes.load_u16_be(packet, pos + 2u64)
     let qend = pos + 4u64
-    let qname = (try name_buf.to_str()).ok() ?? ""
+    let qname = (try std.bytes.Bytes.into_str(move name_buf)).ok() ?? ""
     let qwire = std.bytes.Bytes.with_capacity(qend - 12u64)
     qwire.push_bytes(packet[12u64..qend])
     Option<DnsQuery>.Some(DnsQuery {
@@ -184,44 +175,29 @@ pub fn parse_dns_query(packet: [u8]) -> Option<DnsQuery> {
     })
 }
 
-/// Resolves a parsed DNS query strictly within the isolated `.bloodcrate.local` zone.
-pub fn resolve_bloodcrate_dns(q: DnsQuery, zone: DnsZoneSnapshot) -> DnsLookup {
+/// Classifies a parsed DNS query strictly within the isolated `.bloodcrate.local` zone.
+pub fn classify_bloodcrate_dns_host(q: DnsQuery) -> DnsHostTarget {
     if q.qclass != DNS_QCLASS_IN && q.qclass != 255u16 {
-        return DnsLookup.Refused
+        return DnsHostTarget.Refused
     }
     let suffix = ".bloodcrate.local"
-    let target_ip = Option<u32>.None
     if q.qname == DEFAULT_DNS_DOMAIN || q.qname == "host.bloodcrate.local" || q.qname == "localhost.bloodcrate.local" {
-        target_ip = Option<u32>.Some(IPV4_LOOPBACK_BE)
-    } else if q.qname == "vm.bloodcrate.local" || q.qname == "guest.bloodcrate.local" || q.qname == "linux.bloodcrate.local" {
-        let ip = if zone.guest_ipv4_be != 0u32 { zone.guest_ipv4_be } else { IPV4_LOOPBACK_BE }
-        target_ip = Option<u32>.Some(ip)
-    } else if q.qname.ends_with(suffix) && q.qname.len() > suffix.len() {
+        return DnsHostTarget.HostLoopback
+    }
+    if q.qname == "vm.bloodcrate.local" || q.qname == "guest.bloodcrate.local" || q.qname == "linux.bloodcrate.local" {
+        return DnsHostTarget.GuestVm
+    }
+    if q.qname.ends_with(suffix) && q.qname.len() > suffix.len() {
         let host_part = q.qname[0u64..(q.qname.len() - suffix.len())]
         let norm_part = if !host_part.contains(".") { sanitize_dns_label(host_part) } else { "" }
-        for rec in zone.machines {
-            if !rec.label.is_empty() && (rec.label == host_part || (!norm_part.is_empty() && rec.label == norm_part)) {
-                let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
-                target_ip = Option<u32>.Some(ip)
-                break
-            }
-        }
-        if target_ip is .None {
-            for rec in zone.containers {
-                if !rec.label.is_empty() && (rec.label == host_part || (!norm_part.is_empty() && rec.label == norm_part)) {
-                    let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE }
-                    target_ip = Option<u32>.Some(ip)
-                    break
-                }
-            }
-        }
-        if target_ip is .None {
-            return DnsLookup.NxDomain
-        }
-    } else {
-        return DnsLookup.Refused
+        return DnsHostTarget.Label { raw: host_part.clone(), norm: norm_part }
     }
+    DnsHostTarget.Refused
+}
 
+/// Converts a resolved target IPv4 address (or `None` when unknown) into the RFC 1035 lookup
+/// outcome for `q.qtype` (returning explicit NOERROR/NODATA for AAAA on known names).
+pub fn resolve_dns_target(q: DnsQuery, target_ip: Option<u32>) -> DnsLookup {
     let .Some(ipv4_be) = target_ip else {
         return DnsLookup.NxDomain
     }
@@ -247,21 +223,21 @@ pub fn build_dns_response_into(q: DnsQuery, lookup: DnsLookup, mut out: std.byte
     }
     // QR=1 (0x8000), AA=1 (0x0400), RD copied (0x0100), RA=0, RCODE in low 4 bits.
     let flags: u16 = 0x8400u16 | (if q.rd { 0x0100u16 } else { 0u16 }) | rcode.to_u16()
-    push_u16_be(mut out, q.id)
-    push_u16_be(mut out, flags)
-    push_u16_be(mut out, 1u16)
-    push_u16_be(mut out, ancount)
-    push_u16_be(mut out, 0u16)
-    push_u16_be(mut out, 0u16)
+    out.push_u16_be(q.id)
+    out.push_u16_be(flags)
+    out.push_u16_be(1u16)
+    out.push_u16_be(ancount)
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
     out.push_bytes(q.question_wire.view_of())
 
     if lookup is .AnswerA { ipv4_be } {
         // Compression pointer to question QNAME at offset 12 (0xC00C).
-        push_u16_be(mut out, 0xC00Cu16)
-        push_u16_be(mut out, DNS_QTYPE_A)
-        push_u16_be(mut out, DNS_QCLASS_IN)
+        out.push_u16_be(0xC00Cu16)
+        out.push_u16_be(DNS_QTYPE_A)
+        out.push_u16_be(DNS_QCLASS_IN)
         out.push_u32_be(DNS_DEFAULT_TTL_SEC)
-        push_u16_be(mut out, 4u16)
+        out.push_u16_be(4u16)
         out.push_u32_be(ipv4_be)
     }
 }

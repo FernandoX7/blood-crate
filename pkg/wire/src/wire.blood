@@ -175,14 +175,6 @@ pub fn decode_vmm_reply(payload: [u8]) -> VmmReply fails { WireError } {
     }
 }
 
-priv fn read_u32_be(data: [u8], at: u64) -> u32 {
-    let b0 = data[at].to_u32()
-    let b1 = data[at + 1u64].to_u32()
-    let b2 = data[at + 2u64].to_u32()
-    let b3 = data[at + 3u64].to_u32()
-    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
-}
-
 /// Extracts one complete framed payload from `rx` into reusable buffer `out` (zero heap allocations
 /// once `out` has sufficient capacity), consuming the frame header and body from `rx`.
 /// Returns `false` when fewer than a full frame have arrived.
@@ -191,11 +183,11 @@ pub fn try_extract_frame_into(mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes)
         return false
     }
     let view = rx.view_of()
-    let magic = read_u32_be(view, 0u64)
+    let magic = std.bytes.load_u32_be(view, 0u64)
     if magic != WIRE_MAGIC {
         fail WireError.BadMagic
     }
-    let payload_len = read_u32_be(view, 4u64).to_u64()
+    let payload_len = std.bytes.load_u32_be(view, 4u64).to_u64()
     if payload_len > MAX_FRAME_BYTES {
         fail WireError.FrameTooLarge
     }

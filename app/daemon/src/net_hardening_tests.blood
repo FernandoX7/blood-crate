@@ -37,18 +37,20 @@ test "parse_containers_net_json_ipv6_loopback_and_specific_ip" {
 }
 
 test "tty_cache_matches_short_container_id_prefixes" {
-    let cache = ContainerTtyCache.new()
-    defer cache.release()
-    let full_id = "ca3533d86d646b2532b1db0357f404ee821684057de5730b2c3ab9f5cc5a2921"
-    cache.record(full_id, "/my-tty", true)
-    assert cache.lookup("ca35") == Option<bool>.Some(true)
-    assert cache.lookup("ca3533d86d64") == Option<bool>.Some(true)
-    assert cache.lookup("my-tty") == Option<bool>.Some(true)
+    provide { std.sys.Random.Live } {
+        let cache = ContainerTtyCache.new()?
+        defer cache.release()
+        let full_id = "ca3533d86d646b2532b1db0357f404ee821684057de5730b2c3ab9f5cc5a2921"
+        cache.record(full_id, "/my-tty", true)
+        assert cache.lookup("ca35") == Option<bool>.Some(true)
+        assert cache.lookup("ca3533d86d64") == Option<bool>.Some(true)
+        assert cache.lookup("my-tty") == Option<bool>.Some(true)
 
-    cache.begin_attach("ca35")
-    assert cache.has_pending_attach(full_id)
-    cache.end_attach("ca35")
-    assert !cache.has_pending_attach(full_id)
+        cache.begin_attach("ca35")
+        assert cache.has_pending_attach(full_id)
+        cache.end_attach("ca35")
+        assert !cache.has_pending_attach(full_id)
+    }
 }
 
 test "port_forwarder_recovers_automatically_when_conflict_clears" {
@@ -92,7 +94,7 @@ test "port_forwarder_recovers_automatically_when_conflict_clears" {
                     saw_conflict = true
                     break
                 }
-                poll_sleep_ms(25u64)
+                sleep_ms(25u64)
             }
 
             // Release the occupied macOS port while container remains desired.
@@ -105,7 +107,7 @@ test "port_forwarder_recovers_automatically_when_conflict_clears" {
                     recovered = true
                     break
                 }
-                poll_sleep_ms(50u64)
+                sleep_ms(50u64)
             }
 
             stop.store(true, std.sync.Ordering.Release)
@@ -158,7 +160,7 @@ test "poll_handshaker_handles_4_stalled_upgrades_without_blocking_shell" {
         defer mux_wake.release()
         let vmm_ch = std.sync.Channel.new<VmmActorReq>(16u64)
         defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
-        let tty_cache = ContainerTtyCache.new()
+        let tty_cache = ContainerTtyCache.new()?
         defer tty_cache.release()
         let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, vmm_ch.sink())
         defer vmm_cli.release()
@@ -324,11 +326,11 @@ test "worker_pipe_unified_streams_images_build_and_chunked_catchall" {
         defer pipe_tbl.release()
         let upgrades = PendingUpgradeTable.new()
         defer upgrades.release()
-        let tty_cache = ContainerTtyCache.new()
+        let tty_cache = ContainerTtyCache.new()?
         defer tty_cache.release()
         let ports_store = PortForwardStore.new()
         defer ports_store.release()
-        let dns_store = DnsZoneStore.new()
+        let dns_store = DnsZoneStore.new()?
         defer dns_store.release()
         let hostsvc_cfg = HostSvcConfig.new("", false)
         defer hostsvc_cfg.release()

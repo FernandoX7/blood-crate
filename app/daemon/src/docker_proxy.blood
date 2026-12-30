@@ -97,7 +97,7 @@ pub fn upstream_send_and_read_head(
 
     while std.perf.now_ns() < deadline {
         if find_header_end(rx.view_of()) is .Some(end_idx) {
-            let head = parse_upstream_head(rx.view_range(0u64, end_idx))?
+            let head = parse_upstream_head(rx.view_range(0u64, end_idx + 4u64))?
             rx.consume(end_idx + 4u64)
             return Result<(UpstreamHead, std.bytes.Bytes), str>.Ok((move head, move rx))
         }
@@ -127,7 +127,7 @@ pub fn upstream_send_and_read_head(
             match r {
                 .Ok(0u64) => {
                     if find_header_end(rx.view_of()) is .Some(end_idx) {
-                        let head = parse_upstream_head(rx.view_range(0u64, end_idx))?
+                        let head = parse_upstream_head(rx.view_range(0u64, end_idx + 4u64))?
                         rx.consume(end_idx + 4u64)
                         return Result<(UpstreamHead, std.bytes.Bytes), str>.Ok((move head, move rx))
                     }
@@ -157,7 +157,7 @@ pub fn upstream_read_full_body(
     let dec = ChunkDecoder.new()
 
     if head.is_chunked {
-        dec.feed(trailing.view_of(), mut out)
+        dec.feed_bounded(trailing.view_of(), mut out, MAX_UPSTREAM_BODY_BYTES)
         trailing.clear()
         if dec.failed {
             return Result<Vec<u8>, str>.Err("upstream_chunk_failed")
@@ -246,7 +246,7 @@ pub fn upstream_read_full_body(
                 .Ok(n) => {
                     let slice = tmp_chunk.view_range(0u64, n)
                     if head.is_chunked {
-                        dec.feed(slice, mut out)
+                        dec.feed_bounded(slice, mut out, MAX_UPSTREAM_BODY_BYTES)
                         if dec.done || dec.failed {
                             break
                         }

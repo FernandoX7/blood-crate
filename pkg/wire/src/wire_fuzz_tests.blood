@@ -120,24 +120,104 @@ test "fuzz_wire_bsh1_bfw1_bex1_hostsvc_codecs" (_seed: u64, mut t: std.Tape) {
 
 @tag("fuzz")
 test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
-    // 1. GuestRequest Ping / SyncClock roundtrip across arbitrary split point.
-    let seq = t.draw<u64>()
-    let msg = t.utf8(64u64)
-    let req = if t.bool() {
-        GuestRequest.Ping { seq, payload: msg }
-    } else {
+    // 1. ALL 10 GuestRequest variants roundtrip across arbitrary split point.
+    let req_kind = t.pick(10u64)
+    let req = if req_kind == 0u64 {
+        GuestRequest.Ping { seq: t.draw<u64>(), payload: t.utf8(64u64) }
+    } else if req_kind == 1u64 {
+        GuestRequest.VirtioFsProbe { path: t.utf8(48u64) }
+    } else if req_kind == 2u64 {
+        GuestRequest.AllocMem { megabytes: t.draw<u32>(), fill_byte: t.draw<u8>() }
+    } else if req_kind == 3u64 {
+        GuestRequest.FreeMem
+    } else if req_kind == 4u64 {
+        GuestRequest.MemInfo
+    } else if req_kind == 5u64 {
+        GuestRequest.RunTrim { path: t.ascii(32u64) }
+    } else if req_kind == 6u64 {
+        GuestRequest.RuntimeStatus
+    } else if req_kind == 7u64 {
+        GuestRequest.ListPorts
+    } else if req_kind == 8u64 {
         GuestRequest.SyncClock {
             epoch_secs: t.draw<i64>(),
             tz_offset_secs: t.int_span(-50400i64, 50400i64),
             tz_name: t.ascii(32u64),
         }
+    } else {
+        GuestRequest.Shutdown
     }
     let wreq = encode_request(req)?
     let split = t.pick(wreq.len() + 1u64)
     let .Some(p_req) = split_feed_extract(wreq.view_of(), split)? else { assert false }
     assert decode_request(p_req.view_of())? == req
 
-    // 2. ShellFrame (BSH1) roundtrip.
+    // 2. ALL 9 GuestResponse variants roundtrip across arbitrary split point.
+    let resp_kind = t.pick(9u64)
+    let resp = if resp_kind == 0u64 {
+        GuestResponse.Pong { seq: t.draw<u64>(), echo: t.utf8(48u64), guest_uptime_ms: t.draw<u64>() }
+    } else if resp_kind == 1u64 {
+        GuestResponse.VirtioFsResult { ok: t.bool(), content: t.utf8(48u64), error_code: t.draw<i32>() }
+    } else if resp_kind == 2u64 {
+        GuestResponse.MemResult { allocated_mb: t.draw<u32>(), mem_available_kb: t.draw<u64>(), mem_total_kb: t.draw<u64>(), mem_cached_kb: t.draw<u64>() }
+    } else if resp_kind == 3u64 {
+        GuestResponse.TrimResult { ok: t.bool(), trimmed_bytes: t.draw<u64>(), error_code: t.draw<i32>() }
+    } else if resp_kind == 4u64 {
+        GuestResponse.RuntimeInfo {
+            disk_mounted: t.bool(), net_up: t.bool(), docker_ready: t.bool(), rosetta_ready: t.bool(),
+            ip_addr: t.ascii(24u64), guest_uptime_ms: t.draw<u64>(),
+            mem_total_kb: t.draw<u64>(), mem_available_kb: t.draw<u64>(), mem_cached_kb: t.draw<u64>(),
+        }
+    } else if resp_kind == 5u64 {
+        GuestResponse.PortList {
+            tcp_ports: [t.draw<u16>(), t.draw<u16>()],
+            tcp6_loopback_ports: [t.draw<u16>()],
+            container_ports: [ContainerPortEntry { ipv4_be: t.draw<u32>(), port: t.draw<u16>() }],
+        }
+    } else if resp_kind == 6u64 {
+        GuestResponse.ClockSynced { ok: t.bool(), drift_ms: t.draw<i64>(), error_code: t.draw<i32>() }
+    } else if resp_kind == 7u64 {
+        GuestResponse.Ack
+    } else {
+        GuestResponse.Error { code: t.draw<i32>(), message: t.utf8(48u64) }
+    }
+    let wresp = encode_response(resp)?
+    let .Some(p_resp) = split_feed_extract(wresp.view_of(), t.pick(wresp.len() + 1u64))? else { assert false }
+    assert decode_response(p_resp.view_of())? == resp
+
+    // 3. ALL 4 VmmCommand + ALL 4 VmmReply variants roundtrip.
+    let vc_k = t.pick(4u64)
+    let vcmd = if vc_k == 0u64 {
+        VmmCommand.Status
+    } else if vc_k == 1u64 {
+        VmmCommand.ConnectVsock { port: t.draw<u32>() }
+    } else if vc_k == 2u64 {
+        VmmCommand.SetBalloon { target_mib: t.draw<u64>() }
+    } else {
+        VmmCommand.Shutdown
+    }
+    let wvc = encode_vmm_command(vcmd)?
+    let .Some(p_vc) = split_feed_extract(wvc.view_of(), t.pick(wvc.len() + 1u64))? else { assert false }
+    assert decode_vmm_command(p_vc.view_of())? == vcmd
+
+    let vr_k = t.pick(4u64)
+    let vrep = if vr_k == 0u64 {
+        VmmReply.Status {
+            running: t.bool(), pid: t.draw<u32>(), uptime_ms: t.draw<u64>(), cpus: t.draw<u32>(),
+            memory_mib: t.draw<u64>(), balloon_target_mib: t.draw<u64>(), rosetta_enabled: t.bool(),
+        }
+    } else if vr_k == 1u64 {
+        VmmReply.VsockReady { port: t.draw<u32>() }
+    } else if vr_k == 2u64 {
+        VmmReply.Ack
+    } else {
+        VmmReply.Error { code: t.draw<i32>(), message: t.utf8(32u64) }
+    }
+    let wvr = encode_vmm_reply(vrep)?
+    let .Some(p_vr) = split_feed_extract(wvr.view_of(), t.pick(wvr.len() + 1u64))? else { assert false }
+    assert decode_vmm_reply(p_vr.view_of())? == vrep
+
+    // 4. ShellFrame (BSH1) roundtrip.
     let sbuf = std.bytes.Bytes.new()
     let rows = t.draw<u16>()
     let cols = t.draw<u16>()
@@ -152,14 +232,20 @@ test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
     }
     assert sbuf.is_empty()
 
-    // 3. FwdTarget (BFW1) roundtrip for valid non-zero port.
+    // 5. FwdTarget (BFW1) valid roundtrip + invalid port=0 / invalid family rejection.
     let fam = if t.bool() { FWD_FAMILY_IPV4 } else { FWD_FAMILY_IPV6_LOOPBACK }
     let port = t.uint_span(1u64, 65535u64).to_u16()
     let ft = FwdTarget { family: fam, ipv4_be: t.draw<u32>(), port }
     let fwire = encode_fwd_target(ft)
     assert decode_fwd_target(fwire.view_of())? == ft
+    let bad_zero = encode_fwd_target(FwdTarget { family: fam, ipv4_be: ft.ipv4_be, port: 0u16 })
+    let rej_zero = try { let _ = decode_fwd_target(bad_zero.view_of())?; false } catch {
+        WireError.Malformed => true,
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge => false,
+    }
+    assert rej_zero
 
-    // 4. BEX1 ExecRequest + ExecServerFrame roundtrip.
+    // 6. BEX1 ExecRequest + ALL 3 ExecClientFrame + ALL 4 ExecServerFrame variants roundtrip.
     let er = ExecRequest {
         argv: [t.ascii(24u64), t.utf8(24u64)],
         env: [t.ascii(24u64)],
@@ -174,20 +260,45 @@ test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
     assert er_dec == er
     assert er_rx.is_empty()
 
+    let ecbuf = std.bytes.Bytes.new()
+    let ecdata = t.bytes(64u64)
+    encode_exec_client_resize(rows, cols, mut ecbuf)
+    encode_exec_client_data(ecdata.view_of(), mut ecbuf)
+    encode_exec_client_eof(mut ecbuf)
+    let .Some(ec0) = try_decode_exec_client_frame(mut ecbuf)? else { assert false }
+    assert ec0 == ExecClientFrame.Resize { rows, cols }
+    if !ecdata.is_empty() {
+        let .Some(ec1) = try_decode_exec_client_frame(mut ecbuf)? else { assert false }
+        assert ec1 == ExecClientFrame.Data { payload: move ecdata }
+    }
+    let .Some(ec2) = try_decode_exec_client_frame(mut ecbuf)? else { assert false }
+    assert ec2 == ExecClientFrame.StdinEof
+    assert ecbuf.is_empty()
+
     let exit_code = t.draw<i32>()
     let esbuf = std.bytes.Bytes.new()
-    let edata = t.bytes(64u64)
-    encode_exec_server_stream(EXEC_SRV_STDOUT, edata.view_of(), mut esbuf)
+    let edata_out = t.bytes(48u64)
+    let edata_err = t.bytes(48u64)
+    let emsg = t.ascii(40u64)
+    encode_exec_server_stream(EXEC_SRV_STDOUT, edata_out.view_of(), mut esbuf)
+    encode_exec_server_stream(EXEC_SRV_STDERR, edata_err.view_of(), mut esbuf)
+    encode_exec_server_error(emsg, mut esbuf)
     encode_exec_server_exit(exit_code, mut esbuf)
-    if !edata.is_empty() {
+    if !edata_out.is_empty() {
         let .Some(f0) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
-        assert f0 == ExecServerFrame.Stdout { payload: move edata }
+        assert f0 == ExecServerFrame.Stdout { payload: move edata_out }
     }
+    if !edata_err.is_empty() {
+        let .Some(f1) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
+        assert f1 == ExecServerFrame.Stderr { payload: move edata_err }
+    }
+    let .Some(f_err) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
+    assert f_err == ExecServerFrame.Error { message: emsg }
     let .Some(f_exit) = try_decode_exec_server_frame(mut esbuf)? else { assert false }
     assert f_exit == ExecServerFrame.Exit { code: exit_code }
     assert esbuf.is_empty()
 
-    // 5. HostSvcFrame roundtrip.
+    // 7. ALL 4 HostSvcFrame variants (Open, Data, HalfClose, Close) roundtrip.
     let cid = t.draw<u32>()
     let kind_ix = t.pick(3u64)
     let kind: u8 = if kind_ix == 0u64 { HOSTSVC_KIND_SSH_AGENT } else if kind_ix == 1u64 { HOSTSVC_KIND_CLIP_GET } else { HOSTSVC_KIND_CLIP_SET }
@@ -195,6 +306,7 @@ test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
     let hbuf = std.bytes.Bytes.new()
     encode_hostsvc_open(cid, kind, mut hbuf)
     encode_hostsvc_data(cid, hdata.view_of(), mut hbuf)
+    encode_hostsvc_halfclose(cid, mut hbuf)
     encode_hostsvc_close(cid, mut hbuf)
     let .Some(h0) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
     assert h0 == HostSvcFrame.Open { conn_id: cid, kind }
@@ -203,7 +315,9 @@ test "prop_wire_roundtrip_all_codecs" (_seed: u64, mut t: std.Tape) {
         assert h1 == HostSvcFrame.Data { conn_id: cid, payload: move hdata }
     }
     let .Some(h2) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
-    assert h2 == HostSvcFrame.Close { conn_id: cid }
+    assert h2 == HostSvcFrame.HalfClose { conn_id: cid }
+    let .Some(h3) = try_decode_hostsvc_frame(mut hbuf)? else { assert false }
+    assert h3 == HostSvcFrame.Close { conn_id: cid }
     assert hbuf.is_empty()
 }
 

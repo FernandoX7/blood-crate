@@ -7,18 +7,24 @@ priv const MAX_DNS_PACKET: u64 = 512u64
 priv struct DnsStoreInner {
     active_port: u16 = 0u16,
     guest_ipv4_be: u32 = bloodcrate_core.IPV4_LOOPBACK_BE,
-    containers: Vec<bloodcrate_core.DnsContainerRecord> = [],
-    machines: Vec<bloodcrate_core.DnsContainerRecord> = [],
+    containers: std.SecureMap<str, u32>,
+    machines: std.SecureMap<str, u32>,
     waker: Option<std.sys.Waker> = Option<std.sys.Waker>.None,
 }
 
+/// HashDoS-safe `O(1)` lookup store for the isolated `*.bloodcrate.local` DNS zone.
 pub struct DnsZoneStore {
     priv state: std.sync.Shared<std.sync.Mutex<DnsStoreInner>>,
 }
 
-pub fn DnsZoneStore.new() -> DnsZoneStore {
+pub fn DnsZoneStore.new() -> DnsZoneStore needs { std.sys.Random } fails { std.sys.IoError } {
+    let containers = std.SecureMap.new<str, u32>()?
+    let machines = std.SecureMap.new<str, u32>()?
     DnsZoneStore {
-        state: std.sync.Shared.new_mutex<DnsStoreInner>(DnsStoreInner {}),
+        state: std.sync.Shared.new_mutex<DnsStoreInner>(DnsStoreInner {
+            containers: move containers,
+            machines: move machines,
+        }),
     }
 }
 
@@ -88,6 +94,19 @@ pub fn DnsZoneStore.guest_ipv4_be(s: DnsZoneStore) -> u32 {
     std.sync.Shared.with_mutex(s.state, |mut st| st.guest_ipv4_be)
 }
 
+priv fn replace_zone_map(
+    mut m: std.SecureMap<str, u32>,
+    move records: Vec<bloodcrate_core.DnsContainerRecord>,
+) {
+    m.clear()
+    for rec in move records {
+        if !rec.label.is_empty() && !m.contains_str(rec.label) {
+            let ip = if rec.ipv4_be != 0u32 { rec.ipv4_be } else { bloodcrate_core.IPV4_LOOPBACK_BE }
+            m.insert(move rec.label, ip)
+        }
+    }
+}
+
 pub fn DnsZoneStore.update_zone(
     s: DnsZoneStore,
     guest_ipv4_be: u32,
@@ -97,7 +116,7 @@ pub fn DnsZoneStore.update_zone(
         if guest_ipv4_be != 0u32 {
             st.guest_ipv4_be = guest_ipv4_be
         }
-        st.containers = move containers
+        replace_zone_map(mut st.containers, move containers)
     })
 }
 
@@ -106,32 +125,43 @@ pub fn DnsZoneStore.update_machines(
     move machines: Vec<bloodcrate_core.DnsContainerRecord>,
 ) {
     std.sync.Shared.with_mutex(s.state, |mut st| {
-        st.machines = move machines
+        replace_zone_map(mut st.machines, move machines)
     })
 }
 
-pub fn DnsZoneStore.snapshot(s: DnsZoneStore) -> bloodcrate_core.DnsZoneSnapshot {
-    std.sync.Shared.with_mutex(s.state, |mut st| {
-        let out: Vec<bloodcrate_core.DnsContainerRecord> = Vec.with_capacity<bloodcrate_core.DnsContainerRecord>(st.containers.len())
-        for rec in st.containers {
-            out.push(bloodcrate_core.DnsContainerRecord {
-                label: rec.label.clone(),
-                ipv4_be: rec.ipv4_be,
+/// Resolves a parsed DNS query in `O(1)` directly against HashDoS-safe `std.SecureMap` tables
+/// without cloning container or machine record vectors per datagram.
+pub fn DnsZoneStore.resolve(s: DnsZoneStore, q: bloodcrate_core.DnsQuery) -> bloodcrate_core.DnsLookup {
+    match bloodcrate_core.classify_bloodcrate_dns_host(q) {
+        .Refused => bloodcrate_core.DnsLookup.Refused,
+        .HostLoopback => bloodcrate_core.resolve_dns_target(q, Option<u32>.Some(bloodcrate_core.IPV4_LOOPBACK_BE)),
+        .GuestVm => {
+            let ip = std.sync.Shared.with_mutex(s.state, |mut st| {
+                if st.guest_ipv4_be != 0u32 { st.guest_ipv4_be } else { bloodcrate_core.IPV4_LOOPBACK_BE }
             })
-        }
-        let mout: Vec<bloodcrate_core.DnsContainerRecord> = Vec.with_capacity<bloodcrate_core.DnsContainerRecord>(st.machines.len())
-        for rec in st.machines {
-            mout.push(bloodcrate_core.DnsContainerRecord {
-                label: rec.label.clone(),
-                ipv4_be: rec.ipv4_be,
+            bloodcrate_core.resolve_dns_target(q, Option<u32>.Some(ip))
+        },
+        .Label { raw, norm } => {
+            let found = std.sync.Shared.with_mutex(s.state, |mut st| {
+                if st.machines.get_cloned_str(raw) is .Some(ip) {
+                    return Option<u32>.Some(ip)
+                }
+                if st.containers.get_cloned_str(raw) is .Some(ip) {
+                    return Option<u32>.Some(ip)
+                }
+                if !norm.is_empty() && norm != raw {
+                    if st.machines.get_cloned_str(norm) is .Some(ip) {
+                        return Option<u32>.Some(ip)
+                    }
+                    if st.containers.get_cloned_str(norm) is .Some(ip) {
+                        return Option<u32>.Some(ip)
+                    }
+                }
+                Option<u32>.None
             })
-        }
-        bloodcrate_core.DnsZoneSnapshot {
-            guest_ipv4_be: st.guest_ipv4_be,
-            containers: move out,
-            machines: move mout,
-        }
-    })
+            bloodcrate_core.resolve_dns_target(q, found)
+        },
+    }
 }
 
 pub fn DnsZoneStore.hostnames(s: DnsZoneStore) -> Vec<str> {
@@ -141,14 +171,14 @@ pub fn DnsZoneStore.hostnames(s: DnsZoneStore) -> Vec<str> {
             "vm.bloodcrate.local",
             "guest.bloodcrate.local",
         ]
-        for rec in st.machines {
-            if !rec.label.is_empty() {
-                out.push("${rec.label}.bloodcrate.local")
+        for label in st.machines.keys_view() {
+            if !label.is_empty() {
+                out.push("$label.bloodcrate.local")
             }
         }
-        for rec in st.containers {
-            if !rec.label.is_empty() {
-                out.push("${rec.label}.bloodcrate.local")
+        for label in st.containers.keys_view() {
+            if !label.is_empty() {
+                out.push("$label.bloodcrate.local")
             }
         }
         out
@@ -266,8 +296,7 @@ pub fn run_dns_server(
             }
             let .Some(info) = got else { break }
             if bloodcrate_core.parse_dns_query(rx.view_of()) is .Some(query) {
-                let snap = store.snapshot()
-                let lookup = bloodcrate_core.resolve_bloodcrate_dns(query, snap)
+                let lookup = store.resolve(query)
                 bloodcrate_core.build_dns_response_into(query, lookup, mut tx)
                 let _ = try {
                     let _ = std.sys.Net.send_to(udp_fd, info.addr, tx.view_of())?

@@ -83,7 +83,7 @@ test "timezone_and_ssh_config_and_machine_dns" {
     assert cmdline.contains("bloodcrate_mode=machine")
     assert cmdline.contains("bloodcrate_hostname=dev")
 
-    let zone = DnsZoneSnapshot {
+    let zone = TestDnsZone {
         guest_ipv4_be: 0xC0A8404Bu32,
         containers: [DnsContainerRecord { label: "api", ipv4_be: IPV4_LOOPBACK_BE }],
         machines: [DnsContainerRecord { label: "devbox", ipv4_be: 0xC0A84050u32 }],
@@ -96,5 +96,5 @@ test "timezone_and_ssh_config_and_machine_dns" {
         qclass: DNS_QCLASS_IN,
         question_wire: [],
     }
-    assert resolve_bloodcrate_dns(q_dev, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84050u32 }
+    assert resolve_test_dns(q_dev, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84050u32 }
 }

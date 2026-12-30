@@ -24,24 +24,13 @@ pub struct FwdTarget {
     pub port: u16,
 }
 
-priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
-    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
-    out.push_byte((v & 0xFFu16).to_u8())
-}
-
-priv fn read_u16_be(data: [u8], at: u64) -> u16 {
-    let hi = data[at].to_u16()
-    let lo = data[at + 1u64].to_u16()
-    (hi << 8u16) | lo
-}
-
 pub fn encode_shell_data(data: [u8], mut out: std.bytes.Bytes) {
     let off: u64 = 0u64
     while off < data.len() {
         let rem = data.len() - off
         let chunk = if rem > MAX_SHELL_DATA_CHUNK { MAX_SHELL_DATA_CHUNK } else { rem }
         out.push_byte(SHELL_FRAME_DATA)
-        push_u16_be(mut out, chunk.to_u16())
+        out.push_u16_be(chunk.to_u16())
         out.push_bytes(data[off..(off + chunk)])
         off = off + chunk
     }
@@ -49,8 +38,8 @@ pub fn encode_shell_data(data: [u8], mut out: std.bytes.Bytes) {
 
 pub fn encode_shell_resize(rows: u16, cols: u16, mut out: std.bytes.Bytes) {
     out.push_byte(SHELL_FRAME_RESIZE)
-    push_u16_be(mut out, rows)
-    push_u16_be(mut out, cols)
+    out.push_u16_be(rows)
+    out.push_u16_be(cols)
 }
 
 /// Extracts one framed PTY shell message (`Data` or `Resize`) from `rx`.
@@ -65,7 +54,7 @@ pub fn try_decode_shell_frame(mut rx: std.bytes.Bytes) -> Option<ShellFrame> fai
         if rx.len() < 3u64 {
             return Option<ShellFrame>.None
         }
-        let payload_len = read_u16_be(view, 1u64).to_u64()
+        let payload_len = std.bytes.load_u16_be(view, 1u64).to_u64()
         if payload_len > MAX_SHELL_DATA_CHUNK {
             fail WireError.FrameTooLarge
         }
@@ -84,8 +73,8 @@ pub fn try_decode_shell_frame(mut rx: std.bytes.Bytes) -> Option<ShellFrame> fai
         if rx.len() < 5u64 {
             return Option<ShellFrame>.None
         }
-        let rows = read_u16_be(view, 1u64)
-        let cols = read_u16_be(view, 3u64)
+        let rows = std.bytes.load_u16_be(view, 1u64)
+        let cols = std.bytes.load_u16_be(view, 3u64)
         rx.consume(5u64)
         return Option<ShellFrame>.Some(ShellFrame.Resize { rows, cols })
     }
@@ -97,7 +86,7 @@ pub fn encode_fwd_target(target: FwdTarget) -> Vec<u8> {
     out.push_str(FWD_FRAME_MAGIC)
     out.push_byte(target.family)
     out.push_u32_be(target.ipv4_be)
-    push_u16_be(mut out, target.port)
+    out.push_u16_be(target.port)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -112,8 +101,8 @@ pub fn decode_fwd_target(header: [u8]) -> FwdTarget fails { WireError } {
     if family != FWD_FAMILY_IPV4 && family != FWD_FAMILY_IPV6_LOOPBACK {
         fail WireError.Malformed
     }
-    let ipv4_be = read_u32_be(header, 5u64)
-    let port = read_u16_be(header, 9u64)
+    let ipv4_be = std.bytes.load_u32_be(header, 5u64)
+    let port = std.bytes.load_u16_be(header, 9u64)
     if port == 0u16 {
         fail WireError.Malformed
     }

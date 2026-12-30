@@ -137,7 +137,7 @@ pub fn HostSvcConfig.clip_backend(c: HostSvcConfig) -> ClipBackend {
 
 /// Validates that `path` refers to an existing Unix domain socket before adopting it as active `SSH_AUTH_SOCK`.
 pub fn HostSvcConfig.try_update_ssh_auth_sock(c: HostSvcConfig, path: str) -> bool needs { std.sys.Fs } {
-    let clean = path.trim()
+    let clean = std.text.trim_view(path)
     if clean.is_empty() || clean.len() > 104u64 || clean.byte(0u64) != 47u8 || clean.contains("..") {
         return false
     }
@@ -154,7 +154,7 @@ pub fn HostSvcConfig.try_update_ssh_auth_sock(c: HostSvcConfig, path: str) -> bo
         return false
     }
     std.sync.Shared.with_mutex(c.state, |mut st_cfg| {
-        st_cfg.ssh_auth_sock = clean.clone()
+        st_cfg.ssh_auth_sock = clean.to_owned()
     })
     true
 }
@@ -224,7 +224,7 @@ pub fn run_host_pbcopy(data: [u8]) needs { std.sys.Process } {
     }
 }
 
-priv fn exec_clip_get(cfg: HostSvcConfig) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+priv fn exec_clip_get(cfg: HostSvcConfig) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if !cfg.clipboard_enabled() {
         return Option<Vec<u8>>.None
     }
@@ -232,7 +232,7 @@ priv fn exec_clip_get(cfg: HostSvcConfig) -> Option<Vec<u8>> needs { std.sys.Fs,
         .SystemPb => run_host_pbpaste(),
         .IsolatedFile { path, delay_ms } => {
             if delay_ms > 0u64 {
-                poll_sleep_ms(delay_ms)
+                sleep_ms(delay_ms)
             }
             let raw = try {
                 std.sys.Fs.read_regular_bounded(path, bloodcrate_wire.MAX_CLIPBOARD_BYTES)?
@@ -244,7 +244,7 @@ priv fn exec_clip_get(cfg: HostSvcConfig) -> Option<Vec<u8>> needs { std.sys.Fs,
     }
 }
 
-priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if !cfg.clipboard_enabled() {
         return
     }
@@ -258,7 +258,7 @@ priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sy
         .SystemPb => run_host_pbcopy(slice),
         .IsolatedFile { path, delay_ms } => {
             if delay_ms > 0u64 {
-                poll_sleep_ms(delay_ms)
+                sleep_ms(delay_ms)
             }
             let out = std.bytes.Bytes.with_capacity(slice.len())
             out.push_bytes(slice)
@@ -277,9 +277,10 @@ priv fn exec_clip_set(cfg: HostSvcConfig, data: [u8]) needs { std.sys.Fs, std.sy
 pub fn run_clipboard_worker(
     req_ch: std.sync.Channel<ClipWorkerReq>,
     resp_sink: std.sync.Sink<ClipWorkerResp>,
-    cfg: HostSvcConfig,
+    config: HostSvcConfig,
     stop_flag: std.sync.Atomic<bool>,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let cfg = config
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let req = try { req_ch.recv()? } catch {
             std.sync.ChannelClosed => break
@@ -304,7 +305,7 @@ pub fn run_clipboard_worker(
                         .Err(.Full { item }) => {
                             pending = Option<ClipWorkerResp>.Some(move item)
                             cfg.wake_bridge()
-                            poll_sleep_ms(2u64)
+                            sleep_ms(2u64)
                         },
                         .Err(.Closed { .. }) => {
                             pending = Option<ClipWorkerResp>.None
@@ -327,6 +328,7 @@ pub struct HostTunnelSlot {
     pub fd: i32 = -1i32,
     pub rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tx_off: u64 = 0u64,
     pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
 }
 
@@ -338,6 +340,7 @@ pub struct HostClientSlot {
     pub created_ns: u64 = 0u64,
     pub fd: i32 = -1i32,
     pub tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub tx_off: u64 = 0u64,
     pub clip_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     pub reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
     pub r_eof: bool = false,
@@ -361,6 +364,7 @@ pub fn close_host_client(
         std.sys.Net.close_quiet(std.os.from_raw(c.fd))
     }
     if send_close && c.tun_idx < tunnels.len() && tunnels[c.tun_idx].active {
+        compact_tx_if_needed(mut tunnels[c.tun_idx].tx, mut tunnels[c.tun_idx].tx_off)
         bloodcrate_wire.encode_hostsvc_close(c.conn_id, mut tunnels[c.tun_idx].tx)
     }
     c.active = false
@@ -370,6 +374,7 @@ pub fn close_host_client(
     c.created_ns = 0u64
     c.fd = -1i32
     c.tx.clear()
+    c.tx_off = 0u64
     c.clip_buf.clear()
     c.r_eof = false
     c.w_closed = false
@@ -379,7 +384,7 @@ pub fn close_host_client(
 }
 
 pub fn maybe_shutdown_host_client_write(mut c: HostClientSlot) needs { std.sys.Net } {
-    if c.peer_half_closed && !c.w_shutdown && c.tx.is_empty() && c.fd >= 0i32 && !c.is_clip_set {
+    if c.peer_half_closed && !c.w_shutdown && c.tx_off >= c.tx.len() && c.fd >= 0i32 && !c.is_clip_set {
         let fd = std.os.from_raw(c.fd)
         let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
         let _ = std.os.into_raw(move fd)
@@ -405,6 +410,7 @@ pub fn close_host_tunnel(
     tunnels[tun_idx].fd = -1i32
     tunnels[tun_idx].rx.clear()
     tunnels[tun_idx].tx.clear()
+    tunnels[tun_idx].tx_off = 0u64
     for i in 0u64..clients.len() {
         if clients[i].active && clients[i].tun_idx == tun_idx {
             close_host_client(mut poller, mut clients[i], mut tunnels, false)
@@ -422,13 +428,14 @@ pub fn drain_clip_responses(
         match clip_resp_ch.try_recv() {
             .Ok(resp) => {
                 if resp.tun_idx < tunnels.len() && tunnels[resp.tun_idx].active && tunnels[resp.tun_idx].gen == resp.tun_gen {
+                    compact_tx_if_needed(mut tunnels[resp.tun_idx].tx, mut tunnels[resp.tun_idx].tx_off)
                     if resp.data is .Some(bytes) {
                         if !bytes.is_empty() {
                             bloodcrate_wire.encode_hostsvc_data(resp.conn_id, bytes.view_of(), mut tunnels[resp.tun_idx].tx)
                         }
                     }
                     bloodcrate_wire.encode_hostsvc_close(resp.conn_id, mut tunnels[resp.tun_idx].tx)
-                    if !flush_hs_tx(tunnels[resp.tun_idx].fd, mut tunnels[resp.tun_idx].tx) {
+                    if !flush_hs_tx(tunnels[resp.tun_idx].fd, mut tunnels[resp.tun_idx].tx, mut tunnels[resp.tun_idx].tx_off) {
                         close_host_tunnel(mut poller, resp.tun_idx, mut tunnels, mut clients)
                     }
                 }

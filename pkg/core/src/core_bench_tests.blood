@@ -5,8 +5,8 @@ priv fn sample_dns_query_bytes() -> Vec<u8> {
     build_dns_query_wire(0x4243u16, true, "api.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
 }
 
-priv fn sample_dns_zone() -> DnsZoneSnapshot {
-    DnsZoneSnapshot {
+priv fn sample_dns_zone() -> TestDnsZone {
+    TestDnsZone {
         guest_ipv4_be: 0xC0A84002u32,
         containers: [
             DnsContainerRecord { label: "db", ipv4_be: IPV4_LOOPBACK_BE },
@@ -39,39 +39,45 @@ priv fn zero_alloc_dns_response_step(q: DnsQuery, lk: DnsLookup, mut out: std.by
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_balloon_and_bcma_step(raw_bcma: [u8]) -> u64 {
+priv fn zero_alloc_balloon_and_bcma_step(raw_bcma: [u8], meminfo: str, console_buf: [u8]) -> u64 {
     let cfg = BalloonPolicyConfig { memory_mib: 2048u64, balloon_min_mib: 256u64 }
     let st = BalloonPolicyState { current_target_mib: 1024u64, idle_shrink_ticks: 2u32 }
+    let avail_kb = parse_meminfo_kb(meminfo, "MemAvailable:") ?? 0u64
     let sample = BalloonSample {
         mem_total_kb: 2000000u64,
-        mem_available_kb: 1400000u64,
+        mem_available_kb: avail_kb,
         mem_cached_kb: 128000u64,
-        host_pressure: HostMemPressure.Normal,
+        host_pressure: host_mem_pressure_from_code(0i32),
     }
     let next = step_balloon_policy(cfg, mut st, sample) ?? 0u64
-    let ip = parse_ipv4_be("192.168.64.2") ?? 0u32
+    let ip = parse_ipv4_be(" 192.168.64.2 ") ?? 0u32
+    let ready: u64 = if contains_bytes(console_buf, "BLOODCRATE_GUEST_READY") { 1u64 } else { 0u64 }
+    let res_ok: u64 = if validate_machine_resources(2u32, 1024u64, 256u64).is_ok() { 1u64 } else { 0u64 }
+    let dist_ok: u64 = if normalize_distro("  Alpine ").is_ok() { 1u64 } else { 0u64 }
     let hdr_len = try { validate_bcma1_archive(raw_bcma, true)?.logical_size } catch {
         BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.BadChecksum | BcmaError.TrailingBytes => 0u64,
     }
-    next + ip.to_u64() + hdr_len
+    next + ip.to_u64() + hdr_len + avail_kb + ready + res_ok + dist_ok
 }
 
 test "budget_zero_alloc_core_hot_paths" {
     let raw = sample_dns_query_bytes()
     let zone = sample_dns_zone()
     let .Some(q) = parse_dns_query(raw.view_of()) else { assert false }
-    let lk = resolve_bloodcrate_dns(q, zone)
+    let lk = resolve_test_dns(q, zone)
     let tx = std.bytes.Bytes.with_capacity(256u64)
     let bcma = sample_bcma1_bytes()
+    let meminfo = "MemTotal:       2000000 kB\nMemFree:         512000 kB\nMemAvailable:   1400000 kB\nCached:          128000 kB\n"
+    let console_buf = b"[init] mounted\nBLOODCRATE_GUEST_READY\n"
 
     let r0 = zero_alloc_dns_response_step(q, lk, mut tx)
     assert r0 >= 12u64
-    let b0 = zero_alloc_balloon_and_bcma_step(bcma.view_of())
-    assert b0 > 0u64
+    let b0 = zero_alloc_balloon_and_bcma_step(bcma.view_of(), meminfo, console_buf)
+    assert b0 > 1400000u64
 
     for _i in 0u64..16u64 {
         assert zero_alloc_dns_response_step(q, lk, mut tx) == r0
-        assert zero_alloc_balloon_and_bcma_step(bcma.view_of()) == b0
+        assert zero_alloc_balloon_and_bcma_step(bcma.view_of(), meminfo, console_buf) == b0
     }
 }
 
@@ -82,7 +88,7 @@ pub fn bench_dns_parse_resolve_encode(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         if parse_dns_query(raw.view_of()) is .Some(q) {
-            let lk = resolve_bloodcrate_dns(q, zone)
+            let lk = resolve_test_dns(q, zone)
             build_dns_response_into(q, lk, mut tx)
             acc = acc.wrapping_add(tx.len())
         }
@@ -94,7 +100,7 @@ pub fn bench_dns_response_into_zero_alloc(mut b: std.perf.Bencher) -> u64 {
     let raw = sample_dns_query_bytes()
     let zone = sample_dns_zone()
     let .Some(q) = parse_dns_query(raw.view_of()) else { return 0u64 }
-    let lk = resolve_bloodcrate_dns(q, zone)
+    let lk = resolve_test_dns(q, zone)
     let tx = std.bytes.Bytes.with_capacity(256u64)
     let acc: u64 = 0u64
     while b.step() {

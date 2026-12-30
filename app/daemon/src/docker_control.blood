@@ -296,20 +296,21 @@ pub fn extract_container_id_from_path(path_bytes: [u8]) -> str {
 }
 
 pub fn extract_query_name_param(query_bytes: [u8]) -> str {
+    if query_bytes.is_empty() {
+        return ""
+    }
     let q = std.text.from_utf8_lossy(query_bytes)
-    let pos: u64 = 0u64
-    let n = q.len()
-    while pos < n {
-        let start = pos
-        while pos < n && q.byte(pos) != 38u8 {
-            pos = pos + 1u64
-        }
-        let seg = q[start..pos]
-        if seg.starts_with("name=") && seg.len() > 5u64 {
-            return seg[5u64..seg.len()].clone()
-        }
-        if pos < n {
-            pos = pos + 1u64
+    let pairs = try {
+        http.parse_query_pairs(q)?
+    } catch {
+        http.QueryError.MalformedQuery { .. }
+        | http.QueryError.MissingField { .. }
+        | http.QueryError.DuplicateField { .. }
+        | http.QueryError.InvalidField { .. } => return "",
+    }
+    for pair in pairs {
+        if pair.0 == "name" && !pair.1.is_empty() {
+            return pair.1.clone()
         }
     }
     ""

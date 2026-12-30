@@ -57,9 +57,9 @@ pub struct VmmClient {
     priv sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<VmmActorReq>>>>,
 }
 
-pub fn VmmClient.new(cfg: VmmSupervisorConfig, move sink: std.sync.Sink<VmmActorReq>) -> VmmClient {
+pub fn VmmClient.new(config: VmmSupervisorConfig, move sink: std.sync.Sink<VmmActorReq>) -> VmmClient {
     VmmClient {
-        cfg: std.sync.Shared.new<VmmSupervisorConfig>(cfg.clone()),
+        cfg: std.sync.Shared.new<VmmSupervisorConfig>(config.clone()),
         sink: std.sync.Shared.new_mutex<Option<std.sync.Sink<VmmActorReq>>>(Option<std.sync.Sink<VmmActorReq>>.Some(move sink)),
     }
 }

@@ -48,6 +48,7 @@ pub fn run_adaptive_balloon_tick(
     sup: VmmSupervisor,
     mut bal_state: bloodcrate_core.BalloonPolicyState,
 ) needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -151,6 +152,7 @@ pub fn attach_hostsvc_tunnel_for_sup(
     hostsvc_sink: std.sync.Sink<HostSvcTunnelJob>,
     hostsvc_cfg: HostSvcConfig,
 ) -> bool needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -177,6 +179,7 @@ pub fn attach_hostsvc_tunnel_for_sup(
 }
 
 pub fn wait_machine_guest_ready(sup: VmmSupervisor, timeout_ms: u64) -> str needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -194,7 +197,7 @@ pub fn wait_machine_guest_ready(sup: VmmSupervisor, timeout_ms: u64) -> str need
         if st.disk_mounted && st.net_up {
             break
         }
-        poll_sleep_ms(100u64)
+        sleep_ms(100u64)
     }
     ip
 }

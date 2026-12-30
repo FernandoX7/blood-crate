@@ -4,7 +4,7 @@ namespace bloodcrate_daemon
 priv const S_IFMT: u16 = 0xF000u16
 priv const S_IFSOCK: u16 = 0xC000u16
 
-pub struct DaemonOpts {
+pub struct DaemonOptions {
     pub listen_sock: str = "",
     pub data_dir: str = "",
     pub vmm_bin: str = "",
@@ -100,14 +100,14 @@ pub fn resolve_cache_root(home_dir: str) -> str needs { std.sys.Env } {
     std.path.join(std.path.join(home_dir, ".cache"), "bloodcrate")
 }
 
-pub fn parse_daemon_args(args: Vec<str>, l10n: DaemonL10n) -> Result<DaemonOpts, str> {
-    let opts = DaemonOpts {}
+pub fn parse_daemon_args(args: Vec<str>, l10n: DaemonL10n) -> Result<DaemonOptions, str> {
+    let opts = DaemonOptions {}
     let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if a == "--help" || a == "-h" {
             opts.show_help = true
-            return Result<DaemonOpts, str>.Ok(move opts)
+            return Result<DaemonOptions, str>.Ok(move opts)
         } else if a == "--no-vmm" {
             opts.no_vmm = true
             i = i + 1u64
@@ -134,7 +134,7 @@ pub fn parse_daemon_args(args: Vec<str>, l10n: DaemonL10n) -> Result<DaemonOpts,
             || a == "--clipboard-file"
         {
             if i + 1u64 >= args.len() || args[i + 1u64].is_empty() {
-                return Result<DaemonOpts, str>.Err(l10n.t(l10n.locale, "daemon.err_listen_arg"))
+                return Result<DaemonOptions, str>.Err(l10n.t(l10n.locale, "daemon.err_listen_arg"))
             }
             let v = args[i + 1u64].clone()
             if a == "--listen" {
@@ -176,10 +176,10 @@ pub fn parse_daemon_args(args: Vec<str>, l10n: DaemonL10n) -> Result<DaemonOpts,
             }
             i = i + 2u64
         } else {
-            return Result<DaemonOpts, str>.Err(l10n.t1(l10n.locale, "daemon.err_unknown_arg", "arg", a))
+            return Result<DaemonOptions, str>.Err(l10n.t1(l10n.locale, "daemon.err_unknown_arg", "arg", a))
         }
     }
-    Result<DaemonOpts, str>.Ok(move opts)
+    Result<DaemonOptions, str>.Ok(move opts)
 }
 
 pub struct DaemonEnv {
@@ -210,7 +210,8 @@ priv fn localize_vmm_start_err(l10n: DaemonL10n, detail: str) -> str {
     detail.clone()
 }
 
-pub fn init_daemon_env(opts: DaemonOpts, l10n: DaemonL10n) -> Result<DaemonEnv, u8> needs {
+pub fn init_daemon_env(options: DaemonOptions, l10n: DaemonL10n) -> Result<DaemonEnv, u8> needs {
+    std.sys.Clock,
     std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
@@ -220,6 +221,7 @@ pub fn init_daemon_env(opts: DaemonOpts, l10n: DaemonL10n) -> Result<DaemonEnv, 
     std.sys.Stdio,
     bloodcrate_sys_darwin.DarwinNative,
 } {
+    let opts = options
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let paths = if opts.data_dir.is_empty() {
         bloodcrate_core.runtime_paths_from_home(home)

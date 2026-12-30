@@ -89,6 +89,41 @@ test "proc_net_tcp_listen_parser_and_reconcile" {
     assert merged[4u64].guest_ipv4_be == 0xAC110002u32
 }
 
+priv struct TestDnsZone {
+    guest_ipv4_be: u32 = IPV4_LOOPBACK_BE,
+    containers: Vec<DnsContainerRecord> = [],
+    machines: Vec<DnsContainerRecord> = [],
+}
+
+priv fn resolve_test_dns(q: DnsQuery, zone: TestDnsZone) -> DnsLookup {
+    match classify_bloodcrate_dns_host(q) {
+        .Refused => DnsLookup.Refused,
+        .HostLoopback => resolve_dns_target(q, Option<u32>.Some(IPV4_LOOPBACK_BE)),
+        .GuestVm => resolve_dns_target(
+            q,
+            Option<u32>.Some(if zone.guest_ipv4_be != 0u32 { zone.guest_ipv4_be } else { IPV4_LOOPBACK_BE }),
+        ),
+        .Label { raw, norm } => {
+            let found = Option<u32>.None
+            for rec in zone.machines {
+                if !rec.label.is_empty() && (rec.label == raw || (!norm.is_empty() && rec.label == norm)) {
+                    found = Option<u32>.Some(if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE })
+                    break
+                }
+            }
+            if found is .None {
+                for rec in zone.containers {
+                    if !rec.label.is_empty() && (rec.label == raw || (!norm.is_empty() && rec.label == norm)) {
+                        found = Option<u32>.Some(if rec.ipv4_be != 0u32 { rec.ipv4_be } else { IPV4_LOOPBACK_BE })
+                        break
+                    }
+                }
+            }
+            resolve_dns_target(q, found)
+        },
+    }
+}
+
 test "dns_parse_resolve_and_encode_bloodcrate_local" {
     assert parse_ipv4_be("192.168.64.5") == Option<u32>.Some(0xC0A84005u32)
     assert parse_ipv4_be("127.0.0.1") == Option<u32>.Some(IPV4_LOOPBACK_BE)
@@ -98,7 +133,7 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     assert sanitize_dns_label("/My_App.01") == "my-app-01"
     assert sanitize_dns_label("---web---") == "web"
 
-    let zone = DnsZoneSnapshot {
+    let zone = TestDnsZone {
         guest_ipv4_be: 0xC0A84005u32,
         containers: [
             DnsContainerRecord { label: "api-web", ipv4_be: IPV4_LOOPBACK_BE },
@@ -109,12 +144,12 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     let raw_api = build_test_dns_query(0x1234u16, "API-WEB.BloodCrate.Local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_api) = parse_dns_query(raw_api.view_of()) else { assert false; return }
     assert q_api.qname == "api-web.bloodcrate.local"
-    let lu_api = resolve_bloodcrate_dns(q_api, zone)
+    let lu_api = resolve_test_dns(q_api, zone)
     assert lu_api == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
 
     let raw_under = build_test_dns_query(0x1235u16, "api_web.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_under) = parse_dns_query(raw_under.view_of()) else { assert false; return }
-    assert resolve_bloodcrate_dns(q_under, zone) == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
+    assert resolve_test_dns(q_under, zone) == DnsLookup.AnswerA { ipv4_be: IPV4_LOOPBACK_BE }
     let resp_api_b = std.bytes.Bytes.with_capacity(64u64)
     build_dns_response_into(q_api, lu_api, mut resp_api_b)
     let resp_api = resp_api_b.view_of()
@@ -130,12 +165,12 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     // vm.bloodcrate.local -> guest IP (192.168.64.5)
     let raw_vm = build_test_dns_query(0x2222u16, "vm.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_vm) = parse_dns_query(raw_vm.view_of()) else { assert false; return }
-    assert resolve_bloodcrate_dns(q_vm, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84005u32 }
+    assert resolve_test_dns(q_vm, zone) == DnsLookup.AnswerA { ipv4_be: 0xC0A84005u32 }
 
     // AAAA for known name -> NOERROR/NODATA (0 answers, not NXDOMAIN)
     let raw_aaaa = build_test_dns_query(0x3333u16, "bloodcrate.local", DNS_QTYPE_AAAA, DNS_QCLASS_IN)
     let .Some(q_aaaa) = parse_dns_query(raw_aaaa.view_of()) else { assert false; return }
-    let lu_aaaa = resolve_bloodcrate_dns(q_aaaa, zone)
+    let lu_aaaa = resolve_test_dns(q_aaaa, zone)
     assert lu_aaaa == DnsLookup.NoData
     let resp_aaaa_b = std.bytes.Bytes.with_capacity(64u64)
     build_dns_response_into(q_aaaa, lu_aaaa, mut resp_aaaa_b)
@@ -146,12 +181,12 @@ test "dns_parse_resolve_and_encode_bloodcrate_local" {
     // Unknown *.bloodcrate.local -> NXDOMAIN
     let raw_nx = build_test_dns_query(0x4444u16, "missing.bloodcrate.local", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_nx) = parse_dns_query(raw_nx.view_of()) else { assert false; return }
-    assert resolve_bloodcrate_dns(q_nx, zone) == DnsLookup.NxDomain
+    assert resolve_test_dns(q_nx, zone) == DnsLookup.NxDomain
 
     // External domain -> REFUSED (isolated responder never acts as open resolver)
     let raw_ext = build_test_dns_query(0x5555u16, "example.com", DNS_QTYPE_A, DNS_QCLASS_IN)
     let .Some(q_ext) = parse_dns_query(raw_ext.view_of()) else { assert false; return }
-    assert resolve_bloodcrate_dns(q_ext, zone) == DnsLookup.Refused
+    assert resolve_test_dns(q_ext, zone) == DnsLookup.Refused
 
     // Truncated / malformed DNS packets return None safely.
     assert parse_dns_query(b"") is .None

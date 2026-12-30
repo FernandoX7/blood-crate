@@ -27,20 +27,6 @@ pub struct BcmaHeader {
     pub logical_size: u64,
 }
 
-priv fn bcma_read_be32(data: [u8], at: u64) -> u32 {
-    let b0 = data[at].to_u32()
-    let b1 = data[at + 1u64].to_u32()
-    let b2 = data[at + 2u64].to_u32()
-    let b3 = data[at + 3u64].to_u32()
-    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
-}
-
-priv fn bcma_read_be64(data: [u8], at: u64) -> u64 {
-    let hi = bcma_read_be32(data, at).to_u64()
-    let lo = bcma_read_be32(data, at + 4u64).to_u64()
-    (hi << 32u64) | lo
-}
-
 @overflow(wrap)
 priv fn bcma_fnv1a_update(h0: u64, data: [u8]) -> u64 {
     let h = h0
@@ -67,8 +53,8 @@ pub fn parse_bcma1_header(raw: [u8]) -> BcmaHeader fails { BcmaError } {
     {
         fail BcmaError.BadMagic
     }
-    let meta_len = bcma_read_be32(raw, 8u64)
-    let logical_size = bcma_read_be64(raw, 12u64)
+    let meta_len = std.bytes.load_u32_be(raw, 8u64)
+    let logical_size = std.bytes.load_u64_be(raw, 12u64)
     if meta_len.to_u64() > BCMA1_MAX_META_BYTES {
         fail BcmaError.MetaTooLarge
     }
@@ -104,8 +90,8 @@ pub fn validate_bcma1_archive(raw: [u8], is_complete: bool) -> BcmaHeader fails 
         }
         let ehdr = raw[pos..(pos + BCMA1_EXTENT_HDR_BYTES)]
         hash = bcma_fnv1a_update(hash, ehdr)
-        let off = bcma_read_be64(ehdr, 0u64)
-        let len = bcma_read_be64(ehdr, 8u64)
+        let off = std.bytes.load_u64_be(ehdr, 0u64)
+        let len = std.bytes.load_u64_be(ehdr, 8u64)
         pos = pos + BCMA1_EXTENT_HDR_BYTES
         if off == 0u64 && len == 0u64 {
             saw_end = true
@@ -142,7 +128,7 @@ pub fn validate_bcma1_archive(raw: [u8], is_complete: bool) -> BcmaHeader fails 
         }
         return hdr
     }
-    let want_hash = bcma_read_be64(raw, pos)
+    let want_hash = std.bytes.load_u64_be(raw, pos)
     pos = pos + BCMA1_TRAILER_BYTES
     if want_hash != hash {
         fail BcmaError.BadChecksum

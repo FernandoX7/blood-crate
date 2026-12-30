@@ -121,8 +121,8 @@ pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<
     let all_ports: Vec<u16> = []
     let v6_lo_ports: Vec<u16> = []
     let first = true
-    for raw_line in proc_text.lines() {
-        let line = raw_line.trim()
+    for raw_line in std.text.lines_views(proc_text) {
+        let line = std.text.trim_view(raw_line)
         if first {
             first = false
             if line.starts_with("sl") {
@@ -146,7 +146,7 @@ pub fn parse_proc_net_tcp_listen(proc_text: str, is_v6: bool) -> (Vec<u16>, Vec<
             continue
         }
         let addr_hex = local[0u64..colon]
-        let port_hex = local[(colon + 1u64)..local.len()].clone()
+        let port_hex = local[(colon + 1u64)..local.len()]
         let .Some(port) = parse_hex_u16(port_hex) else { continue }
         if port == 0u16 {
             continue
@@ -187,10 +187,10 @@ pub fn merge_guest_listen_ports(tcp_text: str, tcp6_text: str) -> (Vec<u16>, Vec
 /// Extracts the first non-loopback `/32 host LOCAL` IPv4 address from Linux `/proc/<pid>/net/fib_trie`.
 pub fn parse_proc_fib_trie_local_ipv4(fib_text: str) -> Option<u32> {
     let last_ip = ""
-    for raw_line in fib_text.lines() {
-        let line = raw_line.trim()
+    for raw_line in std.text.lines_views(fib_text) {
+        let line = std.text.trim_view(raw_line)
         if line.starts_with("|-- ") {
-            last_ip = line[4u64..line.len()].trim().clone()
+            last_ip = std.text.trim_view(line[4u64..line.len()]).to_owned()
         } else if line.starts_with("+-- ") || line == "Main:" || line == "Local:" {
             last_ip = ""
         } else if line.starts_with("/32 host LOCAL") && !last_ip.is_empty() {
@@ -219,8 +219,8 @@ pub fn parse_container_netns_listen_ports(
     for is_v6 in [false, true] {
         let src = if is_v6 { tcp6_text } else { tcp_text }
         let first = true
-        for raw_line in src.lines() {
-            let line = raw_line.trim()
+        for raw_line in std.text.lines_views(src) {
+            let line = std.text.trim_view(raw_line)
             if first {
                 first = false
                 if line.starts_with("sl") {
@@ -240,7 +240,7 @@ pub fn parse_container_netns_listen_ports(
                 continue
             }
             let addr_hex = local[0u64..colon]
-            let port_hex = local[(colon + 1u64)..local.len()].clone()
+            let port_hex = local[(colon + 1u64)..local.len()]
             let .Some(port) = parse_hex_u16(port_hex) else { continue }
             if port == 0u16 {
                 continue

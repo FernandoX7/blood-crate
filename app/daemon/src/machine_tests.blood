@@ -69,7 +69,7 @@ test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
         defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
-        let tty_cache = ContainerTtyCache.new()
+        let tty_cache = ContainerTtyCache.new()?
         defer tty_cache.release()
         let ready_ch = std.sync.Channel.new<http.ServerHandle>(1u64)
         defer std.sync.Channel.close_drain(move ready_ch) { move h => h.release() }
@@ -139,7 +139,7 @@ test "pipe_reactor_handles_4_stalled_detach_calls_without_blocking_5th" {
                             stalled_conns.push(std.os.into_raw(move sc))
                             assert sent
                         }
-                        poll_sleep_ms(40u64)
+                        sleep_ms(40u64)
                         let t0 = std.perf.now_ns()
                         let fast_cli = std.sys.Unix.connect(sock_path)?
                         defer std.sys.Net.close_quiet(move fast_cli)

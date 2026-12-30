@@ -212,19 +212,21 @@ pub fn PendingUpgradeTable.close_all(t: PendingUpgradeTable) {
 }
 
 priv struct TtyCacheState {
-    entries: Vec<(str, bool)> = [],
+    entries: std.SecureMap<str, bool>,
+    order: std.VecDeque<str> = std.VecDeque.new<str>(),
     pending_attaches: Vec<str> = [],
 }
 
-/// Thread-safe O(1)-lookup cache mapping container IDs/names to their `Config.Tty` setting
+/// Thread-safe HashDoS-resistant `O(1)` cache mapping container IDs/names to their `Config.Tty` setting
 /// so `POST /containers/{id}/attach` can select `raw-stream` vs `multiplexed-stream` without blocking Exchange.
 pub struct ContainerTtyCache {
     priv state: std.sync.Shared<std.sync.Mutex<TtyCacheState>>,
 }
 
-pub fn ContainerTtyCache.new() -> ContainerTtyCache {
+pub fn ContainerTtyCache.new() -> ContainerTtyCache needs { std.sys.Random } fails { std.sys.IoError } {
+    let entries = std.SecureMap.new<str, bool>()?
     ContainerTtyCache {
-        state: std.sync.Shared.new_mutex<TtyCacheState>(TtyCacheState {}),
+        state: std.sync.Shared.new_mutex<TtyCacheState>(TtyCacheState { entries: move entries }),
     }
 }
 
@@ -237,39 +239,33 @@ pub fn ContainerTtyCache.release(move c: ContainerTtyCache) {
     std.sync.Shared.release_mutex(move state)
 }
 
-priv fn put_tty_key(mut entries: Vec<(str, bool)>, raw_key: str, tty: bool) {
-    let key = if raw_key.starts_with("/") { raw_key[1u64..raw_key.len()].clone() } else { raw_key.clone() }
-    if key.is_empty() {
+priv fn put_tty_key(mut st: TtyCacheState, raw_key: str, tty: bool) {
+    let trimmed = if raw_key.starts_with("/") { raw_key[1u64..raw_key.len()] } else { raw_key }
+    if trimmed.is_empty() {
         return
     }
-    for i in 0u64..entries.len() {
-        if entries[i].0 == key {
-            entries[i].1 = tty
-            return
-        }
+    if st.entries.contains_str(trimmed) {
+        st.entries.insert(trimmed.clone(), tty)
+        return
     }
-    if entries.len() >= MAX_TTY_CACHE_ENTRIES {
-        // Drop oldest half when bounded ring fills.
-        let next: Vec<(str, bool)> = []
-        let start = entries.len() / 2u64
-        for i in start..entries.len() {
-            next.push((entries[i].0.clone(), entries[i].1))
-        }
-        entries = move next
+    while st.entries.len() >= MAX_TTY_CACHE_ENTRIES {
+        let .Some(oldest) = st.order.pop_front() else { break }
+        let _ = st.entries.remove(oldest)
     }
-    entries.push((key, tty))
+    st.entries.insert(trimmed.clone(), tty)
+    st.order.push_back(trimmed.clone())
 }
 
 pub fn ContainerTtyCache.record(c: ContainerTtyCache, id: str, name: str, tty: bool) {
     std.sync.Shared.with_mutex(c.state, |mut st| {
         if !id.is_empty() {
-            put_tty_key(mut st.entries, id, tty)
+            put_tty_key(mut st, id, tty)
             if id.len() > 12u64 {
-                put_tty_key(mut st.entries, id[0u64..12u64].clone(), tty)
+                put_tty_key(mut st, id[0u64..12u64].clone(), tty)
             }
         }
         if !name.is_empty() {
-            put_tty_key(mut st.entries, name, tty)
+            put_tty_key(mut st, name, tty)
         }
     })
 }
@@ -294,13 +290,19 @@ priv fn ids_match_or_prefix(a: str, b: str) -> bool {
 }
 
 pub fn ContainerTtyCache.lookup(c: ContainerTtyCache, id_or_name: str) -> Option<bool> {
-    if id_or_name.is_empty() {
+    let key = if id_or_name.starts_with("/") { id_or_name[1u64..id_or_name.len()] } else { id_or_name }
+    if key.is_empty() {
         return Option<bool>.None
     }
     std.sync.Shared.with_mutex(c.state, |mut st| {
-        for i in 0u64..st.entries.len() {
-            if ids_match_or_prefix(st.entries[i].0, id_or_name) {
-                return Option<bool>.Some(st.entries[i].1)
+        if st.entries.get_cloned_str(key) is .Some(v) {
+            return Option<bool>.Some(v)
+        }
+        let keys = st.entries.keys_view()
+        let vals = st.entries.values_view()
+        for i in 0u64..keys.len() {
+            if ids_match_or_prefix(keys[i], key) {
+                return Option<bool>.Some(vals[i])
             }
         }
         Option<bool>.None

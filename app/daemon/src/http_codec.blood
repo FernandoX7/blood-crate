@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_daemon
 
-priv const MAX_DAEMON_CHUNK_LINE_BYTES: u64 = 4096u64
-
 pub struct UpstreamHead {
     pub status: u16 = 200u16,
     pub content_type: str = "",
@@ -12,45 +10,16 @@ pub struct UpstreamHead {
     pub content_length: Option<u64> = Option<u64>.None,
 }
 
+/// Thin wrapper over Blood's RFC 9112 §7.1 `http.ChunkedDecoder` state machine
+/// (zero internal byte buffer, strict chunk-extension validation, bounded trailers).
 pub struct ChunkDecoder {
-    priv state: u8 = 0u8,
-    priv remaining: u64 = 0u64,
-    priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv inner: http.ChunkedDecoder = http.ChunkedDecoder.new(),
     pub done: bool = false,
     pub failed: bool = false,
 }
 
 pub fn ChunkDecoder.new() -> ChunkDecoder {
     ChunkDecoder {}
-}
-
-priv fn parse_hex_u64(raw: [u8]) -> Option<u64> {
-    if raw.is_empty() {
-        return Option<u64>.None
-    }
-    let val: u64 = 0u64
-    let digits: u64 = 0u64
-    for i in 0u64..raw.len() {
-        let b = raw[i]
-        if b == 59u8 || b == 32u8 || b == 9u8 {
-            break
-        }
-        let d: u64 = if b >= 48u8 && b <= 57u8 {
-            (b - 48u8).to_u64()
-        } else if b >= 97u8 && b <= 102u8 {
-            (b - 87u8).to_u64()
-        } else if b >= 65u8 && b <= 70u8 {
-            (b - 55u8).to_u64()
-        } else {
-            return Option<u64>.None
-        }
-        if val > 0x0FFF_FFFF_FFFF_FFFFu64 {
-            return Option<u64>.None
-        }
-        val = (val << 4u64) | d
-        digits = digits + 1u64
-    }
-    if digits == 0u64 { Option<u64>.None } else { Option<u64>.Some(val) }
 }
 
 pub fn find_crlf(data: [u8], from: u64) -> Option<u64> {
@@ -81,77 +50,33 @@ pub fn find_header_end(buf: [u8]) -> Option<u64> {
     Option<u64>.None
 }
 
-/// Feeds raw HTTP/1.1 chunked bytes into `dec` and appends decoded payload bytes into `out`.
-pub fn ChunkDecoder.feed(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.Bytes) {
-    if dec.done || dec.failed {
+/// Feeds raw HTTP/1.1 chunked bytes into `dec` and appends decoded payload bytes into `out`,
+/// failing closed if wire framing is invalid or decoded payload exceeds `max_body`.
+pub fn ChunkDecoder.feed_bounded(
+    mut dec: ChunkDecoder,
+    input: [u8],
+    mut out: std.bytes.Bytes,
+    max_body: u64,
+) {
+    if dec.done || dec.failed || input.is_empty() {
         return
     }
-    if !input.is_empty() {
-        dec.buf.push_bytes(input)
+    let ok = try {
+        let _ = dec.inner.feed_bounded(input, mut out, max_body)?
+        true
+    } catch {
+        http.BadReply { .. } | http.BodyTooLarge { .. } => false,
     }
-    while !dec.done && !dec.failed {
-        if dec.state == 0u8 {
-            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else {
-                if dec.buf.len() > MAX_DAEMON_CHUNK_LINE_BYTES {
-                    dec.failed = true
-                }
-                break
-            }
-            if eol > MAX_DAEMON_CHUNK_LINE_BYTES {
-                dec.failed = true
-                break
-            }
-            let .Some(sz) = parse_hex_u64(dec.buf.view_range(0u64, eol)) else {
-                dec.failed = true
-                break
-            }
-            dec.buf.consume(eol + 2u64)
-            if sz == 0u64 {
-                dec.state = 3u8
-            } else {
-                dec.remaining = sz
-                dec.state = 1u8
-            }
-        } else if dec.state == 1u8 {
-            if dec.buf.is_empty() {
-                break
-            }
-            let take = if dec.buf.len() < dec.remaining { dec.buf.len() } else { dec.remaining }
-            out.push_bytes(dec.buf.view_range(0u64, take))
-            dec.buf.consume(take)
-            dec.remaining = dec.remaining - take
-            if dec.remaining == 0u64 {
-                dec.state = 2u8
-            }
-        } else if dec.state == 2u8 {
-            if dec.buf.len() < 2u64 {
-                break
-            }
-            let v = dec.buf.view_of()
-            if v[0u64] != 13u8 || v[1u64] != 10u8 {
-                dec.failed = true
-                break
-            }
-            dec.buf.consume(2u64)
-            dec.state = 0u8
-        } else {
-            let .Some(eol) = find_crlf(dec.buf.view_of(), 0u64) else {
-                if dec.buf.len() > MAX_DAEMON_CHUNK_LINE_BYTES {
-                    dec.failed = true
-                }
-                break
-            }
-            if eol > MAX_DAEMON_CHUNK_LINE_BYTES {
-                dec.failed = true
-                break
-            }
-            dec.buf.consume(eol + 2u64)
-            if eol == 0u64 {
-                dec.done = true
-                break
-            }
-        }
+    if !ok {
+        dec.failed = true
+    } else if dec.inner.is_done() {
+        dec.done = true
     }
+}
+
+/// Feeds raw HTTP/1.1 chunked bytes into `dec` and appends decoded payload bytes into `out`.
+pub fn ChunkDecoder.feed(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.Bytes) {
+    dec.feed_bounded(input, mut out, std.u64.MAX)
 }
 
 priv fn method_to_str(m: http.Method) -> str {
@@ -189,7 +114,7 @@ priv fn collect_connection_tokens(val: str, mut tokens: Vec<str>) {
         while pos < n && val.byte(pos) != 44u8 {
             pos = pos + 1u64
         }
-        let tok = val[start..pos].trim()
+        let tok = std.text.trim_view(val[start..pos])
         if !tok.is_empty() {
             let dup = for existing in tokens {
                 if existing.eq_ignore_ascii_case(tok) { break true }
@@ -197,13 +122,26 @@ priv fn collect_connection_tokens(val: str, mut tokens: Vec<str>) {
                 false
             }
             if !dup && tokens.len() < 64u64 {
-                tokens.push(tok.clone())
+                tokens.push(tok.to_owned())
             }
         }
         if pos < n {
             pos = pos + 1u64
         }
     }
+}
+
+priv fn is_fixed_hop_by_hop_bytes(raw: [u8], from: u64, to: u64) -> bool {
+    if from > to || to > raw.len() {
+        return false
+    }
+    std.bytes.eq_ignore_ascii_case(raw, from, to, "connection")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "keep-alive")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "proxy-authenticate")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "proxy-authorization")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "proxy-connection")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "te")
+        || std.bytes.eq_ignore_ascii_case(raw, from, to, "trailer")
 }
 
 priv fn header_in_list(name: str, list: [str]) -> bool {
@@ -324,63 +262,69 @@ pub fn build_upstream_http_request(
     move out
 }
 
+/// Parses a complete HTTP/1.x upstream response head (including terminating `\r\n\r\n`) using
+/// Blood's RFC 9112 `http.parse_reply_head_span`, rejecting `Transfer-Encoding` + `Content-Length`
+/// smuggling and stripping RFC 9110 Section 7.6.1 fixed and `Connection`-nominated hop-by-hop headers.
 pub fn parse_upstream_head(raw: [u8]) -> Result<UpstreamHead, str> {
-    let .Some(first_eol) = find_crlf(raw, 0u64) else {
-        return Result<UpstreamHead, str>.Err("missing_status_line")
+    let span = try {
+        http.parse_reply_head_span(raw, false)?
+    } catch {
+        http.BadReply { .. } => return Result<UpstreamHead, str>.Err("bad_reply_head"),
     }
-    let status_line = std.text.from_utf8_lossy(raw[0u64..first_eol])
-    let sp1 = try { status_line.find(" ")? } catch { std.NotFound => return Result<UpstreamHead, str>.Err("bad_status_line") }
-    let after_sp1 = status_line[(sp1 + 1u64)..status_line.len()].trim()
-    let code_end = try { after_sp1.find(" ")? } catch { std.NotFound => after_sp1.len() }
-    let code_u64 = try { std.num.parse_u64(after_sp1[0u64..code_end])? } catch {
-        std.Malformed { .. } | std.Overflow => return Result<UpstreamHead, str>.Err("bad_status_code")
-    }
-    if code_u64 < 100u64 || code_u64 > 599u64 {
+    if span.status < 100u16 || span.status > 599u16 {
         return Result<UpstreamHead, str>.Err("status_out_of_range")
     }
 
-    let head = UpstreamHead { status: code_u64.to_u16() }
+    let head = UpstreamHead { status: span.status }
+    match span.framing {
+        .Chunked => head.is_chunked = true,
+        .Sized { len } => head.content_length = Option<u64>.Some(len),
+        .Empty | .UntilClose => (),
+    }
+
     let nominated: Vec<str> = []
     let raw_kept: Vec<(str, str)> = []
-    let pos = first_eol + 2u64
-    while pos < raw.len() {
-        let eol = find_crlf(raw, pos) ?? raw.len()
+    let pos = span.head_start
+    let limit = span.head_end
+    while pos < limit {
+        let eol = find_crlf(raw, pos) ?? limit
         if eol > pos {
             let colon = std.bytes.find_byte(raw, pos, eol, 58u8)
             if colon > pos && colon < eol {
-                let name = std.text.from_utf8_lossy(raw[pos..colon]).trim()
-                let val = std.text.from_utf8_lossy(raw[(colon + 1u64)..eol]).trim()
-                if name.eq_ignore_ascii_case("connection") {
+                if std.bytes.eq_ignore_ascii_case(raw, pos, colon, "connection") {
+                    let val = trim_http_ows(raw[(colon + 1u64)..eol])
                     collect_connection_tokens(val, mut nominated)
-                } else if name.eq_ignore_ascii_case("content-type") {
-                    head.content_type = val.clone()
-                } else if name.eq_ignore_ascii_case("upgrade") {
-                    head.upgrade_proto = val.clone()
-                } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                    if std.text.ascii_lower_str(val).contains("chunked") {
-                        head.is_chunked = true
+                } else if std.bytes.eq_ignore_ascii_case(raw, pos, colon, "content-type") {
+                    head.content_type = trim_http_ows(raw[(colon + 1u64)..eol])
+                } else if std.bytes.eq_ignore_ascii_case(raw, pos, colon, "upgrade") {
+                    if head.status == 101u16 {
+                        head.upgrade_proto = trim_http_ows(raw[(colon + 1u64)..eol])
                     }
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    if (try std.num.parse_u64(val)).ok() is .Some(cl) {
-                        head.content_length = Option<u64>.Some(cl)
-                    }
-                } else if !is_fixed_hop_by_hop(name) {
+                } else if std.bytes.eq_ignore_ascii_case(raw, pos, colon, "transfer-encoding")
+                    || std.bytes.eq_ignore_ascii_case(raw, pos, colon, "content-length")
+                    || is_fixed_hop_by_hop_bytes(raw, pos, colon)
+                {
+                    ()
+                } else {
+                    let name = std.text.from_utf8_lossy(raw[pos..colon])
+                    let val = trim_http_ows(raw[(colon + 1u64)..eol])
                     raw_kept.push((name, val))
                 }
             }
         }
-        pos = if eol + 2u64 <= raw.len() { eol + 2u64 } else { raw.len() }
+        pos = if eol + 2u64 <= limit { eol + 2u64 } else { limit }
     }
 
     // RFC 9110 Section 7.6.1: remove Connection-nominated custom hop-by-hop headers
     // (preserving Upgrade only on 101 Switching Protocols).
-    let nom_v = nominated.view_of()
-    if head.status != 101u16 {
-        head.upgrade_proto = ""
-    }
-    for pair in move raw_kept {
-        if !header_in_list(pair.0, nom_v) {
-            head.headers.push(move pair)
+    if nominated.is_empty() {
+        head.headers = move raw_kept
+    } else {
+        let nom_v = nominated.view_of()
+        for pair in move raw_kept {
+            if !header_in_list(pair.0, nom_v) {
+                head.headers.push(move pair)
+            }
         }
     }
     Result<UpstreamHead, str>.Ok(move head)

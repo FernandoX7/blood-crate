@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+@tag("fuzz")
+test "fuzz_parse_daemon_args_and_try_update_ssh_auth_sock" (_seed: u64, mut t: std.Tape) {
+    // 1. Fuzz parse_daemon_args with both arbitrary tokens and structured flag/value mixes.
+    let l10n = DaemonL10n.new(if t.bool() { bloodcrate_l10n.Locale.En } else { bloodcrate_l10n.Locale.Es })
+    defer l10n.release()
+
+    let flags: [str; 17] = [
+        "--help", "-h", "--no-vmm", "--no-rosetta", "--no-clipboard", "--symlink-docker-sock",
+        "--listen", "--data-dir", "--vmm-bin", "--kernel", "--initrd", "--disk",
+        "--cpus", "--memory-mib", "--balloon-min-mib", "--dns-port", "--clipboard-file",
+    ]
+    let argc = t.pick(12u64)
+    let argv: Vec<str> = Vec.with_capacity<str>(argc)
+    for _i in 0u64..argc {
+        let mode = t.pick(4u64)
+        if mode == 0u64 {
+            argv.push(flags[t.pick(flags.len())].clone())
+        } else if mode == 1u64 {
+            let v = t.draw<u64>()
+            argv.push("$v")
+        } else if mode == 2u64 {
+            argv.push(t.ascii(24u64))
+        } else {
+            argv.push(t.utf8(24u64))
+        }
+    }
+    if parse_daemon_args(argv, l10n) is .Ok(opts) {
+        assert opts.cpus >= 1u32 && opts.cpus <= 32u32
+        assert opts.memory_mib >= 128u64 && opts.memory_mib <= 65536u64
+        assert opts.balloon_min_mib >= 128u64 && opts.balloon_min_mib <= 65536u64
+    }
+
+    // 2. Fuzz HostSvcConfig.try_update_ssh_auth_sock fail-closed path/mode validation.
+    provide { std.sys.MemFs } {
+        let _ = try { std.sys.Fs.make_dir_all("/tmp/bc")?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.write("/tmp/bc/not-a-sock", [1u8, 2u8])?; true } catch { std.sys.IoError { .. } => false }
+        let cfg = HostSvcConfig.new("/tmp/initial.sock", true)
+        defer cfg.release()
+
+        // Arbitrary UTF-8 / ASCII strings, traversal, reserved daemon sockets, and regular files must be rejected.
+        assert !cfg.try_update_ssh_auth_sock(t.utf8(140u64))
+        assert !cfg.try_update_ssh_auth_sock(t.ascii(140u64))
+        assert !cfg.try_update_ssh_auth_sock("/tmp/bc/not-a-sock")
+        assert !cfg.try_update_ssh_auth_sock("/tmp/../tmp/agent.sock")
+        assert !cfg.try_update_ssh_auth_sock("/tmp/run/docker.sock")
+        assert !cfg.try_update_ssh_auth_sock("/tmp/run/vmm.sock")
+        assert !cfg.try_update_ssh_auth_sock("relative/agent.sock")
+        assert cfg.ssh_auth_sock() == "/tmp/initial.sock"
+    }
+}
+
+test "flush_hs_tx_offset_cursor_drains_large_nonblocking_payload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (writer_fd, reader_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move reader_fd)
+        let raw_w = std.os.into_raw(move writer_fd)
+
+        // 256 KiB payload forces multiple partial non-blocking writes on macOS AF_UNIX socketpair.
+        let total: u64 = 262144u64
+        let tx = std.bytes.Bytes.with_capacity(total)
+        for i in 0u64..total {
+            tx.push_byte(((i * 37u64 + 11u64) & 0xFFu64).to_u8())
+        }
+        let expected_hash: u64 = 0u64
+        for b in tx.view_of() {
+            expected_hash = expected_hash.wrapping_mul(131u64).wrapping_add(b.to_u64())
+        }
+
+        let tx_off: u64 = 0u64
+        let rx = std.bytes.Bytes.with_capacity(total)
+        let deadline = std.perf.now_ns() + 5000000000u64
+        let ok = true
+        while (tx_off < tx.len() || rx.len() < total) && std.perf.now_ns() < deadline {
+            if tx_off < tx.len() {
+                if !flush_hs_tx(raw_w, mut tx, mut tx_off) {
+                    ok = false
+                    break
+                }
+            }
+            while rx.len() < total {
+                let r = try {
+                    Result<u64, u8>.Ok(std.sys.Net.recv_upto(reader_fd, mut rx, 16384u64)?)
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                    std.sys.IoError { .. } => Result<u64, u8>.Err(2u8),
+                }
+                match r {
+                    .Ok(0u64) => break,
+                    .Ok(_) => (),
+                    .Err(1u8) => break,
+                    .Err(_) => { ok = false; break },
+                }
+            }
+            if !ok { break }
+            if tx_off < tx.len() || rx.len() < total {
+                sleep_ms(1u64)
+            }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(raw_w))
+        assert ok
+        assert tx.is_empty() && tx_off == 0u64
+        assert rx.len() == total
+        let got_hash: u64 = 0u64
+        for b in rx.view_of() {
+            got_hash = got_hash.wrapping_mul(131u64).wrapping_add(b.to_u64())
+        }
+        assert got_hash == expected_hash
+    }
+}
+
+test "bound_server_from_listener_0600_and_run_unix_on_signals_shuts_down_cleanly" {
+    if !std.os.macos() {
+        return
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        provide { std.sys.Signals.Test } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = (std.perf.now_ns() + 551u64) % 1000000u64
+        let sock_path = "/tmp/bc-sig-$pid-$stamp.sock"
+        let _ = remove_sock_quiet(sock_path)
+        defer { let _ = remove_sock_quiet(sock_path) }
+
+        let lfd = std.sys.Unix.listen_with_mode(sock_path, 16i32, 0o600u32)?
+        errdefer std.sys.Net.close_quiet(move lfd)
+        let _ = try { std.sys.Net.set_nonblocking(lfd, true)?; true } catch { std.sys.IoError { .. } => false }
+        let st = std.sys.Fs.lstat(sock_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let w = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer close_signal_watcher_quiet(move w)
+        assert std.sys.Signals.Test.is_watching(std.sys.Signal.Term)
+        let tty_cache = ContainerTtyCache.new()?
+        defer tty_cache.release()
+        let dns_store = DnsZoneStore.new()?
+        defer dns_store.release()
+
+        let cfg = http.ServerConfig {
+            config: http.Config {
+                max_body: 65536u64,
+                idle_ms: 30000u64,
+                read_progress_ms: 5000u64,
+                write_ms: 5000u64,
+                linger_max_bytes: 65536u64,
+            },
+            max_conns: 16u64,
+            tick_ms: Option<u64>.Some(20u64),
+            drain_ms: 1000u64,
+        }
+        let (server, handle) = http.BoundServer.from_listener(
+            move lfd,
+            http.BoundAddr.Unix { path: sock_path.clone() },
+            move cfg,
+        )
+        defer handle.release()
+
+        let vmm_ch = std.sync.Channel.new<VmmActorReq>(4u64)
+        defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
+        let vmm_cli = VmmClient.new(VmmSupervisorConfig { enabled: false }, vmm_ch.sink())
+        defer vmm_cli.release()
+        let machine_ch = std.sync.Channel.new<MachineActorReq>(4u64)
+        defer std.sync.Channel.close_drain(move machine_ch) { move r => close_machine_actor_req(move r) }
+        let machines_cli = MachineClient.new(machine_ch.sink())
+        defer machines_cli.release()
+        let upgrades = PendingUpgradeTable.new()
+        defer upgrades.release()
+        let pipe_tbl = DockerPipeTable.new()
+        defer pipe_tbl.release()
+        let ports_store = PortForwardStore.new()
+        defer ports_store.release()
+        let hostsvc_cfg = HostSvcConfig.new("", false)
+        defer hostsvc_cfg.release()
+        let hs_ch = std.sync.Channel.new<UpgradeHandshakeJob>(4u64)
+        defer std.sync.Channel.close_drain(move hs_ch) { move j => close_upgrade_handshake_job(move j) }
+        let hs_sink = hs_ch.sink()
+        defer std.sync.Sink.release(move hs_sink)
+        let hs_wake = WakeSlot.new()
+        defer hs_wake.release()
+        let pipe_ch = std.sync.Channel.new<PipeJob>(4u64)
+        defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
+        let pipe_sink = pipe_ch.sink()
+        defer std.sync.Sink.release(move pipe_sink)
+        let l10n = DaemonL10n.new(bloodcrate_l10n.Locale.En)
+        defer l10n.release()
+        let h_ex = handle.share()
+
+        scope {
+            let sig_t = fork {
+                let h_wake = handle.share()
+                defer h_wake.release()
+                sleep_ms(30u64)
+                std.sys.Signals.Test.inject(std.sys.Signal.Term)
+                h_wake.wake()
+            }
+            let t0 = std.perf.now_ns()
+            provide {
+                DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, l10n),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                DockerPipeLane(pipe_tbl, pipe_sink),
+            } {
+                let _ = try { server.run_unix_on_signals(w)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+                }
+            }
+            let dt_ms = (std.perf.now_ns() - t0) / 1000000u64
+            std.tasks.Task.join_ok(move sig_t)
+            assert dt_ms < 2000u64
+        }
+        h_ex.release()
+        upgrades.close_all()
+        pipe_tbl.close_all()
+        }
+    }
+}

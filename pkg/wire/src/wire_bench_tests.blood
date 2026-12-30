@@ -18,32 +18,45 @@ priv fn zero_alloc_extract_frame_step(
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_encode_shell_and_hostsvc_step(
     payload: [u8],
+    fwd_hdr: [u8],
     mut out: std.bytes.Bytes,
 ) -> u64 {
     out.clear()
     encode_shell_resize(32u16, 120u16, mut out)
     encode_shell_data(payload, mut out)
+    encode_exec_client_resize(32u16, 120u16, mut out)
+    encode_exec_client_data(payload, mut out)
+    encode_exec_client_eof(mut out)
+    encode_exec_server_stream(EXEC_SRV_STDOUT, payload, mut out)
+    encode_exec_server_stream(EXEC_SRV_STDERR, payload, mut out)
+    encode_exec_server_error("err", mut out)
+    encode_exec_server_exit(0i32, mut out)
     encode_hostsvc_open(7u32, HOSTSVC_KIND_SSH_AGENT, mut out)
     encode_hostsvc_data(7u32, payload, mut out)
+    encode_hostsvc_halfclose(7u32, mut out)
     encode_hostsvc_close(7u32, mut out)
-    out.len()
+    let port_u64 = try { decode_fwd_target(fwd_hdr)?.port.to_u64() } catch {
+        WireError.Truncated | WireError.BadMagic | WireError.FrameTooLarge | WireError.Malformed => 0u64,
+    }
+    out.len() + port_u64
 }
 
 test "budget_zero_alloc_wire_hot_paths" {
     let encoded = encode_request(GuestRequest.Ping { seq: 42u64, payload: "hot-vsock-ping" })?
+    let fwd_hdr = encode_fwd_target(FwdTarget { family: FWD_FAMILY_IPV4, ipv4_be: 0x7F000001u32, port: 8080u16 })
     let rx = std.bytes.Bytes.with_capacity(256u64)
     let out = std.bytes.Bytes.with_capacity(256u64)
-    let enc_out = std.bytes.Bytes.with_capacity(512u64)
+    let enc_out = std.bytes.Bytes.with_capacity(1024u64)
     let payload = b"0123456789abcdef0123456789abcdef"
 
     let n0 = zero_alloc_extract_frame_step(encoded.view_of(), mut rx, mut out)
     assert n0 > 0u64
-    let m0 = zero_alloc_encode_shell_and_hostsvc_step(payload, mut enc_out)
-    assert m0 > 0u64
+    let m0 = zero_alloc_encode_shell_and_hostsvc_step(payload, fwd_hdr.view_of(), mut enc_out)
+    assert m0 > 8080u64
 
     for _i in 0u64..16u64 {
         assert zero_alloc_extract_frame_step(encoded.view_of(), mut rx, mut out) == n0
-        assert zero_alloc_encode_shell_and_hostsvc_step(payload, mut enc_out) == m0
+        assert zero_alloc_encode_shell_and_hostsvc_step(payload, fwd_hdr.view_of(), mut enc_out) == m0
     }
 }
 

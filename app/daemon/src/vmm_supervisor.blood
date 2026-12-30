@@ -36,11 +36,11 @@ pub struct VmmSupervisor {
     priv state: std.sync.Shared<std.sync.Mutex<VmmSupervisorState>>,
 }
 
-pub fn VmmSupervisor.new(cfg: VmmSupervisorConfig) -> VmmSupervisor {
-    let init_ros = cfg.enable_rosetta
+pub fn VmmSupervisor.new(config: VmmSupervisorConfig) -> VmmSupervisor {
+    let init_ros = config.enable_rosetta
     VmmSupervisor {
         state: std.sync.Shared.new_mutex<VmmSupervisorState>(VmmSupervisorState {
-            cfg: cfg.clone(),
+            cfg: config.clone(),
             booted_rosetta: init_ros,
         }),
     }
@@ -91,7 +91,7 @@ pub fn VmmSupervisor.record_mem_telemetry(sup: VmmSupervisor, mem: LiveMemTeleme
     })
 }
 
-priv fn terminate_pid_cleanly(pid: i32) needs { std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
+priv fn terminate_pid_cleanly(pid: i32) needs { std.sys.Clock, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     if pid <= 1i32 {
         return
     }
@@ -101,10 +101,10 @@ priv fn terminate_pid_cleanly(pid: i32) needs { std.sys.Poll, std.sys.Process, b
         if !bloodcrate_sys_darwin.pid_alive(pid) {
             return
         }
-        poll_sleep_ms(50u64)
+        sleep_ms(50u64)
     }
     let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)?; true } catch { std.os.Errno { .. } => false }
-    poll_sleep_ms(50u64)
+    sleep_ms(50u64)
     let _ = bloodcrate_sys_darwin.waitpid_nonblock(pid)
 }
 
@@ -160,12 +160,7 @@ priv fn spawn_vmm_process(cfg: VmmSupervisorConfig) -> Result<i32, str> needs { 
     }
 }
 
-priv fn wait_vmm_ready(sock_path: str, child_pid: i32, timeout_ms: u64) -> bool needs {
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+priv fn wait_vmm_ready(sock_path: str, child_pid: i32, timeout_ms: u64) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
     while std.perf.now_ns() < deadline {
         if child_pid > 0i32 && bloodcrate_sys_darwin.waitpid_nonblock(child_pid) == 1i32 {
@@ -181,19 +176,12 @@ priv fn wait_vmm_ready(sock_path: str, child_pid: i32, timeout_ms: u64) -> bool 
             },
             .Err(_) => (),
         }
-        poll_sleep_ms(50u64)
+        sleep_ms(50u64)
     }
     false
 }
 
-pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
     if !cfg.enabled {
         return Result<(), str>.Ok(())
@@ -241,14 +229,7 @@ pub fn VmmSupervisor.start(sup: VmmSupervisor) -> Result<(), str> needs {
     Result<(), str>.Ok(())
 }
 
-pub fn VmmSupervisor.stop(sup: VmmSupervisor) -> Result<(), str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.stop(sup: VmmSupervisor) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
     let prev_pid: i32 = std.sync.Shared.with_mutex(sup.state, |mut st| {
         st.desired_running = false
@@ -269,7 +250,7 @@ pub fn VmmSupervisor.stop(sup: VmmSupervisor) -> Result<(), str> needs {
             if !bloodcrate_sys_darwin.pid_alive(prev_pid) {
                 break true
             }
-            poll_sleep_ms(50u64)
+            sleep_ms(50u64)
         } else {
             false
         }
@@ -283,16 +264,9 @@ pub fn VmmSupervisor.stop(sup: VmmSupervisor) -> Result<(), str> needs {
     Result<(), str>.Ok(())
 }
 
-pub fn VmmSupervisor.restart(sup: VmmSupervisor) -> Result<(), str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.restart(sup: VmmSupervisor) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     sup.stop()?
-    poll_sleep_ms(200u64)
+    sleep_ms(200u64)
     sup.start()
 }
 
@@ -316,14 +290,7 @@ pub fn VmmSupervisor.connect_vsock_no_recover(sup: VmmSupervisor, port: u32) -> 
     Result<std.os.Fd, str>.Err("vsock_connect_failed")
 }
 
-pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.os.Fd, str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.os.Fd, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
     if !cfg.enabled || cfg.vmm_sock.is_empty() {
         return Result<std.os.Fd, str>.Err("vmm_disabled")
@@ -344,14 +311,7 @@ pub fn VmmSupervisor.connect_vsock(sup: VmmSupervisor, port: u32) -> Result<std.
 }
 
 /// Checks if the supervised VMM child exited unexpectedly and respawns it without losing daemon state.
-pub fn VmmSupervisor.recover_if_crashed(sup: VmmSupervisor) -> bool needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.recover_if_crashed(sup: VmmSupervisor) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
     if !cfg.enabled {
         return false
@@ -389,14 +349,7 @@ pub fn VmmSupervisor.recover_if_crashed(sup: VmmSupervisor) -> bool needs {
     }
 }
 
-pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let fd = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)?
     match guest_rpc_call(move fd, bloodcrate_wire.GuestRequest.RunTrim { path: "/" }, 30000u64)? {
         .TrimResult { ok: true, trimmed_bytes, .. } => Result<u64, str>.Ok(trimmed_bytes),
@@ -405,14 +358,7 @@ pub fn VmmSupervisor.run_trim(sup: VmmSupervisor) -> Result<u64, str> needs {
     }
 }
 
-pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<GuestPortSnapshot, str> needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<GuestPortSnapshot, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let fd = sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_PORT)?
     match guest_rpc_call(move fd, bloodcrate_wire.GuestRequest.ListPorts, 2500u64)? {
         .PortList { tcp_ports, tcp6_loopback_ports, container_ports } => Result<GuestPortSnapshot, str>.Ok(GuestPortSnapshot {
@@ -424,14 +370,7 @@ pub fn VmmSupervisor.list_guest_ports(sup: VmmSupervisor) -> Result<GuestPortSna
     }
 }
 
-pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs {
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Unix,
-    std.sys.Poll,
-    std.sys.Process,
-    bloodcrate_sys_darwin.DarwinNative,
-} {
+pub fn VmmSupervisor.status(sup: VmmSupervisor) -> DaemonStatusInfo needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = sup.config()
     let (cached_mem, booted_ros) = std.sync.Shared.with_mutex(sup.state, |mut st| (st.mem, st.booted_rosetta))
     let pressure_code = bloodcrate_sys_darwin.mempressure_level()

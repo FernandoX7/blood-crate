@@ -35,7 +35,7 @@ priv fn make_udp_dns_query(id: u16, name: str, qtype: u16) -> Vec<u8> {
 
 test "dns_udp_responder_resolves_bloodcrate_local_live" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let store = DnsZoneStore.new()
+        let store = DnsZoneStore.new()?
         defer store.release()
         store.update_zone(0xC0A84009u32, [
             bloodcrate_core.DnsContainerRecord { label: "web-demo", ipv4_be: bloodcrate_core.IPV4_LOOPBACK_BE },
@@ -57,7 +57,7 @@ test "dns_udp_responder_resolves_bloodcrate_local_live" {
                         bound_port = p
                         break
                     }
-                    poll_sleep_ms(20u64)
+                    sleep_ms(20u64)
                 }
                 if bound_port == 0u16 {
                     false
@@ -200,7 +200,7 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
                         bound_ok = true
                         break
                     }
-                    poll_sleep_ms(25u64)
+                    sleep_ms(25u64)
                 }
 
                 let tcp_cli = std.sys.Net.connect(std.sys.SocketAddr.localhost(fwd_port), Option<std.os.Timespec>.None)?
@@ -239,7 +239,7 @@ test "port_forwarder_binds_forwards_detects_conflict_and_unbinds" {
                         unbound_ok = true
                         break
                     }
-                    poll_sleep_ms(25u64)
+                    sleep_ms(25u64)
                 }
                 bound_ok && fwd_ok && back_ok && unbound_ok
             } catch {
@@ -313,7 +313,7 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
         defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
-        let tty_cache = ContainerTtyCache.new()
+        let tty_cache = ContainerTtyCache.new()?
         defer tty_cache.release()
         let ready_ch = std.sync.Channel.new<http.ServerHandle>(1u64)
         defer std.sync.Channel.close_drain(move ready_ch) { move h => h.release() }
@@ -373,7 +373,7 @@ test "stalled_upgrade_and_detach_exec_do_not_block_exchange_ping" {
                 let p2 = std.os.from_raw(raw_peer2)
                 defer std.sys.Net.close_quiet(move p2)
                 let _ = poll_read_exact(p2, 20u64, 2000u64)
-                poll_sleep_ms(250u64)
+                sleep_ms(250u64)
                 let _ = try { send_all_blocking(p2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?; true } catch { std.sys.IoError { .. } => false }
             }
             let mux_t = fork {

@@ -36,7 +36,7 @@ priv fn build_dns_query_wire(id: u16, rd: bool, qname: str, qtype: u16, qclass: 
 @tag("fuzz")
 test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
     let raw = t.bytes(200u64)
-    let zone = DnsZoneSnapshot {
+    let zone = TestDnsZone {
         guest_ipv4_be: 0xC0A84002u32,
         containers: [DnsContainerRecord { label: "web", ipv4_be: IPV4_LOOPBACK_BE }],
         machines: [DnsContainerRecord { label: "dev", ipv4_be: 0xC0A84009u32 }],
@@ -44,7 +44,7 @@ test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
 
     // 1. Arbitrary UDP datagrams never trap and always emit well-formed RFC 1035 headers when accepted.
     if parse_dns_query(raw.view_of()) is .Some(q) {
-        let lk = resolve_bloodcrate_dns(q, zone)
+        let lk = resolve_test_dns(q, zone)
         if !q.qname.ends_with(".bloodcrate.local") && q.qname != DEFAULT_DNS_DOMAIN {
             assert lk == DnsLookup.Refused
         }
@@ -70,7 +70,7 @@ test "fuzz_dns_parse_resolve_and_encode" (_seed: u64, mut t: std.Tape) {
     assert parsed2 is .Some(_)
     if parsed2 is .Some(q2) {
         assert q2.id == txid
-        let lk2 = resolve_bloodcrate_dns(q2, zone)
+        let lk2 = resolve_test_dns(q2, zone)
         if qname.ends_with(".example.com") {
             assert lk2 == DnsLookup.Refused
         }
@@ -203,4 +203,77 @@ test "regression_utf8_tcp6_i64_min_tz_balloon_max_and_bcma1_boundaries" {
         BcmaError.Truncated | BcmaError.BadMagic | BcmaError.MetaTooLarge | BcmaError.DiskTooLarge | BcmaError.InvalidExtent | BcmaError.BadChecksum => false,
     }
     assert got_trailing
+}
+
+@tag("fuzz")
+test "fuzz_reconcile_port_targets_and_format_ssh_config_entries" (_seed: u64, mut t: std.Tape) {
+    // 1. Property test for reconcile_port_targets: zero port/reserved exclusion, uniqueness, explicit precedence.
+    let n_exp = t.pick(8u64)
+    let explicit: Vec<PortTarget> = Vec.with_capacity<PortTarget>(n_exp)
+    for _i in 0u64..n_exp {
+        explicit.push(PortTarget {
+            host_port: t.draw<u16>(),
+            guest_ipv4_be: t.draw<u32>(),
+            guest_port: t.draw<u16>(),
+            ipv6_loopback: t.bool(),
+        })
+    }
+    let n_v4 = t.pick(8u64)
+    let v4: Vec<u16> = Vec.with_capacity<u16>(n_v4)
+    for _i in 0u64..n_v4 { v4.push(t.draw<u16>()) }
+    let n_v6 = t.pick(8u64)
+    let v6: Vec<u16> = Vec.with_capacity<u16>(n_v6)
+    for _i in 0u64..n_v6 { v6.push(t.draw<u16>()) }
+    let n_auto = t.pick(8u64)
+    let auto_c: Vec<PortTarget> = Vec.with_capacity<PortTarget>(n_auto)
+    for _i in 0u64..n_auto {
+        auto_c.push(PortTarget {
+            host_port: t.draw<u16>(),
+            guest_ipv4_be: t.draw<u32>(),
+            guest_port: t.draw<u16>(),
+            ipv6_loopback: t.bool(),
+        })
+    }
+    let reserved = t.draw<u16>()
+    let merged = reconcile_port_targets(explicit.view_of(), v4.view_of(), v6.view_of(), auto_c.view_of(), reserved)
+
+    for i in 0u64..merged.len() {
+        let cur = merged[i]
+        assert cur.host_port != 0u16 && cur.guest_port != 0u16
+        assert cur.host_port != reserved
+        for j in (i + 1u64)..merged.len() {
+            assert merged[j].host_port != cur.host_port
+        }
+    }
+    // Every first valid non-reserved explicit target must win with its exact mapping.
+    for i in 0u64..explicit.len() {
+        let e = explicit[i]
+        if e.host_port == 0u16 || e.guest_port == 0u16 || e.host_port == reserved { continue }
+        let seen_earlier = for k in 0u64..i {
+            if explicit[k].host_port == e.host_port && explicit[k].guest_port != 0u16 { break true }
+        } else { false }
+        if !seen_earlier {
+            let matched = for m in merged {
+                if m.host_port == e.host_port { break m == e }
+            } else { false }
+            assert matched
+        }
+    }
+
+    // 2. Property test for format_ssh_config_entries across arbitrary UTF-8 names, bin, and data_dir.
+    let n_m = t.pick(6u64)
+    let machines: Vec<str> = Vec.with_capacity<str>(n_m)
+    for _i in 0u64..n_m {
+        machines.push(if t.bool() { t.ascii(20u64) } else { t.utf8(20u64) })
+    }
+    let bin = t.utf8(32u64)
+    let data_dir = if t.bool() { "" } else { t.utf8(32u64) }
+    let cfg = format_ssh_config_entries(machines.view_of(), bin, data_dir)
+    assert cfg.starts_with("# Managed by BloodCrate")
+    for m in machines {
+        if !m.is_empty() {
+            assert cfg.contains("Host $m.bloodcrate.local $m@bloodcrate")
+            assert cfg.contains("ProxyCommand ")
+        }
+    }
 }

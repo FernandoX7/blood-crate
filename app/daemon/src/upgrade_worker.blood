@@ -39,6 +39,7 @@ priv struct HandshakeSlot {
     client_init: Vec<u8> = [],
     attach_cid: str = "",
     tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx_off: u64 = 0u64,
     rx: std.bytes.Bytes = std.bytes.Bytes.new(),
     reg: Option<std.sys.Interest> = Option<std.sys.Interest>.None,
     deadline_ns: u64 = 0u64,
@@ -66,6 +67,7 @@ priv fn close_hs_slot(
     s.vsock_fd = -1i32
     s.client_init = []
     s.tx.clear()
+    s.tx_off = 0u64
     s.rx.clear()
     s.deadline_ns = 0u64
 }
@@ -78,7 +80,7 @@ priv fn finish_hs_head(
     mux_wake: WakeSlot,
     tty_cache: ContainerTtyCache,
 ) needs { std.sys.Net, std.sys.Poll } {
-    let head_res = parse_upstream_head(s.rx.view_range(0u64, end_idx))
+    let head_res = parse_upstream_head(s.rx.view_range(0u64, end_idx + 4u64))
     s.rx.consume(end_idx + 4u64)
     let .Ok(up_head) = move head_res else {
         close_hs_slot(mut poller, mut s, tty_cache)
@@ -99,6 +101,7 @@ priv fn finish_hs_head(
     s.client_fd = -1i32
     s.vsock_fd = -1i32
     s.tx.clear()
+    s.tx_off = 0u64
     s.deadline_ns = 0u64
 
     let sess = MuxSession {
@@ -113,12 +116,29 @@ priv fn finish_hs_head(
     }
 }
 
-priv fn flush_hs_tx(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+pub fn compact_tx_if_needed(mut tx: std.bytes.Bytes, mut tx_off: u64) {
+    if tx_off >= tx.len() {
+        tx.clear()
+        tx_off = 0u64
+    } else if tx_off >= 16384u64 {
+        tx.consume(tx_off)
+        tx_off = 0u64
+    }
+}
+
+/// Flushes `tx[tx_off..]` non-blockingly using `std.sys.Net.send_from` without `O(N^2)` memmove
+/// on partial writes, clearing `tx` and resetting `tx_off = 0` once completely drained.
+pub fn flush_hs_tx(raw_fd: i32, mut tx: std.bytes.Bytes, mut tx_off: u64) -> bool needs { std.sys.Net } {
+    if tx_off >= tx.len() {
+        tx.clear()
+        tx_off = 0u64
+        return true
+    }
     let fd = std.os.from_raw(raw_fd)
     let ok = true
-    while !tx.is_empty() {
+    while tx_off < tx.len() {
         let step = try {
-            Result<u64, u8>.Ok(std.sys.Net.send_from(fd, tx, 0u64)?)
+            Result<u64, u8>.Ok(std.sys.Net.send_from(fd, tx, tx_off)?)
         } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
             std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
@@ -129,7 +149,7 @@ priv fn flush_hs_tx(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sy
                 ok = false
                 break
             },
-            .Ok(n) => tx.consume(n),
+            .Ok(n) => tx_off = tx_off + n,
             .Err(1u8) => break,
             .Err(2u8) => continue,
             .Err(_) => {
@@ -139,6 +159,10 @@ priv fn flush_hs_tx(raw_fd: i32, mut tx: std.bytes.Bytes) -> bool needs { std.sy
         }
     }
     let _ = std.os.into_raw(move fd)
+    if tx_off >= tx.len() {
+        tx.clear()
+        tx_off = 0u64
+    }
     ok
 }
 
@@ -153,8 +177,8 @@ priv fn step_hs_slot(
     if !s.active {
         return
     }
-    if ev.writable && !s.tx.is_empty() {
-        if !flush_hs_tx(s.vsock_fd, mut s.tx) {
+    if ev.writable && s.tx_off < s.tx.len() {
+        if !flush_hs_tx(s.vsock_fd, mut s.tx, mut s.tx_off) {
             close_hs_slot(mut poller, mut s, tty_cache)
             return
         }
@@ -278,11 +302,12 @@ priv fn admit_hs_job(
         slots[free_idx].client_init = move client_init
         slots[free_idx].attach_cid = attach_cid
         slots[free_idx].tx.clear()
+        slots[free_idx].tx_off = 0u64
         slots[free_idx].tx.push_bytes(req_wire.view_of())
         slots[free_idx].rx.clear()
         slots[free_idx].reg = Option<std.sys.Interest>.None
         slots[free_idx].deadline_ns = std.perf.now_ns() + HS_TIMEOUT_NS
-        if !flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx) {
+        if !flush_hs_tx(slots[free_idx].vsock_fd, mut slots[free_idx].tx, mut slots[free_idx].tx_off) {
             tty_cache.end_attach(slots[free_idx].attach_cid)
             slots[free_idx].attach_cid = ""
             std.sys.Net.close_quiet(std.os.from_raw(slots[free_idx].vsock_fd))
@@ -291,6 +316,7 @@ priv fn admit_hs_job(
             slots[free_idx].client_fd = -1i32
             slots[free_idx].vsock_fd = -1i32
             slots[free_idx].tx.clear()
+            slots[free_idx].tx_off = 0u64
         }
     } else {
         tty_cache.end_attach(attach_cid)
@@ -360,7 +386,7 @@ pub fn run_upgrade_handshaker(
                 close_hs_slot(mut poller, mut slots[i], tty_cache)
                 continue
             }
-            let want_w = !slots[i].tx.is_empty()
+            let want_w = slots[i].tx_off < slots[i].tx.len()
             if !sync_raw_fd_interest(mut poller, slots[i].vsock_fd, HS_TOKEN_BASE + i, mut slots[i].reg, true, want_w) {
                 close_hs_slot(mut poller, mut slots[i], tty_cache)
                 continue

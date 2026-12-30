@@ -37,7 +37,8 @@ priv fn is_own_pid_file(pid_path: str, my_pid: i32) -> bool needs { std.sys.Fs }
     let raw = try { std.sys.Fs.read_regular_bounded(pid_path, 64u64)? } catch {
         std.sys.IoError { .. } => return true
     }
-    let trimmed = std.text.from_utf8_lossy(raw.view_of()).trim()
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let trimmed = std.text.trim_view(text)
     trimmed == "$my_pid"
 }
 
@@ -50,33 +51,6 @@ priv fn close_signal_watcher_quiet(move w: std.sys.SignalWatcher) needs { std.sy
     }
 }
 
-priv fn run_signal_watcher(
-    sig_ch: std.sync.Channel<std.sys.SignalWatcher>,
-    handle: http.ServerHandle,
-    stop_flag: std.sync.Atomic<bool>,
-    l10n: DaemonL10n,
-) needs { std.sys.Signals, std.sys.Stdio } {
-    let watcher_opt = try {
-        Option<std.sys.SignalWatcher>.Some(sig_ch.recv()?)
-    } catch {
-        std.sync.ChannelClosed => Option<std.sys.SignalWatcher>.None,
-    }
-    let .Some(w) = move watcher_opt else { return }
-    defer close_signal_watcher_quiet(move w)
-    while !stop_flag.load(std.sync.Ordering.Acquire) {
-        let got = try {
-            std.sys.Signals.wait(w, Option<u64>.Some(500000000u64))?
-        } catch {
-            std.sys.IoError { .. } => break
-        }
-        if got is .Some(_) {
-            write_line(l10n.t(l10n.locale, "daemon.stopping"))
-            handle.shutdown()
-            break
-        }
-    }
-}
-
 priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     let _ = try {
         std.sys.Fs.make_dir_all(path)?
@@ -86,22 +60,12 @@ priv fn ensure_dir_quiet(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn open_signal_channel() -> std.sync.Channel<std.sys.SignalWatcher> needs { std.sys.Signals } {
-    let sig_ch = std.sync.Channel.new<std.sys.SignalWatcher>(1u64)
-    let sig_open = try {
+priv fn open_daemon_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
         Option<std.sys.SignalWatcher>.Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
     } catch {
         std.sys.IoError { .. } => Option<std.sys.SignalWatcher>.None,
     }
-    match move sig_open {
-        .Some(w) => match sig_ch.try_send(move w) {
-            .Ok(()) => (),
-            .Err(.Full { item }) | .Err(.Closed { item }) => close_signal_watcher_quiet(move item),
-        },
-        .None => (),
-    }
-    std.sync.Channel.close(sig_ch)
-    move sig_ch
 }
 
 pub fn main() -> u8 {
@@ -152,7 +116,9 @@ pub fn main() -> u8 {
             config: http.Config {
                 max_body: MAX_DOCKER_REQ_BODY,
                 idle_ms: 300000u64,
+                read_progress_ms: 30000u64,
                 write_ms: 30000u64,
+                linger_max_bytes: 65536u64,
             },
             max_conns: 128u64,
             drain_ms: 3000u64,
@@ -220,8 +186,12 @@ pub fn main() -> u8 {
         defer std.sync.Channel.close_drain(move pipe_ch) { move j => close_pipe_job(move j) }
         let fwd_ch = std.sync.Channel.new<FwdAcceptJob>(128u64)
         defer std.sync.Channel.close_drain(move fwd_ch) { move j => close_fwd_accept_job(move j) }
-        let sig_ch = open_signal_channel()
-        defer std.sync.Channel.close_drain(move sig_ch) { move w => close_signal_watcher_quiet(move w) }
+        let sig_watcher = open_daemon_signals()
+        defer {
+            if move sig_watcher is .Some(w) {
+                close_signal_watcher_quiet(move w)
+            }
+        }
         let vmm_ch = std.sync.Channel.new<VmmActorReq>(64u64)
         defer std.sync.Channel.close_drain(move vmm_ch) { move r => close_vmm_actor_req(move r) }
         let machine_ch = std.sync.Channel.new<MachineActorReq>(64u64)
@@ -233,11 +203,29 @@ pub fn main() -> u8 {
         defer upgrades.release()
         let pipe_tbl = DockerPipeTable.new()
         defer pipe_tbl.release()
-        let tty_cache = ContainerTtyCache.new()
+        let tty_cache_opt = try {
+            Option<ContainerTtyCache>.Some(ContainerTtyCache.new()?)
+        } catch {
+            std.sys.IoError { .. } => Option<ContainerTtyCache>.None,
+        }
+        let .Some(tty_cache) = move tty_cache_opt else {
+            server.close()
+            let _ = sup.stop()
+            return 1u8
+        }
         defer tty_cache.release()
         let ports_store = PortForwardStore.new()
         defer ports_store.release()
-        let dns_store = DnsZoneStore.new()
+        let dns_store_opt = try {
+            Option<DnsZoneStore>.Some(DnsZoneStore.new()?)
+        } catch {
+            std.sys.IoError { .. } => Option<DnsZoneStore>.None,
+        }
+        let .Some(dns_store) = move dns_store_opt else {
+            server.close()
+            let _ = sup.stop()
+            return 1u8
+        }
         defer dns_store.release()
         let mux_wake = WakeSlot.new()
         defer mux_wake.release()
@@ -384,13 +372,6 @@ pub fn main() -> u8 {
                     defer ds.release()
                     run_net_sync_loop(c, ps, ds, stop_bg)
                 }
-                let sig_task = fork {
-                    let h_sig = handle.share()
-                    let l10n_s = l10n.share()
-                    defer h_sig.release()
-                    defer l10n_s.release()
-                    run_signal_watcher(sig_ch, h_sig, stop_bg, l10n_s)
-                }
 
                 provide {
                     DockerExchange(vmm_cli, machines_cli, upgrades, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, hs_sink, hs_wake, h_ex, l10n),
@@ -399,7 +380,11 @@ pub fn main() -> u8 {
                     DockerPipeLane(pipe_tbl, pipe_sink),
                 } {
                     let _ = try {
-                        server.run_unix()?
+                        if sig_watcher is .Some(w) {
+                            server.run_unix_on_signals(w)?
+                        } else {
+                            server.run_unix()?
+                        }
                         true
                     } catch {
                         std.sys.IoError { .. } => false,
@@ -411,6 +396,7 @@ pub fn main() -> u8 {
                         | http.RouteConflict.BacktrackLimitExceeded { .. } => false,
                     }
                 }
+                write_line(l10n.t(l10n.locale, "daemon.stopping"))
                 h_ex.release()
                 stop_bg.store(true, std.sync.Ordering.Release)
                 ports_store.notify_shutdown()
@@ -438,7 +424,6 @@ pub fn main() -> u8 {
                 std.tasks.Task.join_ok(move fwd_conn_task)
                 std.tasks.Task.join_ok(move sync_task)
                 std.tasks.Task.join_ok(move mux_task)
-                std.tasks.Task.join_ok(move sig_task)
                 std.tasks.Task.join_ok(move machine_task)
                 std.tasks.Task.join_ok(move hostsvc_task)
                 std.tasks.Task.join_ok(move actor_task)

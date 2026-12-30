@@ -275,7 +275,7 @@ test "fuzz_http_codec_header_validation_and_rfc9110_stripping" (_seed: u64, mut 
     if !conn_before {
         raw.push_str("Connection: $hop1, $hop2, Upgrade\r\n")
     }
-    raw.push_str("Content-Type: application/json\r\n")
+    raw.push_str("Content-Type: application/json\r\n\r\n")
 
     let res = parse_upstream_head(raw.view_of())
     assert res is .Ok(_)
