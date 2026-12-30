@@ -6,6 +6,7 @@ pub struct UpdaterUiState {
     pub availability: bloodcrate_sys_darwin.UpdaterAvailability = bloodcrate_sys_darwin.UpdaterAvailability.DevBuild,
     pub started: bool = false,
     pub app_menu_attached: bool = false,
+    pub app_menu_attempted: bool = false,
     pub app_menu_dirty: bool = true,
     pub version_label: str = bloodcrate_core.VERSION,
     pub build_label: str = "",
@@ -114,10 +115,16 @@ pub fn refresh_updater_bridge_props(mut s: AppState) needs { bloodcrate_sys_darw
 
 pub fn sync_updater_runtime(mut s: AppState, auto_schedule: bool) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     let changed = false
-    if !s.updater.app_menu_attached || s.updater.app_menu_dirty {
+    if (!s.updater.app_menu_attached && !s.updater.app_menu_attempted) || (s.updater.app_menu_attached && s.updater.app_menu_dirty) {
         let lbl = s.l10n.t(s.locale, "gui.action_check_updates_menu")
-        if bloodcrate_sys_darwin.updater_attach_app_menu(lbl) == 0i32 {
+        let rc = bloodcrate_sys_darwin.updater_attach_app_menu(lbl)
+        if rc == 0i32 {
             s.updater.app_menu_attached = true
+            s.updater.app_menu_attempted = true
+            s.updater.app_menu_dirty = false
+        } else if rc != -35i32 {
+            // Permanent failure (e.g. headless/no AppKit): latch so idle loop never retries FFI.
+            s.updater.app_menu_attempted = true
             s.updater.app_menu_dirty = false
         }
     }

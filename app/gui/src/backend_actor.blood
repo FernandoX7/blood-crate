@@ -13,25 +13,21 @@ pub struct BackendConfig {
     pub wake_write_fd: i32,
 }
 
-pub enum LogWorkerCmd {
-    Start { stream_id: u64, container_id: str },
-    Stop,
-}
-
-pub enum TermWorkerCmd {
-    Open { session_id: u64, target: TerminalTarget, rows: u16, cols: u16 },
-    Input { data: Vec<u8> },
-    Resize { rows: u16, cols: u16 },
-    Close,
-}
-
 pub fn emit_backend_event(
     ev_sink: std.sync.Sink<BackendEvent>,
     wake_write_fd: i32,
     move ev: BackendEvent,
 ) needs { bloodcrate_sys_darwin.DarwinNative } {
-    let _ = ev_sink.try_send(move ev)
-    bloodcrate_sys_darwin.signal_wake_pipe(wake_write_fd)
+    match ev_sink.try_send(move ev) {
+        .Ok(()) => bloodcrate_sys_darwin.signal_wake_pipe(wake_write_fd),
+        .Err(.Full { item }) => {
+            bloodcrate_sys_darwin.signal_wake_pipe(wake_write_fd)
+            if ev_sink.send(move item) is .Ok(()) {
+                bloodcrate_sys_darwin.signal_wake_pipe(wake_write_fd)
+            }
+        },
+        .Err(.Closed { .. }) => (),
+    }
 }
 
 priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
@@ -399,7 +395,12 @@ pub fn run_daemon_worker(
         let pending_refresh = false
         let force_assets = false
         let shutdown_now = false
-        match cmd_ch.recv_timeout(250000000u64) {
+        let poll_ms = if win_visible.load(std.sync.Ordering.Acquire) { TOK_POLL_ACTIVE_MS } else { TOK_POLL_IDLE_MS }
+        let poll_ns = poll_ms * 1000000u64
+        let now_pre = std.perf.now_ns()
+        let elapsed = if now_pre >= last_poll_ns { now_pre - last_poll_ns } else { 0u64 }
+        let wait_ns = if elapsed >= poll_ns { 1000000u64 } else { poll_ns - elapsed }
+        match cmd_ch.recv_timeout(wait_ns) {
             .Ok(cmd) => match cmd {
                 .Shutdown => break,
                 .RefreshAll => {
@@ -421,12 +422,8 @@ pub fn run_daemon_worker(
             },
             .Err(.Timeout) => {
                 let now = std.perf.now_ns()
-                let poll_ms = if win_visible.load(std.sync.Ordering.Acquire) {
-                    TOK_POLL_ACTIVE_MS
-                } else {
-                    TOK_POLL_IDLE_MS
-                }
-                if now >= last_poll_ns && (now - last_poll_ns) >= poll_ms * 1000000u64 {
+                let cur_poll = if win_visible.load(std.sync.Ordering.Acquire) { TOK_POLL_ACTIVE_MS } else { TOK_POLL_IDLE_MS }
+                if now >= last_poll_ns && (now - last_poll_ns) >= cur_poll * 1000000u64 {
                     pending_refresh = true
                 }
             },

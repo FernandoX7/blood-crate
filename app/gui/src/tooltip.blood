@@ -202,7 +202,7 @@ pub fn draw_anchored_tooltip_overlay(
         v.row("tr", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
             v.spacer("tx", ui.Sizing.Fixed { pt: tx }, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
             v.row("hover_tip", ui.Box { style: pill_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, max_w: TOK_TOOLTIP_MAX_W, align: ui.Align.Center }) { mut v =>
-                v.describe(0u8, tip_text)
+                v.describe_label(tip_text)
                 v.text("lbl", tip_text, txt_st)
                 v.decorative()
             }

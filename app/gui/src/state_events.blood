@@ -7,13 +7,15 @@ priv fn ascii_lower_byte(b: u8) -> u8 {
 
 priv fn contains_ignore_ascii_case(hay: str, needle: str) -> bool {
     if needle.is_empty() { return true }
-    let hn = hay.len()
-    let nn = needle.len()
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn = hb.len()
+    let nn = nb.len()
     if nn > hn { return false }
     let limit = hn - nn
     for i in 0u64..=limit {
         let matched = for j in 0u64..nn {
-            if ascii_lower_byte(hay.byte(i + j)) != ascii_lower_byte(needle.byte(j)) {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
                 break false
             }
         } else { true }
@@ -70,17 +72,17 @@ priv fn reconcile_selections(mut s: AppState) {
     }
 }
 
-pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
+pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
     let loc = s.locale
-    match ev {
+    match move ev {
         .Snapshot(snap) => {
-            s.snap = snap.clone()
+            s.snap = move snap
             reconcile_selections(mut s)
             s.menubar_dirty = true
         },
         .BootstrapProgress { active, stage_key } => {
             s.bootstrapping = active
-            s.bootstrap_stage_key = stage_key.clone()
+            s.bootstrap_stage_key = move stage_key
         },
         .Toast { is_err, key, detail } => {
             let txt = if detail.is_empty() {
@@ -133,7 +135,7 @@ pub fn apply_backend_event(mut s: AppState, ev: BackendEvent) {
             s.term_state.connecting = false
             s.term_state.connected = connected
             if !label.is_empty() {
-                s.term_state.label = label.clone()
+                s.term_state.label = move label
             }
             if !open && s.detail_mode == ContainerDetailMode.Terminal {
                 s.detail_mode = ContainerDetailMode.None

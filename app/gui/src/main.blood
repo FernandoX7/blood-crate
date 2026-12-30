@@ -100,11 +100,27 @@ pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
 priv fn sync_pointer_cursor(
     mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
     state: AppState,
+    mut last_cursor: ui.PointerCursor,
 ) needs { ui.WindowHost } {
     let want = desired_pointer_cursor(state)
-    let _ = runner.with_window(ui.app.MAIN, |mut win| {
-        let _ = win.set_cursor(want)
-    })
+    if want != last_cursor {
+        let _ = runner.with_window(ui.app.MAIN, |mut win| {
+            let _ = win.set_cursor(want)
+        })
+        last_cursor = want
+    }
+}
+
+priv fn trim_scene_on_hide(
+    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if runner.find_slot(ui.app.MAIN) is .Some(ix) {
+        if runner.take_slot(ix) is .Some(slot) {
+            slot.session.scene.trim()
+            runner.restore_slot(ix, move slot)
+        }
+    }
+    bloodcrate_sys_darwin.relieve_malloc_pressure()
 }
 
 pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
@@ -162,62 +178,27 @@ priv fn sync_toast_deadline(mut s: AppState) needs { ui.WindowHost } {
     }
 }
 
-priv fn drain_menubar_actions(
-    mut state: AppState,
-    mut cmds: ui.Cmds<GuiMsg>,
-    mut out_cmds: Vec<BackendCmd>,
-) needs { bloodcrate_sys_darwin.DarwinNative } {
-    if !state.menubar_enabled {
-        return
-    }
-    while true {
-        let .Some(raw) = bloodcrate_sys_darwin.menubar_poll_action() else { break }
-        match parse_menubar_action(raw) {
-            .OpenWindow => {
-                state.window_visible = true
-                let _ = bloodcrate_sys_darwin.menubar_activate_app()
-            },
-            .StartVm => {
-                if !state.bootstrapping {
-                    state.bootstrapping = true
-                    state.bootstrap_stage_key = "gui.bootstrap_stage_starting"
-                    out_cmds.push(BackendCmd.StartRuntime)
-                }
-            },
-            .StopVm => out_cmds.push(BackendCmd.StopRuntime),
-            .ContainerStart { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Start }),
-            .ContainerStop { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Stop }),
-            .MachineStart { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Start }),
-            .MachineStop { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Stop }),
-            .CheckUpdates => {
-                if state.updater.availability != bloodcrate_sys_darwin.UpdaterAvailability.Ready {
-                    state.window_visible = true
-                    let _ = bloodcrate_sys_darwin.menubar_activate_app()
-                }
-                request_update_check(mut state)
-            },
-            .Quit => cmds.quit(),
-            .Unknown => (),
-        }
-    }
-}
-
 priv fn drain_backend_events(
     mut state: AppState,
     ev_ch: std.sync.Channel<BackendEvent>,
+    stream_ch: std.sync.Channel<BackendEvent>,
 ) -> bool needs { bloodcrate_sys_darwin.DarwinNative } {
     if state.wake_read_fd >= 0i32 {
         bloodcrate_sys_darwin.drain_wake_pipe(state.wake_read_fd)
     }
     let any = false
-    while true {
-        match ev_ch.try_recv() {
-            .Ok(ev) => {
-                apply_backend_event(mut state, ev)
-                any = true
-            },
-            .Err(.Empty) | .Err(.Closed) => break,
+    let ev_batch: Vec<BackendEvent> = []
+    if ev_ch.drain(mut ev_batch) > 0u64 {
+        any = true
+        for ev in move ev_batch {
+            apply_backend_event(mut state, move ev)
         }
+    }
+    for _i in 0u64..128u64 {
+        let opt = stream_ch.try_recv().ok()
+        let .Some(ev) = move opt else { break }
+        apply_backend_event(mut state, move ev)
+        any = true
     }
     any
 }
@@ -264,23 +245,26 @@ priv fn flush_backend_cmds(
 }
 
 priv fn flush_clipboard_io(
-    runner: ui.app.Runner<ui.app.Main, GuiMsg>,
+    mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
     mut state: AppState,
     term_sink: std.sync.Sink<TermWorkerCmd>,
     term_wake: GuiWakeSlot,
 ) needs { ui.WindowHost } {
-    let host = runner.window_handle(ui.app.MAIN)
     if state.pending_clipboard_write is .Some(txt) {
         let payload = txt.clone()
         state.pending_clipboard_write = Option<str>.None
-        if host != 0u64 {
-            let _ = ui.engine.host_clipboard_write(host, payload)
-        }
+        let _ = runner.with_window(ui.app.MAIN, |mut win| {
+            let _ = win.clipboard_write(payload)
+        })
     }
     if state.pending_clipboard_paste {
         state.pending_clipboard_paste = false
-        if host != 0u64 && state.term_state.connected {
-            if ui.engine.host_clipboard_read(host) is .Some(clip_txt) {
+        if state.term_state.connected {
+            let pasted = Option<str>.None
+            let _ = runner.with_window(ui.app.MAIN, |mut win| {
+                pasted = win.clipboard_read()
+            })
+            if pasted is .Some(clip_txt) {
                 if !clip_txt.is_empty() {
                     let bytes = state.term_state.encode_paste_bytes(clip_txt)
                     if !bytes.is_empty() {
@@ -341,8 +325,10 @@ pub fn main() -> u8 {
 
         let cmd_ch = std.sync.Channel.new<BackendCmd>(64u64)
         defer std.sync.Channel.release(move cmd_ch)
-        let ev_ch = std.sync.Channel.new<BackendEvent>(256u64)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(128u64)
         defer std.sync.Channel.release(move ev_ch)
+        let stream_ch = std.sync.Channel.new<BackendEvent>(512u64)
+        defer std.sync.Channel.release(move stream_ch)
         let log_ch = std.sync.Channel.new<LogWorkerCmd>(16u64)
         defer std.sync.Channel.release(move log_ch)
         let term_ch = std.sync.Channel.new<TermWorkerCmd>(64u64)
@@ -383,16 +369,20 @@ pub fn main() -> u8 {
             let log_task = fork {
                 let lw = log_wake.share()
                 defer GuiWakeSlot.release(move lw)
-                let es = ev_ch.sink()
-                defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, lw, es, stop_flag)
+                let cs = ev_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let ss = stream_ch.sink()
+                defer std.sync.Sink.release(move ss)
+                run_log_streamer(cfg.clone(), log_ch, lw, cs, ss, stop_flag)
             }
             let term_task = fork {
                 let tw = term_wake.share()
                 defer GuiWakeSlot.release(move tw)
-                let es = ev_ch.sink()
-                defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_flag)
+                let cs = ev_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let ss = stream_ch.sink()
+                defer std.sync.Sink.release(move ss)
+                run_term_streamer(cfg.clone(), term_ch, tw, cs, ss, stop_flag)
             }
 
             // Register menubar_shutdown & updater_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
@@ -430,6 +420,8 @@ pub fn main() -> u8 {
                 let _ = cmd_sink.try_send(BackendCmd.StartRuntime)
             }
 
+            let last_cursor = ui.PointerCursor.Default
+            let prev_visible = state.window_visible
             while runner.next(
                 mut state,
                 |s, mut sh| shell_app(s, mut sh),
@@ -437,18 +429,7 @@ pub fn main() -> u8 {
                 |mut s, move msg, mut cmds| {
                     let out_cmds: Vec<BackendCmd> = []
                     update_app(mut s, move msg, mut cmds, mut out_cmds)
-                    if s.theme_pref == ThemePref.System {
-                        let live_dark = bloodcrate_sys_darwin.system_is_dark()
-                        if live_dark != s.system_is_dark {
-                            s.system_is_dark = live_dark
-                            let resolved = resolve_theme_mode(s.theme_pref, live_dark)
-                            if resolved != s.theme {
-                                s.theme = resolved
-                                s.term_state.sync_theme(resolved)
-                            }
-                        }
-                    }
-                    let _ = drain_backend_events(mut s, ev_ch)
+                    let _ = drain_backend_events(mut s, ev_ch, stream_ch)
                     drain_menubar_actions(mut s, mut cmds, mut out_cmds)
                     let _ = drain_updater_events(mut s)
                     let _ = sync_updater_runtime(mut s, auto_schedule_updates)
@@ -465,16 +446,20 @@ pub fn main() -> u8 {
                     sync_menubar_if_needed(mut s)
                 },
             ) {
-                let ui_dirty = drain_backend_events(mut state, ev_ch)
+                let ui_dirty = drain_backend_events(mut state, ev_ch, stream_ch)
                 if drain_updater_events(mut state) { ui_dirty = true }
                 if sync_updater_runtime(mut state, auto_schedule_updates) { ui_dirty = true }
+                if prev_visible && !state.window_visible {
+                    trim_scene_on_hide(mut runner)
+                }
+                prev_visible = state.window_visible
                 if ui_dirty {
                     runner.invalidate(ui.app.MAIN)
                     runner.wake_now()
                 }
                 sync_toast_deadline(mut state)
-                flush_clipboard_io(runner, mut state, term_sink, term_wake)
-                sync_pointer_cursor(mut runner, state)
+                flush_clipboard_io(mut runner, mut state, term_sink, term_wake)
+                sync_pointer_cursor(mut runner, state, mut last_cursor)
                 sync_menubar_if_needed(mut state)
             }
 
@@ -485,6 +470,8 @@ pub fn main() -> u8 {
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
+            std.sync.Channel.close(ev_ch)
+            std.sync.Channel.close(stream_ch)
             std.tasks.Task.join_ok(move daemon_task)
             std.tasks.Task.join_ok(move log_task)
             std.tasks.Task.join_ok(move term_task)

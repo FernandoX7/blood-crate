@@ -447,8 +447,9 @@ test "drawer_drag_resize_cursor_expand_restore_autofocus_and_vm_shell_ergonomics
             |_id, s, mut v| draw_app(s, mut v),
             |mut s, move msg, mut cmds| { let o: Vec<BackendCmd> = []; update_app(mut s, move msg, mut cmds, mut o) },
         )
-        sync_pointer_cursor(mut runner, rstate)
+        let last_cur = ui.PointerCursor.Default
+        sync_pointer_cursor(mut runner, rstate, mut last_cur)
         rstate.splitter_hovered = false
-        sync_pointer_cursor(mut runner, rstate)
+        sync_pointer_cursor(mut runner, rstate, mut last_cur)
     }
 }

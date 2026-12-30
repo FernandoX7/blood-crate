@@ -148,3 +148,44 @@ pub fn sync_menubar_if_needed(mut state: AppState) needs { bloodcrate_sys_darwin
     }
     state.menubar_dirty = false
 }
+
+pub fn drain_menubar_actions(
+    mut state: AppState,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    if !state.menubar_enabled {
+        return
+    }
+    while true {
+        let .Some(raw) = bloodcrate_sys_darwin.menubar_poll_action() else { break }
+        match parse_menubar_action(raw) {
+            .OpenWindow => {
+                state.window_visible = true
+                let _ = bloodcrate_sys_darwin.menubar_activate_app()
+                out_cmds.push(BackendCmd.RefreshAll)
+            },
+            .StartVm => {
+                if !state.bootstrapping {
+                    state.bootstrapping = true
+                    state.bootstrap_stage_key = "gui.bootstrap_stage_starting"
+                    out_cmds.push(BackendCmd.StartRuntime)
+                }
+            },
+            .StopVm => out_cmds.push(BackendCmd.StopRuntime),
+            .ContainerStart { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Start }),
+            .ContainerStop { id } => out_cmds.push(BackendCmd.ContainerAction { id, op: ContainerOp.Stop }),
+            .MachineStart { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Start }),
+            .MachineStop { name } => out_cmds.push(BackendCmd.MachineAction { name, op: MachineOp.Stop }),
+            .CheckUpdates => {
+                if state.updater.availability != bloodcrate_sys_darwin.UpdaterAvailability.Ready {
+                    state.window_visible = true
+                    let _ = bloodcrate_sys_darwin.menubar_activate_app()
+                }
+                request_update_check(mut state)
+            },
+            .Quit => cmds.quit(),
+            .Unknown => (),
+        }
+    }
+}

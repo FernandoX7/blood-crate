@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn is_blocking_layout_rule(rule: ui.LayoutRule) -> bool {
+    match rule {
+        .ZeroSizeInteractive
+        | .TinyHitTarget
+        | .DuplicateSiblingKey
+        | .TextBelow6pt
+        | .HoverLayoutShift
+        | .AuditDefect { kind: .ZeroSizeDraw }
+        | .AuditDefect { kind: .NonFiniteDraw }
+        | .AuditDefect { kind: .DuplicateRef } => true,
+        _ => false,
+    }
+}
+
+priv fn audit_gui_scene_state(state: AppState, label: str) needs { std.test.Asserts } {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, state.window_w, state.window_h)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(state, mut sh, txt, |st, mut v| draw_app(st, mut v))
+    let ui_theme = ui_theme_for(state.theme)
+    let cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, state.window_w, state.window_h),
+        theme: ui_theme,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        min_hit_pt: 16.0,
+    }
+    let findings = ui.lint_layout(sc, cfg)
+    for f in findings {
+        if is_blocking_layout_rule(f.rule) {
+            std.test.fail_msg("layout_lint[$label]: ${f.rule.slug()} (${f.detail}) measured=${f.measured} limit=${f.limit}")
+        }
+    }
+    let contrast_out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(sc, ui.ContrastConfig { theme: ui_theme, min_text: 4.5, min_ui: 3.0 }, mut contrast_out)
+    for cf in contrast_out {
+        if cf.measured < 3.0 {
+            std.test.fail_msg("contrast_lint[$label]: ${cf.rule.slug()} (${cf.detail}) ratio=${cf.measured} limit=${cf.limit}")
+        }
+    }
+}
+
+test "headless_ui_layout_and_contrast_lint_sweep_all_tabs_themes_locales_and_overlays" {
+    let tabs: [GuiTab; 4] = [GuiTab.Containers, GuiTab.Machines, GuiTab.Storage, GuiTab.Settings]
+    let themes: [ThemeMode; 2] = [ThemeMode.Dark, ThemeMode.Light]
+    let locales: [bloodcrate_l10n.Locale; 2] = [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es]
+
+    for th in themes {
+        for loc in locales {
+            for tab in tabs {
+                let st = AppState.new(loc, th)
+                st.snap = sample_snapshot()
+                st.selected_container_id = "abcdef1234567890"
+                st.selected_machine_name = "dev-deb"
+                st.tab = tab
+                audit_gui_scene_state(st, "tab=$tab th=$th loc=$loc")
+            }
+            // Collapsed sidebar + open logs drawer + open terminal drawer + confirmation modal.
+            let st_logs = AppState.new(loc, th)
+            st_logs.snap = sample_snapshot()
+            st_logs.sidebar_open = false
+            st_logs.detail_mode = ContainerDetailMode.Logs
+            st_logs.logs.reset("abcdef1234567890", "web")
+            st_logs.logs.push_chunk("GET /healthz 200 OK\n")
+            audit_gui_scene_state(st_logs, "logs_collapsed th=$th loc=$loc")
+
+            let st_term = AppState.new(loc, th)
+            st_term.snap = sample_snapshot()
+            st_term.detail_mode = ContainerDetailMode.Terminal
+            st_term.term_state.reset_for("vm")
+            st_term.term_state.connected = true
+            st_term.term_state.feed_bytes(b"bloodcrate# ls -la\r\n")
+            audit_gui_scene_state(st_term, "term th=$th loc=$loc")
+
+            let st_dlg = AppState.new(loc, th)
+            st_dlg.snap = sample_snapshot()
+            st_dlg.confirm_delete = Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Container {
+                id: "abcdef1234567890",
+                name: "web",
+            })
+            audit_gui_scene_state(st_dlg, "confirm_dialog th=$th loc=$loc")
+        }
+    }
+}
+
+test "log_viewer_sanitizes_terminal_hazards_and_bounds_deque_ring" {
+    let lv = LogViewerState {}
+    lv.reset("c1", "web")
+    lv.push_chunk("\x1b[31mred\x1b[0m\t\u{202E}spoof\r\nok\n")
+    assert lv.lines.len() == 2u64
+    if lv.line_at(0u64) is .Some(line) {
+        assert !line.contains("\x1b")
+        assert !line.contains("\u{202E}")
+        assert line.contains("red")
+        assert line.contains("spoof")
+    } else {
+        assert false
+    }
+    if lv.line_at(1u64) is .Some(line2) {
+        assert line2 == "ok"
+    } else {
+        assert false
+    }
+    for i in 0u64..450u64 {
+        lv.push_chunk("row-$i\n")
+    }
+    assert lv.lines.len() == 400u64
+    if lv.line_at(0u64) is .Some(first) {
+        assert first == "row-50"
+    } else {
+        assert false
+    }
+    if lv.line_at(399u64) is .Some(last) {
+        assert last == "row-449"
+    } else {
+        assert false
+    }
+}

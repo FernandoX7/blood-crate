@@ -160,9 +160,11 @@ test "stop_runtime_http_error_snapshot_ops_and_term_resize_reach_workers" {
             let t_t = fork {
                 let tw = term_wake.share()
                 defer GuiWakeSlot.release(move tw)
-                let es = ev_ch.sink()
-                defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_bg)
+                let cs = ev_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let ss = ev_ch.sink()
+                defer std.sync.Sink.release(move ss)
+                run_term_streamer(cfg.clone(), term_ch, tw, cs, ss, stop_bg)
             }
 
             let csink = cmd_ch.sink()
@@ -439,7 +441,7 @@ priv fn drain_and_assert_atomic_ready(ev_ch: std.sync.Channel<BackendEvent>) {
     st.bootstrapping = true
     let (saw_snap, saw_clear) = (false, false)
     while ev_ch.try_recv() is .Ok(ev) {
-        apply_backend_event(mut st, ev)
+        apply_backend_event(mut st, move ev)
         if !st.bootstrapping {
             saw_clear = true
             assert st.snap.telemetry.connected && st.snap.telemetry.vm_running && st.snap.telemetry.docker_ready

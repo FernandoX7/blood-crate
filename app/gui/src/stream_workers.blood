@@ -3,6 +3,26 @@ namespace bloodcrate_gui
 
 pub const STRM_TOK_SOCK: u64 = 2u64
 
+pub enum LogWorkerCmd {
+    Start { stream_id: u64, container_id: str },
+    Stop,
+}
+
+pub enum TermWorkerCmd {
+    Open { session_id: u64, target: TerminalTarget, rows: u16, cols: u16 },
+    Input { data: Vec<u8> },
+    Resize { rows: u16, cols: u16 },
+    Close,
+}
+
+pub fn emit_stream_event(
+    stream_sink: std.sync.Sink<BackendEvent>,
+    wake_write_fd: i32,
+    move ev: BackendEvent,
+) needs { bloodcrate_sys_darwin.DarwinNative } {
+    emit_backend_event(stream_sink, wake_write_fd, move ev)
+}
+
 /// Thread-safe, lockdep-clean zero-FD `std.sys.Waker` holder for GUI background workers.
 pub struct GuiWakeSlot {
     priv state: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
@@ -150,7 +170,7 @@ priv fn process_log_bytes(
         demux.feed_into(decoded.view_of(), mut demuxed)
         if !demuxed.is_empty() {
             let text = std.text.from_utf8_lossy(demuxed.view_of())
-            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
+            emit_stream_event(ev_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
                 stream_id: active_stream_id,
                 container_id: active_cid.clone(),
                 reset: false,
@@ -167,7 +187,8 @@ pub fn run_log_streamer(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<LogWorkerCmd>,
     cmd_wake: GuiWakeSlot,
-    ev_sink: std.sync.Sink<BackendEvent>,
+    ctrl_sink: std.sync.Sink<BackendEvent>,
+    stream_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
@@ -200,15 +221,11 @@ pub fn run_log_streamer(
     let pending: Vec<LogWorkerCmd> = []
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let ch_closed = false
-        while true {
-            match cmd_ch.try_recv() {
-                .Ok(c) => pending.push(c.clone()),
-                .Err(.Empty) => break,
-                .Err(.Closed) => { ch_closed = true; break },
-            }
-        }
-        for i in 0u64..pending.len() {
-            match pending[i] {
+        let _ = cmd_ch.drain(mut pending)
+        if cmd_ch.is_closed() { ch_closed = true }
+        let batch = std.mem.replace(mut pending, [])
+        for cmd in move batch {
+            match move cmd {
                 .Stop => {
                     close_stream_sock(mut poller, mut active_fd, mut active_reg)
                     active_stream_id = 0u64
@@ -221,8 +238,8 @@ pub fn run_log_streamer(
                     chunk_dec.reset()
                     demux.reset()
                     active_stream_id = stream_id
-                    active_cid = container_id.clone()
-                    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
+                    active_cid = move container_id
+                    emit_stream_event(stream_sink, cfg.wake_write_fd, BackendEvent.LogChunk {
                         stream_id: active_stream_id,
                         container_id: active_cid.clone(),
                         reset: true,
@@ -237,17 +254,20 @@ pub fn run_log_streamer(
                             if !trailing.is_empty() {
                                 let done = process_log_bytes(
                                     trailing.view_of(), is_chunked, mut chunk_dec, mut demux,
-                                    mut decoded, mut demuxed, active_stream_id, active_cid, cfg, ev_sink,
+                                    mut decoded, mut demuxed, active_stream_id, active_cid, cfg, stream_sink,
                                 )
                                 if done { close_stream_sock(mut poller, mut active_fd, mut active_reg) }
                             }
                         },
-                        .Err(_) => (),
+                        .Err(err) => emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.Toast {
+                            is_err: true,
+                            key: "gui.toast_failed",
+                            detail: err,
+                        }),
                     }
                 },
             }
         }
-        pending.clear()
         if ch_closed || stop_flag.load(std.sync.Ordering.Acquire) { break }
 
         if active_fd < 0i32 {
@@ -302,7 +322,7 @@ pub fn run_log_streamer(
                         active_stream_id,
                         active_cid,
                         cfg,
-                        ev_sink,
+                        stream_sink,
                     )
                     if done { closed = true; break }
                 },

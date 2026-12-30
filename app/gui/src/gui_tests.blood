@@ -165,9 +165,9 @@ test "docker_log_demux_chunk_decoder_and_vt_terminal_encode" {
     let lv = LogViewerState {}
     lv.reset("c1", "web")
     lv.push_chunk("line1\r\npar")
-    assert lv.lines.len() == 1u64 && lv.lines[0u64] == "line1" && lv.partial == "par"
+    assert lv.lines.len() == 1u64 && (lv.line_at(0u64) is .Some(l0) && l0 == "line1") && lv.partial == "par"
     lv.push_chunk("t2\n")
-    assert lv.lines.len() == 2u64 && lv.lines[1u64] == "part2" && lv.partial.is_empty()
+    assert lv.lines.len() == 2u64 && (lv.line_at(1u64) is .Some(l1) && l1 == "part2") && lv.partial.is_empty()
 
     // vt.Terminal feed + keystroke encoding.
     let ts = TerminalSurfaceState.new()
@@ -368,16 +368,20 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             let l_t = fork {
                 let lw = log_wake.share()
                 defer GuiWakeSlot.release(move lw)
-                let es = ev_ch.sink()
-                defer std.sync.Sink.release(move es)
-                run_log_streamer(cfg.clone(), log_ch, lw, es, stop_bg)
+                let cs = ev_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let ss = ev_ch.sink()
+                defer std.sync.Sink.release(move ss)
+                run_log_streamer(cfg.clone(), log_ch, lw, cs, ss, stop_bg)
             }
             let t_t = fork {
                 let tw = term_wake.share()
                 defer GuiWakeSlot.release(move tw)
-                let es = ev_ch.sink()
-                defer std.sync.Sink.release(move es)
-                run_term_streamer(cfg.clone(), term_ch, tw, es, stop_bg)
+                let cs = ev_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let ss = ev_ch.sink()
+                defer std.sync.Sink.release(move ss)
+                run_term_streamer(cfg.clone(), term_ch, tw, cs, ss, stop_bg)
             }
 
             let csink = cmd_ch.sink()
@@ -400,19 +404,18 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             let saw_term = false
             let deadline = std.perf.now_ns() + 4000000000u64
             while std.perf.now_ns() < deadline && !(saw_snap && saw_toast && saw_log && saw_term) {
-                match ev_ch.recv_timeout(100000000u64) {
-                    .Ok(ev) => {
-                        match ev {
-                            .Snapshot(sn) => if sn.telemetry.connected && sn.containers.len() == 1u64 && sn.machines.len() == 1u64 { saw_snap = true },
-                            .Toast { is_err: false, key, .. } => if key == "gui.toast_clipboard_off" { saw_toast = true },
-                            .LogChunk { text, .. } => if text.contains("STREAM_OK_1") { saw_log = true },
-                            .TermChunk { bytes, .. } => if std.text.from_utf8_lossy(bytes.view_of()).contains("WELCOME_PTY") { saw_term = true },
-                            _ => (),
-                        }
-                        apply_backend_event(mut state, ev)
-                    },
-                    .Err(.Timeout) => (),
-                    .Err(.Closed) => break,
+                let r = ev_ch.recv_timeout(100000000u64)
+                if r is .Err(.Closed) { break }
+                let opt = r.ok()
+                if move opt is .Some(ev) {
+                    match ev {
+                        .Snapshot(sn) => if sn.telemetry.connected && sn.containers.len() == 1u64 && sn.machines.len() == 1u64 { saw_snap = true },
+                        .Toast { is_err: false, key, .. } => if key == "gui.toast_clipboard_off" { saw_toast = true },
+                        .LogChunk { text, .. } => if text.contains("STREAM_OK_1") { saw_log = true },
+                        .TermChunk { bytes, .. } => if std.text.from_utf8_lossy(bytes.view_of()).contains("WELCOME_PTY") { saw_term = true },
+                        _ => (),
+                    }
+                    apply_backend_event(mut state, move ev)
                 }
             }
             // Switch active terminal cleanly to ContainerShell (POST /exec -> 101 Upgrade + resize).
@@ -427,17 +430,16 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             let saw_ctr_exec = false
             let dl2 = std.perf.now_ns() + 3000000000u64
             while std.perf.now_ns() < dl2 && !saw_ctr_exec {
-                match ev_ch.recv_timeout(100000000u64) {
-                    .Ok(ev) => {
-                        if ev is .TermChunk { session_id: 2u64, bytes, .. } {
-                            if std.text.from_utf8_lossy(bytes.view_of()).contains("CTR_EXEC_READY") {
-                                saw_ctr_exec = true
-                            }
+                let r = ev_ch.recv_timeout(100000000u64)
+                if r is .Err(.Closed) { break }
+                let opt = r.ok()
+                if move opt is .Some(ev) {
+                    if ev is .TermChunk { session_id: 2u64, bytes, .. } {
+                        if std.text.from_utf8_lossy(bytes.view_of()).contains("CTR_EXEC_READY") {
+                            saw_ctr_exec = true
                         }
-                        apply_backend_event(mut state, ev)
-                    },
-                    .Err(.Timeout) => (),
-                    .Err(.Closed) => break,
+                    }
+                    apply_backend_event(mut state, move ev)
                 }
             }
 
@@ -453,13 +455,14 @@ test "async_backend_actor_streams_snapshots_logs_and_101_terminal_off_ui_thread"
             std.sync.Channel.close(cmd_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
+            std.sync.Channel.close(ev_ch)
             std.tasks.Task.join_ok(move d_t)
             std.tasks.Task.join_ok(move l_t)
             std.tasks.Task.join_ok(move t_t)
             std.tasks.Task.join_ok(move srv_t)
 
             assert saw_snap && saw_toast && saw_log && saw_term && saw_ctr_exec
-            assert state.logs.lines.len() >= 1u64 && state.logs.lines[0u64] == "STREAM_OK_1"
+            assert state.logs.lines.len() >= 1u64 && (state.logs.line_at(0u64) is .Some(l0) && l0 == "STREAM_OK_1")
             assert state.term_state.term.row_text(0u64).trim() == "CTR_EXEC_READY"
         }
     }
@@ -469,14 +472,7 @@ test "snapshot_visually_eq throttles cosmetic relative-time ticks but never hide
     let a = DashboardSnapshot {}
     a.telemetry.connected = true
     a.telemetry.vm_uptime_ms = 1000u64
-    a.containers.push(ContainerItem {
-        id: "abcdef123456",
-        short_id: "abcdef123456",
-        name: "web",
-        image: "alpine",
-        state: "running",
-        status: "Up 10 seconds",
-    })
+    a.containers.push(ContainerItem { id: "abcdef123456", short_id: "abcdef123456", name: "web", image: "alpine", state: "running", status: "Up 10 seconds" })
     let b = a.clone()
     b.telemetry.vm_uptime_ms = 2500u64
     b.containers[0u64].status = "Up 12 seconds"

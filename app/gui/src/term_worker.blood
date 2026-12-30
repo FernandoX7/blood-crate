@@ -51,13 +51,16 @@ priv fn open_container_exec_stream(
     Result<(GuiStreamConn, str), str>.Ok((move sc, exec_id))
 }
 
+priv const MAX_TERM_TX_BYTES: u64 = 262144u64
+
 /// Dedicated persistent-`Poller` worker driving interactive VM, Linux machine, and
 /// Docker container PTY sessions over `101 Switching Protocols` with zero-FD `std.sys.Waker`.
 pub fn run_term_streamer(
     cfg: BackendConfig,
     cmd_ch: std.sync.Channel<TermWorkerCmd>,
     cmd_wake: GuiWakeSlot,
-    ev_sink: std.sync.Sink<BackendEvent>,
+    ctrl_sink: std.sync.Sink<BackendEvent>,
+    stream_sink: std.sync.Sink<BackendEvent>,
     stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
@@ -89,15 +92,11 @@ pub fn run_term_streamer(
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let ch_closed = false
         let pending_resize = Option<(u16, u16)>.None
-        while true {
-            match cmd_ch.try_recv() {
-                .Ok(c) => pending.push(c.clone()),
-                .Err(.Empty) => break,
-                .Err(.Closed) => { ch_closed = true; break },
-            }
-        }
-        for i in 0u64..pending.len() {
-            match pending[i].clone() {
+        let _ = cmd_ch.drain(mut pending)
+        if cmd_ch.is_closed() { ch_closed = true }
+        let batch = std.mem.replace(mut pending, [])
+        for cmd in move batch {
+            match move cmd {
                     .Close => {
                         pending_resize = Option<(u16, u16)>.None
                         close_stream_sock(mut poller, mut active_fd, mut active_reg)
@@ -105,7 +104,7 @@ pub fn run_term_streamer(
                         active_exec_id = ""
                         let closed_sid = active_session_id
                         active_session_id = 0u64
-                        emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                        emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
                             session_id: closed_sid,
                             open: false,
                             connected: false,
@@ -113,11 +112,14 @@ pub fn run_term_streamer(
                         })
                     },
                     .Input { data } => {
-                        if active_fd >= 0i32 && !data.is_empty() {
+                        if active_fd >= 0i32 && !data.is_empty() && tx_buf.len() < MAX_TERM_TX_BYTES {
+                            let room = MAX_TERM_TX_BYTES - tx_buf.len()
+                            let take = if data.len() > room { room } else { data.len() }
+                            let slice = data.view_of()[0u64..take]
                             if framed_bsh {
-                                bloodcrate_wire.encode_shell_data(data.view_of(), mut tx_buf)
+                                bloodcrate_wire.encode_shell_data(slice, mut tx_buf)
                             } else {
-                                tx_buf.push_bytes(data.view_of())
+                                tx_buf.push_bytes(slice)
                             }
                         }
                     },
@@ -165,31 +167,37 @@ pub fn run_term_streamer(
                                     tx_buf.push_str(bloodcrate_wire.SHELL_FRAME_MAGIC)
                                     bloodcrate_wire.encode_shell_resize(rows, cols, mut tx_buf)
                                 }
-                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                                emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
                                     session_id: active_session_id,
                                     open: true,
                                     connected: true,
                                     label: active_label.clone(),
                                 })
-                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
+                                emit_stream_event(stream_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
                                     session_id: active_session_id,
                                     reset: true,
                                     bytes: move trailing,
                                 })
                             },
-                            .Err(_) => {
-                                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+                            .Err(err) => {
+                                emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
                                     session_id: active_session_id,
                                     open: true,
                                     connected: false,
                                     label: active_label.clone(),
                                 })
+                                if err != "none" {
+                                    emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.Toast {
+                                        is_err: true,
+                                        key: "gui.toast_failed",
+                                        detail: err,
+                                    })
+                                }
                             },
                         }
                     },
             }
         }
-        pending.clear()
         if ch_closed || stop_flag.load(std.sync.Ordering.Acquire) { break }
 
         if pending_resize is .Some((rz_rows, rz_cols)) {
@@ -216,7 +224,7 @@ pub fn run_term_streamer(
         let mode = if !tx_buf.is_empty() { StreamWant.ReadWrite } else { StreamWant.Read }
         if !sync_stream_fd_interest(mut poller, active_fd, STRM_TOK_SOCK, mut active_reg, mode) {
             close_stream_sock(mut poller, mut active_fd, mut active_reg)
-            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+            emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
                 session_id: active_session_id,
                 open: true,
                 connected: false,
@@ -284,7 +292,7 @@ pub fn run_term_streamer(
             if !rx_buf.is_empty() {
                 let out = std.bytes.Bytes.with_capacity(rx_buf.len())
                 out.push_bytes(rx_buf.view_of())
-                emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
+                emit_stream_event(stream_sink, cfg.wake_write_fd, BackendEvent.TermChunk {
                     session_id: active_session_id,
                     reset: false,
                     bytes: std.bytes.Bytes.into_vec(move out),
@@ -296,7 +304,7 @@ pub fn run_term_streamer(
             close_stream_sock(mut poller, mut active_fd, mut active_reg)
             tx_buf.clear()
             active_exec_id = ""
-            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
+            emit_backend_event(ctrl_sink, cfg.wake_write_fd, BackendEvent.TermStatus {
                 session_id: active_session_id,
                 open: true,
                 connected: false,

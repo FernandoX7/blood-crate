@@ -7,8 +7,12 @@ priv const MAX_LOG_PARTIAL_BYTES: u64 = 4096u64
 pub struct LogViewerState {
     pub container_id: str = "",
     pub container_name: str = "",
-    pub lines: Vec<str> = [],
+    pub lines: std.VecDeque<str> = std.VecDeque.new<str>(),
     pub partial: str = "",
+}
+
+pub fn LogViewerState.line_at(lv: LogViewerState, idx: u64) -> Option<view str> from { lv } {
+    lv.lines.get(idx)
 }
 
 pub fn LogViewerState.reset(mut lv: LogViewerState, cid: str, name: str) {
@@ -22,34 +26,28 @@ pub fn LogViewerState.push_chunk(mut lv: LogViewerState, text: str) {
     if text.is_empty() { return }
     let combined = "${lv.partial}$text"
     lv.partial = ""
+    let raw: [u8] = combined
     let start: u64 = 0u64
-    let n = combined.len()
+    let n = raw.len()
     for i in 0u64..n {
-        if combined.byte(i) == 10u8 {
-            let end = if i > start && combined.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
-            lv.lines.push(combined[start..end].clone())
+        if raw[i] == 10u8 {
+            let end = if i > start && raw[i - 1u64] == 13u8 { i - 1u64 } else { i }
+            let seg = combined[start..end].clone()
+            lv.lines.push_back(std.text.escape_term_hazards(seg))
             start = i + 1u64
         }
     }
     if start < n {
         let rem = n - start
         if rem > MAX_LOG_PARTIAL_BYTES {
-            let keep_start = n - MAX_LOG_PARTIAL_BYTES
-            while keep_start < n && (combined.byte(keep_start) & 0xC0u8) == 0x80u8 {
-                keep_start = keep_start + 1u64
-            }
+            let keep_start = std.text.floor_char_boundary(combined, n - MAX_LOG_PARTIAL_BYTES)
             lv.partial = combined[keep_start..n].clone()
         } else {
             lv.partial = combined[start..n].clone()
         }
     }
-    if lv.lines.len() > MAX_LOG_LINES {
-        let drop_n = lv.lines.len() - MAX_LOG_LINES
-        let kept: Vec<str> = Vec.with_capacity<str>(MAX_LOG_LINES)
-        for i in drop_n..lv.lines.len() {
-            kept.push(lv.lines[i].clone())
-        }
-        lv.lines = move kept
+    while lv.lines.len() > MAX_LOG_LINES {
+        let _ = lv.lines.pop_front()
     }
 }
 
@@ -149,10 +147,12 @@ pub fn draw_log_viewer_pane(
                 v.text("empty", l10n.t(locale, "gui.logs_empty"), muted_st)
             } else {
                 for i in 0u64..lv.lines.len() {
-                    v.item_styled(i, lv.lines[i], row_st)
+                    if lv.line_at(i) is .Some(line) {
+                        v.item_styled(i, line, row_st)
+                    }
                 }
                 if !lv.partial.is_empty() {
-                    v.item_styled(lv.lines.len(), lv.partial, row_st)
+                    v.item_styled(lv.lines.len(), std.text.escape_term_hazards(lv.partial), row_st)
                 }
             }
         }

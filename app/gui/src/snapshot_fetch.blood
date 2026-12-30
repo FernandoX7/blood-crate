@@ -44,6 +44,33 @@ pub struct SnapshotDiffOpts {
     pub include_status_text: bool = false,
 }
 
+priv fn telemetry_core_eq(a: RuntimeTelemetry, b: RuntimeTelemetry) -> bool {
+    a.connected == b.connected
+        && a.version == b.version
+        && a.daemon_pid == b.daemon_pid
+        && a.vm_running == b.vm_running
+        && a.vm_pid == b.vm_pid
+        && a.cpus == b.cpus
+        && a.memory_mib == b.memory_mib
+        && a.balloon_min_mib == b.balloon_min_mib
+        && a.balloon_target_mib == b.balloon_target_mib
+        && a.guest_mem_total_mib == b.guest_mem_total_mib
+        && a.host_mem_pressure == b.host_mem_pressure
+        && a.docker_ready == b.docker_ready
+        && a.rosetta_enabled == b.rosetta_enabled
+        && a.rosetta_configured == b.rosetta_configured
+        && a.rosetta_restart_required == b.rosetta_restart_required
+        && a.clipboard_enabled == b.clipboard_enabled
+        && a.ssh_agent_configured == b.ssh_agent_configured
+        && a.guest_ip == b.guest_ip
+        && a.docker_sock == b.docker_sock
+        && a.dns_port == b.dns_port
+        && a.dns_domain == b.dns_domain
+        && a.forwarded_ports_count == b.forwarded_ports_count
+        && a.dns_resolver_installed == b.dns_resolver_installed
+        && a.ssh_config_installed == b.ssh_config_installed
+}
+
 /// Compares two snapshots for visually rendered changes, ignoring monotonic `vm_uptime_ms`,
 /// sub-4 MiB guest `/proc/meminfo` jitter (and guest-mem fields while outside Settings),
 /// and optionally relative-time-only `ContainerItem.status` ticks (`Up 12 seconds`) so
@@ -53,19 +80,7 @@ pub fn snapshot_visually_eq(
     b: DashboardSnapshot,
     opts: SnapshotDiffOpts,
 ) -> bool {
-    let ta = RuntimeTelemetry {
-        vm_uptime_ms: 0u64,
-        guest_mem_available_mib: 0u64,
-        guest_mem_cached_mib: 0u64,
-        ..a.telemetry.clone()
-    }
-    let tb = RuntimeTelemetry {
-        vm_uptime_ms: 0u64,
-        guest_mem_available_mib: 0u64,
-        guest_mem_cached_mib: 0u64,
-        ..b.telemetry.clone()
-    }
-    if ta != tb {
+    if !telemetry_core_eq(a.telemetry, b.telemetry) {
         return false
     }
     if opts.on_settings_tab {
@@ -175,7 +190,11 @@ pub fn fetch_dashboard_snapshot_tracked(
 } {
     let snap = DashboardSnapshot { fetched_unix: wall_unix_s() }
     let dns_installed = file_exists_quiet_snap(bloodcrate_core.DEFAULT_RESOLVER_PATH)
-    let ssh_installed = check_ssh_config_installed_snap(cfg.root_dir, cfg.home_dir)
+    let ssh_installed = if include_storage_assets || !prev.telemetry.connected {
+        check_ssh_config_installed_snap(cfg.root_dir, cfg.home_dir)
+    } else {
+        prev.telemetry.ssh_config_installed
+    }
     snap.telemetry.docker_sock = cfg.docker_sock.clone()
     snap.telemetry.dns_resolver_installed = dns_installed
     snap.telemetry.ssh_config_installed = ssh_installed
