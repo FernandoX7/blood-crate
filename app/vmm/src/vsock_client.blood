@@ -226,3 +226,31 @@ pub fn VsockClient.call(
     }
     fail RpcError { message: "vsock loop exited" }
 }
+
+/// Verifies a connected Unix-domain control socket peer matches `expected_uid`, returning
+/// the kernel-reported `std.os.UnixPeer` (including macOS `LOCAL_PEERPID`) on success or a
+/// fail-closed diagnostic string naming peer UID and PID on mismatch.
+pub fn verify_unix_peer_uid_against(
+    fd: std.os.Fd,
+    expected_uid: u32,
+) -> Result<std.os.UnixPeer, str> needs { std.sys.Unix } {
+    let peer = try { std.sys.Unix.peer(fd)? } catch {
+        std.sys.IoError { .. } => return Result<std.os.UnixPeer, str>.Err("peer_cred_unavailable")
+    }
+    if peer.uid() != expected_uid {
+        let pid_s = match peer.pid() {
+            .Some(p) => "$p",
+            .None => "unknown",
+        }
+        return Result<std.os.UnixPeer, str>.Err("uid_mismatch uid=${peer.uid()} expected=$expected_uid pid=$pid_s")
+    }
+    Result<std.os.UnixPeer, str>.Ok(peer)
+}
+
+/// Fail-closed credential check ensuring a VMM control-socket peer belongs to the current effective UID.
+pub fn verify_control_peer_uid(fd: std.os.Fd) -> Result<std.os.UnixPeer, str> needs { std.sys.Unix } {
+    let .Some(my_uid) = std.os.current_euid() else {
+        return Result<std.os.UnixPeer, str>.Err("euid_unavailable")
+    }
+    verify_unix_peer_uid_against(fd, my_uid)
+}

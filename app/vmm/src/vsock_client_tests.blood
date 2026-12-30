@@ -213,3 +213,39 @@ test "vsock_client_returns_buffered_ack_on_immediate_peer_close" {
         }
     }
 }
+
+test "vmm_control_peer_verification_reports_local_peerpid_and_rejects_uid_mismatch" {
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let .Some(my_uid) = std.os.current_euid() else {
+            assert false
+            return
+        }
+        let my_pid = bloodcrate_sys_darwin.current_pid()
+        assert my_pid > 0i32
+
+        let (a_fd, b_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move a_fd)
+        defer std.sys.Net.close_quiet(move b_fd)
+
+        match verify_control_peer_uid(a_fd) {
+            .Ok(peer) => {
+                assert peer.uid() == my_uid
+                if std.os.macos() {
+                    assert peer.pid() == Option<i32>.Some(my_pid)
+                }
+            },
+            .Err(_) => assert false,
+        }
+
+        let wrong_uid = if my_uid == 0u32 { 65534u32 } else { 0u32 }
+        match verify_unix_peer_uid_against(a_fd, wrong_uid) {
+            .Ok(_) => assert false,
+            .Err(reason) => {
+                assert reason.contains("uid_mismatch")
+                if std.os.macos() {
+                    assert reason.contains("pid=$my_pid")
+                }
+            },
+        }
+    }
+}

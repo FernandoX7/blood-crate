@@ -303,8 +303,12 @@ priv fn handle_control_client(
     boot_ns: u64,
     log_raw: i32,
     echo_stdout: bool,
-) -> bool needs { std.sys.Poll, std.sys.Stdio, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
+) -> bool needs { std.sys.Unix, std.sys.Poll, std.sys.Stdio, bloodcrate_vz_mac.VzNative, bloodcrate_sys_darwin.DarwinNative } {
     defer bloodcrate_sys_darwin.close_owned_fd(move client)
+    if verify_control_peer_uid(client) is .Err(reason) {
+        print_line("vmm: rejected control peer: $reason")
+        return false
+    }
     let .Some(cmd) = read_one_vmm_command(client, 3000u64) else {
         return false
     }
