@@ -13,6 +13,29 @@ int64_t bc_darwin_phys_footprint(int32_t pid) {
     return -ENOSYS;
 }
 
+int32_t bc_darwin_pid_metrics(
+    int32_t pid,
+    uint64_t *cpu_ns_out,
+    uint64_t *disk_read_out,
+    uint64_t *disk_write_out,
+    uint64_t *phys_footprint_out
+) {
+    (void)pid;
+    if (cpu_ns_out != NULL) {
+        *cpu_ns_out = 0;
+    }
+    if (disk_read_out != NULL) {
+        *disk_read_out = 0;
+    }
+    if (disk_write_out != NULL) {
+        *disk_write_out = 0;
+    }
+    if (phys_footprint_out != NULL) {
+        *phys_footprint_out = 0;
+    }
+    return -ENOSYS;
+}
+
 void bc_darwin_relieve_malloc_pressure(void) {
 }
 

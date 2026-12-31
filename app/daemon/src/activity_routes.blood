@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub const RT_CONTAINERS_STATS: u32 = 58u32
+pub const RT_V_CONTAINERS_STATS: u32 = 59u32
+pub const RT_BC_ACTIVITY: u32 = 109u32
+pub const RT_BC_BUILDS_LIST: u32 = 110u32
+pub const RT_BC_BUILD_LOGS: u32 = 111u32
+
+pub fn is_stats_pipe_route(route_id: u32) -> bool {
+    route_id == RT_CONTAINERS_STATS || route_id == RT_V_CONTAINERS_STATS
+}
+
+pub fn is_phase14_control_route(route_id: u32) -> bool {
+    route_id == RT_BC_ACTIVITY || route_id == RT_BC_BUILDS_LIST || route_id == RT_BC_BUILD_LOGS
+}
+
+pub fn register_phase14_routes(
+    mut b: http.RouterBuilder,
+    wp: http.RoutePolicy,
+    sp: http.RoutePolicy,
+) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/containers/{id}/stats", RT_CONTAINERS_STATS, sp)?
+    b.add(http.Method.Get, "/{ver}/containers/{id}/stats", RT_V_CONTAINERS_STATS, sp)?
+    b.add(http.Method.Get, "/_bloodcrate/activity", RT_BC_ACTIVITY, wp)?
+    b.add(http.Method.Get, "/_bloodcrate/builds", RT_BC_BUILDS_LIST, wp)?
+    b.add(http.Method.Get, "/_bloodcrate/builds/{id}/logs", RT_BC_BUILD_LOGS, wp)?
+}
+
+pub fn encode_activity_json(
+    sample_ns: u64,
+    vm_info: DaemonStatusInfo,
+    vm_pm: bloodcrate_sys_darwin.PidMetrics,
+    machines: [MachineActivityItem],
+) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("sample_ns", sample_ns)
+    w.key("docker_vm")
+    w.begin_object()
+    w.field_bool("running", vm_info.vm_running)
+    w.field_u64("pid", vm_info.vm_pid.to_u64())
+    w.field_u64("cpus", vm_info.cpus.to_u64())
+    w.field_u64("memory_mib", vm_info.memory_mib)
+    w.field_u64("balloon_target_mib", vm_info.balloon_target_mib)
+    w.field_u64("guest_mem_total_mib", vm_info.guest_mem_total_mib)
+    w.field_u64("guest_mem_available_mib", vm_info.guest_mem_available_mib)
+    w.field_u64("guest_mem_cached_mib", vm_info.guest_mem_cached_mib)
+    w.field_u64("cpu_time_ns", vm_pm.cpu_time_ns)
+    w.field_u64("disk_read_bytes", vm_pm.disk_read_bytes)
+    w.field_u64("disk_write_bytes", vm_pm.disk_write_bytes)
+    w.field_u64("host_footprint_bytes", vm_pm.phys_footprint_bytes)
+    w.end_object()
+    w.key("machines")
+    w.begin_array()
+    for m in machines {
+        w.begin_object()
+        w.field_str("name", m.name)
+        w.field_str("distro", m.distro)
+        w.field_bool("running", m.running)
+        w.field_u64("pid", m.pid.to_u64())
+        w.field_u64("cpus", m.cpus.to_u64())
+        w.field_u64("memory_mib", m.memory_mib)
+        w.field_u64("balloon_target_mib", m.balloon_target_mib)
+        w.field_u64("guest_mem_total_mib", m.guest_mem_total_mib)
+        w.field_u64("guest_mem_available_mib", m.guest_mem_available_mib)
+        w.field_u64("guest_mem_cached_mib", m.guest_mem_cached_mib)
+        w.field_u64("cpu_time_ns", m.cpu_time_ns)
+        w.field_u64("disk_read_bytes", m.disk_read_bytes)
+        w.field_u64("disk_write_bytes", m.disk_write_bytes)
+        w.field_u64("host_footprint_bytes", m.host_footprint_bytes)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+priv fn handle_activity_route(
+    sup: VmmClient,
+    machines: MachineClient,
+) -> http.Outcome needs { std.sys.Net } {
+    let (vm_info, vm_pm, m_items): (DaemonStatusInfo, bloodcrate_sys_darwin.PidMetrics, Vec<MachineActivityItem>) =
+        match machines.call(MachineActorOp.ActivitySnapshot, 3000000000u64) {
+            .Activity { vm_info, vm_pm, items } => (move vm_info, vm_pm, move items),
+            _ => (sup.status(), bloodcrate_sys_darwin.PidMetrics {}, []),
+        }
+    let payload = encode_activity_json(std.perf.now_ns(), vm_info, vm_pm, m_items.view_of())
+    http.Outcome.Reply(http.Response.bytes(200u16, move payload).with_content_type("application/json"))
+}
+
+pub fn handle_phase14_control_route(
+    route_id: u32,
+    req: http.Request,
+    sup: VmmClient,
+    machines: MachineClient,
+    l10n: DaemonL10n,
+) -> http.Outcome needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+} {
+    if route_id == RT_BC_ACTIVITY {
+        return handle_activity_route(sup, machines)
+    }
+    handle_builds_control_route(route_id, req, sup, l10n)
+}

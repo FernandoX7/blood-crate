@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <malloc/malloc.h>
 #include <poll.h>
 #include <signal.h>
@@ -29,6 +30,54 @@ int64_t bc_darwin_phys_footprint(int32_t pid) {
         return -(int64_t)errno;
     }
     return (int64_t)ri.ri_phys_footprint;
+}
+
+int32_t bc_darwin_pid_metrics(
+    int32_t pid,
+    uint64_t *cpu_ns_out,
+    uint64_t *disk_read_out,
+    uint64_t *disk_write_out,
+    uint64_t *phys_footprint_out
+) {
+    if (cpu_ns_out != NULL) {
+        *cpu_ns_out = 0;
+    }
+    if (disk_read_out != NULL) {
+        *disk_read_out = 0;
+    }
+    if (disk_write_out != NULL) {
+        *disk_write_out = 0;
+    }
+    if (phys_footprint_out != NULL) {
+        *phys_footprint_out = 0;
+    }
+    pid_t target = (pid <= 0) ? getpid() : (pid_t)pid;
+    struct rusage_info_v4 ri;
+    if (proc_pid_rusage(target, RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) {
+        return -errno;
+    }
+    mach_timebase_info_data_t tb;
+    memset(&tb, 0, sizeof(tb));
+    if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.denom == 0) {
+        tb.numer = 1;
+        tb.denom = 1;
+    }
+    uint64_t ticks = ri.ri_user_time + ri.ri_system_time;
+    __uint128_t scaled = ((__uint128_t)ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom;
+    uint64_t cpu_ns = (scaled > ( __uint128_t)UINT64_MAX) ? UINT64_MAX : (uint64_t)scaled;
+    if (cpu_ns_out != NULL) {
+        *cpu_ns_out = cpu_ns;
+    }
+    if (disk_read_out != NULL) {
+        *disk_read_out = ri.ri_diskio_bytesread;
+    }
+    if (disk_write_out != NULL) {
+        *disk_write_out = ri.ri_diskio_byteswritten;
+    }
+    if (phys_footprint_out != NULL) {
+        *phys_footprint_out = ri.ri_phys_footprint;
+    }
+    return 0;
 }
 
 void bc_darwin_relieve_malloc_pressure(void) {

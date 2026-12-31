@@ -349,6 +349,50 @@ priv fn run_df_op(
     }
 }
 
+priv fn run_activity_snapshot_op(
+    root_dir: str,
+    vmm_cli: VmmClient,
+    running: [ManagedMachine],
+) -> MachineActorReply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let vm_info = vmm_cli.status()
+    let vm_pm = if vm_info.vm_running && vm_info.vm_pid > 0u32 {
+        bloodcrate_sys_darwin.sample_pid_metrics(vm_info.vm_pid.to_i32()) ?? bloodcrate_sys_darwin.PidMetrics {}
+    } else {
+        bloodcrate_sys_darwin.PidMetrics {}
+    }
+    let items: Vec<MachineActivityItem> = []
+    for i in 0u64..running.len() {
+        let mname = running[i].name.clone()
+        let st = running[i].sup.status()
+        let distro = match read_machine_meta(root_dir, mname) {
+            .Some(meta) => meta.distro,
+            .None => "linux",
+        }
+        let pm = if st.vm_pid > 0u32 {
+            bloodcrate_sys_darwin.sample_pid_metrics(st.vm_pid.to_i32()) ?? bloodcrate_sys_darwin.PidMetrics {}
+        } else {
+            bloodcrate_sys_darwin.PidMetrics {}
+        }
+        items.push(MachineActivityItem {
+            name: mname,
+            distro,
+            running: st.vm_running,
+            pid: st.vm_pid,
+            cpus: st.cpus,
+            memory_mib: st.memory_mib,
+            balloon_target_mib: st.balloon_target_mib,
+            guest_mem_total_mib: st.guest_mem_total_mib,
+            guest_mem_available_mib: st.guest_mem_available_mib,
+            guest_mem_cached_mib: st.guest_mem_cached_mib,
+            cpu_time_ns: pm.cpu_time_ns,
+            disk_read_bytes: pm.disk_read_bytes,
+            disk_write_bytes: pm.disk_write_bytes,
+            host_footprint_bytes: pm.phys_footprint_bytes,
+        })
+    }
+    MachineActorReply.Activity { vm_info, vm_pm, items: move items }
+}
+
 priv fn dispatch_machine_op(
     move op: MachineActorOp,
     cfg: MachineActorConfig,
@@ -392,6 +436,7 @@ priv fn dispatch_machine_op(
         .ConnectVsock { name, port } => run_connect_vsock_op(cfg, name, port, mut running, machines_cli, dns_store),
         .Compact { target } => run_compact_op(cfg, target, vmm_cli, running.view_of()),
         .Df => run_df_op(cfg, vmm_cli, running.view_of()),
+        .ActivitySnapshot => run_activity_snapshot_op(cfg.root_dir, vmm_cli, running.view_of()),
         .SyncClockAll => {
             for i in 0u64..running.len() { sync_guest_clock_on_sup(running[i].sup) }
             MachineActorReply.Ok

@@ -56,6 +56,9 @@ pub enum GuiTab {
     Containers,
     Machines,
     Storage,
+    Networks,
+    Builds,
+    Activity,
     Settings,
 }
 
@@ -96,6 +99,7 @@ pub enum ContextMenuTarget {
     Machine { name: str, dns_host: str, running: bool },
     Image { id: str, repo_tag: str, short_id: str },
     Volume { name: str },
+    Network { id: str, name: str, subnet: str, short_id: str, builtin: bool },
     Snapshot { machine_name: str, snapshot_name: str, machine_running: bool },
     LogsDrawer,
     StorageDisk { path: str, fallback_dir: str },
@@ -107,6 +111,7 @@ pub enum ConfirmDeleteTarget {
     Machine { name: str },
     Image { id: str, repo_tag: str },
     Volume { name: str },
+    Network { id: str, name: str },
     Snapshot { machine_name: str, snapshot_name: str },
 }
 
@@ -121,6 +126,7 @@ pub struct ContainerItem {
     pub dns_host: str = "",
     pub ports_text: str = "",
     pub created_unix: u64 = 0u64,
+    pub network_ids: Vec<str> = [],
 }
 
 @derive(std.Eq, std.Show)
@@ -244,6 +250,11 @@ pub enum BackendCmd {
     MachineSnapshotDelete { name: str, snapshot: str },
     ImageDelete { id: str },
     VolumeDelete { name: str },
+    FetchNetworks,
+    InspectNetwork { request_id: u64, id: str },
+    NetworkDelete { id: str, name: str },
+    FetchBuilds,
+    FetchBuildLogs { id: str, builder: str },
     InspectContainer { request_id: u64, id: str, domain: str },
     InspectImage { request_id: u64, id: str },
     InspectVolume { request_id: u64, name: str },
@@ -272,6 +283,11 @@ pub enum BackendEvent {
     InspectContainerReady { request_id: u64, result: Result<ContainerInspectData, str> },
     InspectImageReady { request_id: u64, result: Result<ImageInspectData, str> },
     InspectVolumeReady { request_id: u64, result: Result<VolumeInspectData, str> },
+    InspectNetworkReady { request_id: u64, result: Result<NetworkInspectData, str> },
+    NetworksReady { items: Vec<NetworkItem> },
+    BuildsReady { available: bool, items: Vec<BuildRecordItem> },
+    BuildLogsReady { detail: BuildLogDetail },
+    ActivityTick(ActivitySnapshot),
     ImageExportDone { ok: bool, label: str, path: str, bytes: u64, err_detail: str },
     VolumeCloned { ok: bool, source: str, target: str, err_detail: str },
     VolumeExportDone { ok: bool, name: str, path: str, bytes: u64, err_detail: str },
@@ -309,6 +325,14 @@ pub enum GuiMsg {
     OpenContainerInspector(str),
     OpenImageInspector(str),
     OpenVolumeInspector(str),
+    OpenNetworkInspector(str),
+    ActivitySort(ActivitySortCol),
+    SelectNetwork(str),
+    NetworkSearchInput(str),
+    NetworkSearchClear,
+    BuildSearchInput(str),
+    BuildSearchClear,
+    ToggleBuildLogs { id: str, builder: str },
     InspectSelectedResource,
     RefreshInspector,
     CloseInspector,

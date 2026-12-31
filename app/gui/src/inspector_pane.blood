@@ -199,6 +199,7 @@ pub fn draw_inspector_drawer_overlay(
         .Container => ("shippingbox.fill", l10n.t(loc, "gui.inspector_title_container")),
         .Image => ("square.stack.3d.up", l10n.t(loc, "gui.inspector_title_image")),
         .Volume => ("externaldrive", l10n.t(loc, "gui.inspector_title_volume")),
+        .Network => ("network", l10n.t(loc, "gui.inspector_title_network")),
         .None => return,
     }
     let sub_title = std.text.escape_term_hazards(state.inspector.target_title)
@@ -318,6 +319,7 @@ pub fn draw_inspector_drawer_overlay(
                         .Container(c) => draw_container_inspector_body(mut v, c, state.snap.fetched_unix, pal, mode, loc, l10n, mut cursor),
                         .Image(img) => draw_image_inspector_body(mut v, img, state, pal, mut cursor),
                         .Volume(vol) => draw_volume_inspector_body(mut v, vol, state, pal, mut cursor),
+                        .Network(net) => draw_network_inspector_body(mut v, net, state.snap.fetched_unix, pal, mode, loc, l10n, mut cursor),
                     }
                 }
             }

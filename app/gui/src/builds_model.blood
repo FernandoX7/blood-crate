@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub const QUICKSTART_BUILDX_CMD: str = "docker buildx build ."
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BuildStatus {
+    Succeeded,
+    Running,
+    Failed,
+    Canceled,
+}
+
+@derive(std.Eq)
+pub struct BuildRecordItem {
+    pub id: str = "",
+    pub ref_full: str = "",
+    pub builder: str = "",
+    pub name: str = "",
+    pub status: BuildStatus = BuildStatus.Succeeded,
+    pub created_at: str = "",
+    pub created_unix: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
+    pub total_steps: u64 = 0u64,
+    pub completed_steps: u64 = 0u64,
+    pub cached_steps: u64 = 0u64,
+}
+
+@derive(std.Eq)
+pub struct BuildLogDetail {
+    pub id: str = "",
+    pub loading: bool = false,
+    pub loaded: bool = false,
+    pub context: str = "",
+    pub dockerfile: str = "",
+    pub target: str = "",
+    pub error_message: str = "",
+    pub duration_ms: u64 = 0u64,
+    pub lines: Vec<str> = [],
+}
+
+pub struct BuildsState {
+    pub available: bool = true,
+    pub loaded: bool = false,
+    pub items: Vec<BuildRecordItem> = [],
+    pub search: str = "",
+    pub expanded_id: str = "",
+    pub detail: BuildLogDetail = BuildLogDetail {},
+}
+
+pub fn parse_build_status(raw: str) -> BuildStatus {
+    let s = raw.trim()
+    if s == "succeeded" || s == "Succeeded" || s == "completed" || s == "Completed" {
+        BuildStatus.Succeeded
+    } else if s == "running" || s == "Running" || s == "in_progress" {
+        BuildStatus.Running
+    } else if s == "canceled" || s == "Canceled" || s == "cancelled" || s == "Cancelled" {
+        BuildStatus.Canceled
+    } else {
+        BuildStatus.Failed
+    }
+}
+
+pub fn build_cache_hit_pct(cached: u64, total: u64) -> u64 {
+    if total == 0u64 || cached == 0u64 {
+        return 0u64
+    }
+    let capped = if cached > total { total } else { cached }
+    let pct = ((capped.to_f64() * 100.0) / total.to_f64() + 0.5).to_u64()
+    if pct > 100u64 { 100u64 } else { pct }
+}
+
+pub fn format_build_duration(
+    duration_ms: u64,
+    status: BuildStatus,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    if status == BuildStatus.Running && duration_ms == 0u64 {
+        return l10n.t(loc, "gui.builds_duration_in_progress")
+    }
+    if duration_ms < 100u64 {
+        return l10n.t(loc, "gui.builds_duration_subsecond")
+    }
+    if duration_ms < 60000u64 {
+        let tenths = (duration_ms + 50u64) / 100u64
+        let sec = tenths / 10u64
+        let dec = tenths % 10u64
+        return "${sec}.${dec}s"
+    }
+    let total_s = (duration_ms + 500u64) / 1000u64
+    let mins = total_s / 60u64
+    let rem_s = total_s % 60u64
+    "${mins}m ${rem_s}s"
+}
+
+pub fn build_display_title(b: BuildRecordItem) -> str {
+    let clean = b.name.trim()
+    if !clean.is_empty() { clean } else { short_hex_id(b.id) }
+}
+
+/// Parses daemon `GET /_bloodcrate/builds` JSON into `(available, records)`.
+pub fn parse_builds_list_json(body: [u8]) -> (bool, Vec<BuildRecordItem>) {
+    if body.is_empty() { return (false, []) }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object { return (false, []) }
+        let available = cur.bool_or("available", true)?
+        let items: Vec<BuildRecordItem> = []
+        if cur.opt_field("builds")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while items.len() < 100u64 {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? != std.json.Kind.Object { continue }
+                    let id = std.text.escape_term_hazards(el.str_or("id", "")?)
+                    if id.is_empty() { continue }
+                    let total_steps = el.u64_or("total_steps", 0u64)?
+                    let completed_steps = el.u64_or("completed_steps", 0u64)?
+                    let cached_steps = el.u64_or("cached_steps", 0u64)?
+                    let safe_done = if total_steps > 0u64 && completed_steps > total_steps { total_steps } else { completed_steps }
+                    let safe_cached = if total_steps > 0u64 && cached_steps > total_steps { total_steps } else { cached_steps }
+                    let created_at = std.text.escape_term_hazards(el.str_or("created_at", "")?)
+                    let created_unix_raw = el.u64_or("created_unix", 0u64)?
+                    let created_unix = if created_unix_raw > 0u64 { created_unix_raw } else { parse_rfc3339_unix_s(created_at) }
+                    items.push(BuildRecordItem {
+                        id,
+                        ref_full: std.text.escape_term_hazards(el.str_or("ref", "")?),
+                        builder: std.text.escape_term_hazards(el.str_or("builder", "")?),
+                        name: std.text.escape_term_hazards(el.str_or("name", "")?),
+                        status: parse_build_status(el.str_or("status", "")?),
+                        created_at,
+                        created_unix,
+                        duration_ms: el.u64_or("duration_ms", 0u64)?,
+                        total_steps,
+                        completed_steps: safe_done,
+                        cached_steps: safe_cached,
+                    })
+                }
+            }
+        }
+        (available, move items)
+    } catch {
+        std.json.Bad { .. } => (false, []),
+    }
+}
+
+/// Parses daemon `GET /_bloodcrate/builds/{id}/logs` JSON into sanitized `BuildLogDetail`.
+pub fn parse_build_logs_json(body: [u8]) -> Option<BuildLogDetail> {
+    if body.is_empty() { return Option<BuildLogDetail>.None }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object { return Option<BuildLogDetail>.None }
+        let id = std.text.escape_term_hazards(cur.str_or("id", "")?)
+        if id.is_empty() { return Option<BuildLogDetail>.None }
+        let lines: Vec<str> = []
+        if cur.opt_field("lines")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while lines.len() < 1200u64 {
+                    let .Some(el) = it.next_elem()? else { break }
+                    if el.kind()? == std.json.Kind.Str {
+                        lines.push(std.text.escape_term_hazards(el.as_str()?))
+                    }
+                }
+            }
+        }
+        Option<BuildLogDetail>.Some(BuildLogDetail {
+            id,
+            loading: false,
+            loaded: true,
+            context: std.text.escape_term_hazards(cur.str_or("context", "")?),
+            dockerfile: std.text.escape_term_hazards(cur.str_or("dockerfile", "")?),
+            target: std.text.escape_term_hazards(cur.str_or("target", "")?),
+            error_message: std.text.escape_term_hazards(cur.str_or("error", "")?),
+            duration_ms: cur.u64_or("duration_ms", 0u64)?,
+            lines: move lines,
+        })
+    } catch {
+        std.json.Bad { .. } => Option<BuildLogDetail>.None,
+    }
+}
+
+pub fn join_build_log_lines(lines: [str]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..lines.len() {
+        if i > 0u64 { buf.push_byte(10u8) }
+        buf.push_str(lines[i])
+    }
+    (try buf.to_str()).ok() ?? ""
+}

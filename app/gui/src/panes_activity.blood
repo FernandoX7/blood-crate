@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct SparkCardSpec {
+    key: str,
+    title: str,
+    value: str,
+    subtitle: str,
+    a11y: str,
+    min_scale: f32,
+    spal: SparklinePalette,
+}
+
+priv fn draw_activity_spark_card(
+    mut v: ui.View<GuiMsg>,
+    spec: SparkCardSpec,
+    series: RingSeries60,
+    canvas_w: f32,
+    reduced_motion: bool,
+    pal: ThemePalette,
+    mode: ThemeMode,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let cap_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_micro(), text_trim: ui.TextTrim.Cap })
+    let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let card_box = ui.Box {
+        style: cst,
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Hug,
+        min_h: TOK_ACTIVITY_CARD_MIN_H,
+        gap: TOK_SPACE_XS,
+    }
+    v.col(spec.key, card_box) { mut v =>
+        v.text_box("cap", spec.title, ui.Sizing.Fill, ui.Sizing.Hug, cap_st)
+        v.text_box("val", spec.value, ui.Sizing.Fill, ui.Sizing.Hug, val_st)
+        draw_sparkline_view(mut v, "sp", series, spec.min_scale, canvas_w, reduced_motion, spec.spal, spec.a11y)
+        v.text_box("sub", spec.subtitle, ui.Sizing.Fill, ui.Sizing.Hug, sub_st)
+    }
+}
+
+priv fn draw_sort_col_header(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    col: ActivitySortCol,
+    active_col: ActivitySortCol,
+    asc: bool,
+    sizing_w: ui.Sizing,
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let active = col == active_col
+    let hdr_id = v.scope_id().child(key)
+    if v.is_hovered(hdr_id) || v.hover_within(hdr_id) {
+        cursor.pointer_hot = true
+    }
+    let btn_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XXS),
+        radius: TOK_RADIUS_XS,
+        corners: ui.CornerShape.Squircle,
+        hover_bg: Option<ui.Color>.Some(pal.icon_btn_hover_bg),
+        pressed_bg: Option<ui.Color>.Some(pal.icon_btn_pressed_bg),
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let txt_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(if active { pal.text_primary } else { pal.text_muted }),
+        font: font_micro(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let row_cfg = ui.Box {
+        style: btn_st,
+        w: sizing_w,
+        h: ui.Sizing.Fixed { pt: TOK_ACTIVITY_HDR_H },
+        gap: TOK_SPACE_XS,
+        align: ui.Align.Center,
+    }
+    v.row(key, row_cfg) { mut v =>
+        v.on_click(GuiMsg.ActivitySort(col))
+        v.describe_label(l10n.t1(loc, "gui.a11y_activity_sort", "column", label))
+        v.text("lbl", label, txt_st)
+        if active {
+            let chev = if asc { "chevron.up" } else { "chevron.down" }
+            v.system_symbol("ic", chev, TOK_ICON_SIZE_XS, TOK_ICON_SIZE_XS, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: pal.accent_primary })
+            v.decorative()
+        }
+    }
+}
+
+priv fn split_colon_pair(raw: str) -> (str, str) {
+    let idx_opt = try { Option<u64>.Some(raw.find(":")?) } catch { std.NotFound => Option<u64>.None }
+    match idx_opt {
+        .Some(pos) => (raw[0u64..pos].clone(), if pos + 1u64 < raw.len() { raw[(pos + 1u64)..raw.len()].clone() } else { "" }),
+        .None => (raw.clone(), ""),
+    }
+}
+
+priv fn format_activity_row_display(
+    row: ActivityRow,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> (str, str, str, StatusTone) {
+    match row.kind {
+        .EngineVm => {
+            let (bal_s, avail_s) = split_colon_pair(row.subtitle)
+            let bal_b = ((try std.num.parse_u64(bal_s)).ok() ?? 0u64) * 1048576u64
+            let avail_b = ((try std.num.parse_u64(avail_s)).ok() ?? 0u64) * 1048576u64
+            let sub = l10n.t_args(loc, "gui.activity_vm_meta", [
+                bloodcrate_l10n.arg("pid", row.id),
+                bloodcrate_l10n.arg("balloon", bloodcrate_l10n.format_bytes(loc, bal_b)),
+                bloodcrate_l10n.arg("avail", bloodcrate_l10n.format_bytes(loc, avail_b)),
+            ])
+            (l10n.t(loc, "gui.activity_vm_name"), sub, "cpu.fill", StatusTone.Info)
+        },
+        .Machine => {
+            let (distro, bal_s) = split_colon_pair(row.subtitle)
+            let bal_b = ((try std.num.parse_u64(bal_s)).ok() ?? 0u64) * 1048576u64
+            let sub = l10n.t_args(loc, "gui.activity_machine_meta", [
+                bloodcrate_l10n.arg("distro", distro),
+                bloodcrate_l10n.arg("pid", row.id),
+                bloodcrate_l10n.arg("balloon", bloodcrate_l10n.format_bytes(loc, bal_b)),
+            ])
+            (row.name.clone(), sub, "desktopcomputer", StatusTone.Running)
+        },
+        .Container => {
+            let sub = l10n.t_args(loc, "gui.activity_container_meta", [
+                bloodcrate_l10n.arg("image", row.subtitle),
+                bloodcrate_l10n.arg("short_id", short_hex_id(row.id)),
+            ])
+            (row.name.clone(), sub, "shippingbox.fill", StatusTone.Running)
+        },
+    }
+}
+
+priv fn draw_activity_table_row(
+    mut v: ui.View<GuiMsg>,
+    prefix: str,
+    ix: u64,
+    row: ActivityRow,
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) {
+    let (title, subtitle, sym, tone) = format_activity_row_display(row, loc, l10n)
+    let row_id = v.id_at(prefix, ix)
+    let hot = v.is_hovered(row_id) || v.hover_within(row_id)
+    let rst = list_row_style(mut v, pal, if hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let mono_sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_mono(), text_trim: ui.TextTrim.Cap })
+
+    let cpu_str = "${format_cpu_pct_1dp(row.cpu_pct)}%"
+    let mem_used_str = bloodcrate_l10n.format_bytes(loc, row.mem_used_bytes)
+    let mem_lim_str = if row.mem_limit_bytes > 0u64 {
+        "/ ${bloodcrate_l10n.format_bytes(loc, row.mem_limit_bytes)}"
+    } else {
+        ""
+    }
+    let rx_str = format_rate_str(loc, l10n, row.net_rx_bps)
+    let tx_str = format_rate_str(loc, l10n, row.net_tx_bps)
+    let dr_str = format_rate_str(loc, l10n, row.disk_read_bps)
+    let dw_str = format_rate_str(loc, l10n, row.disk_write_bps)
+
+    let rx_line = "\u{2193} $rx_str"
+    let tx_line = "\u{2191} $tx_str"
+    let dr_line = "\u{2193} $dr_str"
+    let dw_line = "\u{2191} $dw_str"
+
+    let row_box = ui.Box {
+        style: rst,
+        w: ui.Sizing.Fill,
+        h: ui.Sizing.Hug,
+        min_h: TOK_ACTIVITY_ROW_H,
+        gap: TOK_SPACE_SM,
+        align: ui.Align.Center,
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+    }
+    v.row_at(prefix, ix, row_box) { mut v =>
+        v.row("name_c", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            draw_leading_status_badge(mut v, "bd", sym, tone, pal)
+            v.col("nt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                v.text_box("n", title, ui.Sizing.Fill, ui.Sizing.Hug, name_st)
+                if !subtitle.is_empty() {
+                    v.text_box("s", subtitle, ui.Sizing.Fill, ui.Sizing.Hug, sub_st)
+                }
+            }
+        }
+        v.col("cpu_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_CPU_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+            v.text("v", cpu_str, mono_st)
+        }
+        v.col("mem_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_MEM_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+            v.text("u", mem_used_str, mono_st)
+            if !mem_lim_str.is_empty() {
+                v.text("l", mem_lim_str, mono_sub_st)
+            }
+        }
+        v.col("net_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_NET_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+            v.text("rx", rx_line, mono_st)
+            v.text("tx", tx_line, mono_sub_st)
+        }
+        v.col("dsk_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_DISK_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+            v.text("r", dr_line, mono_st)
+            v.text("w", dw_line, mono_sub_st)
+        }
+    }
+}
+
+priv fn draw_activity_group_header(mut v: ui.View<GuiMsg>, key: str, title: str, count: u64, pal: ThemePalette) {
+    let hdr_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_micro(), text_trim: ui.TextTrim.Cap })
+    v.row(key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, pad: ui.Insets.xy(TOK_SPACE_XS, TOK_SPACE_XS) }) { mut v =>
+        v.text("t", title, hdr_st)
+        draw_section_count(mut v, "c", "$count", pal)
+    }
+}
+
+pub fn draw_activity_pane(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let loc = state.locale
+    let l10n = state.l10n
+    let act = state.activity
+    let snap = act.latest
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let hint_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let scroll_st = scroll_list_style(mut v)
+
+    v.row("act_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("act_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+            v.text("t", l10n.t(loc, "gui.activity_title"), title_st)
+            let is_live = snap.live && state.snap.telemetry.vm_running
+            let live_sym = if is_live { "waveform.path.ecg" } else { "pause.circle" }
+            let live_lbl = if is_live { l10n.t(loc, "gui.activity_live_badge") } else { l10n.t(loc, "gui.activity_paused_badge") }
+            let live_tone = if is_live { StatusTone.Running } else { StatusTone.Stopped }
+            draw_status_indicator(mut v, "live", live_sym, live_lbl, live_tone, pal, false)
+        }
+        draw_square_icon_btn(
+            mut v,
+            "ref",
+            IconBtnSpec {
+                symbol: "arrow.clockwise",
+                a11y: l10n.t(loc, "gui.a11y_refresh_view"),
+                tooltip: l10n.t(loc, "gui.tip_refresh"),
+                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+            },
+            pal,
+            GuiMsg.RefreshNow,
+            mut cursor,
+        )
+    }
+
+    let cw = sparkline_canvas_w(state.window_w, effective_sidebar_w(state))
+    let cpu_val = "${format_cpu_pct_1dp(snap.total_cpu_pct)}%"
+    let cpu_sub = l10n.t_args(loc, "gui.activity_cpu_sub", [
+        bloodcrate_l10n.arg("peak", format_cpu_pct_1dp(act.cpu_hist.peak())),
+        bloodcrate_l10n.arg("cores", "${if snap.total_vcpus > 0u64 { snap.total_vcpus } else { state.snap.telemetry.cpus }}"),
+    ])
+    let mem_val = bloodcrate_l10n.format_bytes(loc, snap.total_mem_used_bytes)
+    let mem_lim_eff = if snap.total_mem_limit_bytes > 0u64 { snap.total_mem_limit_bytes } else { state.snap.telemetry.memory_mib * 1048576u64 }
+    let bal_eff = if snap.vm_balloon_bytes > 0u64 { snap.vm_balloon_bytes } else { state.snap.telemetry.balloon_target_mib * 1048576u64 }
+    let mem_sub = l10n.t_args(loc, "gui.activity_mem_sub", [
+        bloodcrate_l10n.arg("balloon", bloodcrate_l10n.format_bytes(loc, bal_eff)),
+        bloodcrate_l10n.arg("limit", bloodcrate_l10n.format_bytes(loc, mem_lim_eff)),
+    ])
+    let net_tot = sat_add_u64(snap.total_net_rx_bps, snap.total_net_tx_bps)
+    let net_val = format_rate_str(loc, l10n, net_tot)
+    let net_sub = l10n.t_args(loc, "gui.activity_net_sub", [
+        bloodcrate_l10n.arg("rx", format_rate_str(loc, l10n, snap.total_net_rx_bps)),
+        bloodcrate_l10n.arg("tx", format_rate_str(loc, l10n, snap.total_net_tx_bps)),
+    ])
+    let disk_tot = sat_add_u64(snap.total_disk_read_bps, snap.total_disk_write_bps)
+    let disk_val = format_rate_str(loc, l10n, disk_tot)
+    let disk_sub = l10n.t_args(loc, "gui.activity_disk_sub", [
+        bloodcrate_l10n.arg("read", format_rate_str(loc, l10n, snap.total_disk_read_bps)),
+        bloodcrate_l10n.arg("write", format_rate_str(loc, l10n, snap.total_disk_write_bps)),
+    ])
+
+    let cpu_lbl = l10n.t(loc, "gui.activity_card_cpu")
+    let mem_lbl = l10n.t(loc, "gui.activity_card_mem")
+    let net_lbl = l10n.t(loc, "gui.activity_card_net")
+    let disk_lbl = l10n.t(loc, "gui.activity_card_disk")
+
+    v.row("act_cards", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+        draw_activity_spark_card(mut v, SparkCardSpec {
+            key: "sp_cpu", title: cpu_lbl.clone(), value: cpu_val.clone(), subtitle: cpu_sub,
+            a11y: l10n.t_args(loc, "gui.a11y_activity_sparkline", [bloodcrate_l10n.arg("metric", cpu_lbl), bloodcrate_l10n.arg("value", cpu_val)]),
+            min_scale: 25.0,
+            spal: SparklinePalette { stroke: pal.spark_cpu_stroke, fill_top: pal.spark_cpu_fill_top, fill_bot: pal.spark_cpu_fill_bot, grid: pal.spark_grid_line },
+        }, act.cpu_hist, cw, state.reduced_motion, pal, state.theme)
+        draw_activity_spark_card(mut v, SparkCardSpec {
+            key: "sp_mem", title: mem_lbl.clone(), value: mem_val.clone(), subtitle: mem_sub,
+            a11y: l10n.t_args(loc, "gui.a11y_activity_sparkline", [bloodcrate_l10n.arg("metric", mem_lbl), bloodcrate_l10n.arg("value", mem_val)]),
+            min_scale: 256.0,
+            spal: SparklinePalette { stroke: pal.spark_mem_stroke, fill_top: pal.spark_mem_fill_top, fill_bot: pal.spark_mem_fill_bot, grid: pal.spark_grid_line },
+        }, act.mem_hist, cw, state.reduced_motion, pal, state.theme)
+        draw_activity_spark_card(mut v, SparkCardSpec {
+            key: "sp_net", title: net_lbl.clone(), value: net_val.clone(), subtitle: net_sub,
+            a11y: l10n.t_args(loc, "gui.a11y_activity_sparkline", [bloodcrate_l10n.arg("metric", net_lbl), bloodcrate_l10n.arg("value", net_val)]),
+            min_scale: 16.0,
+            spal: SparklinePalette { stroke: pal.spark_net_stroke, fill_top: pal.spark_net_fill_top, fill_bot: pal.spark_net_fill_bot, grid: pal.spark_grid_line },
+        }, act.net_hist, cw, state.reduced_motion, pal, state.theme)
+        draw_activity_spark_card(mut v, SparkCardSpec {
+            key: "sp_dsk", title: disk_lbl.clone(), value: disk_val.clone(), subtitle: disk_sub,
+            a11y: l10n.t_args(loc, "gui.a11y_activity_sparkline", [bloodcrate_l10n.arg("metric", disk_lbl), bloodcrate_l10n.arg("value", disk_val)]),
+            min_scale: 16.0,
+            spal: SparklinePalette { stroke: pal.spark_disk_stroke, fill_top: pal.spark_disk_fill_top, fill_bot: pal.spark_disk_fill_bot, grid: pal.spark_grid_line },
+        }, act.disk_hist, cw, state.reduced_motion, pal, state.theme)
+    }
+
+    let any_rows = !snap.vm_rows.is_empty() || !snap.container_rows.is_empty() || !snap.machine_rows.is_empty()
+    if !any_rows {
+        draw_empty_card(mut v, "act_empty", EmptyCardSpec {
+            symbol: "waveform.path.ecg",
+            title: l10n.t(loc, "gui.activity_empty_title"),
+            detail: l10n.t(loc, "gui.activity_empty_detail"),
+        }, pal, state.theme)
+    } else {
+        let th_st = v.style(ui.Style {
+            pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_NONE),
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            bg: Option<ui.Color>.Some(pal.bg_segment_track),
+            border_w: TOK_BORDER_HAIRLINE,
+            border: Option<ui.Color>.Some(pal.border_subtle),
+        })
+        v.row("act_th", ui.Box { style: th_st, w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_ACTIVITY_HDR_H }, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            draw_sort_col_header(mut v, "h_name", l10n.t(loc, "gui.activity_col_name"), ActivitySortCol.Name, act.sort_col, act.sort_asc, ui.Sizing.Fill, pal, loc, l10n, mut cursor)
+            draw_sort_col_header(mut v, "h_cpu", l10n.t(loc, "gui.activity_col_cpu"), ActivitySortCol.Cpu, act.sort_col, act.sort_asc, ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_CPU_W }, pal, loc, l10n, mut cursor)
+            draw_sort_col_header(mut v, "h_mem", l10n.t(loc, "gui.activity_col_mem"), ActivitySortCol.Memory, act.sort_col, act.sort_asc, ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_MEM_W }, pal, loc, l10n, mut cursor)
+            draw_sort_col_header(mut v, "h_net", l10n.t(loc, "gui.activity_col_net"), ActivitySortCol.Network, act.sort_col, act.sort_asc, ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_NET_W }, pal, loc, l10n, mut cursor)
+            draw_sort_col_header(mut v, "h_dsk", l10n.t(loc, "gui.activity_col_disk"), ActivitySortCol.Disk, act.sort_col, act.sort_asc, ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_DISK_W }, pal, loc, l10n, mut cursor)
+        }
+
+        let sorted_ctrs = snap.container_rows.clone()
+        sort_activity_rows(mut sorted_ctrs, act.sort_col, act.sort_asc)
+        let sorted_machs = snap.machine_rows.clone()
+        sort_activity_rows(mut sorted_machs, act.sort_col, act.sort_asc)
+
+        v.scroll("act_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
+            if !snap.vm_rows.is_empty() {
+                draw_activity_group_header(mut v, "g_vm", l10n.t(loc, "gui.activity_group_vm"), snap.vm_rows.len(), pal)
+                for i in 0u64..snap.vm_rows.len() {
+                    draw_activity_table_row(mut v, "avm", i, snap.vm_rows[i], pal, loc, l10n)
+                }
+            }
+            draw_activity_group_header(mut v, "g_ctrs", l10n.t(loc, "gui.activity_group_containers"), sorted_ctrs.len(), pal)
+            if sorted_ctrs.is_empty() {
+                v.text("nc", l10n.t(loc, "gui.activity_no_running_containers"), hint_st)
+            } else {
+                for i in 0u64..sorted_ctrs.len() {
+                    draw_activity_table_row(mut v, "actr", i, sorted_ctrs[i], pal, loc, l10n)
+                }
+            }
+            draw_activity_group_header(mut v, "g_mach", l10n.t(loc, "gui.activity_group_machines"), sorted_machs.len(), pal)
+            if sorted_machs.is_empty() {
+                v.text("nm", l10n.t(loc, "gui.activity_no_running_machines"), hint_st)
+            } else {
+                for i in 0u64..sorted_machs.len() {
+                    draw_activity_table_row(mut v, "amch", i, sorted_machs[i], pal, loc, l10n)
+                }
+            }
+        }
+    }
+    v.text_box("zidle", l10n.t(loc, "gui.activity_zero_idle_hint"), ui.Sizing.Fill, ui.Sizing.Hug, hint_st)
+}

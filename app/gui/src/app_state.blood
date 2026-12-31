@@ -48,6 +48,9 @@ pub struct AppState {
     pub selected_image_id: str = "",
     pub selected_volume_name: str = "",
     pub inspector: InspectorState = InspectorState {},
+    pub activity: ActivityState = ActivityState {},
+    pub networks: NetworksState = NetworksState {},
+    pub builds: BuildsState = BuildsState {},
     pub commands_sheet_open: bool = false,
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
     pub detail_custom_h: f32 = TOK_SPACE_NONE,
@@ -202,6 +205,9 @@ priv fn classify_msg_domain(msg: GuiMsg) -> u8 {
         | .ToggleInspectorEnvReveal(_) | .RequestExportImageTar { .. } | .RequestExportVolumeTar { .. }
         | .InspectorVolumeCloneInput(_) | .InspectorVolumeCloneSubmit | .OpenCommandsSheet
         | .CloseCommandsSheet | .ToggleCommandsSheet => 4u8,
+        .ActivitySort(_) | .SelectNetwork(_) | .NetworkSearchInput(_) | .NetworkSearchClear
+        | .OpenNetworkInspector(_) | .BuildSearchInput(_) | .BuildSearchClear
+        | .ToggleBuildLogs { .. } => 5u8,
         _ => 3u8,
     }
 }
@@ -224,6 +230,8 @@ pub fn update_app(
         update_terminal_and_detail(mut s, move msg, mut cmds, mut out_cmds)
     } else if domain == 4u8 {
         update_inspector_and_commands(mut s, move msg, mut cmds, mut out_cmds)
+    } else if domain == 5u8 {
+        update_phase14(mut s, move msg, mut cmds, mut out_cmds)
     } else {
         update_settings_and_overlays(mut s, move msg, mut cmds, mut out_cmds)
     }

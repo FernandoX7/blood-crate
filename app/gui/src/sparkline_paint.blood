@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+@derive(Copy)
+pub struct SparklinePalette {
+    pub stroke: ui.Color,
+    pub fill_top: ui.Color,
+    pub fill_bot: ui.Color,
+    pub grid: ui.Color,
+}
+
+/// Computes a responsive sparkline canvas width that fits cleanly inside a 4-card grid row
+/// without horizontal overflow at any window or sidebar width (`880..4096 pt`, `196..320 pt`).
+pub fn sparkline_canvas_w(window_w: f32, sidebar_w: f32) -> f32 {
+    let eff_win = if std.f32.is_finite(window_w) && window_w >= TOK_WINDOW_MIN_W { window_w } else { TOK_WINDOW_MIN_W }
+    let eff_sb = if std.f32.is_finite(sidebar_w) && sidebar_w >= TOK_SPACE_NONE { sidebar_w } else { TOK_SPACE_NONE }
+    let main_w = if eff_win > eff_sb + TOK_BORDER_HAIRLINE { eff_win - eff_sb - TOK_BORDER_HAIRLINE } else { TOK_WINDOW_MIN_W }
+    let body_w = main_w - TOK_SPACE_WORKSPACE_X - TOK_SPACE_WORKSPACE_X
+    let gaps = TOK_SPACE_MD + TOK_SPACE_MD + TOK_SPACE_MD
+    let card_w = if body_w > gaps { (body_w - gaps) / 4.0 } else { TOK_SPARKLINE_MIN_W }
+    let inner_w = card_w - TOK_SPACE_LG - TOK_SPACE_LG - TOK_BORDER_HAIRLINE - TOK_BORDER_HAIRLINE
+    if inner_w < TOK_SPARKLINE_MIN_W {
+        TOK_SPARKLINE_MIN_W
+    } else if inner_w > TOK_SPARKLINE_MAX_W {
+        TOK_SPARKLINE_MAX_W
+    } else {
+        inner_w
+    }
+}
+
+priv fn sparkline_y(val: f32, max_val: f32, h: f32, pad_y: f32) -> f32 {
+    let usable = if h > pad_y + pad_y { h - pad_y - pad_y } else { 1.0 }
+    let norm = if !std.f32.is_finite(val) || val <= 0.0 || !std.f32.is_finite(max_val) || max_val <= 0.0 {
+        0.0
+    } else if val >= max_val {
+        1.0
+    } else {
+        val / max_val
+    }
+    let y = (h - pad_y) - norm * usable
+    if y < pad_y { pad_y } else if y > h - pad_y { h - pad_y } else { y }
+}
+
+/// Paints a fixed-capacity ring-buffer sparkline onto a native Metal `ui.canvas.Ctx`
+/// (`<= 62` strokes / `<= 118` Gouraud triangles, strictly zero `Drift` wakeups, `MotionPref.Reduced`-aware).
+pub fn paint_sparkline_canvas(
+    mut c: ui.canvas.Ctx,
+    series: RingSeries60,
+    min_scale: f32,
+    w: f32,
+    h: f32,
+    reduced_motion: bool,
+    spal: SparklinePalette,
+) {
+    let pad_y = TOK_SPARKLINE_PAD_Y
+    let base_y = h - pad_y
+    let mid_y = h * 0.5
+    let grid_st = ui.canvas.StrokeStyle {
+        width: TOK_SPARKLINE_GRID_W,
+        ink: spal.grid,
+        ..ui.canvas.StrokeStyle.plain(spal.grid)
+    }
+    c.line(ui.canvas.Pt.new(0.0, base_y), ui.canvas.Pt.new(w, base_y), grid_st)
+    c.line(ui.canvas.Pt.new(0.0, mid_y), ui.canvas.Pt.new(w, mid_y), grid_st)
+
+    let peak = series.peak()
+    let floor_v = if std.f32.is_finite(min_scale) && min_scale > 0.001 { min_scale } else { 1.0 }
+    let max_val = if peak > floor_v { peak * 1.15 } else { floor_v }
+
+    let line_st = ui.canvas.StrokeStyle {
+        width: TOK_SPARKLINE_STROKE_W,
+        ink: spal.stroke,
+        ..ui.canvas.StrokeStyle.plain(spal.stroke)
+    }
+
+    if series.len == 0u64 {
+        return
+    }
+    if series.len == 1u64 {
+        let y0 = sparkline_y(series.at(0u64), max_val, h, pad_y)
+        c.line(ui.canvas.Pt.new(0.0, y0), ui.canvas.Pt.new(w, y0), line_st)
+        return
+    }
+
+    let n = series.len
+    let denom = (n - 1u64).to_f64().to_f32()
+    let step_x = if denom > 0.0 { w / denom } else { w }
+    let prev_x: f32 = 0.0
+    let prev_y = sparkline_y(series.at(0u64), max_val, h, pad_y)
+
+    for i in 1u64..n {
+        let cur_x = i.to_f64().to_f32() * step_x
+        let clamped_x = if cur_x > w { w } else { cur_x }
+        let cur_y = sparkline_y(series.at(i), max_val, h, pad_y)
+        let p0 = ui.canvas.Pt.new(prev_x, prev_y)
+        let p1 = ui.canvas.Pt.new(clamped_x, cur_y)
+
+        if !reduced_motion {
+            let b0 = ui.canvas.Pt.new(prev_x, base_y)
+            let b1 = ui.canvas.Pt.new(clamped_x, base_y)
+            c.tri(p0, p1, b1, spal.fill_top, spal.fill_top, spal.fill_bot, 0u32)
+            c.tri(p0, b1, b0, spal.fill_top, spal.fill_bot, spal.fill_bot, 0u32)
+        }
+        c.line(p0, p1, line_st)
+        prev_x = clamped_x
+        prev_y = cur_y
+    }
+
+    if !reduced_motion {
+        let dot_st = ui.canvas.StrokeStyle {
+            width: TOK_SPARKLINE_DOT_R,
+            ink: spal.stroke,
+            ..ui.canvas.StrokeStyle.plain(spal.stroke)
+        }
+        c.arc(ui.canvas.Pt.new(prev_x, prev_y), TOK_SPARKLINE_DOT_R * 0.5, 0.0, 6.283185, dot_st)
+    }
+}
+
+pub fn draw_sparkline_view(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    series: RingSeries60,
+    min_scale: f32,
+    w: f32,
+    reduced_motion: bool,
+    spal: SparklinePalette,
+    a11y_label: str,
+) {
+    let h = TOK_SPARKLINE_H
+    v.canvas_static(key, ui.Size.new(w, h), |mut c| {
+        paint_sparkline_canvas(mut c, series, min_scale, w, h, reduced_motion, spal)
+    })
+    v.describe_label(a11y_label)
+}

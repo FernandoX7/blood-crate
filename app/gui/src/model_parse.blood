@@ -94,6 +94,29 @@ priv fn format_container_ports(el: std.json.Cursor) -> str fails { std.json.Bad 
     (try out.to_str()).ok() ?? ""
 }
 
+priv fn extract_container_network_ids(el: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if el.opt_field("NetworkSettings")? is .Some(ns) {
+        if ns.kind()? == std.json.Kind.Object {
+            if ns.opt_field("Networks")? is .Some(nets) {
+                if nets.kind()? == std.json.Kind.Object {
+                    let it = nets
+                    while out.len() < 32u64 {
+                        let .Some(f) = it.next_field()? else { break }
+                        let k = f.key_str()?
+                        if !k.is_empty() { out.push(k) }
+                        if f.value.kind()? == std.json.Kind.Object {
+                            let nid = f.value.str_or("NetworkID", "")?
+                            if !nid.is_empty() { out.push(nid) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_containers_list(body: [u8], domain: str) -> Vec<ContainerItem> {
     let cur = std.json.Cursor.new(body)
     let dom = if domain.is_empty() { bloodcrate_core.DEFAULT_DNS_DOMAIN } else { domain }
@@ -123,7 +146,8 @@ pub fn parse_containers_list(body: [u8], domain: str) -> Vec<ContainerItem> {
             let dns_host = if !name.is_empty() { "$name.$dom" } else { "" }
             let ports_text = format_container_ports(el)?
             let created_unix = el.u64_or("Created", 0u64)?
-            items.push(ContainerItem { id, short_id: short, name, image, state, status, dns_host, ports_text, created_unix })
+            let network_ids = extract_container_network_ids(el)?
+            items.push(ContainerItem { id, short_id: short, name, image, state, status, dns_host, ports_text, created_unix, network_ids: move network_ids })
         }
         items
     } catch {

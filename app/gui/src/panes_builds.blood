@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn build_status_visual(
+    status: BuildStatus,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> (str, str, StatusTone) {
+    match status {
+        .Succeeded => ("checkmark.circle.fill", l10n.t(loc, "gui.builds_status_succeeded"), StatusTone.Running),
+        .Running => ("clock.fill", l10n.t(loc, "gui.builds_status_running"), StatusTone.Starting),
+        .Failed => ("xmark.circle.fill", l10n.t(loc, "gui.builds_status_failed"), StatusTone.Danger),
+        .Canceled => ("slash.circle", l10n.t(loc, "gui.builds_status_canceled"), StatusTone.Warning),
+    }
+}
+
+priv fn format_build_meta(
+    b: BuildRecordItem,
+    now_unix: u64,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(format_build_duration(b.duration_ms, b.status, loc, l10n))
+    if b.total_steps > 0u64 {
+        let pct = build_cache_hit_pct(b.cached_steps, b.total_steps)
+        buf.push_str(" \u{00B7} ")
+        buf.push_str(l10n.t_args(loc, "gui.builds_cache_ratio", [
+            bloodcrate_l10n.arg("pct", "$pct"),
+            bloodcrate_l10n.arg("cached", "${b.cached_steps}"),
+            bloodcrate_l10n.arg("total", "${b.total_steps}"),
+        ]))
+        buf.push_str(" \u{00B7} ")
+        buf.push_str(l10n.t_args(loc, "gui.builds_steps_fmt", [
+            bloodcrate_l10n.arg("done", "${b.completed_steps}"),
+            bloodcrate_l10n.arg("total", "${b.total_steps}"),
+        ]))
+    }
+    let age = format_relative_age(now_unix, b.created_unix, loc, l10n)
+    if !age.is_empty() {
+        buf.push_str(" \u{00B7} ")
+        buf.push_str(age)
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+priv fn draw_build_expanded_logs(
+    mut v: ui.View<GuiMsg>,
+    b: BuildRecordItem,
+    detail: BuildLogDetail,
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let box_st = v.style(ui.Style {
+        pad: ui.Insets.all(TOK_SPACE_MD),
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_terminal),
+        border: Option<ui.Color>.Some(pal.border_term_subtle),
+    })
+    let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal_muted), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let line_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_terminal), font: font_mono() })
+    let scroll_st = scroll_list_style(mut v)
+    let matched = detail.id == b.id
+    let disp_name = build_display_title(b)
+
+    v.col("b_logs", ui.Box { style: box_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("lh", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.row("lm", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                if matched && !detail.target.is_empty() {
+                    v.text("tg", l10n.t1(loc, "gui.builds_meta_target", "target", detail.target), meta_st)
+                }
+                if matched && !detail.dockerfile.is_empty() {
+                    v.text("df", l10n.t1(loc, "gui.builds_meta_dockerfile", "file", detail.dockerfile), meta_st)
+                }
+                if matched && !detail.context.is_empty() {
+                    v.text("cx", l10n.t1(loc, "gui.builds_meta_context", "path", detail.context), meta_st)
+                }
+            }
+            if matched && !detail.lines.is_empty() {
+                draw_square_icon_btn(
+                    mut v,
+                    "cpy_l",
+                    IconBtnSpec {
+                        symbol: "doc.on.doc",
+                        a11y: l10n.t1(loc, "gui.a11y_copy_build_logs", "name", disp_name),
+                        tooltip: l10n.t(loc, "gui.tip_copy_build_logs"),
+                        btn: BtnSpec { variant: ActionVariant.TerminalGhost, compact: true },
+                    },
+                    pal,
+                    GuiMsg.CopyText(join_build_log_lines(detail.lines.view_of())),
+                    mut cursor,
+                )
+            }
+        }
+        if matched && !detail.error_message.is_empty() {
+            draw_info_banner(
+                mut v,
+                "berr",
+                "",
+                l10n.t1(loc, "gui.builds_logs_error_prefix", "detail", detail.error_message),
+                StatusTone.Danger,
+                pal,
+            )
+        }
+        if !matched || detail.loading {
+            v.text("ld", l10n.t(loc, "gui.builds_logs_loading"), meta_st)
+        } else if detail.lines.is_empty() {
+            v.text("em", l10n.t(loc, "gui.builds_logs_empty"), meta_st)
+        } else {
+            let cap = if detail.lines.len() > 500u64 { 500u64 } else { detail.lines.len() }
+            v.scroll("lscr", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, max_h: TOK_BUILD_LOG_MAX_H, gap: TOK_SPACE_XXS }) { mut v =>
+                for li in 0u64..cap {
+                    v.item_styled(li, detail.lines[li], line_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_builds_pane(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let loc = state.locale
+    let l10n = state.l10n
+    let bstate = state.builds
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let scroll_st = scroll_list_style(mut v)
+    let total = bstate.items.len()
+    let filtered_ix = rank_builds_fuzzy(bstate.items.view_of(), bstate.search.trim())
+
+    v.row("bld_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("bld_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+            v.text("t", l10n.t(loc, "gui.builds_title"), title_st)
+            draw_section_count(mut v, "cnt", l10n.format_count(loc, "gui.builds_count", total), pal)
+        }
+        draw_square_icon_btn(
+            mut v,
+            "ref",
+            IconBtnSpec {
+                symbol: "arrow.clockwise",
+                a11y: l10n.t(loc, "gui.a11y_refresh_view"),
+                tooltip: l10n.t(loc, "gui.tip_refresh"),
+                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+            },
+            pal,
+            GuiMsg.RefreshNow,
+            mut cursor,
+        )
+    }
+
+    if total > 0u64 || !bstate.search.is_empty() {
+        draw_resource_search_bar(
+            mut v,
+            SearchBarSpec {
+                well_key: "bld_filter",
+                field_key: "bld_search",
+                query: bstate.search.clone(),
+                placeholder: l10n.t(loc, "gui.builds_search_placeholder"),
+                a11y_label: l10n.t(loc, "gui.a11y_build_search"),
+                shown: filtered_ix.len(),
+                total,
+            },
+            pal,
+            loc,
+            l10n,
+            mut cursor,
+            |move s| GuiMsg.BuildSearchInput(move s),
+            GuiMsg.BuildSearchClear,
+        )
+    }
+
+    if total == 0u64 {
+        let cst = card_style(mut v, pal, state.theme, false)
+        let h_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading() })
+        let d_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_body() })
+        let qs_well_st = v.style(ui.Style {
+            pad: ui.Insets { left: TOK_SPACE_MD, top: TOK_SPACE_XS, right: TOK_SPACE_XS, bottom: TOK_SPACE_XS },
+            radius: TOK_RADIUS_SM,
+            corners: ui.CornerShape.Squircle,
+            border_w: TOK_BORDER_HAIRLINE,
+            bg: Option<ui.Color>.Some(pal.bg_input),
+            border: Option<ui.Color>.Some(pal.border_subtle),
+        })
+        let qs_cmd_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+        let empty_box = ui.Box {
+            style: cst,
+            w: ui.Sizing.Fill,
+            h: ui.Sizing.Hug,
+            gap: TOK_SPACE_SM,
+            align: ui.Align.Center,
+            pad: ui.Insets.all(TOK_SPACE_XXL),
+        }
+        v.col("bld_empty", empty_box) { mut v =>
+            v.system_symbol("sym", "hammer", TOK_SPACE_XL, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+            v.decorative()
+            v.text("t", l10n.t(loc, "gui.builds_empty_title"), h_st)
+            v.text("d", l10n.t(loc, "gui.builds_empty_detail"), d_st)
+            v.spacer("sp", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fixed { pt: TOK_SPACE_XS })
+            v.row("qs_well", ui.Box { style: qs_well_st, w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                v.text("cmd", QUICKSTART_BUILDX_CMD, qs_cmd_st)
+                draw_square_icon_btn(
+                    mut v,
+                    "cpy_qs",
+                    IconBtnSpec {
+                        symbol: "doc.on.doc",
+                        a11y: l10n.t(loc, "gui.a11y_copy_build_cmd"),
+                        tooltip: l10n.t(loc, "gui.tip_copy_build_cmd"),
+                        btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                    },
+                    pal,
+                    GuiMsg.CopyText(QUICKSTART_BUILDX_CMD),
+                    mut cursor,
+                )
+            }
+        }
+    } else if filtered_ix.is_empty() {
+        draw_empty_card(mut v, "bld_fempty", EmptyCardSpec {
+            symbol: "magnifyingglass",
+            title: l10n.t(loc, "gui.builds_filter_empty_title"),
+            detail: l10n.t(loc, "gui.builds_filter_empty_detail"),
+        }, pal, state.theme)
+    } else {
+        v.scroll("bld_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
+            for k in 0u64..filtered_ix.len() {
+                let b = bstate.items[filtered_ix[k]]
+                let expanded = bstate.expanded_id == b.id
+                let (sym, st_lbl, tone) = build_status_visual(b.status, loc, l10n)
+                let disp_name = build_display_title(b)
+                let meta_line = format_build_meta(b, state.snap.fetched_unix, loc, l10n)
+                let card_id = v.id_at("brow", k)
+                let hot = v.is_hovered(card_id) || v.hover_within(card_id)
+                let rst = list_row_style(mut v, pal, if expanded { RowVisualState.Selected } else if hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+                let card_box = ui.Box {
+                    style: rst,
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Hug,
+                    gap: TOK_SPACE_SM,
+                    pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+                }
+                v.col_at("brow", k, card_box) { mut v =>
+                    v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ACTIVITY_ROW_H, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.row("lhs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                            draw_leading_status_badge(mut v, "bd", sym, tone, pal)
+                            v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                                v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                    v.text("n", disp_name.clone(), name_st)
+                                    draw_status_indicator(mut v, "st", sym, st_lbl, tone, pal, false)
+                                    draw_chip(mut v, "ref", short_hex_id(b.id), pal)
+                                }
+                                v.text_box("meta", meta_line, ui.Sizing.Fill, ui.Sizing.Hug, meta_st)
+                            }
+                        }
+                        v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                            draw_square_icon_btn(
+                                mut v,
+                                "cpy",
+                                IconBtnSpec {
+                                    symbol: "doc.on.doc",
+                                    a11y: l10n.t1(loc, "gui.a11y_copy_build_ref", "id", b.id),
+                                    tooltip: l10n.t(loc, "gui.tip_copy_build_ref"),
+                                    btn: BtnSpec { variant: ActionVariant.Ghost },
+                                },
+                                pal,
+                                GuiMsg.CopyText(if !b.ref_full.is_empty() { b.ref_full.clone() } else { b.id.clone() }),
+                                mut cursor,
+                            )
+                            let tog_sym = if expanded { "chevron.up" } else { "chevron.down" }
+                            let tog_lbl = if expanded { l10n.t(loc, "gui.builds_action_hide_logs") } else { l10n.t(loc, "gui.builds_action_show_logs") }
+                            draw_icon_action_btn(
+                                mut v,
+                                "logs",
+                                tog_sym,
+                                tog_lbl,
+                                BtnSpec { variant: ActionVariant.Secondary },
+                                pal,
+                                GuiMsg.ToggleBuildLogs { id: b.id.clone(), builder: b.builder.clone() },
+                                mut cursor,
+                            )
+                            v.describe_label(l10n.t1(loc, "gui.a11y_toggle_build_logs", "name", disp_name))
+                        }
+                    }
+                    if expanded {
+                        draw_build_expanded_logs(mut v, b, bstate.detail, pal, loc, l10n, mut cursor)
+                    }
+                }
+            }
+        }
+    }
+}

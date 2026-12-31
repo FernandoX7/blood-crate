@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+@tag("fuzz")
+test "fuzz_phase14_stats_json_deltas_ring_and_sparkline_invariants" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    let v = raw.view_of()
+    let parsed_opt = parse_docker_stats_json(v)
+    if parsed_opt is .Some(st) {
+        assert st.online_cpus >= 1u64
+        let pct = compute_docker_cpu_pct(st.precpu_total, st.presystem_cpu, st.cpu_total, st.system_cpu, st.online_cpus)
+        assert std.f32.is_finite(pct) && pct >= 0.0
+    }
+    let _ = parse_daemon_activity_json(v)
+
+    let c0 = t.pick_any()
+    let c1 = t.pick_any()
+    let s0 = t.pick_any()
+    let s1 = t.pick_any()
+    let cores = t.pick(65u64)
+    let dpct = compute_docker_cpu_pct(c0, s0, c1, s1, cores)
+    assert std.f32.is_finite(dpct) && dpct >= 0.0
+    let ppct = compute_pid_cpu_pct(c0, c1, s1, cores)
+    assert std.f32.is_finite(ppct) && ppct >= 0.0
+    let rate = compute_rate_bps(c0, c1, s1)
+    assert rate <= 1000000000000000u64
+    let _ = format_cpu_pct_1dp(dpct)
+
+    let ring = RingSeries60 {}
+    let n = t.pick(80u64)
+    for _i in 0u64..n {
+        let val = (t.pick(2000u64)).to_f64().to_f32() * 0.1
+        ring.push(val)
+    }
+    assert ring.len <= ACTIVITY_RING_CAP
+    let pal = if t.bool() { dark_palette() } else { light_palette() }
+    let spal = SparklinePalette { stroke: pal.spark_cpu_stroke, fill_top: pal.spark_cpu_fill_top, fill_bot: pal.spark_cpu_fill_bot, grid: pal.spark_grid_line }
+    let w = sparkline_canvas_w(880.0 + (t.pick(1200u64)).to_f64().to_f32(), (t.pick(350u64)).to_f64().to_f32())
+    assert w >= TOK_SPARKLINE_MIN_W && w <= TOK_SPARKLINE_MAX_W
+    let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, w, TOK_SPARKLINE_H), 0u64)
+    paint_sparkline_canvas(mut ctx, ring, 10.0, w, TOK_SPARKLINE_H, t.bool(), spal)
+    assert ctx.dropped() == 0u64 && ctx.len() <= ui.canvas.CTX_STROKES && ctx.tri_len() <= ui.canvas.CTX_TRIS
+}
+
+@tag("fuzz")
+test "fuzz_phase14_networks_json_and_builtin_protection" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    let v = raw.view_of()
+    let ctrs: Vec<ContainerItem> = [ContainerItem { id: "c1", name: "web", network_ids: ["bridge"] }]
+    let nets = parse_networks_list(v, ctrs.view_of())
+    assert nets.len() <= 256u64
+    for net in nets {
+        assert !net.name.contains("\x1b")
+        assert !net.driver.contains("\x1b")
+        assert !net.subnet.contains("\x1b")
+        if is_builtin_docker_network(net.name) {
+            assert net.builtin
+        }
+    }
+    if parse_network_inspect(v) is .Some(insp) {
+        assert !insp.name.contains("\x1b")
+        assert insp.ipam_pools.len() <= 32u64
+        assert insp.containers.len() <= 256u64
+    }
+    let q = t.utf8(48u64)
+    let sample = sample_phase14_networks()
+    assert rank_networks_fuzzy(sample.view_of(), q).len() <= sample.len()
+    let _ = is_builtin_docker_network(q)
+}
+
+@tag("fuzz")
+test "fuzz_phase14_buildkit_json_logs_and_cache_ratio" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    let v = raw.view_of()
+    let (_avail, items) = parse_builds_list_json(v)
+    assert items.len() <= 100u64
+    for b in items {
+        assert !b.id.contains("\x1b")
+        assert !b.name.contains("\x1b")
+        let pct = build_cache_hit_pct(b.cached_steps, b.total_steps)
+        assert pct <= 100u64
+        if b.total_steps > 0u64 {
+            assert b.cached_steps <= b.total_steps
+            assert b.completed_steps <= b.total_steps
+        }
+    }
+    if parse_build_logs_json(v) is .Some(det) {
+        assert det.lines.len() <= 1200u64
+        assert !det.error_message.contains("\x1b")
+        for ln in det.lines {
+            assert !ln.contains("\x1b")
+        }
+    }
+    let q = t.utf8(48u64)
+    let sample = sample_phase14_builds()
+    assert rank_builds_fuzzy(sample.view_of(), q).len() <= sample.len()
+    assert build_cache_hit_pct(t.pick_any(), t.pick_any()) <= 100u64
+}

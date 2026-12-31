@@ -47,6 +47,16 @@ pub fn close_commands_sheet_state(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>) {
     restore_overlay_focus(s, mut cmds)
 }
 
+pub fn prepare_inspector_open_public(
+    mut s: AppState,
+    kind: InspectorKind,
+    target_id: str,
+    target_title: str,
+    mut cmds: ui.Cmds<GuiMsg>,
+) -> u64 {
+    prepare_inspector_open(mut s, kind, target_id, target_title, mut cmds)
+}
+
 priv fn prepare_inspector_open(
     mut s: AppState,
     kind: InspectorKind,
@@ -121,6 +131,8 @@ pub fn update_inspector_and_commands(
                 update_inspector_and_commands(mut s, GuiMsg.OpenImageInspector(s.selected_image_id.clone()), mut cmds, mut out_cmds)
             } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 2u64 && !s.selected_volume_name.is_empty() {
                 update_inspector_and_commands(mut s, GuiMsg.OpenVolumeInspector(s.selected_volume_name.clone()), mut cmds, mut out_cmds)
+            } else if s.tab == GuiTab.Networks && !s.networks.selected_id.is_empty() {
+                update_phase14(mut s, GuiMsg.OpenNetworkInspector(s.networks.selected_id.clone()), mut cmds, mut out_cmds)
             }
         },
         .RefreshInspector => {
@@ -141,6 +153,10 @@ pub fn update_inspector_and_commands(
                 .Volume => out_cmds.push(BackendCmd.InspectVolume {
                     request_id: req_id,
                     name: s.inspector.target_id.clone(),
+                }),
+                .Network => out_cmds.push(BackendCmd.InspectNetwork {
+                    request_id: req_id,
+                    id: s.inspector.target_id.clone(),
                 }),
                 .None => (),
             }

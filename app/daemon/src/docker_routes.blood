@@ -374,6 +374,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(http.Method.Post, "/_bloodcrate/machines/{name}/proxy", RT_BC_MACHINE_PROXY, up)?
     b.add(http.Method.Post, "/_bloodcrate/volumes/{name}/clone", RT_BC_VOLUME_CLONE, wp)?
     b.add(http.Method.Post, "/_bloodcrate/volumes/{name}/export", RT_BC_VOLUME_EXPORT, wp)?
+    register_phase14_routes(mut b, wp, sp)?
 
     b.add(http.Method.Get, "/*rest", RT_CATCH_GET, wp)?
     b.add(http.Method.Post, "/*rest", RT_CATCH_POST, wp)?
@@ -391,12 +392,7 @@ pub layer DockerWorkerHandler(
     hostsvc_cfg: HostSvcConfig,
     server_handle: http.ServerHandle,
     l10n: DaemonL10n,
-): http.WorkerHandler needs {
-    std.sys.Clock,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Poll,
-} {
+): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id >= RT_BC_CLIPBOARD && meta.route_id <= RT_BC_DNS {
             return handle_bloodcrate_control(meta.route_id, req, sup, machines, ports_store, dns_store, hostsvc_cfg, server_handle, l10n)
@@ -406,6 +402,9 @@ pub layer DockerWorkerHandler(
         }
         if is_volume_control_route(meta.route_id) {
             return handle_volume_control_route(meta.route_id, req, sup, l10n)
+        }
+        if is_phase14_control_route(meta.route_id) {
+            return handle_phase14_control_route(meta.route_id, req, sup, machines, l10n)
         }
         forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, l10n)
     }
@@ -424,12 +423,7 @@ pub layer DockerExchange(
     hs_wake: WakeSlot,
     server_handle: http.ServerHandle,
     l10n: DaemonL10n,
-): http.Exchange needs {
-    std.sys.Clock,
-    std.sys.Fs,
-    std.sys.Net,
-    std.sys.Poll,
-} {
+): http.Exchange needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_docker_routes(mut b)?
     }
@@ -437,22 +431,18 @@ pub layer DockerExchange(
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == RT_CONTAINERS_LOGS || meta.route_id == RT_V_CONTAINERS_LOGS
             || meta.route_id == RT_EVENTS || meta.route_id == RT_V_EVENTS
+            || is_stats_pipe_route(meta.route_id)
         {
             return make_pipe_outcome(req, pipe_tbl, l10n)
         }
         if is_long_pipe_route(meta.route_id) {
             return make_pipe_outcome_with_timeout(req, pipe_tbl, PIPE_LONG_HEAD_TIMEOUT_NS, l10n)
         }
-        if meta.route_id == RT_CONTAINERS_ATTACH
-            || meta.route_id == RT_V_CONTAINERS_ATTACH
-            || meta.route_id == RT_EXEC_START
-            || meta.route_id == RT_V_EXEC_START
-            || meta.route_id == RT_SESSION
-            || meta.route_id == RT_V_SESSION
-            || meta.route_id == RT_GRPC
-            || meta.route_id == RT_V_GRPC
-            || meta.route_id == RT_BC_SHELL
-            || is_machine_upgrade_route(meta.route_id)
+        if meta.route_id == RT_CONTAINERS_ATTACH || meta.route_id == RT_V_CONTAINERS_ATTACH
+            || meta.route_id == RT_EXEC_START || meta.route_id == RT_V_EXEC_START
+            || meta.route_id == RT_SESSION || meta.route_id == RT_V_SESSION
+            || meta.route_id == RT_GRPC || meta.route_id == RT_V_GRPC
+            || meta.route_id == RT_BC_SHELL || is_machine_upgrade_route(meta.route_id)
         {
             return handle_upgrade_request(meta, req, machines, upgrades, pipe_tbl, tty_cache, hostsvc_cfg, l10n)
         }
@@ -464,6 +454,9 @@ pub layer DockerExchange(
         }
         if is_volume_control_route(meta.route_id) {
             return handle_volume_control_route(meta.route_id, req, sup, l10n)
+        }
+        if is_phase14_control_route(meta.route_id) {
+            return handle_phase14_control_route(meta.route_id, req, sup, machines, l10n)
         }
         forward_docker_request(meta, req, sup, pipe_tbl, tty_cache, ports_store, dns_store, hostsvc_cfg, l10n)
     }

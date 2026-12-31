@@ -47,6 +47,12 @@ pub fn parse_gui_args(args: Vec<str>) -> GuiOptions {
                     opts.initial_tab = GuiTab.Machines
                 } else if v == "storage" {
                     opts.initial_tab = GuiTab.Storage
+                } else if v == "networks" {
+                    opts.initial_tab = GuiTab.Networks
+                } else if v == "builds" {
+                    opts.initial_tab = GuiTab.Builds
+                } else if v == "activity" {
+                    opts.initial_tab = GuiTab.Activity
                 } else if v == "settings" {
                     opts.initial_tab = GuiTab.Settings
                 } else {

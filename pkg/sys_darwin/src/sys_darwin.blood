@@ -4,6 +4,7 @@ namespace bloodcrate_sys_darwin
 pub shareable extern service DarwinNative {
     fn getpid() -> i32 = "bc_darwin_getpid"
     fn phys_footprint(pid: i32) -> i64 = "bc_darwin_phys_footprint"
+    fn pid_metrics(pid: i32, mut cpu_ns: u64, mut disk_read: u64, mut disk_write: u64, mut phys_footprint: u64) -> i32 = "bc_darwin_pid_metrics"
     fn relieve_malloc_pressure() = "bc_darwin_relieve_malloc_pressure"
     fn fd_read_nonblock(fd: i32, mut buf: [u8]) -> i64 = "bc_darwin_fd_read_nonblock"
     fn fd_write_nonblock(fd: i32, buf: [u8]) -> i64 = "bc_darwin_fd_write_nonblock"

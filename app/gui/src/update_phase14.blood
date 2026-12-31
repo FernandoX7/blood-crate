@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn update_phase14(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .ActivitySort(col) => {
+            if s.activity.sort_col == col {
+                s.activity.sort_asc = !s.activity.sort_asc
+            } else {
+                s.activity.sort_col = col
+                s.activity.sort_asc = col == ActivitySortCol.Name
+            }
+        },
+        .SelectNetwork(id) => s.networks.selected_id = id,
+        .NetworkSearchInput(txt) => s.networks.search = txt,
+        .NetworkSearchClear => s.networks.search = "",
+        .OpenNetworkInspector(id) => {
+            if id.is_empty() { return }
+            s.networks.selected_id = id.clone()
+            let title = find_network_display_name(s.networks.items.view_of(), id)
+            let req_id = prepare_inspector_open_public(mut s, InspectorKind.Network, id.clone(), title, mut cmds)
+            out_cmds.push(BackendCmd.InspectNetwork { request_id: req_id, id })
+        },
+        .BuildSearchInput(txt) => s.builds.search = txt,
+        .BuildSearchClear => s.builds.search = "",
+        .ToggleBuildLogs { id, builder } => {
+            if id.is_empty() { return }
+            if s.builds.expanded_id == id {
+                s.builds.expanded_id = ""
+            } else {
+                s.builds.expanded_id = id.clone()
+                if s.builds.detail.id != id || !s.builds.detail.loaded {
+                    s.builds.detail = BuildLogDetail { id: id.clone(), loading: true, loaded: false }
+                    out_cmds.push(BackendCmd.FetchBuildLogs { id, builder })
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Pure helper computing whether live Activity Monitor streams should be active.
+/// Non-negotiable Zero-Idle Law: active ONLY while on `GuiTab.Activity` with the window visible
+/// and the container/VM daemon connected and running.
+pub fn should_activity_streams_run(state: AppState) -> bool {
+    state.tab == GuiTab.Activity
+        && state.window_visible
+        && state.snap.telemetry.connected
+        && (state.snap.telemetry.vm_running || has_running_machine(state.snap.machines.view_of()))
+}
+
+priv fn has_running_machine(machines: [MachineItem]) -> bool {
+    for m in machines {
+        if m.running { return true }
+    }
+    false
+}
+
+/// Extracts currently running container targets for Activity Monitor `/containers/{id}/stats` streaming.
+pub fn running_activity_container_targets(containers: [ContainerItem]) -> Vec<ActivityContainerTarget> {
+    let out: Vec<ActivityContainerTarget> = []
+    for c in containers {
+        if c.state == "running" && !c.id.is_empty() {
+            out.push(ActivityContainerTarget {
+                id: c.id.clone(),
+                short_id: c.short_id.clone(),
+                name: c.name.clone(),
+                image: c.image.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn exec_fetch_networks(
+    config: BackendConfig,
+    containers: [ContainerItem],
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    if gui_http_request(config.docker_sock, "GET", "/networks", b"", 4000u64) is .Ok(r) {
+        if r.status == 200u16 {
+            let items = parse_networks_list(r.body.view_of(), containers)
+            emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.NetworksReady { items: move items })
+            return
+        }
+    }
+    emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.NetworksReady { items: [] })
+}
+
+pub fn exec_inspect_network(
+    config: BackendConfig,
+    request_id: u64,
+    id: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let res = match gui_http_request(config.docker_sock, "GET", "/networks/$id", b"", 8000u64) {
+        .Ok(r) => if r.status == 200u16 {
+            match parse_network_inspect(r.body.view_of()) {
+                .Some(data) => Result<NetworkInspectData, str>.Ok(move data),
+                .None => Result<NetworkInspectData, str>.Err("http_head"),
+            }
+        } else {
+            Result<NetworkInspectData, str>.Err(extract_err_detail(r))
+        },
+        .Err(e) => Result<NetworkInspectData, str>.Err(e),
+    }
+    emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.InspectNetworkReady { request_id, result: move res })
+}
+
+pub fn exec_fetch_builds(
+    config: BackendConfig,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    if gui_http_request(config.docker_sock, "GET", "/_bloodcrate/builds", b"", 6000u64) is .Ok(r) {
+        if r.status == 200u16 {
+            let (avail, items) = parse_builds_list_json(r.body.view_of())
+            emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.BuildsReady { available: avail, items: move items })
+            return
+        }
+    }
+    emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.BuildsReady { available: false, items: [] })
+}
+
+pub fn exec_fetch_build_logs(
+    config: BackendConfig,
+    id: str,
+    builder: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let path = if !builder.is_empty() {
+        "/_bloodcrate/builds/$id/logs?builder=$builder"
+    } else {
+        "/_bloodcrate/builds/$id/logs"
+    }
+    let detail = match gui_http_request(config.docker_sock, "GET", path, b"", 8000u64) {
+        .Ok(r) => if r.status == 200u16 {
+            parse_build_logs_json(r.body.view_of()) ?? BuildLogDetail { id: id.clone(), loading: false, loaded: true }
+        } else {
+            BuildLogDetail { id: id.clone(), loading: false, loaded: true, error_message: extract_err_detail(r) }
+        },
+        .Err(e) => BuildLogDetail { id: id.clone(), loading: false, loaded: true, error_message: e },
+    }
+    emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.BuildLogsReady { detail: move detail })
+}

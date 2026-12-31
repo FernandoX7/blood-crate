@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub const ACTIVITY_RING_CAP: u64 = 60u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivitySortCol {
+    Name,
+    Cpu,
+    Memory,
+    Network,
+    Disk,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivityRowKind {
+    EngineVm,
+    Container,
+    Machine,
+}
+
+/// Fixed-capacity 60-sample circular buffer for Activity Monitor sparklines (zero heap growth).
+pub struct RingSeries60 {
+    pub data: [f32; 60] = [0.0; 60],
+    pub head: u64 = 0u64,
+    pub len: u64 = 0u64,
+}
+
+pub fn RingSeries60.push(mut r: RingSeries60, raw: f32) {
+    let v = if std.f32.is_finite(raw) && raw >= 0.0 { raw } else { 0.0 }
+    if r.len < ACTIVITY_RING_CAP {
+        let ix = (r.head + r.len) % ACTIVITY_RING_CAP
+        r.data[ix] = v
+        r.len = r.len + 1u64
+    } else {
+        r.data[r.head] = v
+        r.head = (r.head + 1u64) % ACTIVITY_RING_CAP
+    }
+}
+
+pub fn RingSeries60.at(r: RingSeries60, i: u64) -> f32 {
+    if i >= r.len {
+        return 0.0
+    }
+    r.data[(r.head + i) % ACTIVITY_RING_CAP]
+}
+
+pub fn RingSeries60.peak(r: RingSeries60) -> f32 {
+    let hi: f32 = 0.0
+    for i in 0u64..r.len {
+        let v = r.at(i)
+        if v > hi { hi = v }
+    }
+    hi
+}
+
+pub fn RingSeries60.clear(mut r: RingSeries60) {
+    for i in 0u64..ACTIVITY_RING_CAP {
+        r.data[i] = 0.0
+    }
+    r.head = 0u64
+    r.len = 0u64
+}
+
+@derive(std.Eq, std.Show)
+pub struct DockerStatsRaw {
+    pub cpu_total: u64 = 0u64,
+    pub system_cpu: u64 = 0u64,
+    pub precpu_total: u64 = 0u64,
+    pub presystem_cpu: u64 = 0u64,
+    pub online_cpus: u64 = 1u64,
+    pub mem_used: u64 = 0u64,
+    pub mem_limit: u64 = 0u64,
+    pub net_rx_bytes: u64 = 0u64,
+    pub net_tx_bytes: u64 = 0u64,
+    pub disk_read_bytes: u64 = 0u64,
+    pub disk_write_bytes: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DaemonVmActivityRaw {
+    pub name: str = "",
+    pub distro: str = "",
+    pub running: bool = false,
+    pub pid: u64 = 0u64,
+    pub cpus: u64 = 0u64,
+    pub memory_mib: u64 = 0u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub guest_mem_total_mib: u64 = 0u64,
+    pub guest_mem_available_mib: u64 = 0u64,
+    pub guest_mem_cached_mib: u64 = 0u64,
+    pub cpu_time_ns: u64 = 0u64,
+    pub disk_read_bytes: u64 = 0u64,
+    pub disk_write_bytes: u64 = 0u64,
+    pub host_footprint_bytes: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DaemonActivityRaw {
+    pub sample_ns: u64 = 0u64,
+    pub docker_vm: DaemonVmActivityRaw = DaemonVmActivityRaw {},
+    pub machines: Vec<DaemonVmActivityRaw> = [],
+}
+
+@derive(std.Eq)
+pub struct ActivityRow {
+    pub kind: ActivityRowKind = ActivityRowKind.Container,
+    pub id: str = "",
+    pub name: str = "",
+    pub subtitle: str = "",
+    pub cpu_pct: f32 = 0.0,
+    pub mem_used_bytes: u64 = 0u64,
+    pub mem_limit_bytes: u64 = 0u64,
+    pub net_rx_bps: u64 = 0u64,
+    pub net_tx_bps: u64 = 0u64,
+    pub disk_read_bps: u64 = 0u64,
+    pub disk_write_bps: u64 = 0u64,
+}
+
+pub struct ActivitySnapshot {
+    pub live: bool = false,
+    pub total_cpu_pct: f32 = 0.0,
+    pub total_vcpus: u64 = 0u64,
+    pub total_mem_used_bytes: u64 = 0u64,
+    pub total_mem_limit_bytes: u64 = 0u64,
+    pub vm_balloon_bytes: u64 = 0u64,
+    pub total_net_rx_bps: u64 = 0u64,
+    pub total_net_tx_bps: u64 = 0u64,
+    pub total_disk_read_bps: u64 = 0u64,
+    pub total_disk_write_bps: u64 = 0u64,
+    pub vm_rows: Vec<ActivityRow> = [],
+    pub container_rows: Vec<ActivityRow> = [],
+    pub machine_rows: Vec<ActivityRow> = [],
+}
+
+pub struct ActivityState {
+    pub sort_col: ActivitySortCol = ActivitySortCol.Cpu,
+    pub sort_asc: bool = false,
+    pub latest: ActivitySnapshot = ActivitySnapshot {},
+    pub cpu_hist: RingSeries60 = RingSeries60 {},
+    pub mem_hist: RingSeries60 = RingSeries60 {},
+    pub net_hist: RingSeries60 = RingSeries60 {},
+    pub disk_hist: RingSeries60 = RingSeries60 {},
+}
+
+pub fn ActivityState.record_snapshot(mut a: ActivityState, move snap: ActivitySnapshot) {
+    let mem_mb = (snap.total_mem_used_bytes / 1048576u64).to_f64().to_f32()
+    let net_kbs = (sat_add_u64(snap.total_net_rx_bps, snap.total_net_tx_bps).to_f64() / 1024.0).to_f32()
+    let disk_kbs = (sat_add_u64(snap.total_disk_read_bps, snap.total_disk_write_bps).to_f64() / 1024.0).to_f32()
+    a.cpu_hist.push(snap.total_cpu_pct)
+    a.mem_hist.push(mem_mb)
+    a.net_hist.push(net_kbs)
+    a.disk_hist.push(disk_kbs)
+    a.latest = move snap
+}
+
+pub fn ActivityState.mark_inactive(mut a: ActivityState) {
+    a.latest.live = false
+}
+
+pub fn ActivityState.reset_on_disconnect(mut a: ActivityState) {
+    a.latest = ActivitySnapshot {}
+    a.cpu_hist.clear()
+    a.mem_hist.clear()
+    a.net_hist.clear()
+    a.disk_hist.clear()
+}
+
+priv fn parse_cpu_stats_obj(cur: std.json.Cursor) -> (u64, u64, u64) fails { std.json.Bad } {
+    if cur.kind()? != std.json.Kind.Object {
+        return (0u64, 0u64, 0u64)
+    }
+    let total: u64 = 0u64
+    let percpu_len: u64 = 0u64
+    if cur.opt_field("cpu_usage")? is .Some(cu) {
+        if cu.kind()? == std.json.Kind.Object {
+            total = cu.u64_or("total_usage", 0u64)?
+            if cu.opt_field("percpu_usage")? is .Some(pc) {
+                if pc.kind()? == std.json.Kind.Array {
+                    let it = pc
+                    while percpu_len < 256u64 {
+                        let .Some(_) = it.next_elem()? else { break }
+                        percpu_len = percpu_len + 1u64
+                    }
+                }
+            }
+        }
+    }
+    let sys_cpu = cur.u64_or("system_cpu_usage", 0u64)?
+    let online = cur.u64_or("online_cpus", 0u64)?
+    let cpus = if online > 0u64 { online } else if percpu_len > 0u64 { percpu_len } else { 1u64 }
+    (total, sys_cpu, cpus)
+}
+
+priv fn is_ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Parses one Docker Engine `/containers/{id}/stats` JSON frame safely (cgroups v1 & v2).
+pub fn parse_docker_stats_json(body: [u8]) -> Option<DockerStatsRaw> {
+    if body.is_empty() { return Option<DockerStatsRaw>.None }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object { return Option<DockerStatsRaw>.None }
+        let out = DockerStatsRaw {}
+        if cur.opt_field("cpu_stats")? is .Some(cs) {
+            let (ct, sc, oc) = parse_cpu_stats_obj(cs)?
+            out.cpu_total = ct
+            out.system_cpu = sc
+            out.online_cpus = oc
+        }
+        if cur.opt_field("precpu_stats")? is .Some(pcs) {
+            let (pct, psc, _) = parse_cpu_stats_obj(pcs)?
+            out.precpu_total = pct
+            out.presystem_cpu = psc
+        }
+        if cur.opt_field("memory_stats")? is .Some(ms) {
+            if ms.kind()? == std.json.Kind.Object {
+                let usage = ms.u64_or("usage", 0u64)?
+                out.mem_limit = ms.u64_or("limit", 0u64)?
+                let cache: u64 = 0u64
+                if ms.opt_field("stats")? is .Some(st) {
+                    if st.kind()? == std.json.Kind.Object {
+                        let inact = st.u64_or("inactive_file", 0u64)?
+                        let tot_inact = st.u64_or("total_inactive_file", 0u64)?
+                        let v1_cache = st.u64_or("cache", 0u64)?
+                        cache = if inact > 0u64 { inact } else if tot_inact > 0u64 { tot_inact } else { v1_cache }
+                    }
+                }
+                out.mem_used = if usage > cache { usage - cache } else { usage }
+            }
+        }
+        if cur.opt_field("networks")? is .Some(nets) {
+            if nets.kind()? == std.json.Kind.Object {
+                let it = nets
+                let n_if: u64 = 0u64
+                while n_if < 64u64 {
+                    let .Some(f) = it.next_field()? else { break }
+                    n_if = n_if + 1u64
+                    if f.value.kind()? == std.json.Kind.Object {
+                        out.net_rx_bytes = sat_add_u64(out.net_rx_bytes, f.value.u64_or("rx_bytes", 0u64)?)
+                        out.net_tx_bytes = sat_add_u64(out.net_tx_bytes, f.value.u64_or("tx_bytes", 0u64)?)
+                    }
+                }
+            }
+        }
+        if cur.opt_field("blkio_stats")? is .Some(blk) {
+            if blk.kind()? == std.json.Kind.Object {
+                if blk.opt_field("io_service_bytes_recursive")? is .Some(arr) {
+                    if arr.kind()? == std.json.Kind.Array {
+                        let it = arr
+                        let n_io: u64 = 0u64
+                        while n_io < 128u64 {
+                            let .Some(el) = it.next_elem()? else { break }
+                            n_io = n_io + 1u64
+                            if el.kind()? != std.json.Kind.Object { continue }
+                            let op = el.str_or("op", "")?
+                            let val = el.u64_or("value", 0u64)?
+                            if is_ascii_eq_ci(op, "read") {
+                                out.disk_read_bytes = sat_add_u64(out.disk_read_bytes, val)
+                            } else if is_ascii_eq_ci(op, "write") {
+                                out.disk_write_bytes = sat_add_u64(out.disk_write_bytes, val)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Option<DockerStatsRaw>.Some(move out)
+    } catch {
+        std.json.Bad { .. } => Option<DockerStatsRaw>.None,
+    }
+}
+
+priv fn parse_vm_activity_obj(cur: std.json.Cursor) -> DaemonVmActivityRaw fails { std.json.Bad } {
+    if cur.kind()? != std.json.Kind.Object { return DaemonVmActivityRaw {} }
+    DaemonVmActivityRaw {
+        name: std.text.escape_term_hazards(cur.str_or("name", "")?),
+        distro: std.text.escape_term_hazards(cur.str_or("distro", "")?),
+        running: cur.bool_or("running", false)?,
+        pid: cur.u64_or("pid", 0u64)?,
+        cpus: cur.u64_or("cpus", 0u64)?,
+        memory_mib: cur.u64_or("memory_mib", 0u64)?,
+        balloon_target_mib: cur.u64_or("balloon_target_mib", 0u64)?,
+        guest_mem_total_mib: cur.u64_or("guest_mem_total_mib", 0u64)?,
+        guest_mem_available_mib: cur.u64_or("guest_mem_available_mib", 0u64)?,
+        guest_mem_cached_mib: cur.u64_or("guest_mem_cached_mib", 0u64)?,
+        cpu_time_ns: cur.u64_or("cpu_time_ns", 0u64)?,
+        disk_read_bytes: cur.u64_or("disk_read_bytes", 0u64)?,
+        disk_write_bytes: cur.u64_or("disk_write_bytes", 0u64)?,
+        host_footprint_bytes: cur.u64_or("host_footprint_bytes", 0u64)?,
+    }
+}
+
+/// Parses daemon `GET /_bloodcrate/activity` JSON into VM + running Linux machine counters.
+pub fn parse_daemon_activity_json(body: [u8]) -> Option<DaemonActivityRaw> {
+    if body.is_empty() { return Option<DaemonActivityRaw>.None }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object { return Option<DaemonActivityRaw>.None }
+        let out = DaemonActivityRaw { sample_ns: cur.u64_or("sample_ns", 0u64)? }
+        if cur.opt_field("docker_vm")? is .Some(vmc) {
+            out.docker_vm = parse_vm_activity_obj(vmc)?
+        }
+        if cur.opt_field("machines")? is .Some(arr) {
+            if arr.kind()? == std.json.Kind.Array {
+                let it = arr
+                while out.machines.len() < 64u64 {
+                    let .Some(el) = it.next_elem()? else { break }
+                    out.machines.push(parse_vm_activity_obj(el)?)
+                }
+            }
+        }
+        Option<DaemonActivityRaw>.Some(move out)
+    } catch {
+        std.json.Bad { .. } => Option<DaemonActivityRaw>.None,
+    }
+}
+
+pub fn compute_docker_cpu_pct(
+    prev_cpu: u64,
+    prev_sys: u64,
+    cur_cpu: u64,
+    cur_sys: u64,
+    online_cpus: u64,
+) -> f32 {
+    if cur_cpu <= prev_cpu || cur_sys <= prev_sys {
+        return 0.0
+    }
+    let d_cpu = (cur_cpu - prev_cpu).to_f64()
+    let d_sys = (cur_sys - prev_sys).to_f64()
+    let cores = if online_cpus > 0u64 { online_cpus.to_f64() } else { 1.0 }
+    if d_sys <= 0.0 { return 0.0 }
+    let pct = (d_cpu / d_sys) * cores * 100.0
+    let max_pct = cores * 100.0
+    if !std.f64.is_finite(pct) || pct <= 0.0 {
+        0.0
+    } else if pct > max_pct {
+        max_pct.to_f32()
+    } else {
+        pct.to_f32()
+    }
+}
+
+pub fn compute_pid_cpu_pct(prev_cpu_ns: u64, cur_cpu_ns: u64, dt_ns: u64, cpus: u64) -> f32 {
+    if cur_cpu_ns <= prev_cpu_ns || dt_ns < 50000000u64 {
+        return 0.0
+    }
+    let d_cpu = (cur_cpu_ns - prev_cpu_ns).to_f64()
+    let dt = dt_ns.to_f64()
+    let cores = if cpus > 0u64 { cpus.to_f64() } else { 1.0 }
+    let pct = (d_cpu / dt) * 100.0
+    let max_pct = cores * 100.0
+    if !std.f64.is_finite(pct) || pct <= 0.0 {
+        0.0
+    } else if pct > max_pct {
+        max_pct.to_f32()
+    } else {
+        pct.to_f32()
+    }
+}
+
+pub fn compute_rate_bps(prev_val: u64, cur_val: u64, dt_ns: u64) -> u64 {
+    if cur_val <= prev_val || dt_ns < 50000000u64 {
+        return 0u64
+    }
+    let delta = (cur_val - prev_val).to_f64()
+    let rate = (delta * 1000000000.0) / dt_ns.to_f64()
+    if !std.f64.is_finite(rate) || rate <= 0.0 {
+        0u64
+    } else if rate >= 1000000000000000.0 {
+        1000000000000000u64
+    } else {
+        rate.to_u64()
+    }
+}
+
+pub fn format_cpu_pct_1dp(pct: f32) -> str {
+    let clamped = if !std.f32.is_finite(pct) || pct <= 0.0 {
+        0.0
+    } else if pct > 9999.9 {
+        9999.9
+    } else {
+        pct
+    }
+    let tenths = (clamped.to_f64() * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+pub fn format_rate_str(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, bps: u64) -> str {
+    l10n.t1(loc, "gui.activity_rate_ps", "size", bloodcrate_l10n.format_bytes(loc, bps))
+}
+
+priv fn str_less_ci_act(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0u64..lim {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return la < lb }
+    }
+    al < bl
+}
+
+priv fn activity_row_before(a: ActivityRow, b: ActivityRow, col: ActivitySortCol, asc: bool) -> bool {
+    let less = match col {
+        .Name => str_less_ci_act(a.name, b.name),
+        .Cpu => a.cpu_pct < b.cpu_pct,
+        .Memory => a.mem_used_bytes < b.mem_used_bytes,
+        .Network => sat_add_u64(a.net_rx_bps, a.net_tx_bps) < sat_add_u64(b.net_rx_bps, b.net_tx_bps),
+        .Disk => sat_add_u64(a.disk_read_bps, a.disk_write_bps) < sat_add_u64(b.disk_read_bps, b.disk_write_bps),
+    }
+    let greater = match col {
+        .Name => str_less_ci_act(b.name, a.name),
+        .Cpu => b.cpu_pct < a.cpu_pct,
+        .Memory => b.mem_used_bytes < a.mem_used_bytes,
+        .Network => sat_add_u64(b.net_rx_bps, b.net_tx_bps) < sat_add_u64(a.net_rx_bps, a.net_tx_bps),
+        .Disk => sat_add_u64(b.disk_read_bps, b.disk_write_bps) < sat_add_u64(a.disk_read_bps, a.disk_write_bps),
+    }
+    if less { asc } else if greater { !asc } else { str_less_ci_act(a.name, b.name) }
+}
+
+pub fn sort_activity_rows(mut rows: Vec<ActivityRow>, col: ActivitySortCol, asc: bool) {
+    let n = rows.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && activity_row_before(rows[j], rows[j - 1u64], col, asc) {
+            let tmp = rows[j - 1u64].clone()
+            rows[j - 1u64] = rows[j].clone()
+            rows[j] = move tmp
+            j = j - 1u64
+        }
+    }
+}

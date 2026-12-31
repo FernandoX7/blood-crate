@@ -257,6 +257,14 @@ pub fn exec_backend_mutation(
         | .MachineSnapshotCreate { .. } | .MachineSnapshotRestore { .. }
         | .MachineSnapshotDelete { .. } => exec_machine_mutation(cfg, cmd, ev_sink),
         .ImageDelete { .. } | .VolumeDelete { .. } | .RunCompact { .. } => exec_storage_mutation(cfg, cmd, ev_sink),
+        .NetworkDelete { id, name } => {
+            if is_builtin_docker_network(name) {
+                emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "daemon.err_network_builtin", "")
+                return false
+            }
+            run_http_toast_mutation(cfg, ev_sink, "DELETE", "/networks/$id", b"", 15000u64, 200u16, 204u16, "gui.toast_ok")
+            exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink)
+        },
         .SetClipboard { .. } | .SetRosetta { .. } | .SetupSshConfig => exec_settings_mutation(cfg, cmd, ev_sink),
         _ => return false,
     }

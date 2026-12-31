@@ -92,6 +92,7 @@ pub fn build_context_menu_spec(
             push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
+        .Network { subnet, builtin, .. } => push_network_ctx_entries(mut spec, subnet, builtin, loc, l10n),
         .Snapshot { machine_running, .. } => {
             push_ctx_action(mut spec, "restore", l10n.t(loc, "gui.ctx_restore_snapshot"), "arrow.counterclockwise", machine_running, false)
             push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_snapshot_name"), "doc.on.doc", false, false)
@@ -189,6 +190,7 @@ pub fn resolve_context_menu_action(
                 Option<GuiMsg>.None
             }
         },
+        .Network { .. } => resolve_network_ctx_action(target, action_id),
         .Snapshot { machine_name, snapshot_name, machine_running } => {
             if action_id == "restore" && !machine_running {
                 Option<GuiMsg>.Some(GuiMsg.SnapRestore { name: machine_name.clone(), snapshot: snapshot_name.clone() })

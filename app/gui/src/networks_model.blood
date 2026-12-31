@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+@derive(std.Eq, std.Show)
+pub struct NetworkIpamPool {
+    pub subnet: str = "",
+    pub gateway: str = "",
+    pub ip_range: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct NetworkConnectedContainer {
+    pub id: str = "",
+    pub short_id: str = "",
+    pub name: str = "",
+    pub ipv4: str = "",
+    pub ipv6: str = "",
+    pub mac: str = "",
+}
+
+@derive(std.Eq)
+pub struct NetworkItem {
+    pub id: str = "",
+    pub short_id: str = "",
+    pub name: str = "",
+    pub driver: str = "",
+    pub scope: str = "",
+    pub subnet: str = "",
+    pub gateway: str = "",
+    pub internal: bool = false,
+    pub attachable: bool = false,
+    pub enable_ipv4: bool = true,
+    pub enable_ipv6: bool = false,
+    pub attached_count: u64 = 0u64,
+    pub created_raw: str = "",
+    pub created_unix: u64 = 0u64,
+    pub builtin: bool = false,
+}
+
+@derive(std.Eq)
+pub struct NetworkInspectData {
+    pub id: str = "",
+    pub name: str = "",
+    pub driver: str = "",
+    pub scope: str = "",
+    pub created_raw: str = "",
+    pub created_unix: u64 = 0u64,
+    pub internal: bool = false,
+    pub attachable: bool = false,
+    pub enable_ipv4: bool = true,
+    pub enable_ipv6: bool = false,
+    pub builtin: bool = false,
+    pub ipam_driver: str = "",
+    pub ipam_pools: Vec<NetworkIpamPool> = [],
+    pub containers: Vec<NetworkConnectedContainer> = [],
+    pub options: Vec<InspectorKv> = [],
+    pub labels: Vec<InspectorKv> = [],
+}
+
+pub struct NetworksState {
+    pub loaded: bool = false,
+    pub items: Vec<NetworkItem> = [],
+    pub search: str = "",
+    pub selected_id: str = "",
+}
+
+/// Returns true for built-in Docker networks (`bridge`, `host`, `none`) that MUST NEVER be deleted.
+pub fn is_builtin_docker_network(name: str) -> bool {
+    let clean = name.trim()
+    clean == "bridge" || clean == "host" || clean == "none"
+}
+
+priv fn parse_ipam_pools(cur: std.json.Cursor) -> (str, Vec<NetworkIpamPool>) fails { std.json.Bad } {
+    let driver = ""
+    let pools: Vec<NetworkIpamPool> = []
+    if cur.opt_field("IPAM")? is .Some(ipam) {
+        if ipam.kind()? == std.json.Kind.Object {
+            driver = std.text.escape_term_hazards(ipam.str_or("Driver", "")?)
+            if ipam.opt_field("Config")? is .Some(cfg_arr) {
+                if cfg_arr.kind()? == std.json.Kind.Array {
+                    let it = cfg_arr
+                    while pools.len() < 32u64 {
+                        let .Some(el) = it.next_elem()? else { break }
+                        if el.kind()? != std.json.Kind.Object { continue }
+                        let subnet = std.text.escape_term_hazards(el.str_or("Subnet", "")?)
+                        let gateway = std.text.escape_term_hazards(el.str_or("Gateway", "")?)
+                        let ip_range = std.text.escape_term_hazards(el.str_or("IPRange", "")?)
+                        if !subnet.is_empty() || !gateway.is_empty() || !ip_range.is_empty() {
+                            pools.push(NetworkIpamPool { subnet, gateway, ip_range })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (driver, move pools)
+}
+
+priv fn count_containers_on_network_obj(el: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let cnt: u64 = 0u64
+    if el.opt_field("Containers")? is .Some(ctrs) {
+        if ctrs.kind()? == std.json.Kind.Object {
+            let it = ctrs
+            while cnt < 1024u64 {
+                let .Some(_) = it.next_field()? else { break }
+                cnt = cnt + 1u64
+            }
+        }
+    }
+    cnt
+}
+
+priv fn count_attached_from_containers(net_id: str, net_name: str, containers: [ContainerItem]) -> u64 {
+    let cnt: u64 = 0u64
+    for c in containers {
+        let hit = for nid in c.network_ids {
+            if (!net_id.is_empty() && nid == net_id) || (!net_name.is_empty() && nid == net_name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit { cnt = cnt + 1u64 }
+    }
+    cnt
+}
+
+priv fn parse_net_kv_object(cur: std.json.Cursor, field: str) -> Vec<InspectorKv> fails { std.json.Bad } {
+    let out: Vec<InspectorKv> = []
+    if cur.opt_field(field)? is .Some(obj) {
+        if obj.kind()? == std.json.Kind.Object {
+            let it = obj
+            while out.len() < 128u64 {
+                let .Some(f) = it.next_field()? else { break }
+                let k = std.text.escape_term_hazards(f.key_str()?)
+                let val = if f.value.kind()? == std.json.Kind.Str {
+                    std.text.escape_term_hazards(f.value.as_str()?)
+                } else {
+                    ""
+                }
+                out.push(InspectorKv { key: k, value: val })
+            }
+        }
+    }
+    sort_kv_lex(mut out)
+    out
+}
+
+/// Parses Docker Engine `GET /networks` JSON array, cross-referencing `containers` for accurate
+/// attached counts on Docker Engine 28.x (where list responses may omit `Containers`).
+pub fn parse_networks_list(body: [u8], containers: [ContainerItem]) -> Vec<NetworkItem> {
+    if body.is_empty() { return [] }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Array { return [] }
+        let items: Vec<NetworkItem> = []
+        while items.len() < 256u64 {
+            let .Some(el) = cur.next_elem()? else { break }
+            if el.kind()? != std.json.Kind.Object { continue }
+            let id = el.str_or("Id", "")?
+            let short = short_hex_id(id)
+            let name = std.text.escape_term_hazards(el.str_or("Name", "")?)
+            let driver = std.text.escape_term_hazards(el.str_or("Driver", "")?)
+            let scope = std.text.escape_term_hazards(el.str_or("Scope", "")?)
+            let created_raw = el.str_or("Created", "")?
+            let created_unix = parse_rfc3339_unix_s(created_raw)
+            let (_, pools) = parse_ipam_pools(el)?
+            let subnet = if !pools.is_empty() { pools[0u64].subnet.clone() } else { "" }
+            let gateway = if !pools.is_empty() { pools[0u64].gateway.clone() } else { "" }
+            let direct_cnt = count_containers_on_network_obj(el)?
+            let xref_cnt = count_attached_from_containers(id, name, containers)
+            let attached_count = if direct_cnt > xref_cnt { direct_cnt } else { xref_cnt }
+            let builtin = is_builtin_docker_network(name)
+            items.push(NetworkItem {
+                id,
+                short_id: short,
+                name,
+                driver,
+                scope,
+                subnet,
+                gateway,
+                internal: el.bool_or("Internal", false)?,
+                attachable: el.bool_or("Attachable", false)?,
+                enable_ipv4: el.bool_or("EnableIPv4", true)?,
+                enable_ipv6: el.bool_or("EnableIPv6", false)?,
+                attached_count,
+                created_raw,
+                created_unix,
+                builtin,
+            })
+        }
+        items
+    } catch {
+        std.json.Bad { .. } => [],
+    }
+}
+
+/// Parses Docker Engine `GET /networks/{id}` detailed inspection JSON.
+pub fn parse_network_inspect(body: [u8]) -> Option<NetworkInspectData> {
+    if body.is_empty() { return Option<NetworkInspectData>.None }
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object { return Option<NetworkInspectData>.None }
+        let id = cur.str_or("Id", "")?
+        let name = std.text.escape_term_hazards(cur.str_or("Name", "")?)
+        if id.is_empty() && name.is_empty() { return Option<NetworkInspectData>.None }
+        let created_raw = cur.str_or("Created", "")?
+        let (ipam_driver, ipam_pools) = parse_ipam_pools(cur)?
+        let containers: Vec<NetworkConnectedContainer> = []
+        if cur.opt_field("Containers")? is .Some(ctrs) {
+            if ctrs.kind()? == std.json.Kind.Object {
+                let it = ctrs
+                while containers.len() < 256u64 {
+                    let .Some(f) = it.next_field()? else { break }
+                    let cid = f.key_str()?
+                    if f.value.kind()? != std.json.Kind.Object { continue }
+                    let cname = std.text.escape_term_hazards(f.value.str_or("Name", "")?)
+                    let ipv4 = std.text.escape_term_hazards(f.value.str_or("IPv4Address", "")?)
+                    let ipv6 = std.text.escape_term_hazards(f.value.str_or("IPv6Address", "")?)
+                    let mac = std.text.escape_term_hazards(f.value.str_or("MacAddress", "")?)
+                    containers.push(NetworkConnectedContainer {
+                        id: cid.clone(),
+                        short_id: short_hex_id(cid),
+                        name: if cname.is_empty() { short_hex_id(cid) } else { cname },
+                        ipv4,
+                        ipv6,
+                        mac,
+                    })
+                }
+            }
+        }
+        Option<NetworkInspectData>.Some(NetworkInspectData {
+            id,
+            name: name.clone(),
+            driver: std.text.escape_term_hazards(cur.str_or("Driver", "")?),
+            scope: std.text.escape_term_hazards(cur.str_or("Scope", "")?),
+            created_raw: created_raw.clone(),
+            created_unix: parse_rfc3339_unix_s(created_raw),
+            internal: cur.bool_or("Internal", false)?,
+            attachable: cur.bool_or("Attachable", false)?,
+            enable_ipv4: cur.bool_or("EnableIPv4", true)?,
+            enable_ipv6: cur.bool_or("EnableIPv6", false)?,
+            builtin: is_builtin_docker_network(name),
+            ipam_driver,
+            ipam_pools: move ipam_pools,
+            containers: move containers,
+            options: parse_net_kv_object(cur, "Options")?,
+            labels: parse_net_kv_object(cur, "Labels")?,
+        })
+    } catch {
+        std.json.Bad { .. } => Option<NetworkInspectData>.None,
+    }
+}
+
+pub fn find_network_display_name(items: [NetworkItem], id: str) -> str {
+    for i in 0u64..items.len() {
+        if items[i].id == id {
+            return items[i].name.clone()
+        }
+    }
+    short_hex_id(id)
+}
+
+pub fn push_network_ctx_entries(
+    mut spec: ContextMenuSpec,
+    subnet: str,
+    builtin: bool,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) {
+    spec.entries.push(ui.kit.MenuEntry.Action { id: "inspect", label: l10n.t(loc, "gui.ctx_inspect"), shortcut: "", disabled: false, destructive: false })
+    spec.symbols.push("info.circle")
+    spec.entries.push(ui.kit.MenuEntry.Separator)
+    spec.symbols.push("")
+    spec.entries.push(ui.kit.MenuEntry.Action { id: "copy_name", label: l10n.t(loc, "gui.ctx_copy_name"), shortcut: "", disabled: false, destructive: false })
+    spec.symbols.push("doc.on.doc")
+    if !subnet.is_empty() {
+        spec.entries.push(ui.kit.MenuEntry.Action { id: "copy_subnet", label: l10n.t(loc, "gui.ctx_copy_subnet"), shortcut: "", disabled: false, destructive: false })
+        spec.symbols.push("network")
+    }
+    spec.entries.push(ui.kit.MenuEntry.Action { id: "copy_id", label: l10n.t(loc, "gui.ctx_copy_network_id"), shortcut: "", disabled: false, destructive: false })
+    spec.symbols.push("number")
+    spec.entries.push(ui.kit.MenuEntry.Separator)
+    spec.symbols.push("")
+    spec.entries.push(ui.kit.MenuEntry.Action { id: "delete", label: l10n.t(loc, "gui.action_delete"), shortcut: "", disabled: builtin, destructive: true })
+    spec.symbols.push("trash")
+}
+
+pub fn resolve_network_ctx_action(
+    target: ContextMenuTarget,
+    action_id: str,
+) -> Option<GuiMsg> {
+    let ContextMenuTarget.Network { id, name, subnet, short_id, builtin } = target else {
+        return Option<GuiMsg>.None
+    }
+    if action_id == "inspect" {
+        Option<GuiMsg>.Some(GuiMsg.OpenNetworkInspector(id.clone()))
+    } else if action_id == "copy_name" {
+        Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
+    } else if action_id == "copy_subnet" && !subnet.is_empty() {
+        Option<GuiMsg>.Some(GuiMsg.CopyText(subnet.clone()))
+    } else if action_id == "copy_id" {
+        Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
+    } else if action_id == "delete" && !builtin && !is_builtin_docker_network(name) {
+        Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Network { id: id.clone(), name: name.clone() }))
+    } else {
+        Option<GuiMsg>.None
+    }
+}

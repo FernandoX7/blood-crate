@@ -8,9 +8,14 @@ test "self_pid_and_phys_footprint" {
             let fp = self_phys_footprint_bytes()
             let .Some(bytes) = fp else { assert false }
             assert bytes > 0u64
+            let .Some(pm) = sample_pid_metrics(0i32) else { assert false }
+            assert pm.phys_footprint_bytes > 0u64
+            assert pm.cpu_time_ns > 0u64
+            assert sample_pid_metrics(999999999i32).is_none()
         } else {
             assert current_pid() < 0i32
             assert self_phys_footprint_bytes().is_none()
+            assert sample_pid_metrics(0i32).is_none()
         }
     }
 }

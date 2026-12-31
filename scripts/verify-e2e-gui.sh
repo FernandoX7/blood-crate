@@ -43,7 +43,10 @@ HELP_ES="$(LANG=es_MX.UTF-8 "$GUI_BIN" --help)"
 [[ "$HELP_ES" == *"Blood Crate - Linux y contenedores en Apple Silicon"* ]]
 LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --smoke-ms 700
 LANG=es_MX.UTF-8 "$GUI_BIN" --theme light --smoke-ms 700
-echo "    live Metal window + NSStatusItem menu bar smoke passed (en/Dark and es/Light)"
+LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --tab activity --smoke-ms 700
+LANG=es_MX.UTF-8 "$GUI_BIN" --theme light --tab networks --smoke-ms 700
+LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --tab builds --smoke-ms 700
+echo "    live Metal window + NSStatusItem menu bar smoke passed (en/Dark, es/Light, Activity/Networks/Builds)"
 
 echo "==> [E2E-GUI 3/4] Verifying live daemon toggles, validation & container exec 101 PTY upgrade"
 python3 - "$DOCKER_SOCK" <<'PY'
@@ -208,6 +211,43 @@ try:
     s_tar2.close()
     th2, tp2 = bytes(raw_tar2).split(b"\r\n\r\n", 1)
     assert int(th2.split(b" ", 2)[1]) == 200 and len(tp2) > 10000, th2[:120]
+
+    # Verify Phase 14 live telemetry (/containers/{id}/stats, /_bloodcrate/activity), Docker Networks & BuildKit routes.
+    st_act, d_act = unix_req(sock, "GET", "/_bloodcrate/activity")
+    assert st_act == 200 and d_act.get("docker_vm", {}).get("running") is True and int(d_act["docker_vm"].get("pid", 0)) > 0, (st_act, d_act)
+    s_st = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_st.settimeout(8.0)
+    s_st.connect(sock)
+    s_st.sendall(f"GET /containers/{cid}/stats?stream=1 HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+    st_buf = bytearray()
+    t_st = time.time()
+    while time.time() - t_st < 6.0:
+        chunk = s_st.recv(8192)
+        if not chunk:
+            break
+        st_buf.extend(chunk)
+        if b'"cpu_stats"' in st_buf and b'"memory_stats"' in st_buf:
+            break
+    s_st.close()
+    assert b"200 OK" in st_buf and b'"cpu_stats"' in st_buf, bytes(st_buf[:240])
+
+    net_name = "bc-e2e-p14-net"
+    st_nl, d_nl = unix_req(sock, "GET", "/networks")
+    assert st_nl == 200 and any(n.get("Name") == "bridge" for n in d_nl), (st_nl, len(d_nl))
+    st_nc, d_nc = unix_req(sock, "POST", "/networks/create", json.dumps({"Name": net_name, "Driver": "bridge"}).encode())
+    assert st_nc in (200, 201) and d_nc.get("Id"), (st_nc, d_nc)
+    nid = d_nc["Id"]
+    try:
+        st_ni, d_ni = unix_req(sock, "GET", f"/networks/{nid}")
+        assert st_ni == 200 and d_ni.get("Name") == net_name and d_ni.get("Driver") == "bridge", (st_ni, d_ni)
+    finally:
+        st_nd, _ = unix_req(sock, "DELETE", f"/networks/{nid}")
+        assert st_nd in (200, 204), st_nd
+
+    st_bl, d_bl = unix_req(sock, "GET", "/_bloodcrate/builds")
+    assert st_bl == 200 and isinstance(d_bl.get("builds"), list), (st_bl, d_bl)
+    st_bl400, _ = unix_req(sock, "GET", "/_bloodcrate/builds/..bad/logs")
+    assert st_bl400 == 400, st_bl400
 
     vol_src, vol_dst = "bc-e2e-p13-src", "bc-e2e-p13-clone"
     unix_req(sock, "DELETE", f"/volumes/{vol_dst}?force=1")

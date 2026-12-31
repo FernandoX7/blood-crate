@@ -148,6 +148,12 @@ pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmd
         s.image_search = ""
     } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 2u64 && !s.volume_search.is_empty() {
         s.volume_search = ""
+    } else if s.tab == GuiTab.Networks && !s.networks.search.is_empty() {
+        s.networks.search = ""
+    } else if s.tab == GuiTab.Builds && !s.builds.search.is_empty() {
+        s.builds.search = ""
+    } else if s.tab == GuiTab.Builds && !s.builds.expanded_id.is_empty() {
+        s.builds.expanded_id = ""
     } else if !s.container_search.is_empty() {
         s.container_search = ""
     }
@@ -283,6 +289,13 @@ pub fn update_settings_and_overlays(
             }
             if changed && t == GuiTab.Storage {
                 out_cmds.push(BackendCmd.RefreshAll)
+            } else if changed && t == GuiTab.Networks {
+                out_cmds.push(BackendCmd.FetchNetworks)
+            } else if changed && t == GuiTab.Builds {
+                out_cmds.push(BackendCmd.FetchBuilds)
+            }
+            if t != GuiTab.Activity {
+                s.activity.mark_inactive()
             }
             sync_terminal_focus(mut s)
         },
@@ -395,7 +408,21 @@ pub fn update_settings_and_overlays(
         .SetupSshConfig => out_cmds.push(BackendCmd.SetupSshConfig),
         .CheckForUpdates => request_update_check(mut s),
         .ToggleAutoUpdates => toggle_auto_update_checks(mut s),
-        .RefreshNow => out_cmds.push(BackendCmd.RefreshAll),
+        .RefreshNow => {
+            out_cmds.push(BackendCmd.RefreshAll)
+            if s.tab == GuiTab.Networks {
+                out_cmds.push(BackendCmd.FetchNetworks)
+            } else if s.tab == GuiTab.Builds {
+                out_cmds.push(BackendCmd.FetchBuilds)
+                if !s.builds.expanded_id.is_empty() {
+                    let bld = for b in s.builds.items {
+                        if b.id == s.builds.expanded_id { break b.builder.clone() }
+                    } else { "" }
+                    s.builds.detail = BuildLogDetail { id: s.builds.expanded_id.clone(), loading: true, loaded: false }
+                    out_cmds.push(BackendCmd.FetchBuildLogs { id: s.builds.expanded_id.clone(), builder: bld })
+                }
+            }
+        },
         .EscapeKey => handle_escape_key(mut s, mut cmds, mut out_cmds),
         .WindowResized { w, h } => handle_window_resize(mut s, w, h, mut out_cmds),
         .WindowChanged { w, h, focused } => {
@@ -409,6 +436,7 @@ pub fn update_settings_and_overlays(
         .BackendWake | .MenuBarWake | .UpdaterWake => (),
         .WindowCloseReq => {
             clear_splitter_interaction(mut s)
+            s.activity.mark_inactive()
             if s.menubar_enabled { s.window_visible = false } else { cmds.quit() }
         },
         .DismissToast => clear_toast(mut s),

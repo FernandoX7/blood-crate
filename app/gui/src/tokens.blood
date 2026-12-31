@@ -110,6 +110,19 @@ pub struct ThemePalette {
     pub term_bell_bg: ui.Color,
     pub term_link_accent: ui.Color,
     pub term_search_bg: ui.Color,
+    pub spark_cpu_stroke: ui.Color,
+    pub spark_cpu_fill_top: ui.Color,
+    pub spark_cpu_fill_bot: ui.Color,
+    pub spark_mem_stroke: ui.Color,
+    pub spark_mem_fill_top: ui.Color,
+    pub spark_mem_fill_bot: ui.Color,
+    pub spark_net_stroke: ui.Color,
+    pub spark_net_fill_top: ui.Color,
+    pub spark_net_fill_bot: ui.Color,
+    pub spark_disk_stroke: ui.Color,
+    pub spark_disk_fill_top: ui.Color,
+    pub spark_disk_fill_bot: ui.Color,
+    pub spark_grid_line: ui.Color,
 }
 
 pub fn dark_palette() -> ThemePalette {
@@ -208,6 +221,19 @@ pub fn dark_palette() -> ThemePalette {
         term_bell_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.0863),
         term_link_accent: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
         term_search_bg: ui.Color.srgb(21u8, 25u8, 34u8, 1.0),
+        spark_cpu_stroke: ui.Color.srgb(217u8, 56u8, 78u8, 1.0),
+        spark_cpu_fill_top: ui.Color.srgb(217u8, 56u8, 78u8, 0.2667),
+        spark_cpu_fill_bot: ui.Color.srgb(217u8, 56u8, 78u8, 0.0157),
+        spark_mem_stroke: ui.Color.srgb(52u8, 211u8, 153u8, 1.0),
+        spark_mem_fill_top: ui.Color.srgb(52u8, 211u8, 153u8, 0.251),
+        spark_mem_fill_bot: ui.Color.srgb(52u8, 211u8, 153u8, 0.0157),
+        spark_net_stroke: ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
+        spark_net_fill_top: ui.Color.srgb(56u8, 189u8, 248u8, 0.251),
+        spark_net_fill_bot: ui.Color.srgb(56u8, 189u8, 248u8, 0.0157),
+        spark_disk_stroke: ui.Color.srgb(245u8, 183u8, 78u8, 1.0),
+        spark_disk_fill_top: ui.Color.srgb(245u8, 183u8, 78u8, 0.251),
+        spark_disk_fill_bot: ui.Color.srgb(245u8, 183u8, 78u8, 0.0157),
+        spark_grid_line: ui.Color.srgb(255u8, 255u8, 255u8, 0.0863),
     }
 }
 
@@ -307,6 +333,19 @@ pub fn light_palette() -> ThemePalette {
         term_bell_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.1098),
         term_link_accent: ui.Color.srgb(96u8, 165u8, 250u8, 1.0),
         term_search_bg: ui.Color.srgb(27u8, 32u8, 43u8, 1.0),
+        spark_cpu_stroke: ui.Color.srgb(200u8, 40u8, 62u8, 1.0),
+        spark_cpu_fill_top: ui.Color.srgb(200u8, 40u8, 62u8, 0.1882),
+        spark_cpu_fill_bot: ui.Color.srgb(200u8, 40u8, 62u8, 0.0157),
+        spark_mem_stroke: ui.Color.srgb(14u8, 124u8, 86u8, 1.0),
+        spark_mem_fill_top: ui.Color.srgb(14u8, 124u8, 86u8, 0.1725),
+        spark_mem_fill_bot: ui.Color.srgb(14u8, 124u8, 86u8, 0.0157),
+        spark_net_stroke: ui.Color.srgb(11u8, 109u8, 163u8, 1.0),
+        spark_net_fill_top: ui.Color.srgb(11u8, 109u8, 163u8, 0.1725),
+        spark_net_fill_bot: ui.Color.srgb(11u8, 109u8, 163u8, 0.0157),
+        spark_disk_stroke: ui.Color.srgb(154u8, 91u8, 0u8, 1.0),
+        spark_disk_fill_top: ui.Color.srgb(154u8, 91u8, 0u8, 0.1725),
+        spark_disk_fill_bot: ui.Color.srgb(154u8, 91u8, 0u8, 0.0157),
+        spark_grid_line: ui.Color.srgb(0u8, 0u8, 0u8, 0.0706),
     }
 }
 
@@ -450,6 +489,21 @@ pub const TOK_INSPECTOR_KEY_COL_W: f32 = 132.0
 pub const TOK_INSPECTOR_CLONE_FIELD_W: f32 = 188.0
 pub const TOK_COMMANDS_SHEET_W: f32 = 640.0
 pub const TOK_COMMANDS_SHEET_MAX_H: f32 = 540.0
+pub const TOK_SPARKLINE_H: f32 = 42.0
+pub const TOK_SPARKLINE_MIN_W: f32 = 80.0
+pub const TOK_SPARKLINE_MAX_W: f32 = 240.0
+pub const TOK_SPARKLINE_STROKE_W: f32 = 1.75
+pub const TOK_SPARKLINE_GRID_W: f32 = 1.0
+pub const TOK_SPARKLINE_DOT_R: f32 = 2.5
+pub const TOK_SPARKLINE_PAD_Y: f32 = 4.0
+pub const TOK_ACTIVITY_CARD_MIN_H: f32 = 120.0
+pub const TOK_ACTIVITY_COL_CPU_W: f32 = 64.0
+pub const TOK_ACTIVITY_COL_MEM_W: f32 = 104.0
+pub const TOK_ACTIVITY_COL_NET_W: f32 = 84.0
+pub const TOK_ACTIVITY_COL_DISK_W: f32 = 84.0
+pub const TOK_ACTIVITY_ROW_H: f32 = 44.0
+pub const TOK_ACTIVITY_HDR_H: f32 = 32.0
+pub const TOK_BUILD_LOG_MAX_H: f32 = 260.0
 pub const TOK_SHADOW_CARD_BLUR: f32 = 10.0
 pub const TOK_SHADOW_CARD_DY: f32 = 2.0
 pub const TOK_SHADOW_CARD_ALPHA_DARK: f32 = 0.18
@@ -480,3 +534,4 @@ pub const TOK_TOAST_TTL_MS: u64 = 4000u64
 pub const TOK_TOOLTIP_OPEN_DELAY_MS: u64 = 450u64
 pub const TOK_TOOLTIP_COOLDOWN_MS: u64 = 300u64
 pub const TOK_TERM_BELL_MS: u64 = 140u64
+pub const TOK_ACTIVITY_TICK_MS: u64 = 1000u64

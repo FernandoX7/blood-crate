@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn format_network_meta(
+    net: NetworkItem,
+    now_unix: u64,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    if !net.scope.is_empty() {
+        b.push_str(net.scope)
+    }
+    if !net.subnet.is_empty() {
+        if !b.is_empty() { b.push_str(" \u{00B7} ") }
+        b.push_str(net.subnet)
+    } else {
+        if !b.is_empty() { b.push_str(" \u{00B7} ") }
+        b.push_str(l10n.t(loc, "gui.networks_no_subnet"))
+    }
+    if !net.gateway.is_empty() {
+        b.push_str(" \u{00B7} ")
+        b.push_str(l10n.t1(loc, "gui.networks_gateway_fmt", "gw", net.gateway))
+    }
+    b.push_str(" \u{00B7} ")
+    b.push_str(l10n.format_count(loc, "gui.networks_attached_count", net.attached_count))
+    let created_lbl = format_created_age(now_unix, net.created_unix, loc, l10n)
+    if !created_lbl.is_empty() {
+        b.push_str(" \u{00B7} ")
+        b.push_str(created_lbl)
+    }
+    (try b.to_str()).ok() ?? net.driver.clone()
+}
+
+pub fn draw_networks_pane(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let loc = state.locale
+    let l10n = state.l10n
+    let nets = state.networks
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let scroll_st = scroll_list_style(mut v)
+    let total = nets.items.len()
+    let filtered_ix = rank_networks_fuzzy(nets.items.view_of(), nets.search.trim())
+
+    v.row("net_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("net_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+            v.text("t", l10n.t(loc, "gui.networks_title"), title_st)
+            draw_section_count(mut v, "cnt", l10n.format_count(loc, "gui.networks_count", total), pal)
+        }
+        draw_square_icon_btn(
+            mut v,
+            "ref",
+            IconBtnSpec {
+                symbol: "arrow.clockwise",
+                a11y: l10n.t(loc, "gui.a11y_refresh_view"),
+                tooltip: l10n.t(loc, "gui.tip_refresh"),
+                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+            },
+            pal,
+            GuiMsg.RefreshNow,
+            mut cursor,
+        )
+    }
+
+    if total > 0u64 || !nets.search.is_empty() {
+        draw_resource_search_bar(
+            mut v,
+            SearchBarSpec {
+                well_key: "net_filter",
+                field_key: "net_search",
+                query: nets.search.clone(),
+                placeholder: l10n.t(loc, "gui.networks_search_placeholder"),
+                a11y_label: l10n.t(loc, "gui.a11y_network_search"),
+                shown: filtered_ix.len(),
+                total,
+            },
+            pal,
+            loc,
+            l10n,
+            mut cursor,
+            |move s| GuiMsg.NetworkSearchInput(move s),
+            GuiMsg.NetworkSearchClear,
+        )
+    }
+
+    if total == 0u64 {
+        draw_empty_card(mut v, "net_empty", EmptyCardSpec {
+            symbol: "network",
+            title: l10n.t(loc, "gui.networks_empty_title"),
+            detail: l10n.t(loc, "gui.networks_empty_detail"),
+        }, pal, state.theme)
+    } else if filtered_ix.is_empty() {
+        draw_empty_card(mut v, "net_fempty", EmptyCardSpec {
+            symbol: "magnifyingglass",
+            title: l10n.t(loc, "gui.networks_filter_empty_title"),
+            detail: l10n.t(loc, "gui.networks_filter_empty_detail"),
+        }, pal, state.theme)
+    } else {
+        v.scroll("net_list", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_SM }) { mut v =>
+            for k in 0u64..filtered_ix.len() {
+                let net = nets.items[filtered_ix[k]]
+                let selected = net.id == nets.selected_id
+                let row_id = v.id_at("nrow", k)
+                let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
+                let info_id = row_id.child("info")
+                if v.is_hovered(info_id) || v.hover_within(info_id) {
+                    cursor.pointer_hot = true
+                }
+                let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+                let tone = if net.builtin {
+                    StatusTone.Info
+                } else if net.attached_count > 0u64 {
+                    StatusTone.Running
+                } else {
+                    StatusTone.Neutral
+                }
+                let meta_line = format_network_meta(net, state.snap.fetched_unix, loc, l10n)
+                let row_box = ui.Box {
+                    style: rst,
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Hug,
+                    min_h: TOK_ROW_HEIGHT,
+                    gap: TOK_SPACE_NONE,
+                    align: ui.Align.Center,
+                    justify: ui.Justify.SpaceBetween,
+                    pad: ui.Insets { left: TOK_SPACE_NONE, top: TOK_SPACE_NONE, right: TOK_SPACE_MD, bottom: TOK_SPACE_NONE },
+                }
+                let info_box = ui.Box {
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Fill,
+                    min_h: TOK_ROW_HEIGHT,
+                    gap: TOK_SPACE_MD,
+                    align: ui.Align.Center,
+                    pad: ui.Insets { left: TOK_SPACE_MD, top: TOK_SPACE_SM, right: TOK_SPACE_SM, bottom: TOK_SPACE_SM },
+                }
+                let ctx_target = ContextMenuTarget.Network {
+                    id: net.id.clone(),
+                    name: net.name.clone(),
+                    subnet: net.subnet.clone(),
+                    short_id: net.short_id.clone(),
+                    builtin: net.builtin,
+                }
+                v.row_at("nrow", k, row_box) { mut v =>
+                    v.row("info", info_box) { mut v =>
+                        v.on_click(GuiMsg.SelectNetwork(net.id.clone()))
+                        if selected { v.describe(ui.SELECTED, "") }
+                        draw_leading_status_badge(mut v, "badge", "network", tone, pal)
+                        v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                            v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                v.text("n", net.name, name_st)
+                                if !net.driver.is_empty() {
+                                    draw_chip(mut v, "drv", net.driver, pal)
+                                }
+                                if net.builtin {
+                                    draw_chip(mut v, "bi", l10n.t(loc, "gui.networks_builtin_badge"), pal)
+                                }
+                            }
+                            v.text_box("meta", meta_line, ui.Sizing.Fill, ui.Sizing.Hug, meta_st)
+                        }
+                    }
+                    attach_row_context_menu(mut v, move ctx_target)
+                    v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center, pad: ui.Insets.xy(TOK_SPACE_NONE, TOK_SPACE_SM) }) { mut v =>
+                        draw_square_icon_btn(
+                            mut v,
+                            "insp",
+                            IconBtnSpec {
+                                symbol: "info.circle",
+                                a11y: l10n.t1(loc, "gui.a11y_inspect_network", "name", net.name),
+                                tooltip: l10n.t(loc, "gui.tip_inspect_network"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost },
+                            },
+                            pal,
+                            GuiMsg.OpenNetworkInspector(net.id.clone()),
+                            mut cursor,
+                        )
+                        draw_square_icon_btn(
+                            mut v,
+                            "del",
+                            IconBtnSpec {
+                                symbol: "trash",
+                                a11y: if net.builtin {
+                                    l10n.t1(loc, "gui.a11y_network_delete_disabled", "name", net.name)
+                                } else {
+                                    l10n.t1(loc, "gui.a11y_network_delete", "name", net.name)
+                                },
+                                tooltip: if net.builtin {
+                                    l10n.t(loc, "gui.tip_network_builtin_locked")
+                                } else {
+                                    l10n.t(loc, "gui.tip_network_delete")
+                                },
+                                btn: BtnSpec { variant: ActionVariant.Danger, disabled: net.builtin },
+                            },
+                            pal,
+                            GuiMsg.RequestDelete(ConfirmDeleteTarget.Network { id: net.id.clone(), name: net.name.clone() }),
+                            mut cursor,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bool_yes_no(v: bool, loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n) -> str {
+    if v { l10n.t(loc, "gui.inspector_bool_yes") } else { l10n.t(loc, "gui.inspector_bool_no") }
+}
+
+/// Renders the Docker Network detailed inspection body inside the right-anchored Resource Inspector drawer.
+pub fn draw_network_inspector_body(
+    mut v: ui.View<GuiMsg>,
+    net: NetworkInspectData,
+    now_unix: u64,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+
+    v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_id", label: l10n.t(loc, "gui.inspector_field_id"), value: net.id.clone(), copy_value: net.id.clone(), mono: true }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_nm", label: l10n.t(loc, "gui.inspector_field_name"), value: net.name.clone(), copy_value: net.name.clone(), mono: true }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_drv", label: l10n.t(loc, "gui.inspector_field_driver"), value: net.driver.clone(), mono: true }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_scp", label: l10n.t(loc, "gui.inspector_field_scope"), value: net.scope.clone() }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_cre", label: l10n.t(loc, "gui.inspector_field_created"), value: format_created_exact_and_age(now_unix, net.created_unix, net.created_raw, loc, l10n) }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_int", label: l10n.t(loc, "gui.inspector_field_internal"), value: bool_yes_no(net.internal, loc, l10n) }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_att", label: l10n.t(loc, "gui.inspector_field_attachable"), value: bool_yes_no(net.attachable, loc, l10n) }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_v4", label: l10n.t(loc, "gui.inspector_field_ipv4"), value: bool_yes_no(net.enable_ipv4, loc, l10n) }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_v6", label: l10n.t(loc, "gui.inspector_field_ipv6"), value: bool_yes_no(net.enable_ipv6, loc, l10n) }, pal, loc, l10n, mut cursor)
+    }
+
+    v.col("sec_ipam", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_ipam"), head_st)
+        if !net.ipam_driver.is_empty() {
+            draw_inspector_kv_row(mut v, InspectorMetaRow { key: "r_idrv", label: l10n.t(loc, "gui.inspector_field_ipam_driver"), value: net.ipam_driver.clone(), mono: true }, pal, loc, l10n, mut cursor)
+        }
+        if net.ipam_pools.is_empty() {
+            v.text("ep", l10n.t(loc, "gui.inspector_empty_ipam"), empty_st)
+        } else {
+            for i in 0u64..net.ipam_pools.len() {
+                let p = net.ipam_pools[i]
+                v.col_at("pool", i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+                    if i > 0u64 { draw_divider(mut v, "pdiv", pal) }
+                    if !p.subnet.is_empty() {
+                        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "sub", label: l10n.t(loc, "gui.inspector_field_subnet"), value: p.subnet.clone(), copy_value: p.subnet.clone(), mono: true }, pal, loc, l10n, mut cursor)
+                    }
+                    if !p.gateway.is_empty() {
+                        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "gw", label: l10n.t(loc, "gui.inspector_field_gateway"), value: p.gateway.clone(), copy_value: p.gateway.clone(), mono: true }, pal, loc, l10n, mut cursor)
+                    }
+                    if !p.ip_range.is_empty() {
+                        draw_inspector_kv_row(mut v, InspectorMetaRow { key: "rng", label: l10n.t(loc, "gui.inspector_field_ip_range"), value: p.ip_range.clone(), copy_value: p.ip_range.clone(), mono: true }, pal, loc, l10n, mut cursor)
+                    }
+                }
+            }
+        }
+    }
+
+    v.col("sec_ctrs", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_connected_containers"), head_st)
+        if net.containers.is_empty() {
+            v.text("ec", l10n.t(loc, "gui.inspector_empty_connected_containers"), empty_st)
+        } else {
+            for i in 0u64..net.containers.len() {
+                let cc = net.containers[i]
+                v.col_at("cc", i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                    if i > 0u64 { draw_divider(mut v, "cdiv", pal) }
+                    v.row("cr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.text("n", cc.name, name_st)
+                        if !cc.ipv4.is_empty() {
+                            draw_chip(mut v, "ip4", cc.ipv4, pal)
+                        }
+                    }
+                    if !cc.ipv6.is_empty() {
+                        v.text("ip6", cc.ipv6, mono_st)
+                    }
+                    if !cc.mac.is_empty() {
+                        let mac_lbl = "${l10n.t(loc, "gui.inspector_field_mac")}: ${cc.mac}"
+                        v.text("mac", mac_lbl, mono_st)
+                    }
+                }
+            }
+        }
+    }
+
+    draw_inspector_kv_table_card(mut v, "sec_opts", l10n.t(loc, "gui.inspector_sec_options"), l10n.t(loc, "gui.inspector_empty_options"), net.options.view_of(), pal, mode, loc, l10n, mut cursor)
+    draw_inspector_kv_table_card(mut v, "sec_lbl", l10n.t(loc, "gui.inspector_sec_labels"), l10n.t(loc, "gui.inspector_empty_labels"), net.labels.view_of(), pal, mode, loc, l10n, mut cursor)
+}

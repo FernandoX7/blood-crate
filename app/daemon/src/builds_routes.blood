@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+priv const MAX_BUILD_RECORDS: u64 = 64u64
+priv const MAX_BUILD_LOG_BYTES: u64 = 262144u64
+priv const MAX_BUILD_LOG_LINES: u64 = 1200u64
+priv const BUILDX_CMD_TIMEOUT_NS: u64 = 4000000000u64
+
+@derive(std.Eq, std.Show)
+pub struct DaemonBuildRecord {
+    pub id: str = "",
+    pub ref_full: str = "",
+    pub builder: str = "",
+    pub name: str = "",
+    pub status: str = "completed",
+    pub created_at: str = "",
+    pub completed_at: str = "",
+    pub created_unix: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
+    pub total_steps: u64 = 0u64,
+    pub completed_steps: u64 = 0u64,
+    pub cached_steps: u64 = 0u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DaemonBuildInspectMeta {
+    pub context: str = "",
+    pub dockerfile: str = "",
+    pub target: str = "",
+    pub error_message: str = "",
+    pub duration_ms: u64 = 0u64,
+}
+
+pub fn is_valid_build_ref_id(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > 128u64 || raw.byte(0u64) == 45u8 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_build_builder(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 || raw.byte(0u64) == 45u8 {
+        return false
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn extract_build_id_from_path(path_bytes: [u8]) -> str {
+    let path = std.text.from_utf8_lossy(path_bytes)
+    let marker = "/_bloodcrate/builds/"
+    let idx = try { path.find(marker)? } catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    if start >= path.len() { return "" }
+    let rest = path[start..path.len()]
+    let end = try { rest.find("/")? } catch { std.NotFound => rest.len() }
+    rest[0u64..end].clone()
+}
+
+pub fn extract_query_param(query_bytes: [u8], key: str) -> str {
+    if query_bytes.is_empty() { return "" }
+    let q = std.text.from_utf8_lossy(query_bytes)
+    let pairs = try {
+        http.parse_query_pairs(q)?
+    } catch {
+        http.QueryError.MalformedQuery { .. }
+        | http.QueryError.MissingField { .. }
+        | http.QueryError.DuplicateField { .. }
+        | http.QueryError.InvalidField { .. } => return "",
+    }
+    for pair in pairs {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn parse_rfc3339_ns_opt(raw: str) -> Option<i64> {
+    let clean = raw.trim()
+    if clean.is_empty() { return Option<i64>.None }
+    try {
+        Option<i64>.Some(std.time.parse_rfc3339(clean)?.ns)
+    } catch {
+        std.Malformed { .. } => Option<i64>.None,
+    }
+}
+
+pub fn split_build_ref_parts(raw_ref: str) -> (str, str) {
+    let clean = raw_ref.trim()
+    if clean.is_empty() { return ("", "") }
+    let first_slash = Option<u64>.None
+    let last_slash = Option<u64>.None
+    for i in 0u64..clean.len() {
+        if clean.byte(i) == 47u8 {
+            if first_slash is .None { first_slash = Option<u64>.Some(i) }
+            last_slash = Option<u64>.Some(i)
+        }
+    }
+    match last_slash {
+        .None => ("", clean.clone()),
+        .Some(ls) => {
+            let id = if ls + 1u64 < clean.len() { clean[(ls + 1u64)..clean.len()].clone() } else { "" }
+            let builder = match first_slash {
+                .Some(fs) => if fs > 0u64 { clean[0u64..fs].clone() } else { "" },
+                .None => "",
+            }
+            (builder, id)
+        },
+    }
+}
+
+pub fn normalize_build_status(raw: str) -> str {
+    let s = raw.trim()
+    if s == "Completed" || s == "completed" || s == "Succeeded" || s == "succeeded" {
+        "succeeded"
+    } else if s == "Running" || s == "running" || s == "InProgress" || s == "in_progress" {
+        "running"
+    } else if s == "Error" || s == "error" || s == "Failed" || s == "failed" {
+        "failed"
+    } else if s == "Canceled" || s == "canceled" || s == "Cancelled" || s == "cancelled" {
+        "canceled"
+    } else {
+        "failed"
+    }
+}
+
+/// Parses NDJSON lines produced by `docker buildx history ls --format json`.
+pub fn parse_buildx_history_ndjson(raw: [u8]) -> Vec<DaemonBuildRecord> {
+    let text = std.text.from_utf8_lossy(raw)
+    let out: Vec<DaemonBuildRecord> = []
+    for raw_line in text.lines() {
+        if out.len() >= MAX_BUILD_RECORDS { break }
+        let line = raw_line.trim()
+        if line.is_empty() || line.byte(0u64) != 123u8 { continue }
+        let cur = std.json.Cursor.new(line)
+        let rec_opt = try {
+            if cur.kind()? != std.json.Kind.Object {
+                Option<DaemonBuildRecord>.None
+            } else {
+                let ref_full = cur.str_or("ref", "")?
+                let (builder, parsed_id) = split_build_ref_parts(ref_full)
+                let id = if parsed_id.is_empty() { cur.str_or("id", "")? } else { parsed_id }
+                let bad_ref = ref_full.contains("..") || (!builder.is_empty() && !is_valid_build_builder(builder))
+                if bad_ref || !is_valid_build_ref_id(id) {
+                    Option<DaemonBuildRecord>.None
+                } else {
+                    let raw_name = cur.str_or("name", "")?
+                    let name = std.text.escape_term_hazards(raw_name.trim())
+                    let status = normalize_build_status(cur.str_or("status", "")?)
+                    let created_at = cur.str_or("created_at", "")?
+                    let completed_at = cur.str_or("completed_at", "")?
+                    let c_ns_opt = parse_rfc3339_ns_opt(created_at)
+                    let f_ns_opt = parse_rfc3339_ns_opt(completed_at)
+                    let created_unix = match c_ns_opt {
+                        .Some(ns) => if ns > 0i64 { (ns / 1000000000i64).to_u64() } else { 0u64 },
+                        .None => 0u64,
+                    }
+                    let duration_ms: u64 = match (c_ns_opt, f_ns_opt) {
+                        (.Some(c0), .Some(c1)) => if c1 > c0 { ((c1 - c0) / 1000000i64).to_u64() } else { 0u64 },
+                        _ => 0u64,
+                    }
+                    let total_steps = cur.u64_or("total_steps", 0u64)?
+                    let completed_steps = cur.u64_or("completed_steps", 0u64)?
+                    let cached_steps = cur.u64_or("cached_steps", 0u64)?
+                    let safe_cached = if cached_steps > total_steps && total_steps > 0u64 { total_steps } else { cached_steps }
+                    let safe_done = if completed_steps > total_steps && total_steps > 0u64 { total_steps } else { completed_steps }
+                    Option<DaemonBuildRecord>.Some(DaemonBuildRecord {
+                        id,
+                        ref_full: std.text.escape_term_hazards(ref_full),
+                        builder: if is_valid_build_builder(builder) { builder } else { "" },
+                        name,
+                        status,
+                        created_at: std.text.escape_term_hazards(created_at),
+                        completed_at: std.text.escape_term_hazards(completed_at),
+                        created_unix,
+                        duration_ms,
+                        total_steps,
+                        completed_steps: safe_done,
+                        cached_steps: safe_cached,
+                    })
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => Option<DaemonBuildRecord>.None,
+        }
+        if move rec_opt is .Some(rec) {
+            out.push(move rec)
+        }
+    }
+    out
+}
+
+/// Parses `docker buildx history inspect --format json <ref>` extracting safe display fields only
+/// (never exposing Go stack traces or host binary paths).
+pub fn parse_buildx_inspect_json(raw: [u8]) -> DaemonBuildInspectMeta {
+    let meta = DaemonBuildInspectMeta {}
+    if raw.is_empty() { return meta }
+    let cur = std.json.Cursor.new(raw)
+    let _ = try {
+        if cur.kind()? != std.json.Kind.Object { return meta }
+        meta.context = std.text.escape_term_hazards(cur.str_or("Context", "")?)
+        meta.dockerfile = std.text.escape_term_hazards(cur.str_or("Dockerfile", "")?)
+        let dur_ns = cur.i64_or("Duration", 0i64)?
+        if dur_ns > 0i64 {
+            meta.duration_ms = (dur_ns / 1000000i64).to_u64()
+        }
+        if cur.opt_field("Config")? is .Some(cfg_c) {
+            if cfg_c.kind()? == std.json.Kind.Object {
+                meta.target = std.text.escape_term_hazards(cfg_c.str_or("Target", "")?)
+            }
+        }
+        if cur.opt_field("Error")? is .Some(err_c) {
+            if err_c.kind()? == std.json.Kind.Object {
+                meta.error_message = std.text.escape_term_hazards(err_c.str_or("Message", "")?)
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    meta
+}
+
+pub fn sanitize_build_log_lines(raw: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let bytes_used: u64 = 0u64
+    for raw_line in raw.lines() {
+        if lines.len() >= MAX_BUILD_LOG_LINES || bytes_used >= MAX_BUILD_LOG_BYTES {
+            break
+        }
+        let clean = std.text.escape_term_hazards(raw_line)
+        bytes_used = bytes_used + clean.len() + 1u64
+        lines.push(move clean)
+    }
+    lines
+}
+
+priv fn resolve_docker_cli_path() -> str needs { std.sys.Fs } {
+    let candidates: [str; 3] = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker"]
+    for p in candidates {
+        let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if ok { return p.clone() }
+    }
+    "docker"
+}
+
+pub fn select_buildx_output(stdout: str, stderr: str, combine_stderr: bool) -> str {
+    if !combine_stderr {
+        stdout
+    } else if stdout.is_empty() {
+        stderr
+    } else if stderr.is_empty() {
+        stdout
+    } else {
+        "$stdout\n$stderr"
+    }
+}
+
+priv fn run_buildx_cmd(
+    cfg: VmmSupervisorConfig,
+    move args: Vec<str>,
+    combine_stderr: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if cfg.docker_sock.is_empty() { return Option<str>.None }
+    let prog = resolve_docker_cli_path()
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = BUILDX_CMD_TIMEOUT_NS
+    let env_list: Vec<str> = [
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "DOCKER_HOST=unix://${cfg.docker_sock}",
+        "DOCKER_CLI_HINTS=false",
+    ]
+    if !cfg.home_dir.is_empty() {
+        env_list.push("HOME=${cfg.home_dir}")
+    }
+    cmd.env = Option<Vec<str>>.Some(move env_list)
+    let res = try {
+        Result<std.sys.Output, u8>.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => Result<std.sys.Output, u8>.Err(1u8),
+    }
+    match move res {
+        .Ok(out) => if !out.timed_out && (out.status is .Code { code: 0u8 }) {
+            Option<str>.Some(select_buildx_output(out.stdout, out.stderr, combine_stderr))
+        } else {
+            Option<str>.None
+        },
+        .Err(_) => Option<str>.None,
+    }
+}
+
+pub fn encode_builds_list_json(available: bool, builds: [DaemonBuildRecord]) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("available", available)
+    w.key("builds")
+    w.begin_array()
+    for b in builds {
+        w.begin_object()
+        w.field_str("id", b.id)
+        w.field_str("ref", b.ref_full)
+        w.field_str("builder", b.builder)
+        w.field_str("name", b.name)
+        w.field_str("status", b.status)
+        w.field_str("created_at", b.created_at)
+        w.field_str("completed_at", b.completed_at)
+        w.field_u64("created_unix", b.created_unix)
+        w.field_u64("duration_ms", b.duration_ms)
+        w.field_u64("total_steps", b.total_steps)
+        w.field_u64("completed_steps", b.completed_steps)
+        w.field_u64("cached_steps", b.cached_steps)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn encode_build_logs_json(id: str, meta: DaemonBuildInspectMeta, lines: [str]) -> Vec<u8> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("context", meta.context)
+    w.field_str("dockerfile", meta.dockerfile)
+    w.field_str("target", meta.target)
+    w.field_str("error", meta.error_message)
+    w.field_u64("duration_ms", meta.duration_ms)
+    w.key("lines")
+    w.begin_array()
+    for ln in lines {
+        w.str(ln)
+    }
+    w.end_array()
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn handle_builds_control_route(
+    route_id: u32,
+    req: http.Request,
+    sup: VmmClient,
+    l10n: DaemonL10n,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let cfg = sup.config()
+    let st = sup.status()
+    if route_id == RT_BC_BUILDS_LIST {
+        if !st.vm_running || !st.docker_ready {
+            let empty_p = encode_builds_list_json(false, [])
+            return http.Outcome.Reply(http.Response.bytes(200u16, move empty_p).with_content_type("application/json"))
+        }
+        let args: Vec<str> = ["buildx", "history", "ls", "--format", "json"]
+        return match run_buildx_cmd(cfg, move args, false) {
+            .Some(stdout) => {
+                let parsed = parse_buildx_history_ndjson(stdout)
+                let body = encode_builds_list_json(true, parsed.view_of())
+                http.Outcome.Reply(http.Response.bytes(200u16, move body).with_content_type("application/json"))
+            },
+            .None => {
+                let body = encode_builds_list_json(false, [])
+                http.Outcome.Reply(http.Response.bytes(200u16, move body).with_content_type("application/json"))
+            },
+        }
+    }
+    if route_id == RT_BC_BUILD_LOGS {
+        let id = extract_build_id_from_path(req.path())
+        if !is_valid_build_ref_id(id) {
+            return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_build_invalid"))
+        }
+        let builder = extract_query_param(req.query(), "builder")
+        let use_builder = !builder.is_empty() && is_valid_build_builder(builder)
+        if !st.vm_running || !st.docker_ready {
+            return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_builds_unavailable"))
+        }
+        let insp_args: Vec<str> = ["buildx", "history", "inspect", "--format", "json"]
+        let log_args: Vec<str> = ["buildx", "history", "logs", "--progress", "plain"]
+        if use_builder {
+            insp_args.push("--builder")
+            insp_args.push(builder.clone())
+            log_args.push("--builder")
+            log_args.push(builder.clone())
+        }
+        insp_args.push(id.clone())
+        log_args.push(id.clone())
+        let meta = match run_buildx_cmd(cfg, move insp_args, false) {
+            .Some(out) => parse_buildx_inspect_json(out),
+            .None => DaemonBuildInspectMeta {},
+        }
+        let lines = match run_buildx_cmd(cfg, move log_args, true) {
+            .Some(out) => sanitize_build_log_lines(out),
+            .None => [],
+        }
+        let payload = encode_build_logs_json(id, meta, lines.view_of())
+        return http.Outcome.Reply(http.Response.bytes(200u16, move payload).with_content_type("application/json"))
+    }
+    http.Outcome.Reply(docker_json_error(404u16, l10n, "daemon.err_not_found"))
+}

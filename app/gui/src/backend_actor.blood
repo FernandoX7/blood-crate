@@ -164,6 +164,10 @@ pub fn run_daemon_worker(
                 .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
                 .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
                 .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
+                .FetchNetworks => exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink),
+                .InspectNetwork { request_id, id } => exec_inspect_network(cfg, request_id, id, ev_sink),
+                .FetchBuilds => exec_fetch_builds(cfg, ev_sink),
+                .FetchBuildLogs { id, builder } => exec_fetch_build_logs(cfg, id, builder, ev_sink),
                 other => {
                     if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
                         pending_refresh = true
@@ -199,6 +203,10 @@ pub fn run_daemon_worker(
                     .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
                     .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
                     .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
+                    .FetchNetworks => exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink),
+                    .InspectNetwork { request_id, id } => exec_inspect_network(cfg, request_id, id, ev_sink),
+                    .FetchBuilds => exec_fetch_builds(cfg, ev_sink),
+                    .FetchBuildLogs { id, builder } => exec_fetch_build_logs(cfg, id, builder, ev_sink),
                     other => {
                         if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
                             pending_refresh = true

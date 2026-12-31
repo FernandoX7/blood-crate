@@ -169,7 +169,7 @@ priv fn run_unix_docker_server(
     pipe_tbl: DockerPipeTable,
     tty_cache: ContainerTtyCache,
     ready_ch: std.sync.Channel<http.ServerHandle>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
     let hs_sink = hs_ch.sink()
     defer std.sync.Sink.release(move hs_sink)
     let pipe_sink = pipe_ch.sink()

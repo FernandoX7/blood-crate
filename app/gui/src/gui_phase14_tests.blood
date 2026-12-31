@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn sample_phase14_activity_snapshot() -> ActivitySnapshot {
+    ActivitySnapshot {
+        live: true,
+        total_cpu_pct: 18.4,
+        total_vcpus: 4u64,
+        total_mem_used_bytes: 536870912u64,
+        total_mem_limit_bytes: 2147483648u64,
+        vm_balloon_bytes: 768u64 * 1048576u64,
+        total_net_rx_bps: 48128u64,
+        total_net_tx_bps: 16384u64,
+        total_disk_read_bps: 131072u64,
+        total_disk_write_bps: 65536u64,
+        vm_rows: [ActivityRow {
+            kind: ActivityRowKind.EngineVm, id: "4242", name: "docker_vm", subtitle: "768:1420",
+            cpu_pct: 6.2, mem_used_bytes: 402653184u64, mem_limit_bytes: 768u64 * 1048576u64,
+            net_rx_bps: 48128u64, net_tx_bps: 16384u64, disk_read_bps: 131072u64, disk_write_bps: 65536u64,
+        }],
+        container_rows: [
+            ActivityRow {
+                kind: ActivityRowKind.Container, id: "abcdef1234567890", name: "web", subtitle: "nginx:alpine",
+                cpu_pct: 12.4, mem_used_bytes: 94371840u64, mem_limit_bytes: 2147483648u64,
+                net_rx_bps: 32768u64, net_tx_bps: 12288u64, disk_read_bps: 65536u64, disk_write_bps: 16384u64,
+            },
+            ActivityRow {
+                kind: ActivityRowKind.Container, id: "fedcba0987654321", name: "api", subtitle: "alpine:latest",
+                cpu_pct: 3.1, mem_used_bytes: 41943040u64, mem_limit_bytes: 2147483648u64,
+                net_rx_bps: 15360u64, net_tx_bps: 4096u64, disk_read_bps: 8192u64, disk_write_bps: 4096u64,
+            },
+        ],
+        machine_rows: [ActivityRow {
+            kind: ActivityRowKind.Machine, id: "5151", name: "dev-deb", subtitle: "debian:384",
+            cpu_pct: 2.5, mem_used_bytes: 134217728u64, mem_limit_bytes: 384u64 * 1048576u64,
+            net_rx_bps: 0u64, net_tx_bps: 0u64, disk_read_bps: 16384u64, disk_write_bps: 8192u64,
+        }],
+    }
+}
+
+priv fn sample_phase14_networks() -> Vec<NetworkItem> {
+    [
+        NetworkItem {
+            id: "c7bbee4e85876ce85a8ec79eeac647e3", short_id: "c7bbee4e8587", name: "bridge",
+            driver: "bridge", scope: "local", subnet: "172.17.0.0/16", gateway: "172.17.0.1",
+            attached_count: 2u64, created_unix: 1768400000u64, builtin: true,
+        },
+        NetworkItem {
+            id: "b9d2ee5ce30c6bb10ccdc35a92dbb8fb", short_id: "b9d2ee5ce30c", name: "host",
+            driver: "host", scope: "local", attached_count: 0u64, created_unix: 1768400000u64, builtin: true,
+        },
+        NetworkItem {
+            id: "aa11223344556677889900aabbccdde0", short_id: "aa1122334455", name: "app-backend",
+            driver: "bridge", scope: "local", subnet: "172.24.0.0/16", gateway: "172.24.0.1",
+            attachable: true, attached_count: 1u64, created_unix: 1768490000u64, builtin: false,
+        },
+    ]
+}
+
+priv fn sample_phase14_network_inspect() -> NetworkInspectData {
+    NetworkInspectData {
+        id: "aa11223344556677889900aabbccdde0", name: "app-backend", driver: "bridge", scope: "local",
+        created_raw: "2026-12-30T10:00:00Z", created_unix: 1768490000u64,
+        internal: false, attachable: true, enable_ipv4: true, enable_ipv6: false, builtin: false,
+        ipam_driver: "default",
+        ipam_pools: [NetworkIpamPool { subnet: "172.24.0.0/16", gateway: "172.24.0.1", ip_range: "172.24.1.0/24" }],
+        containers: [NetworkConnectedContainer {
+            id: "abcdef1234567890", short_id: "abcdef123456", name: "web",
+            ipv4: "172.24.0.2/16", ipv6: "", mac: "6a:a1:83:e2:df:49",
+        }],
+        options: [InspectorKv { key: "com.docker.network.bridge.name", value: "br-app" }],
+        labels: [InspectorKv { key: "com.docker.compose.project", value: "demo" }],
+    }
+}
+
+priv fn sample_phase14_builds() -> Vec<BuildRecordItem> {
+    [
+        BuildRecordItem {
+            id: "omjyps1ofkpujw5lrb1tpqxph", ref_full: "default/default/omjyps1ofkpujw5lrb1tpqxph",
+            builder: "default", name: "web-frontend", status: BuildStatus.Succeeded,
+            created_unix: 1768495000u64, duration_ms: 1640u64, total_steps: 6u64, completed_steps: 6u64, cached_steps: 4u64,
+        },
+        BuildRecordItem {
+            id: "r951co2qoy0w0zr94codv9p6h", ref_full: "default/default/r951co2qoy0w0zr94codv9p6h",
+            builder: "default", name: "api-worker", status: BuildStatus.Failed,
+            created_unix: 1768492000u64, duration_ms: 730u64, total_steps: 5u64, completed_steps: 5u64, cached_steps: 1u64,
+        },
+        BuildRecordItem {
+            id: "run123456789", ref_full: "default/default/run123456789",
+            builder: "default", name: "ml-runner", status: BuildStatus.Running,
+            created_unix: 1768499000u64, duration_ms: 0u64, total_steps: 8u64, completed_steps: 3u64, cached_steps: 2u64,
+        },
+    ]
+}
+
+test "phase14_activity_ring_stats_deltas_sorting_sparklines_and_zero_idle_gating" {
+    // 1. Fixed-capacity 60-sample ring buffer overwrites oldest cleanly without heap growth.
+    let ring = RingSeries60 {}
+    for i in 0u64..75u64 {
+        ring.push((i + 1u64).to_f64().to_f32())
+    }
+    assert ring.len == ACTIVITY_RING_CAP
+    assert (ring.at(0u64) - 16.0).abs() < 0.01
+    assert (ring.at(59u64) - 75.0).abs() < 0.01
+    assert (ring.peak() - 75.0).abs() < 0.01
+    ring.push(-5.0)
+    assert ring.at(59u64) == 0.0
+
+    // 2. Docker /containers/{id}/stats JSON parser (cgroups v2 inactive_file, lowercase read/write, multi-iface).
+    let raw_stats = r#"{"cpu_stats":{"cpu_usage":{"total_usage":800000000},"system_cpu_usage":20000000000,"online_cpus":2},"precpu_stats":{"cpu_usage":{"total_usage":600000000},"system_cpu_usage":18000000000,"online_cpus":2},"memory_stats":{"usage":60000000,"limit":2000000000,"stats":{"inactive_file":10000000}},"networks":{"eth0":{"rx_bytes":5000,"tx_bytes":2000},"eth1":{"rx_bytes":1000,"tx_bytes":500}},"blkio_stats":{"io_service_bytes_recursive":[{"op":"read","value":4096},{"op":"Write","value":8192}]}}"#
+    let .Some(st) = parse_docker_stats_json(raw_stats) else { assert false; return }
+    assert st.cpu_total == 800000000u64 && st.online_cpus == 2u64
+    assert st.mem_used == 50000000u64 && st.mem_limit == 2000000000u64
+    assert st.net_rx_bytes == 6000u64 && st.net_tx_bytes == 2500u64
+    assert st.disk_read_bytes == 4096u64 && st.disk_write_bytes == 8192u64
+
+    let cpu_pct = compute_docker_cpu_pct(st.precpu_total, st.presystem_cpu, st.cpu_total, st.system_cpu, st.online_cpus)
+    assert cpu_pct > 19.9 && cpu_pct < 20.1
+    assert compute_docker_cpu_pct(900u64, 100u64, 100u64, 200u64, 2u64) == 0.0
+    assert compute_pid_cpu_pct(100000000u64, 350000000u64, 1000000000u64, 2u64) > 24.9
+    assert compute_rate_bps(1000u64, 3000u64, 2000000000u64) == 1000u64
+    assert compute_rate_bps(5000u64, 1000u64, 1000000000u64) == 0u64
+
+    // 3. Sorting across all 5 columns.
+    let rows = sample_phase14_activity_snapshot().container_rows
+    sort_activity_rows(mut rows, ActivitySortCol.Name, true)
+    assert rows[0u64].name == "api" && rows[1u64].name == "web"
+    sort_activity_rows(mut rows, ActivitySortCol.Cpu, false)
+    assert rows[0u64].name == "web"
+    sort_activity_rows(mut rows, ActivitySortCol.Memory, true)
+    assert rows[0u64].name == "api"
+    sort_activity_rows(mut rows, ActivitySortCol.Network, false)
+    assert rows[0u64].name == "web"
+    sort_activity_rows(mut rows, ActivitySortCol.Disk, true)
+    assert rows[0u64].name == "api"
+
+    // 4. Native Metal sparkline canvas respects CTX_STROKES / CTX_TRIS (0 dropped) and MotionPref.Reduced.
+    let pal = dark_palette()
+    let spal = SparklinePalette { stroke: pal.spark_cpu_stroke, fill_top: pal.spark_cpu_fill_top, fill_bot: pal.spark_cpu_fill_bot, grid: pal.spark_grid_line }
+    let c_full = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 180.0, TOK_SPARKLINE_H), 0u64)
+    paint_sparkline_canvas(mut c_full, ring, 10.0, 180.0, TOK_SPARKLINE_H, false, spal)
+    assert c_full.dropped() == 0u64 && c_full.len() > 50u64 && c_full.tri_len() == 118u64
+    let c_red = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 180.0, TOK_SPARKLINE_H), 0u64)
+    paint_sparkline_canvas(mut c_red, ring, 10.0, 180.0, TOK_SPARKLINE_H, true, spal)
+    assert c_red.dropped() == 0u64 && c_red.len() > 50u64 && c_red.tri_len() == 0u64
+
+    // 5. Strict Zero-Idle gating law.
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    assert !should_activity_streams_run(s)
+    s.tab = GuiTab.Activity
+    assert should_activity_streams_run(s)
+    s.window_visible = false
+    assert !should_activity_streams_run(s)
+    s.window_visible = true
+    s.tab = GuiTab.Networks
+    assert !should_activity_streams_run(s)
+    s.tab = GuiTab.Activity
+    s.snap.telemetry.vm_running = false
+    s.snap.machines.clear()
+    assert !should_activity_streams_run(s)
+}
+
+test "phase14_networks_and_builds_models_builtin_guards_and_reducers" {
+    // 1. Networks parser cross-references ContainerItem.network_ids when Docker /networks omits Containers.
+    let ctrs: Vec<ContainerItem> = [ContainerItem { id: "c1", name: "web", network_ids: ["bridge", "c7bb"] }]
+    let raw_nets = r#"[{"Id":"c7bb","Name":"bridge","Driver":"bridge","Scope":"local","Created":"2026-12-30T00:00:00Z","IPAM":{"Driver":"default","Config":[{"Subnet":"172.17.0.0/16","Gateway":"172.17.0.1"}]},"Containers":{}},{"Id":"cust1","Name":"app-net","Driver":"bridge","Scope":"local","IPAM":{"Driver":"default","Config":[{"Subnet":"172.24.0.0/16","Gateway":"172.24.0.1"}]},"Containers":{}}]"#
+    let nets = parse_networks_list(raw_nets, ctrs.view_of())
+    assert nets.len() == 2u64
+    assert nets[0u64].builtin && nets[0u64].attached_count == 1u64 && nets[0u64].subnet == "172.17.0.0/16"
+    assert !nets[1u64].builtin && nets[1u64].attached_count == 0u64
+
+    // 2. Built-in networks (bridge, host, none) blocked across all deletion guards & context menu.
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    s.networks.items = sample_phase14_networks()
+    for bname in ["bridge", "host", "none"] {
+        assert is_builtin_docker_network(bname)
+        assert !can_request_delete(s, ConfirmDeleteTarget.Network { id: "id1", name: bname.clone() })
+        let ctx = ContextMenuTarget.Network { id: "id1", name: bname.clone(), subnet: "", short_id: "id1", builtin: true }
+        assert resolve_context_menu_action(ctx, "delete") is .None
+        let spec = build_context_menu_spec(ctx, bloodcrate_l10n.Locale.En, s.l10n)
+        let del_disabled = for e in spec.entries {
+            if e is .Action { id: "delete", disabled: true, .. } { break true }
+        } else { false }
+        assert del_disabled
+    }
+
+    // 3. Custom network delete opens confirm_dialog with Cancel default focus -> ConfirmDelete dispatches NetworkDelete.
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out: Vec<BackendCmd> = []
+    update_app(mut s, GuiMsg.RequestDelete(ConfirmDeleteTarget.Network { id: "aa1122", name: "app-backend" }), mut cmds, mut out)
+    assert s.confirm_delete is .Some(.Network { .. }) && out.is_empty()
+    update_app(mut s, GuiMsg.ConfirmDelete, mut cmds, mut out)
+    assert s.confirm_delete is .None && out.len() == 1u64
+    assert match out[0u64] { .NetworkDelete { id, name } => id == "aa1122" && name == "app-backend", _ => false }
+
+    // 4. BuildKit records parser, cache hit ratio, duration formatter, and collapsible logs toggle.
+    let raw_builds = r#"{"available":true,"builds":[{"id":"b1","ref":"default/default/b1","builder":"default","name":"web","status":"succeeded","created_unix":1768495000,"duration_ms":1640,"total_steps":6,"completed_steps":6,"cached_steps":3}]}"#
+    let (avail, items) = parse_builds_list_json(raw_builds)
+    assert avail && items.len() == 1u64 && build_cache_hit_pct(3u64, 6u64) == 50u64
+    assert format_build_duration(1640u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, s.l10n) == "1.6s"
+    assert format_build_duration(125000u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, s.l10n) == "2m 5s"
+
+    s.tab = GuiTab.Builds
+    s.builds.items = sample_phase14_builds()
+    out.clear()
+    update_app(mut s, GuiMsg.ToggleBuildLogs { id: "omjyps1ofkpujw5lrb1tpqxph", builder: "default" }, mut cmds, mut out)
+    assert s.builds.expanded_id == "omjyps1ofkpujw5lrb1tpqxph" && s.builds.detail.loading && out.len() == 1u64
+    apply_backend_event(mut s, BackendEvent.BuildLogsReady { detail: BuildLogDetail {
+        id: "omjyps1ofkpujw5lrb1tpqxph", loaded: true, context: "/tmp/web", dockerfile: "Dockerfile", lines: ["#1 DONE 0.1s"],
+    } })
+    assert s.builds.detail.loaded && s.builds.detail.lines.len() == 1u64
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out)
+    assert s.builds.expanded_id.is_empty()
+}
+
+priv fn rect_hits(r: ui.Rect, zone: ui.Rect) -> bool {
+    r.x >= zone.x - 0.5 && r.x < zone.x + zone.w && r.y >= zone.y - 0.5 && r.y < zone.y + zone.h
+}
+
+priv fn audit_phase14_scene_strict(state: AppState, label: str) needs { std.test.Asserts } {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, state.window_w, state.window_h)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(state, mut sh, txt, |st, mut v| draw_app(st, mut v))
+    let ui_theme = ui_theme_for(state.theme)
+    let cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, state.window_w, state.window_h),
+        theme: ui_theme,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        min_hit_pt: 16.0,
+    }
+    let stage_id = ui.Id.root().child("stage")
+    let main_rect = sc.rect_of(stage_id.child("root").child("main"))
+        ?? ui.Rect.new(0.0, 0.0, state.window_w, state.window_h)
+    let side_id = stage_id.child("root").child("sidebar")
+    let nav_n = sc.rect_of(side_id.child("nav_n"))
+    let nav_b = sc.rect_of(side_id.child("nav_b"))
+    let nav_a = sc.rect_of(side_id.child("nav_a"))
+    let insp_rect = sc.rect_of(stage_id.child("hud_overlay").child("inspector_layer").child("insp_align").child("insp_panel"))
+    for f in ui.lint_layout(sc, cfg) {
+        let global_blocking = match f.rule {
+            .ZeroSizeInteractive | .TinyHitTarget | .DuplicateSiblingKey | .TextBelow6pt | .HoverLayoutShift
+            | .CanvasOverflow
+            | .AuditDefect { kind: .ZeroSizeDraw } | .AuditDefect { kind: .NonFiniteDraw }
+            | .AuditDefect { kind: .DuplicateRef } => true,
+            _ => false,
+        }
+        let in_new_nav = (match nav_n { .Some(r) => rect_hits(f.rect, r), .None => false })
+            || (match nav_b { .Some(r) => rect_hits(f.rect, r), .None => false })
+            || (match nav_a { .Some(r) => rect_hits(f.rect, r), .None => false })
+        let in_insp = match insp_rect { .Some(r) => rect_hits(f.rect, r), .None => false }
+        let local_overflow = (f.rule is .ContentOverflow | .SiblingOverlap)
+            && (rect_hits(f.rect, main_rect) || in_new_nav || in_insp)
+        if global_blocking || local_overflow {
+            std.test.fail_msg("layout_lint[$label]: ${f.rule.slug()} (${f.detail}) rect=(${f.rect.x},${f.rect.y},${f.rect.w},${f.rect.h}) measured=${f.measured} limit=${f.limit}")
+        }
+    }
+    let contrast_out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(sc, ui.ContrastConfig { theme: ui_theme, min_text: 4.5, min_ui: 3.0 }, mut contrast_out)
+    for cf in contrast_out {
+        if cf.measured < 3.0 {
+            std.test.fail_msg("contrast_lint[$label]: ${cf.rule.slug()} (${cf.detail}) ratio=${cf.measured} limit=${cf.limit}")
+        }
+    }
+}
+
+test "phase14_headless_layout_and_contrast_lint_sweep_activity_networks_and_builds" {
+    let themes: [ThemeMode; 2] = [ThemeMode.Dark, ThemeMode.Light]
+    let locales: [bloodcrate_l10n.Locale; 2] = [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es]
+    for th in themes {
+        for loc in locales {
+            for sz in [(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H), (TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)] {
+                // 1. Live Activity Monitor (Full & Reduced motion + populated sparklines & grouped table).
+                let st_act = AppState.new(loc, th)
+                st_act.window_w = sz.0
+                st_act.window_h = sz.1
+                st_act.snap = sample_snapshot()
+                st_act.tab = GuiTab.Activity
+                for _i in 0u64..12u64 {
+                    st_act.activity.record_snapshot(sample_phase14_activity_snapshot())
+                }
+                audit_phase14_scene_strict(st_act, "activity_live w=${sz.0} th=$th loc=$loc")
+                st_act.reduced_motion = true
+                audit_phase14_scene_strict(st_act, "activity_reduced w=${sz.0} th=$th loc=$loc")
+
+                // 2. Docker Networks (populated + filtered + Network Inspector drawer + delete confirm dialog).
+                let st_net = AppState.new(loc, th)
+                st_net.window_w = sz.0
+                st_net.window_h = sz.1
+                st_net.snap = sample_snapshot()
+                st_net.snap.fetched_unix = 1768500000u64
+                st_net.tab = GuiTab.Networks
+                st_net.networks.loaded = true
+                st_net.networks.items = sample_phase14_networks()
+                st_net.networks.selected_id = "aa11223344556677889900aabbccdde0"
+                audit_phase14_scene_strict(st_net, "networks_list w=${sz.0} th=$th loc=$loc")
+                st_net.inspector = InspectorState {
+                    open: true, kind: InspectorKind.Network, target_id: "aa11223344556677889900aabbccdde0",
+                    target_title: "app-backend", payload: InspectorPayload.Network(sample_phase14_network_inspect()),
+                }
+                audit_phase14_scene_strict(st_net, "networks_inspector w=${sz.0} th=$th loc=$loc")
+                st_net.inspector = InspectorState {}
+                st_net.confirm_delete = Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Network {
+                    id: "aa11223344556677889900aabbccdde0",
+                    name: "app-backend",
+                })
+                audit_phase14_scene_strict(st_net, "networks_confirm_del w=${sz.0} th=$th loc=$loc")
+
+                // 3. BuildKit Builds (empty quickstart + populated with expanded failed logs).
+                let st_bld_empty = AppState.new(loc, th)
+                st_bld_empty.window_w = sz.0
+                st_bld_empty.window_h = sz.1
+                st_bld_empty.snap = sample_snapshot()
+                st_bld_empty.tab = GuiTab.Builds
+                audit_phase14_scene_strict(st_bld_empty, "builds_empty w=${sz.0} th=$th loc=$loc")
+
+                let st_bld = AppState.new(loc, th)
+                st_bld.window_w = sz.0
+                st_bld.window_h = sz.1
+                st_bld.snap = sample_snapshot()
+                st_bld.snap.fetched_unix = 1768500000u64
+                st_bld.tab = GuiTab.Builds
+                st_bld.builds.loaded = true
+                st_bld.builds.items = sample_phase14_builds()
+                st_bld.builds.expanded_id = "r951co2qoy0w0zr94codv9p6h"
+                st_bld.builds.detail = BuildLogDetail {
+                    id: "r951co2qoy0w0zr94codv9p6h", loaded: true, context: "/tmp/api",
+                    dockerfile: "Dockerfile", target: "release", error_message: "exit code: 42",
+                    lines: ["#1 [1/2] FROM alpine:latest", "#2 [2/2] RUN exit 42", "#2 ERROR: exit code: 42"],
+                }
+                audit_phase14_scene_strict(st_bld, "builds_expanded w=${sz.0} th=$th loc=$loc")
+            }
+        }
+    }
+}
+
+test "phase14_activity_worker_zero_idle_cancel_and_zero_fd_leak_10_cycles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = std.perf.now_ns() % 1000000u64
+        let sock = "/tmp/bc-act14-$pid-$stamp.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let listener = std.sys.Unix.listen_with_mode(sock, 16i32, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+
+        let srv_stop = std.sync.Atomic.new<bool>(false)
+        let open_stats_streams = std.sync.Atomic.new<u64>(0u64)
+        let total_stats_opened = std.sync.Atomic.new<u64>(0u64)
+        let count_ch = std.sync.Channel.new<u64>(128u64)
+        defer std.sync.Channel.release(move count_ch)
+        let count_sink = count_ch.sink()
+        defer std.sync.Sink.release(move count_sink)
+        let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let act_wake = GuiWakeSlot.new()
+        defer GuiWakeSlot.release(move act_wake)
+        let act_ch = std.sync.Channel.new<ActivityWorkerCmd>(32u64)
+        defer std.sync.Channel.release(move act_ch)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(64u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let act_cancel = std.sync.Atomic.new<bool>(true)
+        let stop_flag = std.sync.Atomic.new<bool>(false)
+        let act_sink = act_ch.sink()
+        defer std.sync.Sink.release(move act_sink)
+
+        let cfg = BackendConfig {
+            root_dir: "/tmp", docker_sock: sock.clone(), daemon_log: "", home_dir: "/tmp",
+            ssh_auth_sock: "", is_default_root: false, wake_write_fd: wp.write_fd,
+        }
+
+        scope {
+            let srv = fork {
+                if (try std.sys.Poll.open()).ok() is .Some(sp) {
+                    defer close_poller_quiet(mut sp)
+                    let _ = try { std.sys.Poll.register_fd(mut sp, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+                    let live_fds: Vec<i32> = []
+                    let scratch = std.bytes.Bytes.with_capacity(2048u64)
+                    let next_tok: u64 = 10u64
+                    while !srv_stop.load(std.sync.Ordering.Acquire) {
+                        let _ = try { std.sys.Poll.wait(mut sp, mut evs, Option<u64>.Some(20000000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                        while (try std.sys.Unix.accept(listener)).ok() is .Some(c) {
+                            let _ = try { std.sys.Net.set_nonblocking(c, true)?; true } catch { std.sys.IoError { .. } => false }
+                            scratch.clear()
+                            if (try std.sys.Poll.open()).ok() is .Some(rpol) {
+                                let _ = try { std.sys.Poll.register_fd(mut rpol, c.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                                let revs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+                                let _ = try { std.sys.Poll.wait(mut rpol, mut revs, Option<u64>.Some(200000000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+                                let _ = try { std.sys.Poll.deregister_fd(mut rpol, c.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                                close_poller_quiet(mut rpol)
+                            }
+                            let _ = try { std.sys.Net.recv_upto(c, mut scratch, 1024u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            let req_s = std.text.from_utf8_lossy(scratch.view_of())
+                            if req_s.contains("/stats") {
+                                let line = "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":200},\"system_cpu_usage\":1000,\"online_cpus\":2},\"precpu_stats\":{\"cpu_usage\":{\"total_usage\":100},\"system_cpu_usage\":500}}\n"
+                                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na0\r\n$line\r\n"
+                                let _ = send_all_nb(c, std.bytes.Bytes.from_vec(std.bytes.of_str(resp)), 500u64)
+                                let _ = try { std.sys.Poll.register_fd(mut sp, c.borrow(), std.sys.Token { raw: next_tok }, std.sys.Interest.of(std.sys.InterestFlag.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                                next_tok = next_tok + 1u64
+                                let _ = total_stats_opened.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                let cur_n = open_stats_streams.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+                                let _ = count_sink.try_send(cur_n)
+                                live_fds.push(std.os.into_raw(move c))
+                            } else {
+                                let body = "{\"sample_ns\":1000000000,\"docker_vm\":{\"running\":true,\"pid\":1,\"cpus\":2,\"memory_mib\":2048,\"balloon_target_mib\":512,\"guest_mem_total_mib\":1980,\"guest_mem_available_mib\":1500,\"cpu_time_ns\":1000000,\"disk_read_bytes\":0,\"disk_write_bytes\":0,\"host_footprint_bytes\":3000000},\"machines\":[]}"
+                                let resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+                                let _ = send_all_nb(c, std.bytes.Bytes.from_vec(std.bytes.of_str(resp)), 500u64)
+                                std.sys.Net.close_quiet(move c)
+                            }
+                        }
+                        // Detect client-closed stats sockets immediately (Zero-Idle EOF proof).
+                        let kept: Vec<i32> = []
+                        for rfd in live_fds {
+                            let fd = std.os.from_raw(rfd)
+                            scratch.clear()
+                            let closed = match (try { Result<u64, u8>.Ok(std.sys.Net.recv_upto(fd, mut scratch, 64u64)?) } catch {
+                                std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+                                std.sys.IoError { .. } => Result<u64, u8>.Err(2u8),
+                            }) {
+                                .Ok(0u64) | .Err(2u8) => true,
+                                _ => false,
+                            }
+                            if closed {
+                                let _ = try { std.sys.Poll.deregister_fd(mut sp, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                                std.sys.Net.close_quiet(move fd)
+                                let prev_n = open_stats_streams.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                                let _ = count_sink.try_send(if prev_n > 0u64 { prev_n - 1u64 } else { 0u64 })
+                            } else {
+                                kept.push(std.os.into_raw(move fd))
+                            }
+                        }
+                        live_fds = move kept
+                    }
+                    for rfd in live_fds {
+                        let fd = std.os.from_raw(rfd)
+                        let _ = try { std.sys.Poll.deregister_fd(mut sp, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+            }
+            let worker = fork {
+                let aw = act_wake.share()
+                defer GuiWakeSlot.release(move aw)
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_activity_worker(cfg.clone(), act_ch, aw, es, act_cancel, stop_flag)
+            }
+
+            let targets: Vec<ActivityContainerTarget> = [
+                ActivityContainerTarget { id: "c1", short_id: "c1", name: "web", image: "nginx" },
+                ActivityContainerTarget { id: "c2", short_id: "c2", name: "api", image: "alpine" },
+            ]
+            for _cycle in 0u64..10u64 {
+                act_cancel.store(false, std.sync.Ordering.Release)
+                let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: true, containers: targets.clone() })
+                act_wake.wake()
+                let open_deadline = std.perf.now_ns() + 2000000000u64
+                while open_stats_streams.load(std.sync.Ordering.Acquire) < 2u64 && std.perf.now_ns() < open_deadline {
+                    let _ = count_ch.recv_timeout(200000000u64)
+                }
+                assert open_stats_streams.load(std.sync.Ordering.Acquire) == 2u64
+                // Immediately leave Activity Monitor -> all stats sockets MUST close to 0.
+                act_cancel.store(true, std.sync.Ordering.Release)
+                let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: false, containers: [] })
+                act_wake.wake()
+                let close_deadline = std.perf.now_ns() + 2000000000u64
+                while open_stats_streams.load(std.sync.Ordering.Acquire) > 0u64 && std.perf.now_ns() < close_deadline {
+                    let _ = count_ch.recv_timeout(200000000u64)
+                }
+                assert open_stats_streams.load(std.sync.Ordering.Acquire) == 0u64
+            }
+            assert total_stats_opened.load(std.sync.Ordering.Acquire) >= 20u64
+
+            stop_flag.store(true, std.sync.Ordering.Release)
+            act_cancel.store(true, std.sync.Ordering.Release)
+            let _ = act_sink.try_send(ActivityWorkerCmd.Shutdown)
+            act_wake.wake()
+            std.sync.Channel.close(act_ch)
+            std.tasks.Task.join_ok(move worker)
+            srv_stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
+}

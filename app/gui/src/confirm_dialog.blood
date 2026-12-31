@@ -91,6 +91,7 @@ pub fn can_request_delete(s: AppState, target: ConfirmDeleteTarget) -> bool {
         .Machine { name } => !name.is_empty() && !machine_is_running(s, name),
         .Image { id, .. } => !id.is_empty(),
         .Volume { name } => !name.is_empty(),
+        .Network { id, name } => !id.is_empty() && !is_builtin_docker_network(name),
         .Snapshot { machine_name, snapshot_name } => {
             !machine_name.is_empty() && !snapshot_name.is_empty() && !machine_is_running(s, machine_name)
         },
@@ -126,6 +127,13 @@ pub fn confirm_delete_title_body(
             l10n.t(loc, "gui.confirm_delete_volume_title"),
             l10n.t1(loc, "gui.confirm_delete_volume_body", "name", name),
         ),
+        .Network { name, id } => {
+            let disp = if name.is_empty() { short_hex_id(id) } else { name }
+            (
+                l10n.t(loc, "gui.confirm_delete_network_title"),
+                l10n.t1(loc, "gui.confirm_delete_network_body", "name", disp),
+            )
+        },
         .Snapshot { machine_name, snapshot_name } => (
             l10n.t(loc, "gui.confirm_delete_snapshot_title"),
             l10n.t_args(loc, "gui.confirm_delete_snapshot_body", [
@@ -159,6 +167,11 @@ pub fn exec_confirm_delete(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
         .Volume { name } => {
             if !name.is_empty() {
                 out_cmds.push(BackendCmd.VolumeDelete { name })
+            }
+        },
+        .Network { id, name } => {
+            if !id.is_empty() && !is_builtin_docker_network(name) {
+                out_cmds.push(BackendCmd.NetworkDelete { id, name })
             }
         },
         .Snapshot { machine_name, snapshot_name } => {

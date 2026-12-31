@@ -16,6 +16,23 @@ pub struct MachineActorConfig {
     pub vmm_enabled: bool = true,
 }
 
+pub struct MachineActivityItem {
+    pub name: str = "",
+    pub distro: str = "",
+    pub running: bool = false,
+    pub pid: u32 = 0u32,
+    pub cpus: u32 = 0u32,
+    pub memory_mib: u64 = 0u64,
+    pub balloon_target_mib: u64 = 0u64,
+    pub guest_mem_total_mib: u64 = 0u64,
+    pub guest_mem_available_mib: u64 = 0u64,
+    pub guest_mem_cached_mib: u64 = 0u64,
+    pub cpu_time_ns: u64 = 0u64,
+    pub disk_read_bytes: u64 = 0u64,
+    pub disk_write_bytes: u64 = 0u64,
+    pub host_footprint_bytes: u64 = 0u64,
+}
+
 pub enum MachineActorOp {
     List,
     Create { name: str, distro: str, cpus: u32, memory_mib: u64 },
@@ -32,6 +49,7 @@ pub enum MachineActorOp {
     ConnectVsock { name: str, port: u32 },
     Compact { target: str },
     Df,
+    ActivitySnapshot,
     SyncClockAll,
     StopAll,
 }
@@ -45,6 +63,11 @@ pub enum MachineActorReply {
     Connected { raw_fd: i32 },
     CompactDone { items: Vec<DiskCompactResult> },
     DfDone { report: UnifiedDfReport },
+    Activity {
+        vm_info: DaemonStatusInfo,
+        vm_pm: bloodcrate_sys_darwin.PidMetrics,
+        items: Vec<MachineActivityItem>,
+    },
     Ok,
     Err { code: str },
 }

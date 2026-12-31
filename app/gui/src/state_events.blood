@@ -64,6 +64,11 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
         .Snapshot(snap) => {
             s.snap = move snap
             reconcile_selections(mut s)
+            if !s.snap.telemetry.connected {
+                s.activity.reset_on_disconnect()
+            } else if !should_activity_streams_run(s) {
+                s.activity.mark_inactive()
+            }
             s.menubar_dirty = true
         },
         .BootstrapProgress { active, stage_key } => {
@@ -133,6 +138,53 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
                     },
                     .Err(d) => s.inspector.payload = InspectorPayload.Error { detail: localize_gui_err_detail(loc, s.l10n, d) },
                 }
+            }
+        },
+        .InspectNetworkReady { request_id, result } => {
+            if s.inspector.open && s.inspector.kind == InspectorKind.Network && request_id == s.inspector.request_id {
+                match move result {
+                    .Ok(data) => {
+                        if !data.name.is_empty() { s.inspector.target_title = data.name.clone() }
+                        s.inspector.payload = InspectorPayload.Network(move data)
+                    },
+                    .Err(d) => s.inspector.payload = InspectorPayload.Error { detail: localize_gui_err_detail(loc, s.l10n, d) },
+                }
+            }
+        },
+        .NetworksReady { items } => {
+            s.networks.loaded = true
+            s.networks.items = move items
+            if !s.networks.selected_id.is_empty() {
+                let kept = for i in 0u64..s.networks.items.len() {
+                    if s.networks.items[i].id == s.networks.selected_id { break true }
+                } else { false }
+                if !kept { s.networks.selected_id = "" }
+            }
+        },
+        .BuildsReady { available, items } => {
+            s.builds.available = available
+            s.builds.loaded = true
+            s.builds.items = move items
+            if !s.builds.expanded_id.is_empty() {
+                let kept = for i in 0u64..s.builds.items.len() {
+                    if s.builds.items[i].id == s.builds.expanded_id { break true }
+                } else { false }
+                if !kept {
+                    s.builds.expanded_id = ""
+                    s.builds.detail = BuildLogDetail {}
+                }
+            }
+        },
+        .BuildLogsReady { detail } => {
+            if s.builds.expanded_id == detail.id {
+                s.builds.detail = move detail
+            }
+        },
+        .ActivityTick(asnap) => {
+            if should_activity_streams_run(s) {
+                s.activity.record_snapshot(move asnap)
+            } else {
+                s.activity.mark_inactive()
             }
         },
         .ImageExportDone { ok, label, path, bytes, err_detail } => {

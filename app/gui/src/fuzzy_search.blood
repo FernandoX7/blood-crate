@@ -137,6 +137,49 @@ pub fn rank_volumes_fuzzy(items: [VolumeItem], query: str) -> Vec<u64> {
     rank_search_lines(lines.view_of(), q)
 }
 
+pub fn rank_networks_fuzzy(items: [NetworkItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for net in items {
+        let buf = std.bytes.Bytes.new()
+        push_search_field(mut buf, net.name)
+        push_search_field(mut buf, net.driver)
+        push_search_field(mut buf, net.scope)
+        push_search_field(mut buf, net.subnet)
+        push_search_field(mut buf, net.gateway)
+        push_search_field(mut buf, net.short_id)
+        lines.push(finish_search_buf(move buf))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
+pub fn rank_builds_fuzzy(items: [BuildRecordItem], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.is_empty() {
+        return identity_indices(items.len())
+    }
+    let lines: Vec<str> = Vec.with_capacity<str>(items.len())
+    for b in items {
+        let st_str = match b.status {
+            .Succeeded => "succeeded completed",
+            .Running => "running",
+            .Failed => "failed error",
+            .Canceled => "canceled cancelled",
+        }
+        let buf = std.bytes.Bytes.new()
+        push_search_field(mut buf, b.name)
+        push_search_field(mut buf, b.id)
+        push_search_field(mut buf, b.ref_full)
+        push_search_field(mut buf, b.builder)
+        push_search_field(mut buf, st_str)
+        lines.push(finish_search_buf(move buf))
+    }
+    rank_search_lines(lines.view_of(), q)
+}
+
 pub fn search_field_id_for_view(tab: GuiTab, storage_sub_tab: u64) -> Option<ui.Id> {
     let body = app_root_id().child("main").child("body")
     match tab {
@@ -149,7 +192,9 @@ pub fn search_field_id_for_view(tab: GuiTab, storage_sub_tab: u64) -> Option<ui.
         } else {
             Option<ui.Id>.None
         },
-        .Settings => Option<ui.Id>.None,
+        .Networks => Option<ui.Id>.Some(body.child("net_filter").child("net_search")),
+        .Builds => Option<ui.Id>.Some(body.child("bld_filter").child("bld_search")),
+        .Activity | .Settings => Option<ui.Id>.None,
     }
 }
 

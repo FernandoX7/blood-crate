@@ -118,6 +118,19 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `term_bell_bg` | `#FFFFFF16` | `#FFFFFF1C` | Subtle transient visual bell flash tint inside terminal grid |
 | `term_link_accent` | `#60A5FAFF` | `#60A5FAFF` | Subtle sky-blue underline accent for clickable OSC 8 terminal hyperlinks |
 | `term_search_bg` | `#151922FF` | `#1B202BFF` | Compact recessed search well fill inside dark terminal drawer |
+| `spark_cpu_stroke` | `#D9384EFF` | `#C8283EFF` | Native Metal sparkline stroke for Total CPU summary card |
+| `spark_cpu_fill_top` | `#D9384E44` | `#C8283E30` | Native Metal sparkline gradient top fill for Total CPU card |
+| `spark_cpu_fill_bot` | `#D9384E04` | `#C8283E04` | Native Metal sparkline gradient bottom fill for Total CPU card |
+| `spark_mem_stroke` | `#34D399FF` | `#0E7C56FF` | Native Metal sparkline stroke for Memory summary card |
+| `spark_mem_fill_top` | `#34D39940` | `#0E7C562C` | Native Metal sparkline gradient top fill for Memory card |
+| `spark_mem_fill_bot` | `#34D39904` | `#0E7C5604` | Native Metal sparkline gradient bottom fill for Memory card |
+| `spark_net_stroke` | `#38BDF8FF` | `#0B6DA3FF` | Native Metal sparkline stroke for Network I/O summary card |
+| `spark_net_fill_top` | `#38BDF840` | `#0B6DA32C` | Native Metal sparkline gradient top fill for Network I/O card |
+| `spark_net_fill_bot` | `#38BDF804` | `#0B6DA304` | Native Metal sparkline gradient bottom fill for Network I/O card |
+| `spark_disk_stroke` | `#F5B74EFF` | `#9A5B00FF` | Native Metal sparkline stroke for Disk I/O summary card |
+| `spark_disk_fill_top` | `#F5B74E40` | `#9A5B002C` | Native Metal sparkline gradient top fill for Disk I/O card |
+| `spark_disk_fill_bot` | `#F5B74E04` | `#9A5B0004` | Native Metal sparkline gradient bottom fill for Disk I/O card |
+| `spark_grid_line` | `#FFFFFF16` | `#00000012` | Subtle horizontal baseline and guide stroke inside native Metal sparklines |
 <!-- TOKENS:COLORS:END -->
 
 ## Typography Scale
@@ -244,6 +257,21 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `inspector_clone_field_w` | `188.0` | Inline target volume name input width inside Volumes Inspector clone action |
 | `commands_sheet_w` | `640.0` | Centered matte-frosted Quick-Reference Commands modal sheet width |
 | `commands_sheet_max_h` | `540.0` | Scrollable body max height inside Quick-Reference Commands modal sheet |
+| `sparkline_h` | `42.0` | Native Metal sparkline canvas height inside Activity Monitor summary cards |
+| `sparkline_min_w` | `80.0` | Minimum responsive native Metal sparkline canvas width |
+| `sparkline_max_w` | `240.0` | Maximum responsive native Metal sparkline canvas width |
+| `sparkline_stroke_w` | `1.75` | Polyline stroke width for native Metal Activity Monitor sparklines |
+| `sparkline_grid_w` | `1.0` | Subtle horizontal guide hairline stroke width inside sparkline canvas |
+| `sparkline_dot_r` | `2.5` | Endpoint marker radius for live Activity Monitor sparklines |
+| `sparkline_pad_y` | `4.0` | Top and bottom vertical padding inset inside sparkline canvas |
+| `activity_card_min_h` | `120.0` | Uniform minimum height of Activity Monitor summary sparkline cards |
+| `activity_col_cpu_w` | `64.0` | Sortable CPU percent column width in Activity Monitor table |
+| `activity_col_mem_w` | `104.0` | Sortable Memory column width in Activity Monitor table |
+| `activity_col_net_w` | `84.0` | Sortable Network I/O column width in Activity Monitor table |
+| `activity_col_disk_w` | `84.0` | Sortable Disk I/O column width in Activity Monitor table |
+| `activity_row_h` | `44.0` | Compact tabular telemetry row height in Activity Monitor table |
+| `activity_hdr_h` | `32.0` | Sortable table header bar height in Activity Monitor |
+| `build_log_max_h` | `260.0` | Scrollable max height for expanded BuildKit step logs viewer |
 <!-- TOKENS:METRICS:END -->
 
 ## Elevation, Liquid Glass Optics, Opacity & Meter Thresholds
@@ -289,4 +317,5 @@ Timings are expressed in milliseconds (`ms`). Motion respects macOS Reduce Motio
 | `tooltip_open_delay_ms` | `450` | Native macOS cold hover delay before showing icon-only hover tooltip |
 | `tooltip_cooldown_ms` | `300` | Warm sweep window across adjacent icon-only controls |
 | `term_bell_ms` | `140` | Brief terminal visual bell flash duration (suppressed under Reduce Motion) |
+| `activity_tick_ms` | `1000` | Active-tab-gated Activity Monitor telemetry and sparkline cadence |
 <!-- TOKENS:MOTION:END -->

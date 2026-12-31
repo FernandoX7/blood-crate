@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_sys_darwin
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PidMetrics {
+    pub cpu_time_ns: u64 = 0u64,
+    pub disk_read_bytes: u64 = 0u64,
+    pub disk_write_bytes: u64 = 0u64,
+    pub phys_footprint_bytes: u64 = 0u64,
+}
+
+/// Samples cumulative CPU time (ns), disk I/O bytes, and physical memory footprint for `pid`
+/// (or self when `pid <= 0`) via macOS `proc_pid_rusage(RUSAGE_INFO_V4)` without opening FDs.
+pub fn sample_pid_metrics(pid: i32) -> Option<PidMetrics> needs { DarwinNative } {
+    let cpu_ns: u64 = 0u64
+    let disk_read: u64 = 0u64
+    let disk_write: u64 = 0u64
+    let phys_fp: u64 = 0u64
+    let rc = DarwinNative.pid_metrics(pid, mut cpu_ns, mut disk_read, mut disk_write, mut phys_fp)
+    if rc < 0i32 {
+        return Option<PidMetrics>.None
+    }
+    Option<PidMetrics>.Some(PidMetrics {
+        cpu_time_ns: cpu_ns,
+        disk_read_bytes: disk_read,
+        disk_write_bytes: disk_write,
+        phys_footprint_bytes: phys_fp,
+    })
+}
