@@ -55,7 +55,7 @@ gate_commands:
   - ./scripts/run-spike-proofs.sh
 handoff_contract:
   - 'Enforce zero vendor-specific agent files, AGENTS.md size budgets, version-parametric AI prompts, 100% zero-overlap role ownership, and dual MIT OR Apache-2.0 licensing.'
-  - 'Keep all .github/workflows/*.yml (ci.yml and release.yml) strictly on workflow_dispatch ONLY while the repository is private, with synchronized BLOOD_VERSION and macOS minos parity.'
+  - 'Keep ci.yml on push/pull_request (main) + workflow_dispatch and release.yml strictly on workflow_dispatch ONLY, with synchronized BLOOD_VERSION and macOS minos parity.'
   - 'Enforce zero em dashes (U+2014), zero local home paths, zero private keys, and <= 650 hard line limits via .githooks/pre-commit and scripts/check-harness.py.'
   - 'Ensure every claim in README.md and docs/ matches live measured outputs and zero tests or fuzz tags are skipped.'
 ---
@@ -67,6 +67,6 @@ Own BloodCrate's agent-agnostic AAIF harness (`AGENTS.md`, `.agents/`), Git hook
 
 ## Operating Rules
 1. Never allow vendor-specific agent files or directories anywhere in the repository.
-2. Keep `.github/workflows/ci.yml` and `.github/workflows/release.yml` strictly on `workflow_dispatch` only until the repository is made public.
+2. Keep `.github/workflows/ci.yml` on `push`/`pull_request` (`main`) + `workflow_dispatch` and `.github/workflows/release.yml` strictly `workflow_dispatch`-only permanently.
 3. Verify all harness sensors, toolchain/minos parity (`scripts/check-toolchain.py`), shell syntax, Blood lint/test/guard/ASan/UBSan lanes (including all `std.Tape` fuzz tests), and real VM/E2E/perf/packaging proofs before signing off releases.
 4. Keep root `AGENTS.md <= 100` lines / `<= 5,500` bytes, `.agents/AGENTS.md <= 25` lines / `<= 2,500` bytes, and AI prompts 100% version-parametric.

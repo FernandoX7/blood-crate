@@ -397,13 +397,13 @@ def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) 
                 errors.append(f"{rel}: workflow root must be a mapping")
                 continue
             on_val = data.get("on", data.get(True, data.get("true")))
-            ok_dispatch = (
-                on_val == "workflow_dispatch"
-                or on_val == ["workflow_dispatch"]
-                or (isinstance(on_val, dict) and set(on_val.keys()) == {"workflow_dispatch"})
-            )
-            if not ok_dispatch:
-                errors.append(f"{rel}: `on:` must be `workflow_dispatch` ONLY while private")
+            on_keys = set(on_val.keys()) if isinstance(on_val, dict) else set()
+            ok_dispatch = on_val in ("workflow_dispatch", ["workflow_dispatch"]) or on_keys == {"workflow_dispatch"}
+            if rel == ".github/workflows/ci.yml":
+                if not (ok_dispatch or ("workflow_dispatch" in on_keys and on_keys.issubset({"push", "pull_request", "workflow_dispatch"}))):
+                    errors.append(f"{rel}: `on:` must allow only push/pull_request/workflow_dispatch")
+            elif not ok_dispatch:
+                errors.append(f"{rel}: `on:` must remain strictly `workflow_dispatch` ONLY")
             ci_ver = (data.get("env") or {}).get("BLOOD_VERSION") if isinstance(data.get("env"), dict) else None
             if m_ws and (ci_ver is not None or rel in (".github/workflows/ci.yml", ".github/workflows/release.yml")) and ci_ver != m_ws.group(1):
                 errors.append(f"{rel}: BLOOD_VERSION ({ci_ver}) != workspace.blood ({m_ws.group(1)})")
@@ -486,7 +486,7 @@ def main() -> int:
         return 1
     print(
         f"[check-harness] ok (0 vendor files, AGENTS.md budgets, {len(EXPECTED_ROLES)} zero-overlap roles, "
-        f"100% file ownership, {skill_count} AAIF skills, FFI/VMM isolation, workflow_dispatch-only CI, "
+        f"100% file ownership, {skill_count} AAIF skills, FFI/VMM isolation, public CI + manual-only release.yml, "
         "dual MIT/Apache-2.0, <=650-line files, 0 em dashes, 0 home paths, 0 broken links)"
     )
     return 0

@@ -28,7 +28,7 @@ python3 scripts/check-toolchain.py --offline && blood check && blood test
 |---|---|---|---|
 | **Blood & Isolation** | Keep `app/vmm` free of HTTP/DNS/TLS/GUI/AppKit; keep C/ObjC in `pkg/vz_mac`, `pkg/sys_darwin`, `pkg/sys_linux`; keep `pkg/wire`, `pkg/core`, `pkg/l10n` at `caps: []` with zero FFI. | Bump `workspace.blood` toolchain, add caps, or edit `package.lock`. | Guess Blood APIs; use unaudited Blood crypto/TLS/BLAKE3 (`std.crypto`, `std.hash` BLAKE3, `crypto`, `crypto.awslc`, `tls`, `tls.awslc`, `bls`, `jwt`, `kzg`, `merkle`, `secp256k1`); block `PoolTasks`. |
 | **Virtualization & Guest** | Dispatch `VZVirtualMachine` on serial `dispatch_queue_t`; `dup()` vsock fd before ARC release; pass `init_on_alloc=0` to Linux 6.12; codesign `app/vmm`. | Change pinned kernel/musl SHA-256 versions or VM memory limits. | Commit kernels, initramfs, rootfs images, or musl sysroots; bundle GPL `.ko`/kernels in `.app`; call `VZVirtualMachine` off-queue. |
-| **CI, Hygiene & Copy** | Keep `.github/workflows/*.yml` on `workflow_dispatch` ONLY while private; dual-license `MIT OR Apache-2.0` + SPDX; files `<= 500` soft / `<= 650` hard lines; version-parametric prompts. | Enable `push`/`pull_request` CI triggers (only after repo is public). | Emit em dashes (`U+2014`), local home paths, private keys, vendor agent files, hardcoded `0.0.XX` in prompts, or `--no-verify` commits. |
+| **CI, Hygiene & Copy** | Run `ci.yml` on `push`/`pull_request` (`main`) + `workflow_dispatch`; keep `release.yml` strictly `workflow_dispatch`-only; dual-license `MIT OR Apache-2.0` + SPDX; files `<= 500` soft / `<= 650` hard lines; version-parametric prompts. | Alter CI runner matrix or signing environment permissions. | Emit em dashes (`U+2014`), local home paths, private keys, vendor agent files, hardcoded `0.0.XX` in prompts, or `--no-verify` commits. |
 | **Harness & Verification** | Run `./scripts/gate.sh` before finishing; keep root `AGENTS.md <= 100` lines / `<= 5,500` bytes and nested `<= 80` lines; maintain 100% zero-overlap role ownership. | Add new roles or alter role ownership boundaries. | Create vendor agent files (`.claude`, `.cursorrules`, `CLAUDE.md`, `GEMINI.md`); weaken/skip tests (no `--skip-tag fuzz`); fabricate metrics. |
 
 ## Subtree Context (`AGENTS.md`)
@@ -45,7 +45,7 @@ Load nested `AGENTS.md` only when working in that subtree:
 | Host Unix-socket daemon & HTTP 101 hijack | [app/daemon/AGENTS.md](app/daemon/AGENTS.md) | `BoundServer.bind_unix`, `Outcome.Upgrade`, `DetachedConn` + `Poll` |
 | Localized user CLI (`bcrate` / `bcr`) | [app/cli/AGENTS.md](app/cli/AGENTS.md) | `@derive(cli.Command)`, `blood-i18n` `en`/`es`, zero hardcoded strings |
 | Native Metal GUI & menu bar app | [app/gui/AGENTS.md](app/gui/AGENTS.md) | `DESIGN.md` tokens, `pkg/ui` + `pkg/vt`, async daemon client |
-| Private CI quota guard | [.github/AGENTS.md](.github/AGENTS.md) | Manual `workflow_dispatch` only while private, SHA-256 Blood installer |
+| CI & manual release workflows | [.github/AGENTS.md](.github/AGENTS.md) | Public `ci.yml` (`push`/`PR` `main`), manual-only `release.yml`, SHA-256 Blood installer |
 | Swarm roles & progressive skills index | [.agents/AGENTS.md](.agents/AGENTS.md) | 5 zero-overlap roles and 7 on-demand AAIF skills |
 
 ## Progressive Skills (`.agents/skills/`)
