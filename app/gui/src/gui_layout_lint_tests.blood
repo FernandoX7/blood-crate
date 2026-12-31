@@ -120,6 +120,59 @@ test "headless_ui_layout_and_contrast_lint_sweep_all_tabs_themes_locales_and_ove
                 name: "web",
             })
             audit_gui_scene_state(st_dlg, "confirm_dialog th=$th loc=$loc")
+
+            for sb_w in [TOK_SIDEBAR_MIN_W, TOK_SIDEBAR_MAX_W] {
+                for tab in tabs {
+                    let st_sb = AppState.new(loc, th)
+                    st_sb.snap = sample_snapshot()
+                    st_sb.selected_container_id = "abcdef1234567890"
+                    st_sb.selected_machine_name = "dev-deb"
+                    st_sb.window_w = TOK_WINDOW_MIN_W
+                    st_sb.window_h = TOK_WINDOW_MIN_H
+                    st_sb.sidebar_w = sb_w
+                    st_sb.tab = tab
+                    st_sb.toast = ToastNotice { visible: true, is_err: false, text: "OK" }
+                    audit_gui_scene_state(st_sb, "sidebar_w=$sb_w tab=$tab th=$th loc=$loc")
+                }
+                let st_sb_term = AppState.new(loc, th)
+                st_sb_term.snap = sample_snapshot()
+                st_sb_term.window_w = TOK_WINDOW_MIN_W
+                st_sb_term.window_h = TOK_WINDOW_MIN_H
+                st_sb_term.sidebar_w = sb_w
+                st_sb_term.detail_mode = ContainerDetailMode.Terminal
+                st_sb_term.term_state.reset_for("web")
+                st_sb_term.term_state.connected = true
+                st_sb_term.term_state.search_open = true
+                st_sb_term.term_state.update_search("ok")
+                audit_gui_scene_state(st_sb_term, "sidebar_w=$sb_w term_search th=$th loc=$loc")
+
+                for sub in [1u64, 2u64] {
+                    let st_sb_sub = AppState.new(loc, th)
+                    st_sb_sub.snap = sample_snapshot()
+                    st_sb_sub.window_w = TOK_WINDOW_MIN_W
+                    st_sb_sub.window_h = TOK_WINDOW_MIN_H
+                    st_sb_sub.sidebar_w = sb_w
+                    st_sb_sub.tab = GuiTab.Storage
+                    st_sb_sub.storage_sub_tab = sub
+                    audit_gui_scene_state(st_sb_sub, "sidebar_w=$sb_w storage_sub=$sub th=$th loc=$loc")
+                }
+
+                let st_sb_def = AppState.new(loc, th)
+                st_sb_def.snap = sample_snapshot()
+                st_sb_def.sidebar_w = sb_w
+                st_sb_def.tab = GuiTab.Containers
+                audit_gui_scene_state(st_sb_def, "sidebar_w=$sb_w default_w containers th=$th loc=$loc")
+
+                let st_sb_logs = AppState.new(loc, th)
+                st_sb_logs.snap = sample_snapshot()
+                st_sb_logs.window_w = TOK_WINDOW_MIN_W
+                st_sb_logs.window_h = TOK_WINDOW_MIN_H
+                st_sb_logs.sidebar_w = sb_w
+                st_sb_logs.detail_mode = ContainerDetailMode.Logs
+                st_sb_logs.logs.reset("abcdef1234567890", "web")
+                st_sb_logs.logs.push_chunk("GET /healthz 200 OK\n")
+                audit_gui_scene_state(st_sb_logs, "sidebar_w=$sb_w logs th=$th loc=$loc")
+            }
         }
     }
 }

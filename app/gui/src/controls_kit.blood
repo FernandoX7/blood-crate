@@ -382,7 +382,7 @@ pub fn draw_hud_overlays(
         overlay: true,
         blocks_input: false,
     })
-    let left_pad = if state.sidebar_open { TOK_SIDEBAR_WIDTH + TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_WORKSPACE_X }
+    let left_pad = if state.sidebar_open { effective_sidebar_w(state) + TOK_SPACE_WORKSPACE_X } else { TOK_SPACE_WORKSPACE_X }
 
     v.stack("hud_overlay", ui.Box { style: hud_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
         if show_toast {

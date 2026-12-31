@@ -88,7 +88,10 @@ pub fn detect_system_gui_locale() -> bloodcrate_l10n.Locale needs {
 }
 
 pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
-    if state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {
+    let overlay_open = state.ctx_menu.menu.open || state.confirm_delete is .Some(_) || state.pending_paste_guard is .Some(_)
+    if !overlay_open && state.sidebar_open && (state.sidebar_dragging || state.sidebar_splitter_hovered) {
+        ui.PointerCursor.ResizeEW
+    } else if !overlay_open && state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {
         ui.PointerCursor.ResizeNS
     } else if state.pointer_hot.load(std.sync.Ordering.Acquire) {
         ui.PointerCursor.Pointer
@@ -124,7 +127,7 @@ pub fn trim_scene_on_hide(
 }
 
 pub fn build_window_spec(state: AppState) -> ui.app.WindowSpec {
-    let sb_w = if state.sidebar_open { TOK_SIDEBAR_WIDTH } else { TOK_SPACE_NONE }
+    let sb_w = effective_sidebar_w(state)
     ui.app.WindowSpec {
         kind: ui.app.WindowKind.Standard {
             initial_size: ui.Size.new(state.window_w, state.window_h),

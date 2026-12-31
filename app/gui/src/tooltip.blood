@@ -168,8 +168,9 @@ pub fn draw_anchored_tooltip_overlay(
         tip_text.len().to_f64().to_f32() * TOK_TOOLTIP_CHAR_PT
     }
     let tip_w = text_w + TOK_SPACE_MD + TOK_SPACE_MD + TOK_BORDER_HAIRLINE + TOK_BORDER_HAIRLINE
-    let min_x = if state.sidebar_open && state.tooltip.anchor.x >= TOK_SIDEBAR_WIDTH {
-        TOK_SIDEBAR_WIDTH + TOK_OVERLAY_MARGIN
+    let sb_w = effective_sidebar_w(state)
+    let min_x = if state.sidebar_open && state.tooltip.anchor.x >= sb_w {
+        sb_w + TOK_OVERLAY_MARGIN
     } else {
         TOK_OVERLAY_MARGIN
     }

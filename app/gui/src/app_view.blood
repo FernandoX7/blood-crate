@@ -77,9 +77,59 @@ pub fn rev_mix_str(h: u64, s: str) -> u64 {
     acc
 }
 
+priv fn draw_sidebar_splitter(
+    mut v: ui.View<GuiMsg>,
+    sb_w: f32,
+    hovered: bool,
+    locale: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) {
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let hit_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let half_w = TOK_SIDEBAR_SPLITTER_W * 0.5
+    let lead_x = if sb_w > half_w { sb_w - half_w } else { TOK_SPACE_NONE }
+    v.row("sb_split_layer", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+        v.spacer("sb_lead", ui.Sizing.Fixed { pt: lead_x }, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+        v.rect("sb_split", ui.Box { style: hit_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_SPLITTER_W }, h: ui.Sizing.Fill })
+        v.describe_label(l10n.t(locale, "gui.a11y_resize_sidebar"))
+        v.on_drag(|ev| match ev.kind {
+            .Start => Option<GuiMsg>.Some(GuiMsg.SidebarResizeStart),
+            .Move => {
+                let dx_pt: i32 = if !std.f32.is_finite(ev.dx) {
+                    0i32
+                } else if ev.dx > 8192.0 {
+                    8192i32
+                } else if ev.dx < -8192.0 {
+                    -8192i32
+                } else {
+                    ev.dx.to_i32()
+                }
+                Option<GuiMsg>.Some(GuiMsg.SidebarResizeDrag(dx_pt))
+            },
+            .End | .Cancel => Option<GuiMsg>.Some(GuiMsg.SidebarResizeEnd),
+        })
+        let split_mask = ui.InputMask.of(ui.InputMask.Flag.Move)
+            .with(ui.InputMask.Flag.Leave)
+            .with(ui.InputMask.Flag.Down)
+        v.on_input_masked(split_mask, |move ev| match ev.kind {
+            .Move => if hovered { ui.Reply<GuiMsg>.Pass } else { ui.Reply<GuiMsg>.Send(GuiMsg.SidebarSplitterHover(true)) },
+            .Leave => if hovered { ui.Reply<GuiMsg>.Send(GuiMsg.SidebarSplitterHover(false)) } else { ui.Reply<GuiMsg>.Pass },
+            .Down { button: .Left, clicks } => if clicks >= 2u32 {
+                ui.Reply<GuiMsg>.Send(GuiMsg.SidebarResizeReset)
+            } else {
+                ui.Reply<GuiMsg>.Pass
+            },
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+        v.on_key(ui.KeyIn.Left, ui.Mods {}, GuiMsg.SidebarResizeStep(false))
+        v.on_key(ui.KeyIn.Right, ui.Mods {}, GuiMsg.SidebarResizeStep(true))
+    }
+}
+
 pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
     let pal = palette_for(state.theme)
     let loc = state.locale
+    let sb_w = effective_sidebar_w(state)
     let cursor = HoverCursorSink {
         pointer_hot: false,
         tip_active_id: state.tooltip.target_id,
@@ -129,14 +179,14 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
         if state.sidebar_open {
             v.row("vib_layer", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
                 v.decorative()
-                v.rect("vib_hole", ui.Box { style: vib_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill })
+                v.rect("vib_hole", ui.Box { style: vib_st, w: ui.Sizing.Fixed { pt: sb_w }, h: ui.Sizing.Fill })
             }
         }
 
         v.row("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
             // Collapsible Left Navigation Sidebar (vibrancy + refined depth tint + borderless active pill)
             if state.sidebar_open {
-                v.col("sidebar", ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: TOK_SIDEBAR_WIDTH }, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
+                v.col("sidebar", ui.Box { style: side_st, w: ui.Sizing.Fixed { pt: sb_w }, h: ui.Sizing.Fill, gap: TOK_SPACE_XS }) { mut v =>
                     let brand_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
                     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
                     let brand_rev = rev_mix(
@@ -173,7 +223,7 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
                     }
                 }
 
-                draw_vertical_divider(mut v, "s_sep", pal)
+                draw_vertical_divider(mut v, "s_sep", pal, state.sidebar_splitter_hovered || state.sidebar_dragging)
             }
 
             // Right Content Workspace Pane
@@ -309,6 +359,10 @@ pub fn draw_app(state: AppState, mut v: ui.View<GuiMsg>) {
                     }
                 }
             }
+        }
+
+        if state.sidebar_open && state.confirm_delete is .None && state.pending_paste_guard is .None && !state.ctx_menu.menu.open {
+            draw_sidebar_splitter(mut v, sb_w, state.sidebar_splitter_hovered, loc, state.l10n)
         }
 
         // Floating Neutral Liquid Glass Overlay Layer: Toast, Anchored Delayed Tooltip, Context Menu (0 nodes when idle)

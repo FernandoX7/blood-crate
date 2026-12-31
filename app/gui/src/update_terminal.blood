@@ -37,6 +37,7 @@ pub fn sync_terminal_grid_for_state(mut s: AppState, mut out_cmds: Vec<BackendCm
         s.sidebar_open,
         s.term_state.metrics,
         search_h,
+        s.sidebar_w,
     )
     if new_rows != s.term_state.rows || new_cols != s.term_state.cols {
         s.term_state.resize(new_rows, new_cols)
@@ -88,6 +89,7 @@ pub fn open_term_session(
         s.sidebar_open,
         s.term_state.metrics,
         TOK_SPACE_NONE,
+        s.sidebar_w,
     )
     s.term_state.rows = rows
     s.term_state.cols = cols
@@ -116,6 +118,7 @@ pub fn handle_term_paste_text(
         },
         .Unsafe { .. } => {
             s.lang_menu_open = false
+            clear_splitter_interaction(mut s)
             close_context_menu(mut s.ctx_menu)
             tooltip_reset(mut s.tooltip)
             s.pending_paste_guard = Option<PendingPasteGuard>.Some(build_paste_guard(clip_txt, check))
@@ -229,7 +232,11 @@ priv fn update_detail_drawer(
             if s.detail_mode == ContainerDetailMode.None || s.detail_expanded { return }
             let cur = effective_detail_panel_h(s)
             let next = if grow { cur + TOK_SPACE_XXL } else { cur - TOK_SPACE_XXL }
-            s.detail_custom_h = clamp_detail_panel_h(next, s.window_h)
+            let clamped = clamp_detail_panel_h(next, s.window_h)
+            if (clamped - cur).abs() > 0.25 {
+                s.splitter_hovered = false
+            }
+            s.detail_custom_h = clamped
             sync_terminal_grid_for_state(mut s, mut out_cmds)
         },
         .DetailSplitterHover(hov) => s.splitter_hovered = hov && s.detail_mode != ContainerDetailMode.None,

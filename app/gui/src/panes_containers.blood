@@ -189,7 +189,8 @@ pub fn draw_containers_pane(
                 let sym = if is_run { "shippingbox.fill" } else { "shippingbox" }
                 let st_tone = if is_run { StatusTone.Running } else { StatusTone.Stopped }
                 let meta_line = format_container_meta(c, state.snap.fetched_unix, loc, state.l10n)
-                let show_dns = !c.dns_host.is_empty() && (!state.sidebar_open || state.window_w >= TOK_WINDOW_DEFAULT_W)
+                let show_dns = !c.dns_host.is_empty()
+                    && (!state.sidebar_open || (state.window_w - effective_sidebar_w(state)) >= (TOK_WINDOW_DEFAULT_W - TOK_SIDEBAR_WIDTH))
                 let row_box = ui.Box {
                     style: rst,
                     w: ui.Sizing.Fill,

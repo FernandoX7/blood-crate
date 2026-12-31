@@ -44,12 +44,12 @@ priv fn draw_selected_machine_inspector(
             )
         }
         v.row("ops", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
-            v.row("cln", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.row("cln", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                 v.field(
                     "clone_in",
                     state.l10n.t(loc, "gui.machine_clone_label"),
                     state.clone_target_input,
-                    ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM }, style: in_st },
+                    ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM }, style: in_st },
                     |move s| GuiMsg.CloneTargetInput(move s),
                 )
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CloneMachineSubmit)
@@ -63,12 +63,12 @@ priv fn draw_selected_machine_inspector(
                     mut cursor,
                 )
             }
-            v.row("snp", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.row("snp", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
                 v.field(
                     "snap_in",
                     state.l10n.t(loc, "gui.machine_snap_label"),
                     state.snap_name_input,
-                    ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_SM }, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM }, style: in_st },
+                    ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_SM }, style: in_st },
                     |move s| GuiMsg.SnapNameInput(move s),
                 )
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.SnapCreateSubmit)
@@ -224,11 +224,11 @@ pub fn draw_machines_pane(
             "m_name",
             state.l10n.t(loc, "gui.machine_name_label"),
             state.create_name_input,
-            ui.FieldSpec { w: ui.Sizing.Fixed { pt: TOK_FIELD_WIDTH_MD }, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
+            ui.FieldSpec { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: TOK_INPUT_HEIGHT }, style: in_st },
             |move s| GuiMsg.CreateNameInput(move s),
         )
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, GuiMsg.CreateMachineSubmit)
-        draw_segmented_control(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_LG, pal, state.theme, mut cursor, |ix| GuiMsg.CreateDistroSelect(ix))
+        draw_segmented_control(mut v, "distro_seg", distros.view_of(), state.create_distro_idx, TOK_FIELD_WIDTH_MD, pal, state.theme, mut cursor, |ix| GuiMsg.CreateDistroSelect(ix))
         draw_icon_action_btn(
             mut v,
             "create_btn",

@@ -17,3 +17,6 @@ crypto.openssl
 tls.openssl
 http.ClientTls
 tls.UnauditedStore
+actions/checkout@v4
+actions/upload-artifact@v4
+actions/download-artifact@v4

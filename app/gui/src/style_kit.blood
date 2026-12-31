@@ -302,10 +302,10 @@ pub fn draw_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette) {
     })
 }
 
-pub fn draw_vertical_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette) {
+pub fn draw_vertical_divider(mut v: ui.View<GuiMsg>, key: str, pal: ThemePalette, active: bool = false) {
     let st = v.style(ui.Style {
         radius: TOK_RADIUS_NONE,
-        bg: Option<ui.Color>.Some(pal.border_subtle),
+        bg: Option<ui.Color>.Some(if active { pal.border_strong } else { pal.border_subtle }),
     })
     v.rect(key, ui.Box {
         style: st,

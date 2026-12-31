@@ -259,3 +259,117 @@ test "vmm_supervisor_status_retries_and_caches_transient_vsock_misses_fail_close
         }
     }
 }
+
+priv fn run_mock_docker_vmm_actor(
+    ch: std.sync.Channel<VmmActorReq>,
+    fail_connect_next: std.sync.Atomic<bool>,
+    drop_next: std.sync.Atomic<bool>,
+    connect_count: std.sync.Atomic<u64>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Unix, bloodcrate_sys_darwin.DarwinNative } {
+    while true {
+        let req = match (try ch.recv()) {
+            .Ok(r) => move r,
+            .Err(_) => break,
+        }
+        let VmmActorReq { op, reply } = move req
+        defer std.sync.Sink.release(move reply)
+        if op is .ConnectVsock { .. } {
+            let prev_n = connect_count.load(std.sync.Ordering.Acquire)
+            connect_count.store(prev_n + 1u64, std.sync.Ordering.Release)
+            if fail_connect_next.swap(false, std.sync.Ordering.AcqRel) {
+                let _ = reply.try_send(VmmActorReply.Err { message: "transient_vsock_connect" })
+                continue
+            }
+            let pair_res = try {
+                Result<(std.os.Fd, std.os.Fd), u8>.Ok(std.sys.Unix.pair_nonblocking()?)
+            } catch {
+                std.sys.IoError { .. } => Result<(std.os.Fd, std.os.Fd), u8>.Err(1u8)
+            }
+            if move pair_res is .Ok((client_end, guest_end)) {
+                let raw_fd = std.os.into_raw(move client_end)
+                let _ = reply.try_send(VmmActorReply.Connected { raw_fd })
+                defer std.sys.Net.close_quiet(move guest_end)
+                if !drop_next.swap(false, std.sync.Ordering.AcqRel) {
+                    let rx = std.bytes.Bytes.with_capacity(256u64)
+                    let dl = std.perf.now_ns() + 500000000u64
+                    while std.perf.now_ns() < dl && rx.is_empty() {
+                        let _ = try { let _ = std.sys.Net.recv_upto(guest_end, mut rx, 256u64)?; true } catch { std.sys.IoError { .. } => false }
+                        if rx.is_empty() { sleep_ms(2u64) }
+                    }
+                    let resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+                    let _ = bloodcrate_sys_darwin.try_write_fd(guest_end, resp.view_of())
+                }
+            } else {
+                let _ = reply.try_send(VmmActorReply.Err { message: "pair_failed" })
+            }
+        } else {
+            let _ = reply.try_send(VmmActorReply.Ok)
+        }
+    }
+}
+
+test "upstream_open_and_read_head_retries_idempotent_get_on_transient_vsock_eof_only" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let ch = std.sync.Channel.new<VmmActorReq>(8u64)
+        defer std.sync.Channel.close_drain<VmmActorReq>(move ch, |move req: VmmActorReq| {
+            let VmmActorReq { reply, .. } = move req
+            std.sync.Sink.release(move reply)
+        })
+        let cli = VmmClient.new(VmmSupervisorConfig { enabled: true }, ch.sink())
+        defer VmmClient.release(move cli)
+        let fail_connect_next = std.sync.Atomic.new<bool>(false)
+        let drop_next = std.sync.Atomic.new<bool>(true)
+        let connect_count = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let actor = fork { run_mock_docker_vmm_actor(ch, fail_connect_next, drop_next, connect_count) }
+
+            let req = std.bytes.of_str("GET /containers/json?all=1 HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+            // 1. Idempotent GET retries once on transient immediate EOF and recovers with HTTP 200.
+            let res_get = upstream_open_and_read_head_retry(cli, req.view_of(), 2000u64, true)
+            match move res_get {
+                .Ok((vfd, head, trailing)) => {
+                    let body = upstream_read_full_body(vfd, head.clone(), mut trailing, 2000u64, false)
+                    std.sys.Net.close_quiet(move vfd)
+                    assert head.status == 200u16
+                    assert body is .Ok(b) && std.text.from_utf8_lossy(b.view_of()) == "[]"
+                },
+                .Err(_) => assert false,
+            }
+            assert connect_count.load(std.sync.Ordering.Acquire) == 2u64
+
+            // 2. Non-idempotent POST (allow_retry=false) MUST NOT retry on EOF and returns 502 immediately.
+            drop_next.store(true, std.sync.Ordering.Release)
+            let post_req = std.bytes.of_str("POST /containers/create HTTP/1.1\r\nHost: docker\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            let res_post = upstream_open_and_read_head_retry(cli, post_req.view_of(), 2000u64, false)
+            match move res_post {
+                .Err(code) => assert code == 502u16,
+                .Ok((vfd, _, _)) => {
+                    std.sys.Net.close_quiet(move vfd)
+                    assert false
+                },
+            }
+            assert connect_count.load(std.sync.Ordering.Acquire) == 3u64
+
+            // 3. Transient pre-send connect_vsock failure retries once safely even for POST (zero bytes sent).
+            fail_connect_next.store(true, std.sync.Ordering.Release)
+            drop_next.store(false, std.sync.Ordering.Release)
+            let res_post_conn = upstream_open_and_read_head_retry(cli, post_req.view_of(), 2000u64, false)
+            match move res_post_conn {
+                .Ok((vfd, head, trailing)) => {
+                    let body = upstream_read_full_body(vfd, head.clone(), mut trailing, 2000u64, false)
+                    std.sys.Net.close_quiet(move vfd)
+                    assert head.status == 200u16
+                    assert body is .Ok(b) && std.text.from_utf8_lossy(b.view_of()) == "[]"
+                },
+                .Err(_) => assert false,
+            }
+            assert connect_count.load(std.sync.Ordering.Acquire) == 5u64
+
+            cli.close_sink()
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move actor)
+        }
+    }
+}

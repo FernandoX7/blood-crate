@@ -118,6 +118,12 @@ priv fn term_vp_word_class(term: vt.Terminal, vp_row: u64, col: u64) -> u64 {
     if is_word { 1u64 } else { 2u64 }
 }
 
+priv fn expand_wide_selection_bounds(term: vt.Terminal, vp_row: u64, cols: u64, sc: u64, ec: u64) -> (u64, u64) {
+    let out_sc = if sc > 0u64 && sc < cols && term.cell(vp_row, sc).width_bits() == vt.WIDE_TAIL { sc - 1u64 } else { sc }
+    let out_ec = if ec > 0u64 && ec < cols && term.cell(vp_row, ec - 1u64).width_bits() == vt.WIDE_PRIMARY { ec + 1u64 } else { ec }
+    (out_sc, out_ec)
+}
+
 /// Computes the half-open `[sc, ec)` column highlight span on viewport row `vp_row` for `sel`,
 /// matching `vt.Terminal.selected_text()` across `Char`, `Word`, soft-wrapped `Line`, and `Block`.
 pub fn compute_selection_vp_span(
@@ -154,7 +160,8 @@ pub fn compute_selection_vp_span(
             let sc = if lo.col < hi.col { lo.col } else { hi.col }
             let mc = if lo.col > hi.col { lo.col } else { hi.col }
             let ec = if mc + 1u64 <= cols { mc + 1u64 } else { cols }
-            if ec > sc && sc < cols { Option<(u64, u64)>.Some((sc, ec)) } else { Option<(u64, u64)>.None }
+            let (wsc, wec) = expand_wide_selection_bounds(ts.term, vp_row, cols, sc, ec)
+            if wec > wsc && wsc < cols { Option<(u64, u64)>.Some((wsc, wec)) } else { Option<(u64, u64)>.None }
         },
         .Word => {
             if abs_r < lo.abs_row || abs_r > hi.abs_row {
@@ -178,7 +185,8 @@ pub fn compute_selection_vp_span(
                 }
                 ec = if c1 + 1u64 <= cols { c1 + 1u64 } else { cols }
             }
-            if ec > sc && sc < cols { Option<(u64, u64)>.Some((sc, ec)) } else { Option<(u64, u64)>.None }
+            let (wsc, wec) = expand_wide_selection_bounds(ts.term, vp_row, cols, sc, ec)
+            if wec > wsc && wsc < cols { Option<(u64, u64)>.Some((wsc, wec)) } else { Option<(u64, u64)>.None }
         },
         .Char => {
             if abs_r < lo.abs_row || abs_r > hi.abs_row {
@@ -190,7 +198,8 @@ pub fn compute_selection_vp_span(
             } else {
                 cols
             }
-            if ec > sc && sc < cols { Option<(u64, u64)>.Some((sc, ec)) } else { Option<(u64, u64)>.None }
+            let (wsc, wec) = expand_wide_selection_bounds(ts.term, vp_row, cols, sc, ec)
+            if wec > wsc && wsc < cols { Option<(u64, u64)>.Some((wsc, wec)) } else { Option<(u64, u64)>.None }
         },
     }
 }
@@ -278,6 +287,82 @@ priv fn paint_search_matches_overlay(
     }
 }
 
+@derive(Copy)
+priv struct TermPaintGeom {
+    pub ry: f32,
+    pub cell_w: f32,
+    pub row_h: f32,
+    pub fnt: ui.Font,
+}
+
+priv fn paint_ascii_seg(mut v: ui.View<GuiMsg>, text: str, sc: u64, ec: u64, g: TermPaintGeom, color: ui.Color) {
+    if text.is_empty() || ec <= sc { return }
+    let x = sc.to_f64().to_f32() * g.cell_w
+    let w = (ec - sc).to_f64().to_f32() * g.cell_w + g.cell_w
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y: g.ry, w, h: g.row_h }, color, font: g.fnt })
+}
+
+priv fn paint_ascii_subrun_with_match(
+    mut v: ui.View<GuiMsg>,
+    text: str,
+    sc: u64,
+    ec: u64,
+    act_span: Option<(u64, u64)>,
+    g: TermPaintGeom,
+    fg: ui.Color,
+    match_fg: ui.Color,
+) {
+    if text.is_empty() || ec <= sc { return }
+    if act_span is .Some((asc, aec)) && aec > sc && asc < ec {
+        let sub = vt.CellRun { start_col: sc, end_col: ec, text: text.clone(), style: vt.Style.default(), pinned: false }
+        let sp = split_run_at_span(sub, asc, aec)
+        paint_ascii_seg(mut v, sp.before, sc, sp.mid_start_col, g, fg)
+        paint_ascii_seg(mut v, sp.mid, sp.mid_start_col, sp.mid_end_col, g, match_fg)
+        paint_ascii_seg(mut v, sp.after, sp.mid_end_col, ec, g, fg)
+    } else {
+        paint_ascii_seg(mut v, text, sc, ec, g, fg)
+    }
+}
+
+priv fn paint_pinned_run_per_cell(
+    mut v: ui.View<GuiMsg>,
+    term: vt.Terminal,
+    vp_row: u64,
+    run: vt.CellRun,
+    cur_span: Option<(u64, u64)>,
+    act_span: Option<(u64, u64)>,
+    g: TermPaintGeom,
+    fg: ui.Color,
+    pal: ThemePalette,
+) {
+    let col = run.start_col
+    while col < run.end_col {
+        let c = term.cell(vp_row, col)
+        let wb = c.width_bits()
+        if wb == vt.WIDE_TAIL || wb == vt.WIDE_HEAD {
+            col = col + 1u64
+            continue
+        }
+        let span = if wb == vt.WIDE_PRIMARY { 2u64 } else { 1u64 }
+        let end_c = if col + span <= run.end_col { col + span } else { run.end_col }
+        let tag = c.tag_bits()
+        let glyph = if tag == vt.TAG_GRAPHEME {
+            term.grapheme_at(vp_row, col)
+        } else if tag == vt.TAG_CODEPOINT && c.codepoint() != 0u32 {
+            std.text.from_scalar(c.codepoint())
+        } else {
+            ""
+        }
+        if !glyph.is_empty() {
+            let in_cur = match cur_span { .Some((csc, cec)) => csc < end_c && cec > col, .None => false }
+            let in_match = match act_span { .Some((asc, aec)) => aec > col && asc < end_c, .None => false }
+            let cell_fg = if in_cur { pal.term_cursor_fg } else if in_match { pal.term_match_active_fg } else { fg }
+            paint_ascii_seg(mut v, glyph, col, end_c, g, cell_fg)
+        }
+        col = end_c
+    }
+}
+
 pub fn paint_terminal_snapshot(
     mut v: ui.View<GuiMsg>,
     ts: TerminalSurfaceState,
@@ -334,20 +419,18 @@ pub fn paint_terminal_snapshot(
     }
 
     let cur_sc = cur_c
-    let cur_ec = cur_c + 1u64
-    if cur_vis && cur_r < snap.rows.len() {
-        for run in snap.rows[cur_r].runs {
-            if cur_c >= run.start_col && cur_c < run.end_col {
-                let sp = split_run_at_col(run, cur_c)
-                if sp.mid_end_col > sp.mid_start_col {
-                    cur_sc = sp.mid_start_col
-                    cur_ec = sp.mid_end_col
-                }
-                break
-            }
+    let cur_ec = if cur_c < snap.size.cols { cur_c + 1u64 } else { cur_sc }
+    if cur_vis && cur_r < snap.rows.len() && cur_c < snap.size.cols {
+        let cc = ts.term.cell(cur_r, cur_c)
+        let cwb = cc.width_bits()
+        if cwb == vt.WIDE_PRIMARY {
+            cur_ec = if cur_c + 2u64 <= snap.size.cols { cur_c + 2u64 } else { snap.size.cols }
+        } else if cwb == vt.WIDE_TAIL && cur_c > 0u64 {
+            cur_sc = cur_c - 1u64
+            cur_ec = if cur_c + 1u64 <= snap.size.cols { cur_c + 1u64 } else { snap.size.cols }
         }
     }
-    if cur_vis {
+    if cur_vis && cur_r < snap.rows.len() && cur_sc < cur_ec {
         let cx = cur_sc.to_f64().to_f32() * cell_w
         let cw = (cur_ec - cur_sc).to_f64().to_f32() * cell_w
         let cy = cur_r.to_f64().to_f32() * row_h
@@ -368,46 +451,18 @@ pub fn paint_terminal_snapshot(
             if run.text.is_empty() || run.end_col <= run.start_col { continue }
             let rs = resolve_run_style(ts.term, run.style, pal)
             if rs.hidden { continue }
-            let fnt = font_terminal_styled(rs.bold, rs.italic, row_h)
-            let hit_block_cur = cur_vis && cur_shape == vt.CursorShape.Block && r == cur_r && cur_c >= run.start_col && cur_c < run.end_col
-            if hit_block_cur {
+            let g = TermPaintGeom { ry, cell_w, row_h, fnt: font_terminal_styled(rs.bold, rs.italic, row_h) }
+            let hit_block_cur = cur_vis && cur_shape == vt.CursorShape.Block && r == cur_r && cur_sc < run.end_col && cur_ec > run.start_col
+            if run.pinned {
+                let cspan = if hit_block_cur { Option<(u64, u64)>.Some((cur_sc, cur_ec)) } else { Option<(u64, u64)>.None }
+                paint_pinned_run_per_cell(mut v, ts.term, r, run, cspan, act_span, g, rs.fg, pal)
+            } else if hit_block_cur {
                 let sp = split_run_at_col(run, cur_c)
-                if !sp.before.is_empty() && sp.mid_start_col > run.start_col {
-                    let x0 = run.start_col.to_f64().to_f32() * cell_w
-                    let w0 = (sp.mid_start_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.before, ui.PaintText { at: ui.Rect { x: x0, y: ry, w: w0, h: row_h }, color: rs.fg, font: fnt })
-                }
-                if !sp.mid.is_empty() && sp.mid_end_col > sp.mid_start_col {
-                    let xm = sp.mid_start_col.to_f64().to_f32() * cell_w
-                    let wm = (sp.mid_end_col - sp.mid_start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.mid, ui.PaintText { at: ui.Rect { x: xm, y: ry, w: wm, h: row_h }, color: pal.term_cursor_fg, font: fnt })
-                }
-                if !sp.after.is_empty() && sp.mid_end_col < run.end_col {
-                    let xa = sp.mid_end_col.to_f64().to_f32() * cell_w
-                    let wa = (run.end_col - sp.mid_end_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.after, ui.PaintText { at: ui.Rect { x: xa, y: ry, w: wa, h: row_h }, color: rs.fg, font: fnt })
-                }
-            } else if act_span is .Some((asc, aec)) && aec > run.start_col && asc < run.end_col {
-                let sp = split_run_at_span(run, asc, aec)
-                if !sp.before.is_empty() && sp.mid_start_col > run.start_col {
-                    let x0 = run.start_col.to_f64().to_f32() * cell_w
-                    let w0 = (sp.mid_start_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.before, ui.PaintText { at: ui.Rect { x: x0, y: ry, w: w0, h: row_h }, color: rs.fg, font: fnt })
-                }
-                if !sp.mid.is_empty() && sp.mid_end_col > sp.mid_start_col {
-                    let xm = sp.mid_start_col.to_f64().to_f32() * cell_w
-                    let wm = (sp.mid_end_col - sp.mid_start_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.mid, ui.PaintText { at: ui.Rect { x: xm, y: ry, w: wm, h: row_h }, color: pal.term_match_active_fg, font: fnt })
-                }
-                if !sp.after.is_empty() && sp.mid_end_col < run.end_col {
-                    let xa = sp.mid_end_col.to_f64().to_f32() * cell_w
-                    let wa = (run.end_col - sp.mid_end_col).to_f64().to_f32() * cell_w + cell_w
-                    let _ = v.paint_text(sp.after, ui.PaintText { at: ui.Rect { x: xa, y: ry, w: wa, h: row_h }, color: rs.fg, font: fnt })
-                }
+                paint_ascii_subrun_with_match(mut v, sp.before, run.start_col, sp.mid_start_col, act_span, g, rs.fg, pal.term_match_active_fg)
+                paint_ascii_seg(mut v, sp.mid, sp.mid_start_col, sp.mid_end_col, g, pal.term_cursor_fg)
+                paint_ascii_subrun_with_match(mut v, sp.after, sp.mid_end_col, run.end_col, act_span, g, rs.fg, pal.term_match_active_fg)
             } else {
-                let x = run.start_col.to_f64().to_f32() * cell_w
-                let w = (run.end_col - run.start_col).to_f64().to_f32() * cell_w + cell_w
-                let _ = v.paint_text(run.text, ui.PaintText { at: ui.Rect { x, y: ry, w, h: row_h }, color: rs.fg, font: fnt })
+                paint_ascii_subrun_with_match(mut v, run.text, run.start_col, run.end_col, act_span, g, rs.fg, pal.term_match_active_fg)
             }
             if rs.underline || rs.strike {
                 let rx = run.start_col.to_f64().to_f32() * cell_w

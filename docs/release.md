@@ -100,17 +100,21 @@ Production releases MUST use [scripts/release/sign-macos.py](../scripts/release/
 
 ```sh
 ./scripts/release/fetch-sparkle.sh
-./scripts/package-macos.sh --version 0.1.0 --unsigned-app-only --out-dir dist/unsigned
+./scripts/package-macos.sh --version 0.1.1 --unsigned-app-only --out-dir dist/unsigned
 
 "${BLOODCRATE_CACHE_DIR:-$HOME/.cache/bloodcrate}/dmg-venv/bin/python" \
   scripts/release/sign-macos.py \
   --app dist/unsigned/BloodCrate.app \
   --output-dir dist/signed \
-  --version 0.1.0 \
+  --version 0.1.1 \
   --identity "<40-HEX-SHA1-FINGERPRINT>" \
   --team-id "<10-CHAR-TEAM-ID>" \
   --generate-appcast \
-  --sparkle-keychain-account bloodcrate
+  --sparkle-keychain-account bloodcrate \
+  --existing-appcast <prior-appcast.xml> \
+  --release-summary "Blood Crate 0.1.1 patch release." \
+  --release-highlight "Per-glyph CJK and emoji terminal cell alignment." \
+  --release-highlight "Draggable customizable sidebar width with double-click reset."
 ```
 
 `sign-macos.py` enforces the full production sequence:
@@ -163,6 +167,6 @@ brew audit --cask --strict fernandox7/tap/bloodcrate
 
 `FernandoX7/blood-crate` is public and runs automated `macos-15` CI with strict workflow separation (enforced by [scripts/check-harness.py](../scripts/check-harness.py) and [.github/AGENTS.md](../.github/AGENTS.md)):
 
-- [.github/workflows/ci.yml](../.github/workflows/ci.yml): triggers on `push` (`branches: [main]`), `pull_request` (`branches: [main]`), and manual `workflow_dispatch`.
-- [.github/workflows/release.yml](../.github/workflows/release.yml): remains strictly `workflow_dispatch`-only permanently (never automatic tag or push triggers for Developer ID signing, Apple notarization, or appcast generation).
+- [.github/workflows/ci.yml](../.github/workflows/ci.yml): triggers on `push` (`branches: [main]`), `pull_request` (`branches: [main]`), and manual `workflow_dispatch`, using Node.js 24-compatible `actions/checkout@v7`.
+- [.github/workflows/release.yml](../.github/workflows/release.yml): remains strictly `workflow_dispatch`-only permanently (never automatic tag or push triggers for Developer ID signing, Apple notarization, or appcast generation), using Node.js 24-compatible `actions/checkout@v7`, `actions/upload-artifact@v7`, and `actions/download-artifact@v8`.
 - `BLOOD_VERSION` in both workflows stays lockstep-verified against `workspace.blood` via [scripts/check-harness.py](../scripts/check-harness.py) and [scripts/check-toolchain.py](../scripts/check-toolchain.py).

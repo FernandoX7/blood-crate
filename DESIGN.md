@@ -1,6 +1,6 @@
-# BloodCrate Design System (`DESIGN.md`)
+# Blood Crate Design System (`DESIGN.md`)
 
-Single source of truth for BloodCrate's native Apple Silicon macOS visual design system (macOS Sequoia & Tahoe Liquid Glass HIG). All color, typography, spacing, corner radius, border, layout, elevation, Liquid Glass optical, and motion tokens used by `app/gui` are generated directly from the tables below via:
+Single source of truth for Blood Crate's native Apple Silicon macOS visual design system (macOS Sequoia & Tahoe Liquid Glass HIG). All color, typography, spacing, corner radius, border, layout, elevation, Liquid Glass optical, and motion tokens used by `app/gui` are generated directly from the tables below via:
 
 ```sh
 python3 scripts/sync-design-tokens.py --write
@@ -78,7 +78,7 @@ Hex values use `#RRGGBB` or `#RRGGBBAA` in sRGB. Primary and secondary inks main
 | `text_on_accent` | `#FFFFFFFF` | `#FFFFFFFF` | Text and icons over solid crimson primary actions |
 | `text_terminal` | `#E7ECF5FF` | `#E7ECF5FF` | Primary monospace text inside dark terminal surface |
 | `text_terminal_muted` | `#8B96AAFF` | `#8B96AAFF` | Secondary prompts and empty console hints inside terminal |
-| `accent_primary` | `#D9384EFF` | `#C8283EFF` | BloodCrate brand crimson primary action fill |
+| `accent_primary` | `#D9384EFF` | `#C8283EFF` | Blood Crate brand crimson primary action fill |
 | `accent_hover` | `#E84C61FF` | `#B01E33FF` | Primary action hover fill |
 | `accent_pressed` | `#B8283CFF` | `#961729FF` | Primary action pressed fill |
 | `status_running` | `#34D399FF` | `#0E7C56FF` | Running container, VM, or ready service ink |
@@ -163,7 +163,10 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `radius_xl` | `16.0` | Elevated inspector and floating toast cards |
 | `radius_pill` | `999.0` | Full capsule grabber pill and floating tooltip capsule |
 | `border_hairline` | `1.0` | Standard hairline border and divider thickness |
-| `sidebar_width` | `228.0` | Native behind-window vibrancy sidebar width (`Toolbar.Unified`) |
+| `sidebar_width` | `228.0` | Default native behind-window vibrancy sidebar width (`Toolbar.Unified`) |
+| `sidebar_min_w` | `196.0` | Minimum draggable width of left navigation sidebar |
+| `sidebar_max_w` | `320.0` | Maximum draggable width of left navigation sidebar |
+| `sidebar_splitter_w` | `6.0` | Interactive horizontal hit target width of sidebar resize seam |
 | `sidebar_top_inset` | `44.0` | Top safe-area inset below unified macOS traffic lights in sidebar |
 | `sidebar_footer_h` | `44.0` | Symmetric vertically centered sidebar footer band height below hairline divider |
 | `traffic_light_clearance` | `84.0` | Leading topbar inset when left sidebar is collapsed so macOS traffic lights never overlap |
@@ -213,9 +216,7 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `splitter_pill_w` | `36.0` | Centered resize grabber pill width on drawer splitter |
 | `splitter_pill_h` | `4.0` | Centered resize grabber pill height on drawer splitter |
 | `meter_width` | `160.0` | Telemetry progress meter width |
-| `field_width_sm` | `132.0` | Compact inline inspector field width |
-| `field_width_md` | `200.0` | Standard machine creation name input field width |
-| `field_width_lg` | `280.0` | Segmented distro selector width |
+| `field_width_md` | `200.0` | Segmented distro selector width in Machines creation bar |
 | `segment_width_3way` | `240.0` | Width of 3-way Appearance picker and paired Language dropdown |
 | `col_w_size` | `104.0` | Storage size column width |
 | `metric_card_min_h` | `104.0` | Uniform minimum height for Storage summary metric cards |

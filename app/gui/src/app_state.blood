@@ -12,6 +12,10 @@ pub struct ToastNotice {
 pub struct AppState {
     pub tab: GuiTab = GuiTab.Containers,
     pub sidebar_open: bool = true,
+    pub sidebar_w: f32 = TOK_SIDEBAR_WIDTH,
+    pub sidebar_drag_start_w: f32 = TOK_SIDEBAR_WIDTH,
+    pub sidebar_dragging: bool = false,
+    pub sidebar_splitter_hovered: bool = false,
     pub theme_pref: ThemePref = ThemePref.System,
     pub system_is_dark: bool = true,
     pub theme: ThemeMode = ThemeMode.Dark,
@@ -87,6 +91,30 @@ pub fn AppState.new(locale: bloodcrate_l10n.Locale, theme: ThemeMode) -> AppStat
     }
 }
 
+pub fn clamp_sidebar_w(raw_w: f32) -> f32 {
+    if !std.f32.is_finite(raw_w) {
+        return TOK_SIDEBAR_WIDTH
+    }
+    if raw_w < TOK_SIDEBAR_MIN_W {
+        TOK_SIDEBAR_MIN_W
+    } else if raw_w > TOK_SIDEBAR_MAX_W {
+        TOK_SIDEBAR_MAX_W
+    } else {
+        raw_w
+    }
+}
+
+pub fn effective_sidebar_w(state: AppState) -> f32 {
+    if state.sidebar_open { clamp_sidebar_w(state.sidebar_w) } else { TOK_SPACE_NONE }
+}
+
+pub fn clear_splitter_interaction(mut s: AppState) {
+    s.sidebar_dragging = false
+    s.sidebar_splitter_hovered = false
+    s.detail_dragging = false
+    s.splitter_hovered = false
+}
+
 pub fn machine_is_running(s: AppState, name: str) -> bool {
     for i in 0u64..s.snap.machines.len() {
         if s.snap.machines[i].name == name {
@@ -136,7 +164,7 @@ pub fn flush_term_replies_to_cmds(mut s: AppState, mut out_cmds: Vec<BackendCmd>
 priv fn is_passive_msg(msg: GuiMsg) -> bool {
     match msg {
         .TooltipEnter { .. } | .TooltipLeave { .. } | .TooltipTimer { .. }
-        | .DetailSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake
+        | .DetailSplitterHover(_) | .SidebarSplitterHover(_) | .BackendWake | .MenuBarWake | .UpdaterWake
         | .WindowResized { .. } | .WindowChanged { .. } | .TermPointerMove { .. }
         | .TermPointerCancel | .TermBellClear | .TermFocusChanged(_) => true,
         _ => false,

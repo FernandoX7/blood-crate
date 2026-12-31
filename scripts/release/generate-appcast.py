@@ -291,7 +291,7 @@ def generate_signed_appcast(
             sign_update_bin, zip_path, key_stdin=key_stdin, keychain_account=keychain_account, is_feed=False, cwd=work
         )
         item = AppcastItem(
-            title=f"BloodCrate {version}",
+            title=f"Blood Crate {version}",
             pub_date=pub_date,
             build=build,
             version=version,
@@ -363,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sign.add_argument("--zip", type=Path, required=True)
     p_sign.add_argument("--output-dir", type=Path, required=True)
     p_sign.add_argument("--sign-update", type=Path, required=True)
-    p_sign.add_argument("--summary", default="BloodCrate Apple Silicon macOS release.")
+    p_sign.add_argument("--summary", default="Blood Crate Apple Silicon macOS release.")
     p_sign.add_argument("--highlight", action="append", default=[])
     p_sign.add_argument("--public-key", default=None)
     p_sign.add_argument("--private-key-env", default="BLOODCRATE_SPARKLE_PRIVATE_KEY")

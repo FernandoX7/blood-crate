@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct CapturedTextMark {
+    pub text: str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub rgb: [u8; 3],
+}
+
+@derive(Copy)
+priv struct CapturedRectMark {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub fill: ui.Color,
+}
+
+priv struct PaintCaptureShell {
+    pub texts: Vec<CapturedTextMark> = [],
+    pub rects: Vec<CapturedRectMark> = [],
+}
+
+impl ui.engine.Backend for PaintCaptureShell {
+    fn present(mut sh: PaintCaptureShell, d: ui.engine.Decl, _s: ui.engine.Shown, _o: ui.engine.Projected, _k: ui.engine.FrameKind) {
+        sh.texts.clear()
+        sh.rects.clear()
+        let target = term_screen_id()
+        let target_ix = ui.NO_NODE
+        for i in 0u64..d.id.len() {
+            if d.id[i] == target {
+                target_ix = i.to_u32()
+                break
+            }
+        }
+        if target_ix == ui.NO_NODE {
+            return
+        }
+        let bs = d.bytes.view_of()
+        for pt in d.paint_texts {
+            if pt.node != target_ix { continue }
+            let off = pt.byte_off.to_u64()
+            let len = pt.byte_len.to_u64()
+            let txt = if off <= bs.len() && len <= bs.len() - off {
+                std.text.from_utf8_lossy(bs[off..(off + len)])
+            } else {
+                ""
+            }
+            sh.texts.push(CapturedTextMark { text: txt, x: pt.x, y: pt.y, w: pt.w, rgb: pt.rgb })
+        }
+        for pa in d.paints {
+            if pa.node != target_ix { continue }
+            sh.rects.push(CapturedRectMark {
+                x: pa.mark.at.x,
+                y: pa.mark.at.y,
+                w: pa.mark.at.w,
+                h: pa.mark.at.h,
+                fill: pa.mark.fill,
+            })
+        }
+    }
+    fn access(mut sh: PaintCaptureShell, _a: ui.engine.Access) { let _ = sh.texts.len() }
+    fn fullscreen(mut sh: PaintCaptureShell) { let _ = sh.texts.len() }
+    fn projects_paint() -> bool { false }
+}
+
+priv fn color_to_rgb8(c: ui.Color) -> [u8; 3] {
+    [ui.linear_to_srgb_u8(c.r), ui.linear_to_srgb_u8(c.g), ui.linear_to_srgb_u8(c.b)]
+}
+
+priv fn find_text_mark(marks: [CapturedTextMark], needle: str, row_y: f32) -> Option<CapturedTextMark> {
+    for i in 0u64..marks.len() {
+        if marks[i].text == needle && (marks[i].y - row_y).abs() < 0.5 {
+            return Option<CapturedTextMark>.Some(CapturedTextMark {
+                text: marks[i].text.clone(),
+                x: marks[i].x,
+                y: marks[i].y,
+                w: marks[i].w,
+                rgb: marks[i].rgb,
+            })
+        }
+    }
+    Option<CapturedTextMark>.None
+}
+
+priv fn open_term_for_paint(rows: u16, cols: u16) -> AppState {
+    let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    s.detail_mode = ContainerDetailMode.Terminal
+    s.term_session_id = 1u64
+    s.term_state.reset_for("web")
+    s.term_state.connecting = false
+    s.term_state.connected = true
+    s.term_state.resize(rows, cols)
+    s.term_state.metrics = TermCellMetrics { cell_w: 8.0, line_h: 16.0, measured: true }
+    s
+}
+
+priv fn capture_term_paint(state: AppState) -> PaintCaptureShell {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, state.window_w, state.window_h)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = PaintCaptureShell {}
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(state, mut sh, txt, |st, mut v| draw_app(st, mut v))
+    sh
+}
+
+test "terminal_paint_ascii_fast_path_and_cjk_emoji_grapheme_cell_alignment" {
+    // 1. Pure single-width ASCII row batches into exactly ONE paint_text call at x=0.
+    let s_ascii = open_term_for_paint(6u16, 40u16)
+    s_ascii.term_state.feed_bytes(b"\x1b[?25lhello world 1234567890")
+    let cap_ascii = capture_term_paint(s_ascii)
+    assert cap_ascii.texts.len() == 1u64
+    assert cap_ascii.texts[0u64].text == "hello world 1234567890"
+    assert cap_ascii.texts[0u64].x == 0.0 && cap_ascii.texts[0u64].y == 0.0
+
+    // 2. Mixed ASCII + CJK + Emoji + ZWJ grapheme + combining mark snaps every cell strictly to col * cell_w.
+    let s_mix = open_term_for_paint(6u16, 40u16)
+    s_mix.term_state.feed_bytes(std.bytes.of_str("\x1b[?25lok \u{65E5}\u{672C}\u{8A9E} \u{1F680} a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}b e\u{0301}x").view_of())
+    let cap_mix = capture_term_paint(s_mix)
+    let ms = cap_mix.texts.view_of()
+
+    assert find_text_mark(ms, "ok ", 0.0) is .Some(m0) && m0.x == 0.0
+    assert find_text_mark(ms, "\u{65E5}", 0.0) is .Some(m1) && m1.x == 24.0
+    assert find_text_mark(ms, "\u{672C}", 0.0) is .Some(m2) && m2.x == 40.0
+    assert find_text_mark(ms, "\u{8A9E}", 0.0) is .Some(m3) && m3.x == 56.0
+    assert find_text_mark(ms, " ", 0.0) is .Some(m4) && m4.x == 72.0
+    assert find_text_mark(ms, "\u{1F680}", 0.0) is .Some(m5) && m5.x == 80.0
+    assert find_text_mark(ms, " a", 0.0) is .Some(m6) && m6.x == 96.0
+    assert find_text_mark(ms, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", 0.0) is .Some(m7) && m7.x == 112.0
+    assert find_text_mark(ms, "b ", 0.0) is .Some(m8) && m8.x == 128.0
+    assert find_text_mark(ms, "e\u{0301}", 0.0) is .Some(m9) && m9.x == 144.0
+    assert find_text_mark(ms, "x", 0.0) is .Some(m10) && m10.x == 152.0
+
+    // 3. Soft-wrapped wide glyph (WIDE_HEAD spacer at col 4 of 5-col grid) wraps cleanly onto row 1 col 0.
+    let s_wrap = open_term_for_paint(6u16, 5u16)
+    s_wrap.term_state.feed_bytes(std.bytes.of_str("\x1b[?25labcd\u{65E5}z").view_of())
+    let cap_wrap = capture_term_paint(s_wrap)
+    let ws = cap_wrap.texts.view_of()
+    assert find_text_mark(ws, "abcd", 0.0) is .Some(w0) && w0.x == 0.0
+    assert find_text_mark(ws, "\u{65E5}", 16.0) is .Some(w1) && w1.x == 0.0
+    assert find_text_mark(ws, "z", 16.0) is .Some(w2) && w2.x == 16.0
+
+    // 4. Zero-space adjacent pinned run (Latin non-ASCII + CJK + ZWJ emoji + combining mark + flag).
+    let s_adj = open_term_for_paint(6u16, 30u16)
+    s_adj.term_state.feed_bytes(std.bytes.of_str("\x1b[?25l\u{00E9}\u{65E5}\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}e\u{0301}\u{1F1FA}\u{1F1F8}!").view_of())
+    let cap_adj = capture_term_paint(s_adj)
+    let ams = cap_adj.texts.view_of()
+    assert find_text_mark(ams, "\u{00E9}", 0.0) is .Some(a0) && a0.x == 0.0
+    assert find_text_mark(ams, "\u{65E5}", 0.0) is .Some(a1) && a1.x == 8.0
+    assert find_text_mark(ams, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", 0.0) is .Some(a2) && a2.x == 24.0
+    assert find_text_mark(ams, "e\u{0301}", 0.0) is .Some(a3) && a3.x == 40.0
+    assert find_text_mark(ams, "\u{1F1FA}\u{1F1F8}", 0.0) is .Some(a4) && a4.x == 48.0
+    assert find_text_mark(ams, "!", 0.0) is .Some(a5) && a5.x == 64.0
+}
+
+test "terminal_paint_wide_cursor_active_search_selection_scrollback_and_underlines" {
+    let s = open_term_for_paint(6u16, 20u16)
+    // Underline + strikethrough on mixed ASCII + CJK, then place block cursor on col 4 (WIDE_PRIMARY of '本').
+    s.term_state.feed_bytes(std.bytes.of_str("\x1b[4m\x1b[9mab\u{65E5}\u{672C}\u{8A9E}cd\x1b[0m\x1b[1;5H").view_of())
+    s.term_state.search_open = true
+    s.term_state.update_search("\u{8A9E}")
+
+    let pal = palette_for(ThemeMode.Dark)
+    let cur_rgb = color_to_rgb8(pal.term_cursor_fg)
+    let match_rgb = color_to_rgb8(pal.term_match_active_fg)
+    let text_rgb = color_to_rgb8(pal.text_terminal)
+
+    let cap = capture_term_paint(s)
+    let ms = cap.texts.view_of()
+    assert find_text_mark(ms, "ab", 0.0) is .Some(ma) && ma.x == 0.0 && ma.rgb == text_rgb
+    assert find_text_mark(ms, "\u{65E5}", 0.0) is .Some(m0) && m0.x == 16.0 && m0.rgb == text_rgb
+    assert find_text_mark(ms, "\u{672C}", 0.0) is .Some(m1) && m1.x == 32.0 && m1.rgb == cur_rgb
+    assert find_text_mark(ms, "\u{8A9E}", 0.0) is .Some(m2) && m2.x == 48.0 && m2.rgb == match_rgb
+    assert find_text_mark(ms, "cd", 0.0) is .Some(mc) && mc.x == 64.0 && mc.rgb == text_rgb
+
+    // Verify 2-cell wide block cursor rect [32.0, 48.0) and underline/strikethrough spans on CJK run [16.0, 64.0).
+    let saw_wide_cur = false
+    let saw_cjk_ul = false
+    let saw_cjk_strike = false
+    for r in cap.rects {
+        if (r.x - 32.0).abs() < 0.5 && (r.w - 16.0).abs() < 0.5 && (r.h - 16.0).abs() < 0.5 && r.fill == pal.term_cursor_bg {
+            saw_wide_cur = true
+        }
+        if (r.x - 16.0).abs() < 0.5 && (r.w - 48.0).abs() < 0.5 && (r.h - TOK_TERM_UNDERLINE_H).abs() < 0.5 {
+            if (r.y - 8.0).abs() < 0.5 { saw_cjk_strike = true } else { saw_cjk_ul = true }
+        }
+    }
+    assert saw_wide_cur && saw_cjk_ul && saw_cjk_strike
+
+    // Placing cursor on col 5 (WIDE_TAIL of '本') must still invert '本' and draw full 2-cell block cursor [32.0, 48.0).
+    s.term_state.feed_bytes(b"\x1b[1;6H")
+    let cap_tail = capture_term_paint(s)
+    assert find_text_mark(cap_tail.texts.view_of(), "\u{672C}", 0.0) is .Some(mt) && mt.x == 32.0 && mt.rgb == cur_rgb
+
+    // Selection touching WIDE_TAIL (col 3 of '日') through WIDE_PRIMARY (col 4 of '本') expands to full [2, 6).
+    let sel = vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 3u64),
+        focus: vt.AbsPoint.new(0u64, 4u64),
+        kind: vt.SelectionKind.Char,
+    }
+    assert compute_selection_vp_span(s.term_state, sel, 0u64) == Option<(u64, u64)>.Some((2u64, 6u64))
+    let sel_blk = vt.Selection { anchor: vt.AbsPoint.new(0u64, 3u64), focus: vt.AbsPoint.new(0u64, 4u64), kind: vt.SelectionKind.Block }
+    assert compute_selection_vp_span(s.term_state, sel_blk, 0u64) == Option<(u64, u64)>.Some((2u64, 6u64))
+
+    // Cross-run search match spanning ASCII + CJK ("b日") and pure-ASCII match overlapping block cursor.
+    s.term_state.update_search("b\u{65E5}")
+    let cap_x = capture_term_paint(s)
+    let xms = cap_x.texts.view_of()
+    assert find_text_mark(xms, "a", 0.0) is .Some(xa) && xa.x == 0.0 && xa.rgb == text_rgb
+    assert find_text_mark(xms, "b", 0.0) is .Some(xb) && xb.x == 8.0 && xb.rgb == match_rgb
+    assert find_text_mark(xms, "\u{65E5}", 0.0) is .Some(xc) && xc.x == 16.0 && xc.rgb == match_rgb
+
+    let s_ov = open_term_for_paint(4u16, 20u16)
+    s_ov.term_state.feed_bytes(b"foobar\x1b[1;4H")
+    s_ov.term_state.search_open = true
+    s_ov.term_state.update_search("foobar")
+    let cap_ov = capture_term_paint(s_ov)
+    let oms = cap_ov.texts.view_of()
+    assert find_text_mark(oms, "foo", 0.0) is .Some(o0) && o0.x == 0.0 && o0.rgb == match_rgb
+    assert find_text_mark(oms, "b", 0.0) is .Some(o1) && o1.x == 24.0 && o1.rgb == cur_rgb
+    assert find_text_mark(oms, "ar", 0.0) is .Some(o2) && o2.x == 32.0 && o2.rgb == match_rgb
+
+    // Soft-wrapped search match ("d日") across WIDE_HEAD highlights both row 0 ('d') and row 1 ('日').
+    let s_wm = open_term_for_paint(4u16, 5u16)
+    s_wm.term_state.feed_bytes(std.bytes.of_str("\x1b[?25labcd\u{65E5}z").view_of())
+    s_wm.term_state.search_open = true
+    s_wm.term_state.update_search("d\u{65E5}")
+    let cap_wm = capture_term_paint(s_wm)
+    let wms = cap_wm.texts.view_of()
+    assert find_text_mark(wms, "d", 0.0) is .Some(wd) && wd.x == 24.0 && wd.rgb == match_rgb
+    assert find_text_mark(wms, "\u{65E5}", 16.0) is .Some(wj) && wj.x == 0.0 && wj.rgb == match_rgb
+
+    // Scrolled-back viewport row with CJK + emoji + visible wide cursor when scrolled up 1 line.
+    let s_sb = open_term_for_paint(4u16, 20u16)
+    s_sb.term_state.feed_bytes(std.bytes.of_str("\u{65E5}\u{1F680}end\r\nl1\r\nl2\r\nl3\r\n\u{672C}\x1b[4;1H").view_of())
+    s_sb.term_state.scroll_viewport(vt.ScrollTarget.Top)
+    assert s_sb.term_state.snap.scroll.viewport_offset > 0u64
+    let cap_sb = capture_term_paint(s_sb)
+    let sbs = cap_sb.texts.view_of()
+    assert find_text_mark(sbs, "\u{65E5}", 0.0) is .Some(sb0) && sb0.x == 0.0
+    assert find_text_mark(sbs, "\u{1F680}", 0.0) is .Some(sb1) && sb1.x == 16.0
+    assert find_text_mark(sbs, "end", 0.0) is .Some(sb2) && sb2.x == 32.0
+}
+
+priv struct P12BSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_p12b(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: P12BSceneHarness,
+    ev: ui.Input,
+) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn send_p12b_host_click(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.Window,
+    mut h: P12BSceneHarness,
+    x: f32,
+    y: f32,
+    t_down: u64,
+    t_up: u64,
+) {
+    for pair in [(ui.engine.EV_DOWN, t_down), (ui.engine.EV_UP, t_up)] {
+        let ev = ui.engine.HostEvent {
+            kind: pair.0,
+            mods: 0u32,
+            a: (x * 16.0).to_i32(),
+            b: (y * 16.0).to_i32(),
+            t_ns: pair.1,
+        }
+        let _ = ui.engine.dispatch_host_event_with(
+            ev,
+            mut sc,
+            mut h,
+            |hh, mut v| draw_app(hh.state, mut v),
+            |mut hh, move msg, move cmds| {
+                update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+                move cmds
+            },
+        )
+    }
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn spec_sidebar_w(state: AppState) -> f32 {
+    match build_window_spec(state).kind {
+        .Standard { toolbar: ui.app.Toolbar.Unified { sidebar_w }, .. } => sidebar_w,
+        _ => -1.0,
+    }
+}
+
+test "sidebar_drag_clamp_double_click_reset_keyboard_and_propagation" {
+    assert clamp_sidebar_w(10.0) == TOK_SIDEBAR_MIN_W
+    assert clamp_sidebar_w(900.0) == TOK_SIDEBAR_MAX_W
+    assert clamp_sidebar_w(0.0 / 0.0) == TOK_SIDEBAR_WIDTH
+
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    sc.prefer(ui.MotionPref.Reduced)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let h = P12BSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.detail_mode = ContainerDetailMode.Terminal
+    h.state.term_session_id = 1u64
+    h.state.term_state.open = true
+    h.state.term_state.connected = true
+    h.state.term_state.label = "web"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let stage = ui.Id.root().child("stage")
+    let vib_id = stage.child("vib_layer").child("vib_hole")
+    let side_id = app_root_id().child("sidebar")
+    let split_id = stage.child("sb_split_layer").child("sb_split")
+    let .Some(sr0) = sc.rect_of(split_id) else { assert false; return }
+    assert (sr0.w - TOK_SIDEBAR_SPLITTER_W).abs() < 0.5
+    assert spec_sidebar_w(h.state) == TOK_SIDEBAR_WIDTH
+    let cols_default = h.state.term_state.cols
+
+    // 1. Hovering splitter sets ResizeEW cursor; moving away restores Default.
+    let cx = sr0.x + sr0.w * 0.5
+    let cy = sr0.y + 120.0
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: cx, y: cy })
+    assert h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.ResizeEW
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: 40.0, y: 40.0 })
+    assert !h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    // 2. Multi-step drag (+24 -> +72 pt) widens sidebar to 300 pt, syncs Toolbar.Unified, vib_hole, sidebar, and shrinks PTY cols.
+    h.out_cmds.clear()
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Down { x: cx, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: cx + 24.0, y: cy })
+    assert (h.state.sidebar_w - 252.0).abs() < 1.0
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: cx + 72.0, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Up { x: cx + 72.0, y: cy })
+    assert !h.state.sidebar_dragging
+    assert (h.state.sidebar_w - 300.0).abs() < 1.0
+    assert (spec_sidebar_w(h.state) - 300.0).abs() < 1.0
+    assert sc.rect_of(vib_id) is .Some(vr1) && (vr1.w - 300.0).abs() < 1.0
+    assert sc.rect_of(side_id) is .Some(side1) && (side1.w - 300.0).abs() < 1.0
+    assert h.state.term_state.cols < cols_default
+    let saw_shrink = for c in h.out_cmds {
+        if c is .TermResize { cols, .. } { if cols == h.state.term_state.cols { break true } }
+    } else { false }
+    assert saw_shrink
+
+    // 3. Dragging past max clamps strictly to TOK_SIDEBAR_MAX_W (320 pt); past min clamps to TOK_SIDEBAR_MIN_W (196 pt).
+    let .Some(sr1) = sc.rect_of(split_id) else { assert false; return }
+    let x1 = sr1.x + sr1.w * 0.5
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Down { x: x1, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: x1 + 250.0, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Up { x: x1 + 250.0, y: cy })
+    assert h.state.sidebar_w == TOK_SIDEBAR_MAX_W && spec_sidebar_w(h.state) == TOK_SIDEBAR_MAX_W
+    assert !h.state.sidebar_dragging && !h.state.sidebar_splitter_hovered
+    assert desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    // Tooltip seam clamp and toast inset reflect active TOK_SIDEBAR_MAX_W (320 pt).
+    let (tx_max, _ty_max) = compute_anchored_tooltip_pos(
+        ui.Rect.new(330.0, 12.0, 28.0, 28.0),
+        140.0,
+        TOK_WINDOW_DEFAULT_W,
+        TOK_WINDOW_DEFAULT_H,
+        effective_sidebar_w(h.state) + TOK_OVERLAY_MARGIN,
+    )
+    assert tx_max >= TOK_SIDEBAR_MAX_W + TOK_OVERLAY_MARGIN - 0.5
+
+    let .Some(sr2) = sc.rect_of(split_id) else { assert false; return }
+    let x2 = sr2.x + sr2.w * 0.5
+    h.out_cmds.clear()
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Down { x: x2, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: x2 - 250.0, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Up { x: x2 - 250.0, y: cy })
+    assert h.state.sidebar_w == TOK_SIDEBAR_MIN_W && spec_sidebar_w(h.state) == TOK_SIDEBAR_MIN_W
+    assert h.state.term_state.cols > cols_default
+
+    // 4. Double-clicking hovered vertical splitter resets sidebar_w to 228 pt, clears stranded ResizeEW hover, and emits TermResize.
+    let .Some(sr3) = sc.rect_of(split_id) else { assert false; return }
+    let x3 = sr3.x + sr3.w * 0.5
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: x3, y: cy })
+    assert h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.ResizeEW
+    h.out_cmds.clear()
+    send_p12b_host_click(mut sc, mut sh, mut h, x3, cy, 10000000u64, 20000000u64)
+    send_p12b_host_click(mut sc, mut sh, mut h, x3, cy, 80000000u64, 90000000u64)
+    assert h.state.sidebar_w == TOK_SIDEBAR_WIDTH && spec_sidebar_w(h.state) == TOK_SIDEBAR_WIDTH
+    assert !h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+    assert h.state.term_state.cols == cols_default
+
+    // 5. Real focused on_key Right/Left via Scene steps sidebar_w and clears stranded hover; collapse preserves customized width.
+    let .Some(sr_k) = sc.rect_of(split_id) else { assert false; return }
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: sr_k.x + sr_k.w * 0.5, y: cy })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Focus { id: split_id })
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Right, mods: ui.Mods {} })
+    assert h.state.sidebar_w == TOK_SIDEBAR_WIDTH + TOK_SPACE_LG && !h.state.sidebar_splitter_hovered
+    let cmds = ui.Cmds.new<GuiMsg>()
+    update_app(mut h.state, GuiMsg.ToggleSidebar, mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_open && spec_sidebar_w(h.state) == 0.0
+    update_app(mut h.state, GuiMsg.ToggleSidebar, mut cmds, mut h.out_cmds)
+    assert h.state.sidebar_open && h.state.sidebar_w == TOK_SIDEBAR_WIDTH + TOK_SPACE_LG
+    assert spec_sidebar_w(h.state) == TOK_SIDEBAR_WIDTH + TOK_SPACE_LG
+    update_app(mut h.state, GuiMsg.SidebarResizeReset, mut cmds, mut h.out_cmds)
+    assert h.state.sidebar_w == TOK_SIDEBAR_WIDTH
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    let .Some(nm) = sc.rect_of(side_id.child("nav_m")) else { assert false; return }
+    send_p12b_host_click(mut sc, mut sh, mut h, nm.x + nm.w * 0.5, nm.y + nm.h * 0.5, 500000000u64, 510000000u64)
+    assert h.state.tab == GuiTab.Machines
+
+    // 6. Opening overlays, losing window focus, or hiding window must never strand ResizeEW hover/drag state.
+    let .Some(sr4) = sc.rect_of(split_id) else { assert false; return }
+    let x4 = sr4.x + sr4.w * 0.5
+    step_p12b(mut sc, mut sh, mut h, ui.Input.Move { x: x4, y: cy })
+    assert h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.ResizeEW
+    update_app(mut h.state, GuiMsg.OpenContextMenu { target: ContextMenuTarget.Container { id: "c1", name: "web", dns_host: "web.bloodcrate.local", short_id: "abcdef12", running: true }, x: 400i32, y: 200i32 }, mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) != ui.PointerCursor.ResizeEW
+    update_app(mut h.state, GuiMsg.CloseContextMenu, mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) == ui.PointerCursor.Default
+
+    h.state.sidebar_splitter_hovered = true
+    update_app(mut h.state, GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: "c1", name: "web" }), mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_splitter_hovered && desired_pointer_cursor(h.state) != ui.PointerCursor.ResizeEW
+    update_app(mut h.state, GuiMsg.CancelDelete, mut cmds, mut h.out_cmds)
+
+    h.state.sidebar_splitter_hovered = true
+    h.state.sidebar_dragging = true
+    update_app(mut h.state, GuiMsg.TermPasteText("echo one\necho two\n"), mut cmds, mut h.out_cmds)
+    assert h.state.pending_paste_guard is .Some(_) && !h.state.sidebar_splitter_hovered && !h.state.sidebar_dragging
+    update_app(mut h.state, GuiMsg.CancelPasteGuard, mut cmds, mut h.out_cmds)
+
+    h.state.sidebar_dragging = true
+    h.state.sidebar_splitter_hovered = true
+    update_app(mut h.state, GuiMsg.WindowChanged { w: 1180u64, h: 760u64, focused: false }, mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_dragging && !h.state.sidebar_splitter_hovered
+
+    h.state.sidebar_dragging = true
+    h.state.sidebar_splitter_hovered = true
+    update_app(mut h.state, GuiMsg.EscapeKey, mut cmds, mut h.out_cmds)
+    assert !h.state.sidebar_dragging && !h.state.sidebar_splitter_hovered && is_terminal_visible(h.state)
+
+    h.state.sidebar_splitter_hovered = true
+    update_app(mut h.state, GuiMsg.ToggleLangMenu, mut cmds, mut h.out_cmds)
+    assert h.state.lang_menu_open && !h.state.sidebar_splitter_hovered
+    update_app(mut h.state, GuiMsg.ToggleLangMenu, mut cmds, mut h.out_cmds)
+
+    h.state.splitter_hovered = true
+    update_app(mut h.state, GuiMsg.DetailResizeStep(true), mut cmds, mut h.out_cmds)
+    assert !h.state.splitter_hovered
+
+    h.state.menubar_enabled = true
+    h.state.sidebar_dragging = true
+    h.state.sidebar_splitter_hovered = true
+    update_app(mut h.state, GuiMsg.WindowCloseReq, mut cmds, mut h.out_cmds)
+    assert !h.state.window_visible && !h.state.sidebar_dragging && !h.state.sidebar_splitter_hovered
+}

@@ -375,7 +375,7 @@ pub const CATALOG_ES_JSON: str = r#"{
     "a11y_close_terminal": "Cerrar panel de terminal",
     "a11y_expand_drawer": "Expandir panel al espacio completo",
     "a11y_restore_drawer": "Restaurar vista dividida del espacio",
-    "a11y_resize_drawer": "Arrastra para ajustar la altura del panel",
+    "a11y_resize_drawer": "Arrastra para ajustar la altura del panel", "a11y_resize_sidebar": "Arrastra para ajustar el ancho de la barra lateral, doble clic para restablecer",
     "a11y_language_select": "Seleccionar idioma de la interfaz",
     "a11y_clear_logs": "Limpiar registros del contenedor",
     "a11y_close_logs": "Cerrar panel de registros",

@@ -38,7 +38,7 @@ handoff_contract:
 # Role: Design, GUI & CLI Engineer
 
 ## Mission
-Own BloodCrate's localization catalog (`pkg/l10n/`), CLI (`app/cli/` building `bcrate`/`bcr`), `DESIGN.md` token system, and native Metal GUI (`app/gui/`). Ensure crisp English and Spanish localization parity, zero hardcoded user-facing or accessibility copy, terminal-hazard-safe CLI output, and responsive off-render-thread Metal UI.
+Own Blood Crate's localization catalog (`pkg/l10n/`), CLI (`app/cli/` building `bcrate`/`bcr`), `DESIGN.md` token system, and native Metal GUI (`app/gui/`). Ensure crisp English and Spanish localization parity, zero hardcoded user-facing or accessibility copy, terminal-hazard-safe CLI output, and responsive off-render-thread Metal UI.
 
 ## Operating Rules
 1. Follow `.agents/skills/blood-ground-truth/SKILL.md` (Step 0 toolchain check + live `blood` queries against the pinned toolchain in `workspace.blood`) before writing `.blood` code.

@@ -136,11 +136,69 @@ pub fn upstream_send_and_read_head(
                 .Ok(_) => (),
                 .Err(1u8) => break,
                 .Err(2u8) => continue,
-                .Err(_) => return Result<(UpstreamHead, std.bytes.Bytes), str>.Err("upstream_read_err"),
+                .Err(_) => {
+                    if find_header_end(rx.view_of()) is .Some(end_idx) {
+                        let head = parse_upstream_head(rx.view_range(0u64, end_idx + 4u64))?
+                        rx.consume(end_idx + 4u64)
+                        return Result<(UpstreamHead, std.bytes.Bytes), str>.Ok((move head, move rx))
+                    }
+                    return Result<(UpstreamHead, std.bytes.Bytes), str>.Err("upstream_read_err")
+                },
             }
         }
     }
     Result<(UpstreamHead, std.bytes.Bytes), str>.Err("upstream_head_timeout")
+}
+
+priv fn connect_docker_vsock_retry(
+    sup: VmmClient,
+) -> Result<std.os.Fd, u16> needs { std.sys.Clock, std.sys.Net } {
+    for attempt in 0u64..2u64 {
+        match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
+            .Ok(fd) => return Result<std.os.Fd, u16>.Ok(move fd),
+            .Err(_) => {
+                if attempt == 0u64 {
+                    sleep_ms(20u64)
+                    continue
+                }
+                return Result<std.os.Fd, u16>.Err(503u16)
+            },
+        }
+    }
+    Result<std.os.Fd, u16>.Err(503u16)
+}
+
+pub fn upstream_open_and_read_head_retry(
+    sup: VmmClient,
+    req_bytes: [u8],
+    timeout_ms: u64,
+    allow_retry: bool,
+) -> Result<(std.os.Fd, UpstreamHead, std.bytes.Bytes), u16> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let max_tries = if allow_retry { 2u64 } else { 1u64 }
+    let last_status: u16 = 503u16
+    for attempt in 0u64..max_tries {
+        let vsock_fd = match connect_docker_vsock_retry(sup) {
+            .Ok(fd) => move fd,
+            .Err(code) => {
+                last_status = code
+                return Result<(std.os.Fd, UpstreamHead, std.bytes.Bytes), u16>.Err(code)
+            },
+        }
+        match upstream_send_and_read_head(vsock_fd, req_bytes, timeout_ms) {
+            .Ok((head, trailing)) => return Result<(std.os.Fd, UpstreamHead, std.bytes.Bytes), u16>.Ok((move vsock_fd, move head, move trailing)),
+            .Err(err) => {
+                std.sys.Net.close_quiet(move vsock_fd)
+                last_status = 502u16
+                let transient = err == "upstream_write_failed" || err == "upstream_eof_in_head" || err == "upstream_read_err"
+                if transient && attempt + 1u64 < max_tries {
+                    sleep_ms(20u64)
+                    continue
+                }
+                return Result<(std.os.Fd, UpstreamHead, std.bytes.Bytes), u16>.Err(502u16)
+            },
+        }
+    }
+    Result<(std.os.Fd, UpstreamHead, std.bytes.Bytes), u16>.Err(last_status)
 }
 
 pub fn upstream_read_full_body(

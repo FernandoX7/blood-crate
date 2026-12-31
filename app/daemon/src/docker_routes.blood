@@ -144,11 +144,6 @@ priv fn forward_docker_request(
         }
     }
 
-    let vsock_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_DOCKER_PORT) {
-        .Ok(fd) => move fd,
-        .Err(_) => return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_docker_unreachable")),
-    }
-
     let body_bytes = req.body_bytes()
     let create_tty = if is_create_container_route(meta.route_id) {
         extract_json_bool(body_bytes, "Tty")
@@ -179,6 +174,7 @@ priv fn forward_docker_request(
     }
 
     let is_head = req.method() == http.Method.Head
+    let allow_retry = (req.method() == http.Method.Get || is_head) && body_slice.is_empty()
     let req_wire = build_upstream_http_request(
         req.method(),
         req.path(),
@@ -188,13 +184,10 @@ priv fn forward_docker_request(
         false,
     )
 
-    let head_res = upstream_send_and_read_head(vsock_fd, req_wire.view_of(), 300000u64)
-    match move head_res {
-        .Err(_) => {
-            std.sys.Net.close_quiet(move vsock_fd)
-            http.Outcome.Reply(docker_json_error(502u16, l10n, "daemon.err_docker_unreachable"))
-        },
-        .Ok((head, trailing)) => {
+    let open_res = upstream_open_and_read_head_retry(sup, req_wire.view_of(), 300000u64, allow_retry)
+    match move open_res {
+        .Err(status) => http.Outcome.Reply(docker_json_error(status, l10n, "daemon.err_docker_unreachable")),
+        .Ok((vsock_fd, head, trailing)) => {
             if is_streaming_catchall_chunked(meta.route_id, head, is_head) {
                 match pipe_tbl.register_preopened(move vsock_fd, head, std.bytes.Bytes.into_vec(move trailing)) {
                     .Some(flight) => http.Outcome.Pipe { upstream: http.ClientRequest.get("http://localhost/"), flight },

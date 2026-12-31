@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # Manual dispatch only (explicit release trigger for signing, notarization, and appcast generation).
-name: BloodCrate macOS Release
+name: Blood Crate macOS Release
 
 on:
   workflow_dispatch:
@@ -34,7 +34,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install SHA-256-verified Blood toolchain, ld.lld, and verify version match
         env:
@@ -88,7 +88,7 @@ jobs:
           ditto -c -k --keepParent dist/unsigned/BloodCrate.app dist/unsigned/BloodCrate-unsigned.zip
 
       - name: Upload unsigned app artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bloodcrate-app-unsigned
           path: dist/unsigned/BloodCrate-unsigned.zip
@@ -103,10 +103,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download unsigned app artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bloodcrate-app-unsigned
           path: dist/unsigned
@@ -152,14 +152,14 @@ jobs:
 
       - name: Upload sanitized signing diagnostic JSON
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bloodcrate-signing-result
           path: dist/signed/signing-result.json
           retention-days: 14
 
       - name: Upload signed release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bloodcrate-signed-release
           path: |
@@ -180,10 +180,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download signed release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: bloodcrate-signed-release
           path: dist/signed
@@ -260,8 +260,8 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --draft \
-            --title "BloodCrate ${TAG}" \
-            --notes "BloodCrate ${TAG} for Apple Silicon macOS (signed, dual-notarized, and stapled)." \
+            --title "Blood Crate ${TAG}" \
+            --notes "Blood Crate ${TAG} for Apple Silicon macOS (signed, dual-notarized, and stapled)." \
             "dist/signed/BloodCrate-${INPUT_VERSION}-arm64.dmg" \
             "dist/signed/BloodCrate-${INPUT_VERSION}-arm64.zip" \
             "dist/signed/SHA256SUMS.txt"

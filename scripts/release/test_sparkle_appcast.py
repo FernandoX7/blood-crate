@@ -200,7 +200,7 @@ class SparkleAppcastTests(unittest.TestCase):
             output_dir=out_v1,
             sign_update_bin=sign_bin,
             public_key_b64=self.pub_b64,
-            summary="BloodCrate 0.1.0 release.",
+            summary="Blood Crate 0.1.0 release.",
             highlights=["Pinned Sparkle 2.10.1 updater"],
             private_key_seed=self.seed_b64,
             published_at="2026-12-29T12:00:00Z",
@@ -222,11 +222,11 @@ class SparkleAppcastTests(unittest.TestCase):
 
         # Tampering even 1 byte of appcast.xml must fail Ed25519 verification.
         tampered = self.tmp / "tampered.xml"
-        tampered.write_bytes((out_v1 / "appcast.xml").read_bytes().replace(b"BloodCrate 0.1.0", b"BloodCrate 0.1.9"))
+        tampered.write_bytes((out_v1 / "appcast.xml").read_bytes().replace(b"Blood Crate 0.1.0", b"Blood Crate 0.1.9"))
         with self.assertRaises(ax.AppcastError):
             GA.verify_appcast(tampered, self.pub_b64)
 
-        # Upgrading 0.1.0 (build 1) -> 0.1.1 (build 2) preserves prior item in descending order.
+        # Upgrading 0.1.0 (build 1) -> 0.1.1 (build 2) preserves prior item in descending order with two-word prose.
         zip_v2 = self.tmp / "BloodCrate-0.1.1-arm64.zip"
         _make_sample_zip(zip_v2, "0.1.1", 2, self.pub_b64, msp.DEFAULT_FEED_URL)
         out_v2 = self.tmp / "out-v2"
@@ -237,13 +237,28 @@ class SparkleAppcastTests(unittest.TestCase):
             output_dir=out_v2,
             sign_update_bin=sign_bin,
             public_key_b64=self.pub_b64,
-            summary="BloodCrate 0.1.1 update.",
+            summary="Blood Crate 0.1.1 patch release.",
+            highlights=["Per-glyph CJK and emoji terminal grid alignment", "Draggable resizable navigation sidebar"],
             private_key_seed=self.seed_b64,
             existing_appcast=out_v1 / "appcast.xml",
             require_stapled_ticket=True,
         )
-        ver2 = GA.verify_appcast(out_v2 / "appcast.xml", self.pub_b64, zip_path=zip_v2, expected_version="0.1.1", expected_build=2)
+        ver2 = GA.verify_appcast(
+            out_v2 / "appcast.xml",
+            self.pub_b64,
+            zip_path=zip_v2,
+            notes_path=out_v2 / "notes/0.1.1.html",
+            expected_version="0.1.1",
+            expected_build=2,
+        )
         self.assertEqual(ver2["item_count"], 2)
+        xml_v2 = (out_v2 / "appcast.xml").read_text(encoding="utf-8")
+        notes_v2 = (out_v2 / "notes/0.1.1.html").read_text(encoding="utf-8")
+        self.assertIn("<title>Blood Crate Updates</title>", xml_v2)
+        self.assertIn("<title>Blood Crate 0.1.1</title>", xml_v2)
+        self.assertIn("BloodCrate-0.1.1-arm64.zip", xml_v2)
+        self.assertIn("<h1>Blood Crate 0.1.1</h1>", notes_v2)
+        self.assertIn("<li>Per-glyph CJK and emoji terminal grid alignment</li>", notes_v2)
 
         # Downgrade/replay with build 2 against existing build 2 must be refused.
         with self.assertRaises(ax.AppcastError):
@@ -308,6 +323,7 @@ class SparkleAppcastTests(unittest.TestCase):
             )
         )
         cfg_data = msp.read_updater_config(RELEASE_DIR / "updater-config.json")
+        cfg_data["build_number"] = 1
         cfg_data["macos"]["sparkle_public_ed_key"] = self.pub_b64
         cfg_data["macos"]["release_notes_base_url"] = "https://updates.example.test/notes/"
         cfg_data["macos"]["download_base_url"] = "https://downloads.example.test/rel/"
@@ -377,6 +393,8 @@ class SparkleAppcastTests(unittest.TestCase):
                 g2_ca_cert=ca, syspolicy_bin=fake_sp,
                 generate_appcast=True, updater_config=custom_cfg,
                 sign_update_bin=fake_sign,
+                release_summary="Blood Crate 0.1.0 release.",
+                release_highlights=("Per-glyph CJK and emoji alignment", "Draggable resizable sidebar"),
             )
             with mock.patch.object(ms, "APPLE_G2_CA_SHA256", ca_sha):
                 res = tsm.SM.run_signing_pipeline(sc_ok, env=env_ok, runner=_real_zip_runner, dmg_builder=sim_ok.fake_dmg_builder)
@@ -390,6 +408,10 @@ class SparkleAppcastTests(unittest.TestCase):
             )
             self.assertEqual(ver["items"][0].enclosure_url, "https://downloads.example.test/rel/v0.1.0/BloodCrate-0.1.0-arm64.zip")
             self.assertEqual(ver["items"][0].release_notes_url, "https://updates.example.test/notes/0.1.0.html")
+            notes_ok = (out_ok / "notes/0.1.0.html").read_text(encoding="utf-8")
+            self.assertIn("<h1>Blood Crate 0.1.0</h1>", notes_ok)
+            self.assertIn("<li>Per-glyph CJK and emoji alignment</li>", notes_ok)
+            self.assertIn("<li>Draggable resizable sidebar</li>", notes_ok)
             sums = (out_ok / "SHA256SUMS.txt").read_text(encoding="utf-8")
             self.assertIn("BloodCrate-0.1.0-arm64.dmg", sums)
             self.assertIn("BloodCrate-0.1.0-arm64.zip", sums)

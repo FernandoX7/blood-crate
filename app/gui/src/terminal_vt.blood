@@ -121,6 +121,7 @@ pub fn compute_terminal_grid_for_metrics(
     sidebar_open: bool,
     metrics: TermCellMetrics,
     extra_chrome_h: f32,
+    sidebar_w: f32 = TOK_SIDEBAR_WIDTH,
 ) -> (u16, u16) {
     let cell_w = if std.f32.is_finite(metrics.cell_w) && metrics.cell_w >= 4.0 && metrics.cell_w <= 20.0 {
         metrics.cell_w
@@ -132,7 +133,7 @@ pub fn compute_terminal_grid_for_metrics(
     } else {
         TOK_LINE_HEIGHT_TERMINAL_PT
     }
-    let side_w = if sidebar_open { TOK_SIDEBAR_WIDTH + TOK_BORDER_HAIRLINE } else { TOK_SPACE_NONE }
+    let side_w = if sidebar_open { clamp_sidebar_w(sidebar_w) + TOK_BORDER_HAIRLINE } else { TOK_SPACE_NONE }
     let h_chrome = side_w
         + TOK_SPACE_WORKSPACE_X + TOK_SPACE_WORKSPACE_X
         + TOK_SPACE_MD + TOK_SPACE_MD

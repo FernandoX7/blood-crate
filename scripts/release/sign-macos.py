@@ -85,7 +85,8 @@ class SignConfig:
     sign_update_bin: Path | None = None
     sparkle_key_env: str = "BLOODCRATE_SPARKLE_PRIVATE_KEY"
     sparkle_keychain_account: str | None = None
-    release_summary: str = "BloodCrate Apple Silicon macOS release."
+    release_summary: str = "Blood Crate Apple Silicon macOS release."
+    release_highlights: tuple[str, ...] = ()
     existing_appcast: Path | None = None
 
 
@@ -298,6 +299,7 @@ def run_signing_pipeline(
                     sign_update_bin=sign_upd,
                     public_key_b64=str(upd_cfg["macos"]["sparkle_public_ed_key"]),
                     summary=cfg.release_summary,
+                    highlights=cfg.release_highlights,
                     private_key_seed=seed,
                     keychain_account=cfg.sparkle_keychain_account,
                     download_url=f"{dl_base}v{cfg.version}/{zip_name}",
@@ -385,7 +387,7 @@ def run_signing_pipeline(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fail-closed Developer ID signing and dual notarization for BloodCrate.")
+    parser = argparse.ArgumentParser(description="Fail-closed Developer ID signing and dual notarization for Blood Crate.")
     parser.add_argument("--app", type=Path, required=True, help="Input BloodCrate.app bundle")
     parser.add_argument("--output-dir", type=Path, required=True, help="Directory for signed .dmg, .zip, SHA256SUMS.txt")
     parser.add_argument("--version", required=True, help="Release version string (e.g. 0.1.0)")
@@ -401,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sign-update", type=Path, default=None, help="Path to Sparkle 2.10.1 bin/sign_update")
     parser.add_argument("--sparkle-key-env", default="BLOODCRATE_SPARKLE_PRIVATE_KEY")
     parser.add_argument("--sparkle-keychain-account", default=None)
-    parser.add_argument("--release-summary", default="BloodCrate Apple Silicon macOS release.")
+    parser.add_argument("--release-summary", default="Blood Crate Apple Silicon macOS release.")
+    parser.add_argument("--release-highlight", action="append", default=[])
     parser.add_argument("--existing-appcast", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -422,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
         sparkle_key_env=args.sparkle_key_env,
         sparkle_keychain_account=args.sparkle_keychain_account,
         release_summary=args.release_summary,
+        release_highlights=tuple(args.release_highlight),
         existing_appcast=args.existing_appcast.resolve() if args.existing_appcast else None,
     )
     try:

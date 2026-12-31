@@ -273,6 +273,12 @@ pub enum BackendEvent {
 pub enum GuiMsg {
     SelectTab(GuiTab),
     ToggleSidebar,
+    SidebarResizeStart,
+    SidebarResizeDrag(i32),
+    SidebarResizeEnd,
+    SidebarResizeReset,
+    SidebarResizeStep(bool),
+    SidebarSplitterHover(bool),
     SelectContainer(str),
     ContainerSearchInput(str),
     ContainerSearchClear,

@@ -375,7 +375,7 @@ pub const CATALOG_EN_JSON: str = r#"{
     "a11y_close_terminal": "Close terminal drawer",
     "a11y_expand_drawer": "Expand panel to full workspace",
     "a11y_restore_drawer": "Restore split workspace view",
-    "a11y_resize_drawer": "Drag to resize drawer height",
+    "a11y_resize_drawer": "Drag to resize drawer height", "a11y_resize_sidebar": "Drag to resize sidebar width, double-click to reset",
     "a11y_language_select": "Select interface language",
     "a11y_clear_logs": "Clear container logs",
     "a11y_close_logs": "Close logs drawer",

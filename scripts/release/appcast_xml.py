@@ -187,7 +187,7 @@ def render_release_notes_html(version: str, summary: str, highlights: list[str] 
         "<head>\n"
         '  <meta charset="utf-8">\n'
         f'  <meta http-equiv="Content-Security-Policy" content="{EXPECTED_NOTES_CSP}">\n'
-        f"  <title>BloodCrate {html_escape(version, quote=True)}</title>\n"
+        f"  <title>Blood Crate {html_escape(version, quote=True)}</title>\n"
         "  <style>\n"
         "    :root { color-scheme: light dark; }\n"
         "    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 13px; line-height: 1.5; margin: 16px; }\n"
@@ -197,7 +197,7 @@ def render_release_notes_html(version: str, summary: str, highlights: list[str] 
         "  </style>\n"
         "</head>\n"
         "<body>\n"
-        f"  <h1>BloodCrate {html_escape(version, quote=True)}</h1>\n"
+        f"  <h1>Blood Crate {html_escape(version, quote=True)}</h1>\n"
         f"  <p>{html_escape(clean_sum, quote=True)}</p>{ul_block}\n"
         f'  <p><a href="{html_escape(tag_url, quote=True)}" rel="noopener noreferrer">'
         "Release notes and SHA-256 checksums on GitHub</a></p>\n"
@@ -365,9 +365,9 @@ def render_appcast_xml(items: list[AppcastItem], *, channel_link: str = "https:/
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<rss version="2.0" xmlns:sparkle={xml_quoteattr(SPARKLE_NS)}>',
         "  <channel>",
-        "    <title>BloodCrate Updates</title>",
+        "    <title>Blood Crate Updates</title>",
         f"    <link>{xml_escape(channel_link)}</link>",
-        "    <description>Signed release feed for BloodCrate on Apple Silicon macOS.</description>",
+        "    <description>Signed release feed for Blood Crate on Apple Silicon macOS.</description>",
         "    <language>en</language>",
     ]
     for it in ordered:

@@ -125,6 +125,8 @@ pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmd
         close_context_menu(mut s.ctx_menu)
     } else if s.lang_menu_open {
         s.lang_menu_open = false
+    } else if s.sidebar_dragging || s.detail_dragging {
+        clear_splitter_interaction(mut s)
     } else if is_detail_visible(s) && s.detail_expanded {
         s.detail_expanded = false
         s.detail_dragging = false
@@ -181,6 +183,7 @@ priv fn update_overlays_and_desktop(
         .TooltipTimer { gen } => tooltip_on_timer(mut s.tooltip, gen),
         .OpenContextMenu { target, x, y } => {
             s.lang_menu_open = false
+            clear_splitter_interaction(mut s)
             tooltip_reset(mut s.tooltip)
             open_context_menu(mut s.ctx_menu, move target, x, y)
         },
@@ -213,6 +216,7 @@ priv fn update_overlays_and_desktop(
         .RequestDelete(target) => {
             if can_request_delete(s, target) {
                 s.lang_menu_open = false
+                clear_splitter_interaction(mut s)
                 close_context_menu(mut s.ctx_menu)
                 tooltip_reset(mut s.tooltip)
                 s.confirm_delete = Option<ConfirmDeleteTarget>.Some(move target)
@@ -264,8 +268,7 @@ pub fn update_settings_and_overlays(
             s.pending_paste_guard = Option<PendingPasteGuard>.None
             close_context_menu(mut s.ctx_menu)
             tooltip_reset(mut s.tooltip)
-            s.detail_dragging = false
-            s.splitter_hovered = false
+            clear_splitter_interaction(mut s)
             if changed && s.detail_expanded {
                 s.detail_expanded = false
                 sync_terminal_grid_for_state(mut s, mut out_cmds)
@@ -277,10 +280,54 @@ pub fn update_settings_and_overlays(
         },
         .ToggleSidebar => {
             s.sidebar_open = !s.sidebar_open
+            clear_splitter_interaction(mut s)
             close_context_menu(mut s.ctx_menu)
             tooltip_reset(mut s.tooltip)
             sync_terminal_grid_for_state(mut s, mut out_cmds)
         },
+        .SidebarResizeStart => {
+            if !s.sidebar_open { return }
+            s.lang_menu_open = false
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            s.sidebar_dragging = true
+            s.sidebar_drag_start_w = clamp_sidebar_w(s.sidebar_w)
+        },
+        .SidebarResizeDrag(dx_pt) => {
+            if !s.sidebar_dragging || !s.sidebar_open { return }
+            let next = clamp_sidebar_w(s.sidebar_drag_start_w + dx_pt.to_f64().to_f32())
+            if (next - s.sidebar_w).abs() > 0.25 {
+                s.sidebar_w = next
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
+        },
+        .SidebarResizeEnd => s.sidebar_dragging = false,
+        .SidebarResizeReset => {
+            if !s.sidebar_open { return }
+            s.lang_menu_open = false
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            s.sidebar_dragging = false
+            if (s.sidebar_w - TOK_SIDEBAR_WIDTH).abs() > 0.25 {
+                s.sidebar_splitter_hovered = false
+                s.sidebar_w = TOK_SIDEBAR_WIDTH
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
+        },
+        .SidebarResizeStep(grow) => {
+            if !s.sidebar_open { return }
+            s.lang_menu_open = false
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            let cur = clamp_sidebar_w(s.sidebar_w)
+            let next = clamp_sidebar_w(if grow { cur + TOK_SPACE_LG } else { cur - TOK_SPACE_LG })
+            if (next - s.sidebar_w).abs() > 0.25 {
+                s.sidebar_splitter_hovered = false
+                s.sidebar_w = next
+                sync_terminal_grid_for_state(mut s, mut out_cmds)
+            }
+        },
+        .SidebarSplitterHover(hov) => s.sidebar_splitter_hovered = hov && s.sidebar_open,
         .SelectStorageSub(ix) => {
             s.storage_sub_tab = ix
             close_context_menu(mut s.ctx_menu)
@@ -293,7 +340,12 @@ pub fn update_settings_and_overlays(
                 s.term_state.sync_theme(next)
             }
         },
-        .ToggleLangMenu => s.lang_menu_open = !s.lang_menu_open,
+        .ToggleLangMenu => {
+            s.lang_menu_open = !s.lang_menu_open
+            if s.lang_menu_open {
+                clear_splitter_interaction(mut s)
+            }
+        },
         .SetLocalePref(pref) => {
             s.locale_pref = pref
             s.lang_menu_open = false
@@ -340,11 +392,17 @@ pub fn update_settings_and_overlays(
         .WindowResized { w, h } => handle_window_resize(mut s, w, h, mut out_cmds),
         .WindowChanged { w, h, focused } => {
             handle_window_resize(mut s, w, h, mut out_cmds)
+            if !focused {
+                clear_splitter_interaction(mut s)
+            }
             s.term_state.window_focused = focused
             sync_terminal_focus(mut s)
         },
         .BackendWake | .MenuBarWake | .UpdaterWake => (),
-        .WindowCloseReq => if s.menubar_enabled { s.window_visible = false } else { cmds.quit() },
+        .WindowCloseReq => {
+            clear_splitter_interaction(mut s)
+            if s.menubar_enabled { s.window_visible = false } else { cmds.quit() }
+        },
         .DismissToast => clear_toast(mut s),
         .SmokeQuit | .QuitApp => cmds.quit(),
         other => update_overlays_and_desktop(mut s, move other, mut cmds, mut out_cmds),

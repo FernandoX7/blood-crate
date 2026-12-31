@@ -13,6 +13,7 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <linux/vm_sockets.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "sys_linux.h"
@@ -160,14 +161,26 @@ int32_t bc_linux_unix_connect_nonblock(const char *path) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, n + 1);
-    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        if (errno != EINPROGRESS && errno != EAGAIN) {
-            int saved = errno;
-            close(fd);
-            return -saved;
+    int eagain_retries = 0;
+    int eintr_retries = 0;
+    for (;;) {
+        if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0 || errno == EINPROGRESS) {
+            return fd;
         }
+        int saved = errno;
+        if (saved == EINTR && eintr_retries < 16) {
+            eintr_retries++;
+            continue;
+        }
+        if (saved == EAGAIN && eagain_retries < 15) {
+            eagain_retries++;
+            struct timespec ts = { 0, 1000000L };
+            (void)nanosleep(&ts, NULL);
+            continue;
+        }
+        close(fd);
+        return -saved;
     }
-    return fd;
 }
 
 int32_t bc_linux_shutdown_write(int32_t fd) {
