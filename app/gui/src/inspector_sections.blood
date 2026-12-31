@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct InspectorMetaRow {
+    pub key: str,
+    pub label: str,
+    pub value: str,
+    pub copy_value: str = "",
+    pub mono: bool = false,
+}
+
+/// Renders a single key-value metadata row inside an inspector card with optional one-click copy.
+pub fn draw_inspector_kv_row(
+    mut v: ui.View<GuiMsg>,
+    row: InspectorMetaRow,
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let k_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_secondary),
+        font: font_caption(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    let val_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_primary),
+        font: if row.mono { font_mono() } else { font_body() },
+    })
+    let safe_val = std.text.escape_term_hazards(row.value)
+    let disp_val = if safe_val.is_empty() { l10n.t(loc, "gui.inspector_value_none") } else { safe_val }
+    v.row(row.key, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+        v.row("lhs", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Start }) { mut v =>
+            v.text_box("k", row.label, ui.Sizing.Fixed { pt: TOK_INSPECTOR_KEY_COL_W }, ui.Sizing.Hug, k_st)
+            v.text("v", disp_val, val_st)
+        }
+        if !row.copy_value.is_empty() {
+            draw_square_icon_btn(
+                mut v,
+                "cpy",
+                IconBtnSpec {
+                    symbol: "doc.on.doc",
+                    a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", row.label),
+                    tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                },
+                pal,
+                GuiMsg.CopyText(row.copy_value.clone()),
+                mut cursor,
+            )
+        }
+    }
+}
+
+pub fn draw_inspector_compact_badge(
+    mut v: ui.View<GuiMsg>,
+    key: str,
+    label: str,
+    tone: StatusTone,
+    pal: ThemePalette,
+) {
+    let (fg, bg) = tone_colors(pal, tone)
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XXS),
+        radius: TOK_RADIUS_XS,
+        corners: ui.CornerShape.Rounded,
+        bg: Option<ui.Color>.Some(bg),
+        color: Option<ui.Color>.Some(fg),
+        font: font_micro(),
+        text_trim: ui.TextTrim.Cap,
+    })
+    v.text(key, label, st)
+}
+
+/// Renders container published/exposed ports inside the Networking & Ports section.
+pub fn draw_inspector_ports_list(
+    mut v: ui.View<GuiMsg>,
+    ports: [InspectorPortMapping],
+    pal: ThemePalette,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    if ports.is_empty() {
+        v.text("p_empty", l10n.t(loc, "gui.inspector_empty_ports"), empty_st)
+        return
+    }
+    let well_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+    v.col("ports_tbl", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
+        for i in 0u64..ports.len() {
+            let pm = ports[i]
+            let cport = std.text.escape_term_hazards(pm.container_port)
+            let hbind = std.text.escape_term_hazards(pm.host_binding)
+            let disp = if hbind.is_empty() { cport.clone() } else { "$hbind -> $cport" }
+            v.row_ix(i, ui.Box { style: well_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                v.text("t", disp.clone(), mono_st)
+                draw_square_icon_btn(
+                    mut v,
+                    "cpy",
+                    IconBtnSpec {
+                        symbol: "doc.on.doc",
+                        a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", l10n.t(loc, "gui.inspector_field_ports")),
+                        tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                        btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                    },
+                    pal,
+                    GuiMsg.CopyText(disp),
+                    mut cursor,
+                )
+            }
+        }
+    }
+}
+
+/// Renders container mounts with `ro`/`rw` badges and Finder Reveal (`ui.desktop.reveal_file`) for host binds.
+pub fn draw_inspector_mounts_card(
+    mut v: ui.View<GuiMsg>,
+    mounts: [InspectorMount],
+    pal: ThemePalette,
+    mode: ThemeMode,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono() })
+    let dst_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_SM),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+
+    v.col("sec_mounts", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_mounts"), head_st)
+        if mounts.is_empty() {
+            v.text("emp", l10n.t(loc, "gui.inspector_empty_mounts"), empty_st)
+        } else {
+            for i in 0u64..mounts.len() {
+                let m = mounts[i]
+                let kind_key = if m.kind == "volume" {
+                    "gui.inspector_mount_type_volume"
+                } else if m.kind == "tmpfs" {
+                    "gui.inspector_mount_type_tmpfs"
+                } else {
+                    "gui.inspector_mount_type_bind"
+                }
+                let rw_key = if m.rw { "gui.inspector_mount_rw" } else { "gui.inspector_mount_ro" }
+                let rw_tone = if m.rw { StatusTone.Running } else { StatusTone.Warning }
+                let src_safe = std.text.escape_term_hazards(m.source)
+                let dst_safe = std.text.escape_term_hazards(m.destination)
+                let dst_line = "-> $dst_safe"
+                v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.col("paths", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.row("tags", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                            draw_inspector_compact_badge(mut v, "knd", l10n.t(loc, kind_key), StatusTone.Neutral, pal)
+                            draw_inspector_compact_badge(mut v, "rw", l10n.t(loc, rw_key), rw_tone, pal)
+                        }
+                        v.text("src", src_safe, mono_st)
+                        v.text("dst", dst_line, dst_st)
+                    }
+                    v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                        if !m.host_path.is_empty() {
+                            draw_square_icon_btn(
+                                mut v,
+                                "rev",
+                                IconBtnSpec {
+                                    symbol: "folder",
+                                    a11y: l10n.t1(loc, "gui.a11y_inspector_reveal_mount", "path", m.host_path),
+                                    tooltip: l10n.t(loc, "gui.tip_inspector_reveal_mount"),
+                                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                                },
+                                pal,
+                                GuiMsg.RevealPath { path: m.host_path.clone(), fallback_dir: parent_dir_of_posix(m.host_path) },
+                                mut cursor,
+                            )
+                        }
+                        draw_square_icon_btn(
+                            mut v,
+                            "cpy",
+                            IconBtnSpec {
+                                symbol: "doc.on.doc",
+                                a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", l10n.t(loc, "gui.inspector_sec_mounts")),
+                                tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.CopyText("${m.source}:${m.destination}"),
+                            mut cursor,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders environment variables with automatic sensitive-key masking, per-row Reveal/Hide toggle, and copy.
+pub fn draw_inspector_env_card(
+    mut v: ui.View<GuiMsg>,
+    env: [InspectorEnvVar],
+    pal: ThemePalette,
+    mode: ThemeMode,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let key_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono() })
+    let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+
+    v.col("sec_env", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_env"), head_st)
+        if env.is_empty() {
+            v.text("emp", l10n.t(loc, "gui.inspector_empty_env"), empty_st)
+        } else {
+            for i in 0u64..env.len() {
+                let ev = env[i]
+                let k_safe = std.text.escape_term_hazards(ev.key)
+                let v_disp = display_env_value(ev)
+                v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.col("kv", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.row("kh", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                            v.text("k", k_safe.clone(), key_st)
+                            if ev.sensitive && !ev.revealed {
+                                draw_inspector_compact_badge(mut v, "msk", l10n.t(loc, "gui.inspector_env_sensitive_badge"), StatusTone.Warning, pal)
+                            }
+                        }
+                        v.text("v", v_disp, val_st)
+                    }
+                    v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                        if ev.sensitive {
+                            let eye_sym = if ev.revealed { "eye.slash" } else { "eye" }
+                            let eye_tip = if ev.revealed {
+                                l10n.t(loc, "gui.tip_inspector_hide_secret")
+                            } else {
+                                l10n.t(loc, "gui.tip_inspector_reveal_secret")
+                            }
+                            let eye_a11y = if ev.revealed {
+                                l10n.t1(loc, "gui.a11y_inspector_hide_env", "key", k_safe)
+                            } else {
+                                l10n.t1(loc, "gui.a11y_inspector_reveal_env", "key", k_safe)
+                            }
+                            draw_square_icon_btn(
+                                mut v,
+                                "eye",
+                                IconBtnSpec {
+                                    symbol: eye_sym,
+                                    a11y: eye_a11y,
+                                    tooltip: eye_tip,
+                                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                                },
+                                pal,
+                                GuiMsg.ToggleInspectorEnvReveal(i),
+                                mut cursor,
+                            )
+                        }
+                        draw_square_icon_btn(
+                            mut v,
+                            "cpy",
+                            IconBtnSpec {
+                                symbol: "doc.on.doc",
+                                a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", k_safe),
+                                tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.CopyText(ev.value.clone()),
+                            mut cursor,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders a sorted `key = value` metadata table (Labels or Volume Driver Options) with copy support.
+pub fn draw_inspector_kv_table_card(
+    mut v: ui.View<GuiMsg>,
+    card_key: str,
+    title: str,
+    empty_text: str,
+    items: [InspectorKv],
+    pal: ThemePalette,
+    mode: ThemeMode,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
+    let key_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono() })
+    let val_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_SM, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+    })
+
+    v.col(card_key, ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", title, head_st)
+        if items.is_empty() {
+            v.text("emp", empty_text, empty_st)
+        } else {
+            for i in 0u64..items.len() {
+                let kv = items[i]
+                let k_safe = std.text.escape_term_hazards(kv.key)
+                let v_safe = std.text.escape_term_hazards(kv.value)
+                v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                    v.col("kv", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                        v.text("k", k_safe.clone(), key_st)
+                        v.text("v", v_safe, val_st)
+                    }
+                    draw_square_icon_btn(
+                        mut v,
+                        "cpy",
+                        IconBtnSpec {
+                            symbol: "doc.on.doc",
+                            a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", k_safe),
+                            tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                            btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                        },
+                        pal,
+                        GuiMsg.CopyText("${kv.key}=${kv.value}"),
+                        mut cursor,
+                    )
+                }
+            }
+        }
+    }
+}

@@ -194,7 +194,9 @@ test "mandatory_delete_confirmation_modal_guards_all_five_resources_and_cancels_
     let .Some(c0_r) = sc.rect_of(body.child("c_list").child("crow").index(0u64).child("info")) else { assert false; return }
     right_click_polish(mut sc, mut sh, mut h, c0_r.x + 40.0, c0_r.y + c0_r.h / 2.0)
     assert h.state.ctx_menu.menu.open
-    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(9u64))
+    let c_spec = build_context_menu_spec(h.state.ctx_menu.target, h.state.locale, h.state.l10n)
+    let c_del_ix = c_spec.entries.len() - 1u64
+    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(c_del_ix))
     assert !h.state.ctx_menu.menu.open && h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
     click_polish_id(mut sc, mut sh, mut h, confirm_id)
     assert h.state.confirm_delete is .None && h.out_cmds.len() == 1u64
@@ -250,7 +252,9 @@ test "mandatory_delete_confirmation_modal_guards_all_five_resources_and_cancels_
     h.out_cmds.clear()
     let .Some(vr) = sc.rect_of(body.child("st_body").child("vrow").index(0u64)) else { assert false; return }
     right_click_polish(mut sc, mut sh, mut h, vr.x + 24.0, vr.y + vr.h / 2.0)
-    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(2u64))
+    let v_spec = build_context_menu_spec(h.state.ctx_menu.target, h.state.locale, h.state.l10n)
+    let v_del_ix = v_spec.entries.len() - 1u64
+    click_polish_id(mut sc, mut sh, mut h, ctx_menu_id.index(v_del_ix))
     assert h.out_cmds.is_empty() && h.state.confirm_delete is .Some(_)
     click_polish_id(mut sc, mut sh, mut h, confirm_id)
     let got_vol_del = match h.out_cmds[0u64] {

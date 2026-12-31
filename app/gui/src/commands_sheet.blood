@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub struct CommandRefEntry {
+    pub cmd: str,
+    pub desc_key: str,
+}
+
+pub struct CommandRefSection {
+    pub key: str,
+    pub title_key: str,
+    pub symbol: str,
+    pub entries: Vec<CommandRefEntry>,
+}
+
+/// Builds the categorized Quick-Reference CLI command sections (`bcrate`/`bcr`, `docker`,
+/// `docker compose`, and `ssh <machine>.bloodcrate.local`) with localized description keys.
+pub fn build_commands_reference() -> Vec<CommandRefSection> {
+    [
+        CommandRefSection {
+            key: "sec_qs",
+            title_key: "gui.cmds_sec_quickstart",
+            symbol: "bolt.fill",
+            entries: [
+                CommandRefEntry { cmd: "bcrate start", desc_key: "gui.cmd_desc_start" },
+                CommandRefEntry { cmd: "bcrate status", desc_key: "gui.cmd_desc_status" },
+                CommandRefEntry { cmd: "bcrate doctor", desc_key: "gui.cmd_desc_doctor" },
+                CommandRefEntry { cmd: "bcrate stop", desc_key: "gui.cmd_desc_stop" },
+            ],
+        },
+        CommandRefSection {
+            key: "sec_dkr",
+            title_key: "gui.cmds_sec_docker",
+            symbol: "shippingbox.fill",
+            entries: [
+                CommandRefEntry { cmd: "export DOCKER_HOST=\"unix://$$HOME/.bloodcrate/run/docker.sock\"", desc_key: "gui.cmd_desc_docker_host" },
+                CommandRefEntry { cmd: QUICKSTART_DOCKER_CMD, desc_key: "gui.cmd_desc_docker_run" },
+                CommandRefEntry { cmd: "docker compose up -d", desc_key: "gui.cmd_desc_docker_compose" },
+                CommandRefEntry { cmd: "docker ps -a", desc_key: "gui.cmd_desc_docker_ps" },
+                CommandRefEntry { cmd: "docker logs -f <container>", desc_key: "gui.cmd_desc_docker_logs" },
+            ],
+        },
+        CommandRefSection {
+            key: "sec_mach",
+            title_key: "gui.cmds_sec_machines",
+            symbol: "desktopcomputer",
+            entries: [
+                CommandRefEntry { cmd: "bcrate machine create dev --distro alpine", desc_key: "gui.cmd_desc_machine_create" },
+                CommandRefEntry { cmd: "bcrate machine list", desc_key: "gui.cmd_desc_machine_list" },
+                CommandRefEntry { cmd: "ssh dev.bloodcrate.local", desc_key: "gui.cmd_desc_machine_ssh_dns" },
+                CommandRefEntry { cmd: "bcrate ssh dev", desc_key: "gui.cmd_desc_machine_ssh" },
+                CommandRefEntry { cmd: "bcrate run dev -- uname -a", desc_key: "gui.cmd_desc_machine_run" },
+                CommandRefEntry { cmd: "bcrate machine snapshot create dev clean", desc_key: "gui.cmd_desc_machine_snap" },
+            ],
+        },
+        CommandRefSection {
+            key: "sec_stor",
+            title_key: "gui.cmds_sec_storage",
+            symbol: "internaldrive.fill",
+            entries: [
+                CommandRefEntry { cmd: "bcrate df", desc_key: "gui.cmd_desc_df" },
+                CommandRefEntry { cmd: "bcrate compact", desc_key: "gui.cmd_desc_compact" },
+                CommandRefEntry { cmd: "bcrate dns", desc_key: "gui.cmd_desc_dns" },
+                CommandRefEntry { cmd: "bcr images", desc_key: "gui.cmd_desc_images" },
+                CommandRefEntry { cmd: "bcrate completions zsh", desc_key: "gui.cmd_desc_completions" },
+            ],
+        },
+    ]
+}
+
+/// Stable `ui.Id` of the close button inside the matte-frosted Quick-Reference Commands sheet.
+pub fn commands_sheet_close_btn_id() -> ui.Id {
+    ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("cmds_layer")
+        .child("cmds_center")
+        .child("mid")
+        .child("cmds_card")
+        .child("hdr")
+        .child("close")
+}
+
+/// Renders the localized (`en`/`es`) matte-frosted Quick-Reference Commands modal sheet
+/// (`ui.Glass.Flat` + `frost` + `v.describe_dialog()`) with one-click copy pills.
+pub fn draw_commands_sheet_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    if !state.commands_sheet_open {
+        return
+    }
+    let loc = state.locale
+    let title = state.l10n.t(loc, "gui.cmds_sheet_title")
+    let subtitle = state.l10n.t(loc, "gui.cmds_sheet_subtitle")
+    let sections = build_commands_reference()
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: Option<ui.Color>.Some(pal.bg_modal_scrim),
+    })
+    let clear_modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let sheet_w = if state.window_w > TOK_COMMANDS_SHEET_W + TOK_SPACE_XXL {
+        TOK_COMMANDS_SHEET_W
+    } else if state.window_w > TOK_INSPECTOR_MIN_W + TOK_SPACE_XXL {
+        state.window_w - TOK_SPACE_XXL
+    } else {
+        TOK_INSPECTOR_MIN_W
+    }
+    let card_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets.all(TOK_SPACE_WORKSPACE_X),
+        radius: TOK_RADIUS_XL,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_glass_overlay),
+        border: Option<ui.Color>.Some(pal.glass_rim_overlay),
+        glass: ui.Glass.Flat,
+        frost: TOK_GLASS_FROST_OVERLAY,
+        shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+        shadow_dy: TOK_SHADOW_POPOVER_DY,
+        shadow_alpha: shadow_popover_alpha_for(state.theme),
+        enter_dy: TOK_TOOLTIP_ENTER_DY,
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let badge_st = v.style(ui.Style {
+        radius: TOK_RADIUS_MD,
+        corners: ui.CornerShape.Squircle,
+        bg: Option<ui.Color>.Some(pal.bg_badge_neutral),
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let sec_title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let desc_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
+    let sec_card_st = card_style(mut v, pal, state.theme, false)
+    let scroll_st = scroll_list_style(mut v)
+    let pill_st = v.style(ui.Style {
+        pad: ui.Insets.xy(TOK_SPACE_MD, TOK_SPACE_XS),
+        radius: TOK_RADIUS_SM,
+        corners: ui.CornerShape.Squircle,
+        border_w: TOK_BORDER_HAIRLINE,
+        bg: Option<ui.Color>.Some(pal.bg_input),
+        hover_bg: Option<ui.Color>.Some(pal.bg_input_hover),
+        pressed_bg: Option<ui.Color>.Some(pal.bg_surface_pressed),
+        border: Option<ui.Color>.Some(pal.border_subtle),
+        hover_border: Option<ui.Color>.Some(pal.border_default),
+        transition: motion_transition(TOK_MOTION_FAST_MS),
+    })
+    let cmd_st = v.style(ui.Style {
+        color: Option<ui.Color>.Some(pal.text_primary),
+        font: font_mono(),
+        text_trim: ui.TextTrim.Cap,
+    })
+
+    v.stack("cmds_layer", ui.Box { style: scrim_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        // Click-outside backdrop declared BEFORE the centered frosted dialog sheet.
+        v.rect("cmds_backdrop", ui.Box { style: clear_modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| match ev.kind {
+            .Down { .. } => ui.Reply<GuiMsg>.Send(GuiMsg.CloseCommandsSheet),
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+
+        v.col("cmds_center", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("top", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+            v.row("mid", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
+                v.spacer("left", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+                v.col("cmds_card", ui.Box { style: card_st, w: ui.Sizing.Fixed { pt: sheet_w }, h: ui.Sizing.Hug, gap: TOK_SPACE_MD }) { mut v =>
+                    v.describe_dialog()
+                    v.describe_label(title)
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CloseCommandsSheet)
+
+                    v.row("hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+                        v.row("hl", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                            v.row("ib", ui.Box {
+                                style: badge_st,
+                                w: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                                h: ui.Sizing.Fixed { pt: TOK_CONFIRM_ICON_BOX },
+                                align: ui.Align.Center,
+                                justify: ui.Justify.Center,
+                            }) { mut v =>
+                                v.decorative()
+                                v.system_symbol("ic", "command", TOK_ICON_SIZE_MD, TOK_ICON_SIZE_MD, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.accent_primary })
+                            }
+                            v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                                v.text("ttl", title, title_st)
+                                v.text("sub", subtitle, sub_st)
+                            }
+                        }
+                        draw_square_icon_btn(
+                            mut v,
+                            "close",
+                            IconBtnSpec {
+                                symbol: "xmark",
+                                a11y: state.l10n.t(loc, "gui.a11y_close_commands_ref"),
+                                tooltip: state.l10n.t(loc, "gui.tip_inspector_close"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.CloseCommandsSheet,
+                            mut cursor,
+                        )
+                    }
+
+                    draw_divider(mut v, "hdiv", pal)
+
+                    let body_max_h = if state.window_h > TOK_COMMANDS_SHEET_MAX_H + TOK_DETAIL_MIN_H {
+                        TOK_COMMANDS_SHEET_MAX_H
+                    } else if state.window_h > TOK_DETAIL_MAX_CHROME_PT {
+                        state.window_h - TOK_DETAIL_MAX_CHROME_PT
+                    } else {
+                        TOK_DETAIL_MIN_H
+                    }
+                    v.scroll("body", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, max_h: body_max_h, gap: TOK_SPACE_MD }) { mut v =>
+                        for s_ix in 0u64..sections.len() {
+                            let sec = sections[s_ix]
+                            v.col(sec.key, ui.Box { style: sec_card_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+                                v.row("sh", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+                                    v.system_symbol("ic", sec.symbol, TOK_ICON_SIZE_SM, TOK_ICON_SIZE_SM, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.accent_primary })
+                                    v.decorative()
+                                    v.text("t", state.l10n.t(loc, sec.title_key), sec_title_st)
+                                }
+                                for e_ix in 0u64..sec.entries.len() {
+                                    let entry = sec.entries[e_ix]
+                                    let pill_id = v.scope_id().index(e_ix).child("pill")
+                                    if v.is_hovered(pill_id) || v.hover_within(pill_id) {
+                                        cursor.pointer_hot = true
+                                    }
+                                    v.col_ix(e_ix, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                                        v.row("pill", ui.Box {
+                                            style: pill_st,
+                                            w: ui.Sizing.Fill,
+                                            h: ui.Sizing.Hug,
+                                            min_h: TOK_BUTTON_HEIGHT_SM,
+                                            gap: TOK_SPACE_SM,
+                                            align: ui.Align.Center,
+                                            justify: ui.Justify.SpaceBetween,
+                                        }) { mut v =>
+                                            v.on_click(GuiMsg.CopyText(entry.cmd.clone()))
+                                            v.describe_label(state.l10n.t1(loc, "gui.a11y_copy_ref_command", "cmd", entry.cmd))
+                                            v.text("c", entry.cmd, cmd_st)
+                                            v.system_symbol("cp", "doc.on.doc", TOK_ICON_SIZE_SM, TOK_ICON_SIZE_XS, ui.FACE_MEDIUM, ui.IconTint.Color { color: pal.text_muted })
+                                            v.decorative()
+                                        }
+                                        v.text("d", state.l10n.t(loc, entry.desc_key), desc_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.spacer("right", ui.Sizing.Fill, ui.Sizing.Fixed { pt: TOK_SPACE_NONE })
+            }
+            v.spacer("bottom", ui.Sizing.Fixed { pt: TOK_SPACE_NONE }, ui.Sizing.Fill)
+        }
+    }
+}

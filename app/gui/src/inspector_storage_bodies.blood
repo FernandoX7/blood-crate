@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv fn draw_image_inspector_body(
+    mut v: ui.View<GuiMsg>,
+    img: ImageInspectData,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let busy_action = state.inspector.busy_action
+    let docker_ready = state.snap.telemetry.docker_ready
+    let now_unix = state.snap.fetched_unix
+    let mode = state.theme
+    let loc = state.locale
+    let l10n = state.l10n
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let primary_tag = if !img.repo_tags.is_empty() { img.repo_tags[0u64].clone() } else { short_hex_id(img.id) }
+    let tags_joined = {
+        let buf = std.bytes.Bytes.new()
+        for i in 0u64..img.repo_tags.len() {
+            if i > 0u64 { buf.push_str(", ") }
+            buf.push_str(img.repo_tags[i])
+        }
+        (try std.bytes.Bytes.into_str(move buf)).ok() ?? ""
+    }
+    let plat_str = format_image_platform(img.os, img.arch, img.variant)
+
+    v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.row("sh", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
+            v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
+            let exp_lbl = if busy_action {
+                l10n.t(loc, "gui.action_exporting")
+            } else {
+                l10n.t(loc, "gui.action_export_image_tar")
+            }
+            draw_icon_action_btn(
+                mut v,
+                "exp_tar",
+                "square.and.arrow.up",
+                exp_lbl,
+                BtnSpec { variant: ActionVariant.Primary, compact: true, disabled: busy_action || !docker_ready },
+                pal,
+                GuiMsg.RequestExportImageTar { id: img.id.clone(), label: primary_tag },
+                mut cursor,
+            )
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_id",
+            label: l10n.t(loc, "gui.inspector_field_id"),
+            value: img.id.clone(),
+            copy_value: img.id.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        if !img.repo_digests.is_empty() {
+            draw_inspector_kv_row(mut v, InspectorMetaRow {
+                key: "r_dig",
+                label: l10n.t(loc, "gui.inspector_field_digest"),
+                value: img.repo_digests[0u64].clone(),
+                copy_value: img.repo_digests[0u64].clone(),
+                mono: true,
+            }, pal, loc, l10n, mut cursor)
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_tags",
+            label: l10n.t(loc, "gui.inspector_field_tags"),
+            value: tags_joined.clone(),
+            copy_value: tags_joined,
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_cre",
+            label: l10n.t(loc, "gui.inspector_field_created"),
+            value: format_created_exact_and_age(now_unix, img.created_unix, img.created_raw, loc, l10n),
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_sz",
+            label: l10n.t(loc, "gui.inspector_field_size"),
+            value: bloodcrate_l10n.format_bytes(loc, img.size_bytes),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_plat",
+            label: l10n.t(loc, "gui.inspector_field_platform"),
+            value: plat_str,
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+    }
+
+    v.col("sec_cfg", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_config"), head_st)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_usr",
+            label: l10n.t(loc, "gui.inspector_field_user"),
+            value: img.user.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_wd",
+            label: l10n.t(loc, "gui.inspector_field_workdir"),
+            value: img.working_dir.clone(),
+            copy_value: img.working_dir.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_ep",
+            label: l10n.t(loc, "gui.inspector_field_entrypoint"),
+            value: img.entrypoint.clone(),
+            copy_value: img.entrypoint.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_cmd",
+            label: l10n.t(loc, "gui.inspector_field_cmd"),
+            value: img.cmd.clone(),
+            copy_value: img.cmd.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+    }
+
+    draw_inspector_env_card(mut v, img.env.view_of(), pal, mode, loc, l10n, mut cursor)
+    draw_inspector_kv_table_card(
+        mut v,
+        "sec_lbl",
+        l10n.t(loc, "gui.inspector_sec_labels"),
+        l10n.t(loc, "gui.inspector_empty_labels"),
+        img.labels.view_of(),
+        pal,
+        mode,
+        loc,
+        l10n,
+        mut cursor,
+    )
+}
+
+pub fn draw_volume_inspector_body(
+    mut v: ui.View<GuiMsg>,
+    vol: VolumeInspectData,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    let loc = state.locale
+    let mode = state.theme
+    let l10n = state.l10n
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let fld_st = input_style(mut v, pal)
+    let busy = state.inspector.busy_action
+    let ready = state.snap.telemetry.docker_ready
+
+    v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_name",
+            label: l10n.t(loc, "gui.inspector_field_id"),
+            value: vol.name.clone(),
+            copy_value: vol.name.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_drv",
+            label: l10n.t(loc, "gui.inspector_field_driver"),
+            value: vol.driver.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        if !vol.scope.is_empty() {
+            draw_inspector_kv_row(mut v, InspectorMetaRow {
+                key: "r_scp",
+                label: l10n.t(loc, "gui.inspector_field_scope"),
+                value: vol.scope.clone(),
+            }, pal, loc, l10n, mut cursor)
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_cre",
+            label: l10n.t(loc, "gui.inspector_field_created"),
+            value: format_created_exact_and_age(state.snap.fetched_unix, vol.created_unix, vol.created_raw, loc, l10n),
+        }, pal, loc, l10n, mut cursor)
+        let sz_txt = match vol.size_bytes {
+            .Some(b) => bloodcrate_l10n.format_bytes(loc, b),
+            .None => l10n.t(loc, "gui.inspector_value_unavailable"),
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_sz",
+            label: l10n.t(loc, "gui.inspector_field_vol_size"),
+            value: sz_txt,
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        if vol.ref_count is .Some(rc) {
+            draw_inspector_kv_row(mut v, InspectorMetaRow {
+                key: "r_ref",
+                label: l10n.t(loc, "gui.inspector_field_refs"),
+                value: "$rc",
+                mono: true,
+            }, pal, loc, l10n, mut cursor)
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_mp",
+            label: l10n.t(loc, "gui.inspector_field_mountpoint"),
+            value: vol.mountpoint.clone(),
+            copy_value: vol.mountpoint.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+    }
+
+    v.col("sec_ops", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_actions"), head_st)
+        v.row("clone_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.field(
+                "vol_clone_in",
+                l10n.t(loc, "gui.inspector_vol_clone_placeholder"),
+                state.inspector.vol_clone_input,
+                ui.FieldSpec {
+                    w: ui.Sizing.Fixed { pt: TOK_INSPECTOR_CLONE_FIELD_W },
+                    h: ui.Sizing.Fixed { pt: TOK_BUTTON_HEIGHT_MD },
+                    style: fld_st,
+                },
+                |move s| GuiMsg.InspectorVolumeCloneInput(move s),
+            )
+            v.describe_label(l10n.t(loc, "gui.a11y_inspector_vol_clone_input"))
+            let cl_lbl = if busy { l10n.t(loc, "gui.action_cloning") } else { l10n.t(loc, "gui.action_clone_volume") }
+            draw_icon_action_btn(
+                mut v,
+                "clone_btn",
+                "doc.on.doc",
+                cl_lbl,
+                BtnSpec { variant: ActionVariant.Secondary, compact: false, disabled: busy || !ready },
+                pal,
+                GuiMsg.InspectorVolumeCloneSubmit,
+                mut cursor,
+            )
+        }
+        v.row("exp_r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            let exp_lbl = if busy { l10n.t(loc, "gui.action_exporting") } else { l10n.t(loc, "gui.action_export_volume_targz") }
+            draw_icon_action_btn(
+                mut v,
+                "exp_vol",
+                "square.and.arrow.up",
+                exp_lbl,
+                BtnSpec { variant: ActionVariant.Primary, compact: false, disabled: busy || !ready },
+                pal,
+                GuiMsg.RequestExportVolumeTar { name: vol.name.clone() },
+                mut cursor,
+            )
+        }
+    }
+
+    if !vol.options.is_empty() {
+        draw_inspector_kv_table_card(
+            mut v,
+            "sec_opt",
+            l10n.t(loc, "gui.inspector_sec_options"),
+            l10n.t(loc, "gui.inspector_value_none"),
+            vol.options.view_of(),
+            pal,
+            mode,
+            loc,
+            l10n,
+            mut cursor,
+        )
+    }
+    draw_inspector_kv_table_card(
+        mut v,
+        "sec_lbl",
+        l10n.t(loc, "gui.inspector_sec_labels"),
+        l10n.t(loc, "gui.inspector_empty_labels"),
+        vol.labels.view_of(),
+        pal,
+        mode,
+        loc,
+        l10n,
+        mut cursor,
+    )
+}

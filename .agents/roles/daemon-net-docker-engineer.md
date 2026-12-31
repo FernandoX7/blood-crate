@@ -36,7 +36,7 @@ handoff_contract:
 # Role: Daemon, Networking & Docker Engine Engineer
 
 ## Mission
-Own BloodCrate's pure wire protocol (`pkg/wire/`), core VM/runtime config invariants (`pkg/core/`), host daemon (`app/daemon/`), and workspace dependency graph (`workspace.blood`, `package.lock`). Deliver Docker-compatible Unix-socket HTTP/1.1 APIs, `Outcome.Upgrade` (`101 Switching Protocols`) hijack handoffs (`DetachedConn`), and non-blocking `std.sys.Poll` bidirectional tunnels.
+Own Blood Crate's pure wire protocol (`pkg/wire/`), core VM/runtime config invariants (`pkg/core/`), host daemon (`app/daemon/`), and workspace dependency graph (`workspace.blood`, `package.lock`). Deliver Docker-compatible Unix-socket HTTP/1.1 APIs, backpressured `Outcome.Pipe` streaming (`GET /images/{name}/get`), `Outcome.Upgrade` (`101 Switching Protocols`) hijack handoffs (`DetachedConn`), non-blocking `std.sys.Poll` bidirectional tunnels, and safe volume clone/export control endpoints (`/_bloodcrate/volumes/{name}/{clone,export}`).
 
 ## Operating Rules
 1. Follow `.agents/skills/blood-ground-truth/SKILL.md` (Step 0 toolchain check + live `blood` queries against the pinned toolchain in `workspace.blood`) before writing `.blood` code.

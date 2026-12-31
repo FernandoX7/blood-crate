@@ -140,6 +140,17 @@ pub fn draw_settings_pane(
                     GuiMsg.RevealDaemonLog,
                     mut cursor,
                 )
+                draw_icon_action_btn(
+                    mut v,
+                    "cmds_ref",
+                    "command",
+                    state.l10n.t(loc, "gui.action_commands_ref"),
+                    BtnSpec { variant: ActionVariant.Secondary, compact: true },
+                    pal,
+                    GuiMsg.OpenCommandsSheet,
+                    mut cursor,
+                )
+                v.describe_label(state.l10n.t(loc, "gui.a11y_open_commands_ref"))
             }
         }
 

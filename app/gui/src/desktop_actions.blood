@@ -5,6 +5,8 @@ namespace bloodcrate_gui
 pub enum DesktopOp {
     RevealFile { path: str, fallback_dir: str },
     SaveLogs { default_name: str, content: str },
+    ChooseImageExportPath { image_id: str, label: str },
+    ChooseVolumeExportPath { volume_name: str },
     OpenUrl { url: str },
     Notify { title: str, body: str, identifier: str },
 }
@@ -52,7 +54,7 @@ pub fn is_safe_terminal_url(url: str) -> bool {
     }
 }
 
-pub fn sanitize_export_filename(raw: str) -> str {
+pub fn sanitize_export_filename_with_ext(raw: str, fallback_stem: str, ext: str) -> str {
     let out = std.bytes.Bytes.new()
     let bs: [u8] = raw
     for i in 0u64..bs.len() {
@@ -72,11 +74,15 @@ pub fn sanitize_export_filename(raw: str) -> str {
     }
     let stem = ((try std.bytes.Bytes.into_str(move out)).ok() ?? "").trim()
     let clean = if stem.is_empty() || stem == "." || stem == ".." {
-        "container"
+        fallback_stem
     } else {
         stem
     }
-    "$clean.log"
+    "$clean.$ext"
+}
+
+pub fn sanitize_export_filename(raw: str) -> str {
+    sanitize_export_filename_with_ext(raw, "container", "log")
 }
 
 pub fn resolve_machine_disk_path(data_root: str, machine_name: str) -> str {
@@ -163,8 +169,41 @@ priv fn exec_save_logs_op(
     }
 }
 
-/// Executes queued native macOS desktop operations (Finder reveal, Save Logs dialog,
-/// safe OSC 8 URL opening, and hidden-window completion notifications) through `ui.desktop.Host`.
+priv fn exec_choose_export_path(
+    mut s: AppState,
+    title_key: str,
+    prompt_key: str,
+    default_name: str,
+    exts: Vec<str>,
+) -> Option<str> needs { ui.desktop.Host } {
+    let loc = s.locale
+    let opts = ui.desktop.SaveFileOptions {
+        title: Option<str>.Some(s.l10n.t(loc, title_key)),
+        prompt: Option<str>.Some(s.l10n.t(loc, prompt_key)),
+        directory: Option<str>.None,
+        default_name: Option<str>.Some(default_name.clone()),
+        allowed_extensions: exts.clone(),
+    }
+    let chosen = try {
+        Result<Option<str>, str>.Ok(ui.desktop.save_file(opts)?)
+    } catch {
+        ui.desktop.Error.Unsupported => Result<Option<str>, str>.Err("unsupported"),
+        ui.desktop.Error.InvalidUrl { message } => Result<Option<str>, str>.Err(message),
+        ui.desktop.Error.InvalidInput { message } => Result<Option<str>, str>.Err(message),
+        ui.desktop.Error.Failed { message } => Result<Option<str>, str>.Err(message),
+    }
+    match move chosen {
+        .Ok(opt) => move opt,
+        .Err(err) => {
+            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", err)
+            set_toast(mut s, true, msg)
+            Option<str>.None
+        },
+    }
+}
+
+/// Executes queued native macOS desktop operations (Finder reveal, Save dialogs,
+/// safe OSC 8 URL opening, and hidden-window notifications), queueing follow-up `BackendCmd`s on `s`.
 pub fn flush_desktop_ops(mut s: AppState) needs { ui.desktop.Host, std.sys.Fs } {
     if s.pending_desktop_ops.is_empty() {
         return
@@ -185,6 +224,22 @@ pub fn flush_desktop_ops(mut s: AppState) needs { ui.desktop.Host, std.sys.Fs } 
             },
             .SaveLogs { default_name, content } => {
                 exec_save_logs_op(mut s, default_name, content)
+            },
+            .ChooseImageExportPath { image_id, label } => {
+                let def_name = sanitize_export_filename_with_ext(label, "image", "tar")
+                if exec_choose_export_path(mut s, "gui.save_image_tar_title", "gui.save_image_tar_prompt", def_name, ["tar"]) is .Some(dest) {
+                    s.inspector.busy_action = true
+                    set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_image"))
+                    s.pending_backend_cmds.push(BackendCmd.ExportImageTar { image_id, label, dest_path: dest })
+                }
+            },
+            .ChooseVolumeExportPath { volume_name } => {
+                let def_name = sanitize_export_filename_with_ext(volume_name, "volume", "tar.gz")
+                if exec_choose_export_path(mut s, "gui.save_volume_targz_title", "gui.save_volume_targz_prompt", def_name, ["gz", "tgz"]) is .Some(dest) {
+                    s.inspector.busy_action = true
+                    set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_volume"))
+                    s.pending_backend_cmds.push(BackendCmd.VolumeExportTarGz { name: volume_name, dest_path: dest })
+                }
             },
             .OpenUrl { url } => {
                 if !is_safe_terminal_url(url) {

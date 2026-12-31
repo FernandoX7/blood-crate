@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub fn find_image_display_label(s: AppState, img_id: str) -> str {
+    for i in 0u64..s.snap.images.len() {
+        if s.snap.images[i].id == img_id {
+            return "${s.snap.images[i].repo}:${s.snap.images[i].tag}"
+        }
+    }
+    short_hex_id(img_id)
+}
+
+pub fn close_inspector_state(mut s: AppState) {
+    if !s.inspector.open {
+        return
+    }
+    s.inspector.open = false
+    s.inspector.kind = InspectorKind.None
+    s.inspector.target_id = ""
+    s.inspector.target_title = ""
+    s.inspector.request_id = s.inspector.request_id + 1u64
+    s.inspector.vol_clone_input = ""
+    s.inspector.payload = InspectorPayload.Loading
+    sync_terminal_focus(mut s)
+}
+
+priv fn prepare_inspector_open(
+    mut s: AppState,
+    kind: InspectorKind,
+    target_id: str,
+    target_title: str,
+    mut cmds: ui.Cmds<GuiMsg>,
+) -> u64 {
+    s.lang_menu_open = false
+    s.commands_sheet_open = false
+    clear_splitter_interaction(mut s)
+    close_context_menu(mut s.ctx_menu)
+    tooltip_reset(mut s.tooltip)
+    let req_id = s.inspector.request_id + 1u64
+    s.inspector.open = true
+    s.inspector.kind = kind
+    s.inspector.target_id = target_id.clone()
+    s.inspector.target_title = target_title.clone()
+    s.inspector.request_id = req_id
+    s.inspector.vol_clone_input = ""
+    s.inspector.payload = InspectorPayload.Loading
+    sync_terminal_focus(mut s)
+    cmds.focus(inspector_close_btn_id())
+    req_id
+}
+
+priv fn toggle_env_reveal_at(mut env: Vec<InspectorEnvVar>, idx: u64) {
+    if idx < env.len() && env[idx].sensitive {
+        env[idx].revealed = !env[idx].revealed
+    }
+}
+
+pub fn update_inspector_and_commands(
+    mut s: AppState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    mut out_cmds: Vec<BackendCmd>,
+) {
+    match move msg {
+        .SelectImage(id) => s.selected_image_id = id,
+        .SelectVolume(name) => s.selected_volume_name = name,
+        .OpenContainerInspector(id) => {
+            if id.is_empty() { return }
+            s.selected_container_id = id.clone()
+            let title = find_container_name(s, id)
+            let req_id = prepare_inspector_open(mut s, InspectorKind.Container, id.clone(), title, mut cmds)
+            out_cmds.push(BackendCmd.InspectContainer {
+                request_id: req_id,
+                id,
+                domain: s.snap.telemetry.dns_domain.clone(),
+            })
+        },
+        .OpenImageInspector(id) => {
+            if id.is_empty() { return }
+            s.selected_image_id = id.clone()
+            let title = find_image_display_label(s, id)
+            let req_id = prepare_inspector_open(mut s, InspectorKind.Image, id.clone(), title, mut cmds)
+            out_cmds.push(BackendCmd.InspectImage { request_id: req_id, id })
+        },
+        .OpenVolumeInspector(name) => {
+            if name.is_empty() { return }
+            s.selected_volume_name = name.clone()
+            let req_id = prepare_inspector_open(mut s, InspectorKind.Volume, name.clone(), name.clone(), mut cmds)
+            out_cmds.push(BackendCmd.InspectVolume { request_id: req_id, name })
+        },
+        .InspectSelectedResource => {
+            if s.confirm_delete is .Some(_) || s.pending_paste_guard is .Some(_) || s.commands_sheet_open {
+                return
+            }
+            if s.tab == GuiTab.Containers && !s.selected_container_id.is_empty() {
+                update_inspector_and_commands(mut s, GuiMsg.OpenContainerInspector(s.selected_container_id.clone()), mut cmds, mut out_cmds)
+            } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 1u64 && !s.selected_image_id.is_empty() {
+                update_inspector_and_commands(mut s, GuiMsg.OpenImageInspector(s.selected_image_id.clone()), mut cmds, mut out_cmds)
+            } else if s.tab == GuiTab.Storage && s.storage_sub_tab == 2u64 && !s.selected_volume_name.is_empty() {
+                update_inspector_and_commands(mut s, GuiMsg.OpenVolumeInspector(s.selected_volume_name.clone()), mut cmds, mut out_cmds)
+            }
+        },
+        .RefreshInspector => {
+            if !s.inspector.open || s.inspector.target_id.is_empty() { return }
+            let req_id = s.inspector.request_id + 1u64
+            s.inspector.request_id = req_id
+            s.inspector.payload = InspectorPayload.Loading
+            match s.inspector.kind {
+                .Container => out_cmds.push(BackendCmd.InspectContainer {
+                    request_id: req_id,
+                    id: s.inspector.target_id.clone(),
+                    domain: s.snap.telemetry.dns_domain.clone(),
+                }),
+                .Image => out_cmds.push(BackendCmd.InspectImage {
+                    request_id: req_id,
+                    id: s.inspector.target_id.clone(),
+                }),
+                .Volume => out_cmds.push(BackendCmd.InspectVolume {
+                    request_id: req_id,
+                    name: s.inspector.target_id.clone(),
+                }),
+                .None => (),
+            }
+        },
+        .CloseInspector => close_inspector_state(mut s),
+        .ToggleInspectorEnvReveal(idx) => {
+            let prev = std.mem.replace<InspectorPayload>(mut s.inspector.payload, InspectorPayload.Loading)
+            s.inspector.payload = match move prev {
+                .Container(c) => {
+                    toggle_env_reveal_at(mut c.env, idx)
+                    InspectorPayload.Container(move c)
+                },
+                .Image(img) => {
+                    toggle_env_reveal_at(mut img.env, idx)
+                    InspectorPayload.Image(move img)
+                },
+                other => move other,
+            }
+        },
+        .RequestExportImageTar { id, label } => {
+            if id.is_empty() || s.inspector.busy_action { return }
+            let clean_lbl = if label.is_empty() { find_image_display_label(s, id) } else { label }
+            s.pending_desktop_ops.push(DesktopOp.ChooseImageExportPath { image_id: id, label: clean_lbl })
+        },
+        .RequestExportVolumeTar { name } => {
+            if name.is_empty() || s.inspector.busy_action { return }
+            s.pending_desktop_ops.push(DesktopOp.ChooseVolumeExportPath { volume_name: name })
+        },
+        .InspectorVolumeCloneInput(txt) => s.inspector.vol_clone_input = txt,
+        .InspectorVolumeCloneSubmit => {
+            if !s.inspector.open || s.inspector.kind != InspectorKind.Volume || s.inspector.target_id.is_empty() || s.inspector.busy_action {
+                return
+            }
+            let target = s.inspector.vol_clone_input.trim()
+            if target.is_empty() {
+                let toast = s.l10n.t(s.locale, "gui.toast_name_required")
+                set_toast(mut s, true, toast)
+                return
+            }
+            s.inspector.vol_clone_input = ""
+            s.inspector.busy_action = true
+            out_cmds.push(BackendCmd.VolumeClone {
+                source: s.inspector.target_id.clone(),
+                target,
+            })
+        },
+        .OpenCommandsSheet => {
+            if s.confirm_delete is .Some(_) || s.pending_paste_guard is .Some(_) {
+                return
+            }
+            s.lang_menu_open = false
+            clear_splitter_interaction(mut s)
+            close_context_menu(mut s.ctx_menu)
+            tooltip_reset(mut s.tooltip)
+            s.commands_sheet_open = true
+            sync_terminal_focus(mut s)
+            cmds.focus(commands_sheet_close_btn_id())
+        },
+        .CloseCommandsSheet => {
+            if s.commands_sheet_open {
+                s.commands_sheet_open = false
+                sync_terminal_focus(mut s)
+            }
+        },
+        .ToggleCommandsSheet => {
+            if s.commands_sheet_open {
+                update_inspector_and_commands(mut s, GuiMsg.CloseCommandsSheet, mut cmds, mut out_cmds)
+            } else {
+                update_inspector_and_commands(mut s, GuiMsg.OpenCommandsSheet, mut cmds, mut out_cmds)
+            }
+        },
+        _ => (),
+    }
+}

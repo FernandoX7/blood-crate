@@ -8,6 +8,7 @@ pub struct BackendConfig {
     pub docker_sock: str,
     pub daemon_log: str,
     pub home_dir: str,
+    pub tmpdir_dir: str = "",
     pub ssh_auth_sock: str,
     pub is_default_root: bool,
     pub wake_write_fd: i32,
@@ -159,6 +160,15 @@ pub fn run_daemon_worker(
                     force_assets = true
                 },
                 .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
+                .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
+                .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
+                .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
+                .ExportImageTar { image_id, label, dest_path } => exec_export_image_tar(cfg, image_id, label, dest_path, ev_sink, stop_flag),
+                .VolumeClone { source, target } => if exec_volume_clone_cmd(cfg, source, target, ev_sink) {
+                    pending_refresh = true
+                    force_assets = true
+                },
+                .VolumeExportTarGz { name, dest_path } => exec_volume_export_cmd(cfg, name, dest_path, ev_sink),
                 other => {
                     if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
                         pending_refresh = true
@@ -190,6 +200,15 @@ pub fn run_daemon_worker(
                         force_assets = true
                     },
                     .LogsStart { .. } | .LogsStop | .TermOpen { .. } | .TermInput { .. } | .TermResize { .. } | .TermClose => (),
+                    .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
+                    .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
+                    .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
+                    .ExportImageTar { image_id, label, dest_path } => exec_export_image_tar(cfg, image_id, label, dest_path, ev_sink, stop_flag),
+                    .VolumeClone { source, target } => if exec_volume_clone_cmd(cfg, source, target, ev_sink) {
+                        pending_refresh = true
+                        force_assets = true
+                    },
+                    .VolumeExportTarGz { name, dest_path } => exec_volume_export_cmd(cfg, name, dest_path, ev_sink),
                     other => {
                         if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
                             pending_refresh = true

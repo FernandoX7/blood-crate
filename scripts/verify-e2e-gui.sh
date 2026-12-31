@@ -37,8 +37,10 @@ echo "==> [E2E-GUI 2/4] Verifying live Metal desktop window + menu bar smoke (en
 if [ ! -x "$GUI_BIN" ]; then
   blood build --release --opt 3 --lto thin bloodcrate_gui.main -o "$GUI_BIN"
 fi
-LANG=en_US.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Apple Silicon Linux & Containers"
-LANG=es_MX.UTF-8 "$GUI_BIN" --help | grep -q "Blood Crate - Linux y contenedores en Apple Silicon"
+HELP_EN="$(LANG=en_US.UTF-8 "$GUI_BIN" --help)"
+HELP_ES="$(LANG=es_MX.UTF-8 "$GUI_BIN" --help)"
+[[ "$HELP_EN" == *"Blood Crate - Apple Silicon Linux & Containers"* ]]
+[[ "$HELP_ES" == *"Blood Crate - Linux y contenedores en Apple Silicon"* ]]
 LANG=en_US.UTF-8 "$GUI_BIN" --theme dark --smoke-ms 700
 LANG=es_MX.UTF-8 "$GUI_BIN" --theme light --smoke-ms 700
 echo "    live Metal window + NSStatusItem menu bar smoke passed (en/Dark and es/Light)"
@@ -144,10 +146,72 @@ try:
             break
     s.close()
     assert b"GUI_EXEC_OUT_OK" in out, repr(bytes(out))
+
+    # Verify Phase 13 on-demand inspect, streaming image .tar export, and volume clone/export routes.
+    st_ci, d_ci = unix_req(sock, "GET", f"/containers/{cid}/json")
+    assert st_ci == 200 and d_ci.get("Id") == cid and d_ci.get("State", {}).get("Running") is True, (st_ci, d_ci)
+    st_ii, d_ii = unix_req(sock, "GET", "/images/alpine:latest/json")
+    assert st_ii == 200 and str(d_ii.get("Id", "")).startswith("sha256:") and int(d_ii.get("Size", 0)) > 0, (st_ii, d_ii)
+
+    import io, os, shutil, tarfile, tempfile
+    s_tar = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_tar.settimeout(30.0)
+    s_tar.connect(sock)
+    s_tar.sendall(b"GET /images/alpine:latest/get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    raw_tar = bytearray()
+    while True:
+        chunk = s_tar.recv(65536)
+        if not chunk:
+            break
+        raw_tar.extend(chunk)
+    s_tar.close()
+    th, tp = bytes(raw_tar).split(b"\r\n\r\n", 1)
+    assert int(th.split(b" ", 2)[1]) == 200, th[:120]
+    if b"transfer-encoding: chunked" in th.lower():
+        dec = bytearray()
+        idx = 0
+        while idx < len(tp):
+            nl = tp.find(b"\r\n", idx)
+            sz = int(tp[idx:nl].split(b";", 1)[0].strip(), 16)
+            idx = nl + 2
+            if sz == 0:
+                break
+            dec.extend(tp[idx:idx + sz])
+            idx += sz + 2
+        tp = bytes(dec)
+    with tarfile.open(fileobj=io.BytesIO(tp), mode="r:") as tf:
+        assert "manifest.json" in tf.getnames(), tf.getnames()[:10]
+
+    vol_src, vol_dst = "bc-e2e-p13-src", "bc-e2e-p13-clone"
+    unix_req(sock, "DELETE", f"/volumes/{vol_dst}?force=1")
+    unix_req(sock, "DELETE", f"/volumes/{vol_src}?force=1")
+    tmp_exp = tempfile.mkdtemp(prefix="bc-e2e-vol-", dir="/tmp")
+    try:
+        st_vc, _ = unix_req(sock, "POST", "/volumes/create", json.dumps({"Name": vol_src, "Labels": {"phase": "13"}}).encode())
+        assert st_vc in (200, 201), st_vc
+        st_vi, d_vi = unix_req(sock, "GET", f"/volumes/{vol_src}")
+        assert st_vi == 200 and d_vi.get("Name") == vol_src and d_vi.get("Labels", {}).get("phase") == "13", (st_vi, d_vi)
+        st_cl, d_cl = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": vol_dst}).encode())
+        assert st_cl == 200 and d_cl.get("ok") is True and d_cl.get("target") == vol_dst, (st_cl, d_cl)
+        st_cl409, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": vol_dst}).encode())
+        assert st_cl409 == 409, st_cl409
+        st_cl400, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": "../bad"}).encode())
+        assert st_cl400 == 400, st_cl400
+        out_gz = os.path.join(tmp_exp, "vol.tar.gz")
+        st_ex, d_ex = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/export", json.dumps({"output": out_gz}).encode())
+        assert st_ex == 200 and d_ex.get("ok") is True and os.path.isfile(out_gz), (st_ex, d_ex)
+        with tarfile.open(out_gz, "r:gz") as tf:
+            _ = tf.getnames()
+        st_ex400, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/export", json.dumps({"output": "rel.tar.gz"}).encode())
+        assert st_ex400 == 400, st_ex400
+    finally:
+        unix_req(sock, "DELETE", f"/volumes/{vol_dst}?force=1")
+        unix_req(sock, "DELETE", f"/volumes/{vol_src}?force=1")
+        shutil.rmtree(tmp_exp, ignore_errors=True)
 finally:
     unix_req(sock, "DELETE", f"/containers/{cid}?force=1")
 PY
-echo "    live toggles, 400 validation, Rosetta persistence, and container exec 101 PTY + resize verified"
+echo "    live toggles, 400 validation, Rosetta persistence, exec 101 PTY, and Phase 13 inspect/export/clone verified"
 
 echo "==> [E2E-GUI 4/4] Verifying --no-clipboard boot + isolated guest-to-host clipboard round-trip"
 CACHE_ROOT="${BLOODCRATE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcrate}"
@@ -161,7 +225,8 @@ CLIP_DAEMON_PID=$!
 READY=0
 for _ in $(seq 1 120); do
   if [ -S "$TMP_CLIP_DIR/rt/run/docker.sock" ]; then
-    if "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" 2>/dev/null | grep -q "ready"; then
+    CLIP_READY_OUT="$("$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" 2>/dev/null || true)"
+    if [[ "$CLIP_READY_OUT" == *"ready"* ]]; then
       READY=1
       break
     fi
@@ -175,7 +240,8 @@ if [ "$READY" != "1" ]; then
 fi
 
 # Verify --no-clipboard starts disabled in bcrate status and blocks CLIP_GET until re-enabled.
-LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" | grep -q "Clipboard bridge: disabled"
+CLIP_ST_DIS="$(LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt")"
+[[ "$CLIP_ST_DIS" == *"Clipboard bridge: disabled"* ]]
 python3 - "$TMP_CLIP_DIR/rt/run/docker.sock" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -189,7 +255,8 @@ resp = s.recv(4096)
 s.close()
 assert b"200 OK" in resp and b'"clipboard_enabled":true' in resp, resp
 PY
-LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt" | grep -q "Clipboard bridge: enabled"
+CLIP_ST_EN="$(LANG=en_US.UTF-8 "$BCRATE" status --data-dir "$TMP_CLIP_DIR/rt")"
+[[ "$CLIP_ST_EN" == *"Clipboard bridge: enabled"* ]]
 
 "$BCRATE" machine create clipvm --distro alpine --data-dir "$TMP_CLIP_DIR/rt" >/dev/null
 "$BCRATE" machine start clipvm --data-dir "$TMP_CLIP_DIR/rt" >/dev/null

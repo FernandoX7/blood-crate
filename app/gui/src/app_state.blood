@@ -45,6 +45,10 @@ pub struct AppState {
     pub image_search: str = "",
     pub volume_search: str = "",
     pub selected_machine_name: str = "",
+    pub selected_image_id: str = "",
+    pub selected_volume_name: str = "",
+    pub inspector: InspectorState = InspectorState {},
+    pub commands_sheet_open: bool = false,
     pub detail_mode: ContainerDetailMode = ContainerDetailMode.None,
     pub detail_custom_h: f32 = TOK_SPACE_NONE,
     pub detail_expanded: bool = false,
@@ -57,6 +61,7 @@ pub struct AppState {
     pub confirm_delete: Option<ConfirmDeleteTarget> = Option<ConfirmDeleteTarget>.None,
     pub pending_paste_guard: Option<PendingPasteGuard> = Option<PendingPasteGuard>.None,
     pub pending_desktop_ops: Vec<DesktopOp> = [],
+    pub pending_backend_cmds: Vec<BackendCmd> = [],
     pub log_stream_id: u64 = 0u64,
     pub term_session_id: u64 = 0u64,
     pub logs: LogViewerState = LogViewerState {},
@@ -192,6 +197,11 @@ priv fn classify_msg_domain(msg: GuiMsg) -> u8 {
         | .TermPointerDown { .. } | .TermPointerMove { .. } | .TermPointerUp { .. }
         | .TermPointerCancel | .TermMouseWheel { .. } | .TermFocusChanged(_) | .TermBellClear
         | .CancelPasteGuard | .ConfirmPasteGuard => 2u8,
+        .SelectImage(_) | .SelectVolume(_) | .OpenContainerInspector(_) | .OpenImageInspector(_)
+        | .OpenVolumeInspector(_) | .InspectSelectedResource | .RefreshInspector | .CloseInspector
+        | .ToggleInspectorEnvReveal(_) | .RequestExportImageTar { .. } | .RequestExportVolumeTar { .. }
+        | .InspectorVolumeCloneInput(_) | .InspectorVolumeCloneSubmit | .OpenCommandsSheet
+        | .CloseCommandsSheet | .ToggleCommandsSheet => 4u8,
         _ => 3u8,
     }
 }
@@ -212,6 +222,8 @@ pub fn update_app(
         update_machines(mut s, move msg, mut cmds, mut out_cmds)
     } else if domain == 2u8 {
         update_terminal_and_detail(mut s, move msg, mut cmds, mut out_cmds)
+    } else if domain == 4u8 {
+        update_inspector_and_commands(mut s, move msg, mut cmds, mut out_cmds)
     } else {
         update_settings_and_overlays(mut s, move msg, mut cmds, mut out_cmds)
     }

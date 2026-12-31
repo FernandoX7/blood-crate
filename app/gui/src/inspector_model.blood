@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+pub const ENV_MASK_BULLETS: str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+priv const MAX_TIMESTAMP_UNIX_S: u64 = 4102444800u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InspectorKind {
+    None,
+    Container,
+    Image,
+    Volume,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InspectorKv {
+    pub key: str = "",
+    pub value: str = "",
+}
+
+@derive(std.Eq)
+pub struct InspectorEnvVar {
+    pub key: str = "",
+    pub value: str = "",
+    pub sensitive: bool = false,
+    pub revealed: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct InspectorPortMapping {
+    pub container_port: str = "",
+    pub host_binding: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct InspectorMount {
+    pub kind: str = "",
+    pub source: str = "",
+    pub host_path: str = "",
+    pub destination: str = "",
+    pub mode: str = "",
+    pub rw: bool = true,
+}
+
+@derive(std.Eq)
+pub struct ContainerInspectData {
+    pub id: str = "",
+    pub name: str = "",
+    pub state_status: str = "",
+    pub running: bool = false,
+    pub exit_code: i64 = 0i64,
+    pub image: str = "",
+    pub image_id: str = "",
+    pub platform: str = "",
+    pub created_raw: str = "",
+    pub created_unix: u64 = 0u64,
+    pub restart_policy: str = "",
+    pub restart_max_retry: u64 = 0u64,
+    pub ip_address: str = "",
+    pub dns_host: str = "",
+    pub ports: Vec<InspectorPortMapping> = [],
+    pub mounts: Vec<InspectorMount> = [],
+    pub env: Vec<InspectorEnvVar> = [],
+    pub labels: Vec<InspectorKv> = [],
+}
+
+@derive(std.Eq)
+pub struct ImageInspectData {
+    pub id: str = "",
+    pub repo_tags: Vec<str> = [],
+    pub repo_digests: Vec<str> = [],
+    pub created_raw: str = "",
+    pub created_unix: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+    pub os: str = "",
+    pub arch: str = "",
+    pub variant: str = "",
+    pub user: str = "",
+    pub working_dir: str = "",
+    pub entrypoint: str = "",
+    pub cmd: str = "",
+    pub env: Vec<InspectorEnvVar> = [],
+    pub labels: Vec<InspectorKv> = [],
+}
+
+@derive(std.Eq)
+pub struct VolumeInspectData {
+    pub name: str = "",
+    pub driver: str = "local",
+    pub scope: str = "",
+    pub created_raw: str = "",
+    pub created_unix: u64 = 0u64,
+    pub mountpoint: str = "",
+    pub size_bytes: Option<u64> = Option<u64>.None,
+    pub ref_count: Option<i64> = Option<i64>.None,
+    pub options: Vec<InspectorKv> = [],
+    pub labels: Vec<InspectorKv> = [],
+}
+
+@derive(std.Eq)
+pub enum InspectorPayload {
+    Loading,
+    Error { detail: str },
+    Container(ContainerInspectData),
+    Image(ImageInspectData),
+    Volume(VolumeInspectData),
+}
+
+pub struct InspectorState {
+    pub open: bool = false,
+    pub kind: InspectorKind = InspectorKind.None,
+    pub target_id: str = "",
+    pub target_title: str = "",
+    pub request_id: u64 = 0u64,
+    pub busy_action: bool = false,
+    pub vol_clone_input: str = "",
+    pub payload: InspectorPayload = InspectorPayload.Loading,
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_contains_ci(haystack: str, needle_upper: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle_upper.len()
+    if nlen == 0u64 || nlen > hlen {
+        return false
+    }
+    let last = hlen - nlen
+    for i in 0u64..(last + 1u64) {
+        let matched = for j in 0u64..nlen {
+            if ascii_upper_byte(haystack.byte(i + j)) != needle_upper.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true when an environment variable key matches any sensitive credential keyword.
+pub fn is_sensitive_env_key(key: str) -> bool {
+    ascii_contains_ci(key, "PASSWORD")
+        || ascii_contains_ci(key, "SECRET")
+        || ascii_contains_ci(key, "TOKEN")
+        || ascii_contains_ci(key, "KEY")
+        || ascii_contains_ci(key, "AUTH")
+        || ascii_contains_ci(key, "CREDENTIAL")
+        || ascii_contains_ci(key, "PRIVATE")
+        || ascii_contains_ci(key, "PASS")
+        || ascii_contains_ci(key, "COOKIE")
+        || ascii_contains_ci(key, "BEARER")
+}
+
+/// Splits a Docker `"KEY=VALUE"` env string into a structured `InspectorEnvVar` (masked if sensitive).
+pub fn split_env_entry(raw: str) -> InspectorEnvVar {
+    let eq_opt = try { Option<u64>.Some(raw.find("=")?) } catch { std.NotFound => Option<u64>.None }
+    let (key, value): (str, str) = match eq_opt {
+        .Some(pos) => (raw[0u64..pos].clone(), raw[(pos + 1u64)..raw.len()].clone()),
+        .None => (raw.clone(), ""),
+    }
+    let sensitive = is_sensitive_env_key(key)
+    InspectorEnvVar { key, value, sensitive, revealed: false }
+}
+
+/// Formats an environment variable value for display, masking hidden secrets and escaping terminal hazards.
+pub fn display_env_value(ev: InspectorEnvVar) -> str {
+    if ev.sensitive && !ev.revealed {
+        return ENV_MASK_BULLETS
+    }
+    std.text.escape_term_hazards(ev.value)
+}
+
+priv fn str_less_bytes(a: str, b: str) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let lim = if al < bl { al } else { bl }
+    for i in 0u64..lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    al < bl
+}
+
+/// Lexicographically sorts key-value metadata rows by key for stable inspector rendering.
+pub fn sort_kv_lex(mut items: Vec<InspectorKv>) {
+    let n = items.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && str_less_bytes(items[j].key, items[j - 1u64].key) {
+            let tmp = items[j - 1u64].clone()
+            items[j - 1u64] = items[j].clone()
+            items[j] = move tmp
+            j = j - 1u64
+        }
+    }
+}
+
+pub fn format_exact_timestamp_utc(created_unix: u64, created_raw: str) -> str {
+    if created_unix > 0u64 && created_unix <= MAX_TIMESTAMP_UNIX_S {
+        let ts = std.time.Timestamp { ns: (created_unix * 1000000000u64).to_i64() }
+        let dt = std.time.utc(ts)
+        return std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S UTC")
+    }
+    std.text.escape_term_hazards(created_raw.trim())
+}
+
+pub fn format_image_platform(os: str, arch: str, variant: str) -> str {
+    let o = os.trim()
+    let a = normalize_image_arch(arch)
+    let eff_a = if a.is_empty() { arch.trim() } else { a }
+    let v = variant.trim()
+    if o.is_empty() && eff_a.is_empty() {
+        return ""
+    }
+    if o.is_empty() {
+        return eff_a
+    }
+    if eff_a.is_empty() {
+        return o
+    }
+    if v.is_empty() { "$o/$eff_a" } else { "$o/$eff_a/$v" }
+}
+
+pub fn parent_dir_of_posix(path: str) -> str {
+    if path.len() <= 1u64 {
+        return ""
+    }
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end <= 1u64 {
+        return "/"
+    }
+    let slash = end - 1u64
+    while slash > 0u64 && path.byte(slash) != 47u8 {
+        slash = slash - 1u64
+    }
+    if slash == 0u64 { "/" } else { path[0u64..slash].clone() }
+}

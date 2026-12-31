@@ -45,7 +45,9 @@ pub fn build_catalog() -> i18n.Catalog {
     let es = es_locale()
     let cat = (try i18n.Catalog.from_json(en, en, CATALOG_EN_JSON)).ok() ?? i18n.Catalog.new(en)
     let _ = try {
+        cat.merge_json(en, CATALOG_EN_PHASE13_JSON)?
         cat.merge_json(es, CATALOG_ES_JSON)?
+        cat.merge_json(es, CATALOG_ES_PHASE13_JSON)?
         true
     } catch {
         i18n.Error.InvalidLocale { .. }

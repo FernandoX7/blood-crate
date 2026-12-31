@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+/// Stable `ui.Id` of the close button inside the right-anchored Resource Inspector drawer.
+pub fn inspector_close_btn_id() -> ui.Id {
+    ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("inspector_layer")
+        .child("insp_align")
+        .child("insp_panel")
+        .child("hdr")
+        .child("hdr_r")
+        .child("close")
+}
+
+pub fn format_created_exact_and_age(
+    now_unix: u64,
+    created_unix: u64,
+    created_raw: str,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    let exact = format_exact_timestamp_utc(created_unix, created_raw)
+    let age = format_relative_age(now_unix, created_unix, loc, l10n)
+    if !exact.is_empty() && !age.is_empty() {
+        "$exact ($age)"
+    } else if !exact.is_empty() {
+        exact
+    } else if !age.is_empty() {
+        age
+    } else {
+        l10n.t(loc, "gui.inspector_value_unavailable")
+    }
+}
+
+priv fn format_restart_policy(
+    policy: str,
+    max_retry: u64,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    let clean = policy.trim()
+    if clean.is_empty() || clean == "no" {
+        l10n.t(loc, "gui.inspector_restart_no")
+    } else if clean == "always" {
+        l10n.t(loc, "gui.inspector_restart_always")
+    } else if clean == "unless-stopped" {
+        l10n.t(loc, "gui.inspector_restart_unless_stopped")
+    } else if clean == "on-failure" {
+        l10n.t1(loc, "gui.inspector_restart_on_failure", "max", "$max_retry")
+    } else {
+        std.text.escape_term_hazards(clean)
+    }
+}
+
+priv fn draw_container_inspector_body(
+    mut v: ui.View<GuiMsg>,
+    c: ContainerInspectData,
+    now_unix: u64,
+    pal: ThemePalette,
+    mode: ThemeMode,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+    mut cursor: HoverCursorSink,
+) {
+    let cst = card_style(mut v, pal, mode, false)
+    let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let k_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption(), text_trim: ui.TextTrim.Cap })
+
+    v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_id",
+            label: l10n.t(loc, "gui.inspector_field_id"),
+            value: c.id.clone(),
+            copy_value: c.id.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        let st_tone = if c.running {
+            StatusTone.Running
+        } else if c.state_status == "restarting" {
+            StatusTone.Starting
+        } else {
+            StatusTone.Stopped
+        }
+        let st_lbl = if c.running {
+            l10n.t(loc, "gui.status_running")
+        } else if c.state_status.is_empty() {
+            l10n.t(loc, "gui.status_stopped")
+        } else {
+            std.text.escape_term_hazards(c.state_status)
+        }
+        let st_sym = if c.running { "checkmark.circle.fill" } else { "pause.circle" }
+        v.row("r_st", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+            v.text_box("k", l10n.t(loc, "gui.inspector_field_state"), ui.Sizing.Fixed { pt: TOK_INSPECTOR_KEY_COL_W }, ui.Sizing.Hug, k_st)
+            draw_status_indicator(mut v, "st_ind", st_sym, st_lbl, st_tone, pal, false)
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_img",
+            label: l10n.t(loc, "gui.inspector_field_image"),
+            value: c.image.clone(),
+            copy_value: c.image.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        if !c.platform.is_empty() {
+            draw_inspector_kv_row(mut v, InspectorMetaRow {
+                key: "r_plat",
+                label: l10n.t(loc, "gui.inspector_field_platform"),
+                value: c.platform.clone(),
+                mono: true,
+            }, pal, loc, l10n, mut cursor)
+        }
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_cre",
+            label: l10n.t(loc, "gui.inspector_field_created"),
+            value: format_created_exact_and_age(now_unix, c.created_unix, c.created_raw, loc, l10n),
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_rst",
+            label: l10n.t(loc, "gui.inspector_field_restart"),
+            value: format_restart_policy(c.restart_policy, c.restart_max_retry, loc, l10n),
+        }, pal, loc, l10n, mut cursor)
+    }
+
+    v.col("sec_net", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
+        v.text("h", l10n.t(loc, "gui.inspector_sec_networking"), head_st)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_ip",
+            label: l10n.t(loc, "gui.inspector_field_ip"),
+            value: c.ip_address.clone(),
+            copy_value: c.ip_address.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_inspector_kv_row(mut v, InspectorMetaRow {
+            key: "r_dns",
+            label: l10n.t(loc, "gui.inspector_field_dns"),
+            value: c.dns_host.clone(),
+            copy_value: c.dns_host.clone(),
+            mono: true,
+        }, pal, loc, l10n, mut cursor)
+        draw_divider(mut v, "pdiv", pal)
+        draw_inspector_ports_list(mut v, c.ports.view_of(), pal, loc, l10n, mut cursor)
+    }
+
+    draw_inspector_mounts_card(mut v, c.mounts.view_of(), pal, mode, loc, l10n, mut cursor)
+    draw_inspector_env_card(mut v, c.env.view_of(), pal, mode, loc, l10n, mut cursor)
+    draw_inspector_kv_table_card(
+        mut v,
+        "sec_lbl",
+        l10n.t(loc, "gui.inspector_sec_labels"),
+        l10n.t(loc, "gui.inspector_empty_labels"),
+        c.labels.view_of(),
+        pal,
+        mode,
+        loc,
+        l10n,
+        mut cursor,
+    )
+}
+
+/// Renders the right-anchored Resource Inspector drawer for Containers, Images, and Volumes.
+pub fn draw_inspector_drawer_overlay(
+    mut v: ui.View<GuiMsg>,
+    state: AppState,
+    pal: ThemePalette,
+    mut cursor: HoverCursorSink,
+) {
+    if !state.inspector.open {
+        return
+    }
+    let loc = state.locale
+    let mode = state.theme
+    let l10n = state.l10n
+    let (hdr_sym, hdr_title): (str, str) = match state.inspector.kind {
+        .Container => ("shippingbox.fill", l10n.t(loc, "gui.inspector_title_container")),
+        .Image => ("square.stack.3d.up", l10n.t(loc, "gui.inspector_title_image")),
+        .Volume => ("externaldrive", l10n.t(loc, "gui.inspector_title_volume")),
+        .None => return,
+    }
+    let sub_title = std.text.escape_term_hazards(state.inspector.target_title)
+    let drawer_w = if state.window_w > TOK_INSPECTOR_DRAWER_W + TOK_SPACE_XXL {
+        TOK_INSPECTOR_DRAWER_W
+    } else if state.window_w > TOK_INSPECTOR_MIN_W + TOK_SPACE_XL {
+        state.window_w - TOK_SPACE_XL
+    } else {
+        TOK_INSPECTOR_MIN_W
+    }
+
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: Option<ui.Color>.Some(pal.bg_modal_scrim) })
+    let clear_modal_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let pass_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: Option<ui.Color>.Some(pal.bg_window),
+        border_w: TOK_BORDER_HAIRLINE,
+        border: Option<ui.Color>.Some(pal.border_default),
+        shadow_blur: TOK_SHADOW_POPOVER_BLUR,
+        shadow_dy: TOK_SHADOW_CARD_DY,
+        shadow_alpha: shadow_popover_alpha_for(mode),
+    })
+    let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
+    let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let scroll_st = scroll_list_style(mut v)
+
+    v.stack("inspector_layer", ui.Box { style: scrim_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+        v.rect("insp_backdrop", ui.Box { style: clear_modal_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move ev| match ev.kind {
+            .Down { .. } => ui.Reply<GuiMsg>.Send(GuiMsg.CloseInspector),
+            _ => ui.Reply<GuiMsg>.Pass,
+        })
+
+        v.row("insp_align", ui.Box { style: pass_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+            v.spacer("left_sp", ui.Sizing.Fill, ui.Sizing.Fill)
+            v.col("insp_panel", ui.Box { style: panel_st, w: ui.Sizing.Fixed { pt: drawer_w }, h: ui.Sizing.Fill, gap: TOK_SPACE_NONE }) { mut v =>
+                v.describe_dialog()
+                v.describe_label(hdr_title)
+                v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CloseInspector)
+
+                v.row("hdr", ui.Box {
+                    w: ui.Sizing.Fill,
+                    h: ui.Sizing.Hug,
+                    pad: ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_MD),
+                    gap: TOK_SPACE_MD,
+                    align: ui.Align.Center,
+                    justify: ui.Justify.SpaceBetween,
+                }) { mut v =>
+                    v.row("hdr_l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                        draw_leading_status_badge(mut v, "badge", hdr_sym, StatusTone.Info, pal)
+                        v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
+                            v.text("ttl", hdr_title, title_st)
+                            if !sub_title.is_empty() {
+                                v.text("sub", sub_title, sub_st)
+                            }
+                        }
+                    }
+                    v.row("hdr_r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                        draw_square_icon_btn(
+                            mut v,
+                            "ref",
+                            IconBtnSpec {
+                                symbol: "arrow.clockwise",
+                                a11y: l10n.t(loc, "gui.a11y_inspector_refresh"),
+                                tooltip: l10n.t(loc, "gui.tip_inspector_refresh"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.RefreshInspector,
+                            mut cursor,
+                        )
+                        draw_square_icon_btn(
+                            mut v,
+                            "close",
+                            IconBtnSpec {
+                                symbol: "xmark",
+                                a11y: l10n.t(loc, "gui.a11y_inspector_close"),
+                                tooltip: l10n.t(loc, "gui.tip_inspector_close"),
+                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                            },
+                            pal,
+                            GuiMsg.CloseInspector,
+                            mut cursor,
+                        )
+                    }
+                }
+                draw_divider(mut v, "hdiv", pal)
+
+                let body_pad = ui.Insets.xy(TOK_SPACE_WORKSPACE_X, TOK_SPACE_LG)
+                v.scroll("body", ui.Box { style: scroll_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill, pad: body_pad, gap: TOK_SPACE_MD }) { mut v =>
+                    match state.inspector.payload {
+                        .Loading => draw_empty_card(
+                            mut v,
+                            "loading",
+                            EmptyCardSpec { symbol: "hourglass", title: l10n.t(loc, "gui.inspector_loading"), detail: "" },
+                            pal,
+                            mode,
+                        ),
+                        .Error { detail } => draw_info_banner(
+                            mut v,
+                            "err",
+                            l10n.t(loc, "gui.inspector_error_title"),
+                            std.text.escape_term_hazards(detail),
+                            StatusTone.Danger,
+                            pal,
+                        ),
+                        .Container(c) => draw_container_inspector_body(mut v, c, state.snap.fetched_unix, pal, mode, loc, l10n, mut cursor),
+                        .Image(img) => draw_image_inspector_body(mut v, img, state, pal, mut cursor),
+                        .Volume(vol) => draw_volume_inspector_body(mut v, vol, state, pal, mut cursor),
+                    }
+                }
+            }
+        }
+    }
+}

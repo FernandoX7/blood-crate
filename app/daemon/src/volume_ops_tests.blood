@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+test "volume_name_mountpoint_and_export_path_validators" {
+    assert is_valid_docker_volume_name("pgdata")
+    assert is_valid_docker_volume_name("app_data-1.2")
+    assert is_valid_docker_volume_name("A")
+    assert !is_valid_docker_volume_name("")
+    assert !is_valid_docker_volume_name(".")
+    assert !is_valid_docker_volume_name("..")
+    assert !is_valid_docker_volume_name("-leading")
+    assert !is_valid_docker_volume_name("_leading")
+    assert !is_valid_docker_volume_name("bad/slash")
+    assert !is_valid_docker_volume_name("bad space")
+    assert !is_valid_docker_volume_name("bad;cmd")
+
+    assert is_safe_guest_volume_mountpoint("/var/lib/docker/volumes/pgdata/_data")
+    assert !is_safe_guest_volume_mountpoint("/var/lib/docker/volumes/")
+    assert !is_safe_guest_volume_mountpoint("/var/lib/docker/volumes/../etc/passwd")
+    assert !is_safe_guest_volume_mountpoint("/etc/passwd")
+    assert !is_safe_guest_volume_mountpoint("/var/lib/docker/volumes/pg\ndata/_data")
+
+    assert is_safe_host_export_path("/tmp/pgdata.tar.gz")
+    assert is_safe_host_export_path("/var/tmp/backup/vol-1.tar.gz")
+    assert !is_safe_host_export_path("")
+    assert !is_safe_host_export_path("/")
+    assert !is_safe_host_export_path("/tmp/")
+    assert !is_safe_host_export_path("relative.tar.gz")
+    assert !is_safe_host_export_path("/tmp/../etc/out.tar.gz")
+    assert !is_safe_host_export_path("/tmp/bad\nname.tar.gz")
+
+    assert extract_volume_name_from_path(b"/_bloodcrate/volumes/pgdata/clone") == "pgdata"
+    assert extract_volume_name_from_path(b"/_bloodcrate/volumes/my-vol.1/export") == "my-vol.1"
+    assert extract_volume_name_from_path(b"/_bloodcrate/status") == ""
+    assert is_volume_control_route(RT_BC_VOLUME_CLONE)
+    assert is_volume_control_route(RT_BC_VOLUME_EXPORT)
+    assert !is_volume_control_route(RT_BC_STATUS)
+}
+
+test "volume_routes_register_without_conflict_and_reject_invalid_payloads" {
+    let rb = http.RouterBuilder.new()
+    register_docker_routes(mut rb)?
+    let router = rb.compile()?
+    let hit = http.Hit { index: 0u64, params: [], query: "" }
+    assert router.resolve(http.Method.Get, "/images/sha256:abcd/get", "", mut hit) is .Some { .. }
+    assert router.resolve(http.Method.Get, "/v1.47/images/sha256:abcd/get", "", mut hit) is .Some { .. }
+    assert router.resolve(http.Method.Post, "/_bloodcrate/volumes/pgdata/clone", "", mut hit) is .Some { .. }
+    assert router.resolve(http.Method.Post, "/_bloodcrate/volumes/pgdata/export", "", mut hit) is .Some { .. }
+}
+
+@tag("fuzz")
+test "fuzz_volume_validators_and_path_extraction" (_seed: u64, mut t: std.Tape) {
+    let raw = t.utf8(160u64)
+    assert !is_safe_host_export_path("/tmp/../$raw")
+    assert !is_safe_guest_volume_mountpoint("/etc/$raw")
+    if is_valid_docker_volume_name(raw) {
+        assert !raw.is_empty() && raw.len() <= 128u64 && !raw.contains("/") && !raw.contains(" ")
+    }
+    if is_safe_guest_volume_mountpoint(raw) {
+        assert raw.starts_with("/var/lib/docker/volumes/") && !raw.contains("/../")
+    }
+    if is_safe_host_export_path(raw) {
+        assert raw.starts_with("/") && !raw.ends_with("/") && !raw.contains("/../")
+    }
+    let _ = extract_volume_name_from_path(std.bytes.of_str(raw).view_of())
+    let _ = parse_volume_meta(t.bytes(160u64).view_of())
+}

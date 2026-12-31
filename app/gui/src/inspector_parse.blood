@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const MAX_INSPECT_ROWS: u64 = 256u64
+
+priv fn parse_str_array(c: std.json.Cursor, max_items: u64) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if c.kind()? != std.json.Kind.Array {
+        return out
+    }
+    let it = c
+    while out.len() < max_items {
+        let .Some(el) = it.next_elem()? else { break }
+        if el.kind()? == std.json.Kind.Str {
+            out.push(el.as_str()?)
+        }
+    }
+    out
+}
+
+priv fn join_str_array(items: [str], sep: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            buf.push_str(sep)
+        }
+        buf.push_str(items[i])
+    }
+    (try std.bytes.Bytes.into_str(move buf)).ok() ?? ""
+}
+
+priv fn parse_kv_object(c: std.json.Cursor) -> Vec<InspectorKv> fails { std.json.Bad } {
+    let out: Vec<InspectorKv> = []
+    if c.kind()? != std.json.Kind.Object {
+        return out
+    }
+    let it = c
+    while out.len() < MAX_INSPECT_ROWS {
+        let .Some(f) = it.next_field()? else { break }
+        let k = f.key_str()?
+        if f.value.kind()? == std.json.Kind.Str {
+            out.push(InspectorKv { key: k, value: f.value.as_str()? })
+        }
+    }
+    sort_kv_lex(mut out)
+    out
+}
+
+priv fn parse_env_array(c: std.json.Cursor) -> Vec<InspectorEnvVar> fails { std.json.Bad } {
+    let out: Vec<InspectorEnvVar> = []
+    if c.kind()? != std.json.Kind.Array {
+        return out
+    }
+    let it = c
+    while out.len() < MAX_INSPECT_ROWS {
+        let .Some(el) = it.next_elem()? else { break }
+        if el.kind()? == std.json.Kind.Str {
+            out.push(split_env_entry(el.as_str()?))
+        }
+    }
+    out
+}
+
+priv fn parse_network_ports(ports_c: std.json.Cursor) -> Vec<InspectorPortMapping> fails { std.json.Bad } {
+    let out: Vec<InspectorPortMapping> = []
+    if ports_c.kind()? != std.json.Kind.Object {
+        return out
+    }
+    let it = ports_c
+    while out.len() < MAX_INSPECT_ROWS {
+        let .Some(f) = it.next_field()? else { break }
+        let cport = f.key_str()?
+        if f.value.kind()? == std.json.Kind.Array {
+            let bit = f.value
+            let pushed_any = false
+            while out.len() < MAX_INSPECT_ROWS {
+                let .Some(b_el) = bit.next_elem()? else { break }
+                if b_el.kind()? != std.json.Kind.Object { continue }
+                let hip = b_el.str_or("HostIp", "")?
+                let hport = b_el.str_or("HostPort", "")?
+                let bind_txt = if !hip.is_empty() && hip != "0.0.0.0" && hip != "::" && !hport.is_empty() {
+                    "$hip:$hport"
+                } else {
+                    hport
+                }
+                if !bind_txt.is_empty() {
+                    out.push(InspectorPortMapping { container_port: cport.clone(), host_binding: bind_txt })
+                    pushed_any = true
+                }
+            }
+            if !pushed_any {
+                out.push(InspectorPortMapping { container_port: cport, host_binding: "" })
+            }
+        } else {
+            out.push(InspectorPortMapping { container_port: cport, host_binding: "" })
+        }
+    }
+    out
+}
+
+priv fn parse_container_ip(ns: std.json.Cursor) -> str fails { std.json.Bad } {
+    let direct = ns.str_or("IPAddress", "")?
+    if !direct.is_empty() {
+        return direct
+    }
+    if ns.opt_field("Networks")? is .Some(nets) {
+        if nets.kind()? == std.json.Kind.Object {
+            let it = nets
+            while true {
+                let .Some(f) = it.next_field()? else { break }
+                if f.value.kind()? == std.json.Kind.Object {
+                    let ip = f.value.str_or("IPAddress", "")?
+                    if !ip.is_empty() {
+                        return ip
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn parse_container_mounts(
+    cur: std.json.Cursor,
+    roots: bloodcrate_core.HostMountRoots,
+) -> Vec<InspectorMount> fails { std.json.Bad } {
+    let out: Vec<InspectorMount> = []
+    let .Some(arr) = cur.opt_field("Mounts")? else { return out }
+    if arr.kind()? != std.json.Kind.Array {
+        return out
+    }
+    let it = arr
+    while out.len() < MAX_INSPECT_ROWS {
+        let .Some(m) = it.next_elem()? else { break }
+        if m.kind()? != std.json.Kind.Object { continue }
+        let kind = m.str_or("Type", "bind")?
+        let raw_src = m.str_or("Source", "")?
+        let vol_name = m.str_or("Name", "")?
+        let dst = m.str_or("Destination", "")?
+        let mode = m.str_or("Mode", "")?
+        let rw = m.bool_or("RW", true)?
+        let host_path = if kind == "bind" {
+            bloodcrate_core.translate_guest_path_to_host(raw_src, roots) ?? ""
+        } else {
+            ""
+        }
+        let disp_src = if !host_path.is_empty() {
+            host_path.clone()
+        } else if !vol_name.is_empty() && kind == "volume" {
+            vol_name
+        } else {
+            raw_src
+        }
+        out.push(InspectorMount { kind, source: disp_src, host_path, destination: dst, mode, rw })
+    }
+    out
+}
+
+/// Parses `GET /containers/{id}/json` safely without trapping on missing or malformed fields.
+pub fn parse_container_inspect(
+    body: [u8],
+    domain: str,
+    roots: bloodcrate_core.HostMountRoots,
+    image_arch_hint: str,
+) -> Option<ContainerInspectData> {
+    let cur = std.json.Cursor.new(body)
+    let dom = if domain.is_empty() { bloodcrate_core.DEFAULT_DNS_DOMAIN } else { domain }
+    try {
+        if cur.kind()? != std.json.Kind.Object {
+            return Option<ContainerInspectData>.None
+        }
+        let id = cur.str_or("Id", "")?
+        if id.is_empty() {
+            return Option<ContainerInspectData>.None
+        }
+        let raw_name = cur.str_or("Name", "")?
+        let name = if raw_name.starts_with("/") { raw_name[1u64..raw_name.len()].clone() } else { raw_name }
+        let eff_name = if name.is_empty() { short_hex_id(id) } else { name }
+        let created_raw = cur.str_or("Created", "")?
+        let created_unix = parse_rfc3339_unix_s(created_raw)
+        let raw_plat = cur.str_or("Platform", "")?
+        let platform = if !raw_plat.is_empty() && !raw_plat.contains("/") && !image_arch_hint.is_empty() {
+            format_image_platform(raw_plat, image_arch_hint, "")
+        } else if raw_plat.is_empty() && !image_arch_hint.is_empty() {
+            format_image_platform("linux", image_arch_hint, "")
+        } else {
+            raw_plat
+        }
+        let data = ContainerInspectData {
+            id,
+            name: eff_name.clone(),
+            image_id: cur.str_or("Image", "")?,
+            platform,
+            created_raw,
+            created_unix,
+            dns_host: "$eff_name.$dom",
+            mounts: parse_container_mounts(cur, roots)?,
+        }
+        if cur.opt_field("State")? is .Some(st) {
+            if st.kind()? == std.json.Kind.Object {
+                data.state_status = st.str_or("Status", "")?
+                data.running = st.bool_or("Running", false)?
+                data.exit_code = st.i64_or("ExitCode", 0i64)?
+            }
+        }
+        if cur.opt_field("HostConfig")? is .Some(hc) {
+            if hc.kind()? == std.json.Kind.Object {
+                if hc.opt_field("RestartPolicy")? is .Some(rp) {
+                    if rp.kind()? == std.json.Kind.Object {
+                        data.restart_policy = rp.str_or("Name", "")?
+                        data.restart_max_retry = rp.u64_or("MaximumRetryCount", 0u64)?
+                    }
+                }
+            }
+        }
+        if cur.opt_field("NetworkSettings")? is .Some(ns) {
+            if ns.kind()? == std.json.Kind.Object {
+                data.ip_address = parse_container_ip(ns)?
+                if ns.opt_field("Ports")? is .Some(pc) {
+                    data.ports = parse_network_ports(pc)?
+                }
+            }
+        }
+        if cur.opt_field("Config")? is .Some(cfg) {
+            if cfg.kind()? == std.json.Kind.Object {
+                data.image = cfg.str_or("Image", "")?
+                if cfg.opt_field("Env")? is .Some(ec) {
+                    data.env = parse_env_array(ec)?
+                }
+                if cfg.opt_field("Labels")? is .Some(lc) {
+                    data.labels = parse_kv_object(lc)?
+                }
+            }
+        }
+        if data.image.is_empty() {
+            data.image = short_hex_id(data.image_id)
+        }
+        Option<ContainerInspectData>.Some(move data)
+    } catch {
+        std.json.Bad { .. } => Option<ContainerInspectData>.None,
+    }
+}
+
+/// Parses `GET /images/{id}/json` safely without trapping on missing or malformed fields.
+pub fn parse_image_inspect(body: [u8]) -> Option<ImageInspectData> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object {
+            return Option<ImageInspectData>.None
+        }
+        let id = cur.str_or("Id", "")?
+        if id.is_empty() {
+            return Option<ImageInspectData>.None
+        }
+        let created_raw = cur.str_or("Created", "")?
+        let data = ImageInspectData {
+            id,
+            created_raw: created_raw.clone(),
+            created_unix: parse_rfc3339_unix_s(created_raw),
+            size_bytes: cur.u64_or("Size", 0u64)?,
+            os: cur.str_or("Os", "")?,
+            arch: cur.str_or("Architecture", "")?,
+            variant: cur.str_or("Variant", "")?,
+        }
+        if cur.opt_field("RepoTags")? is .Some(rt) {
+            data.repo_tags = parse_str_array(rt, 32u64)?
+        }
+        if cur.opt_field("RepoDigests")? is .Some(rd) {
+            data.repo_digests = parse_str_array(rd, 16u64)?
+        }
+        if cur.opt_field("Config")? is .Some(cfg) {
+            if cfg.kind()? == std.json.Kind.Object {
+                data.user = cfg.str_or("User", "")?
+                data.working_dir = cfg.str_or("WorkingDir", "")?
+                if cfg.opt_field("Entrypoint")? is .Some(ep) {
+                    data.entrypoint = join_str_array(parse_str_array(ep, 64u64)?.view_of(), " ")
+                }
+                if cfg.opt_field("Cmd")? is .Some(cm) {
+                    data.cmd = join_str_array(parse_str_array(cm, 64u64)?.view_of(), " ")
+                }
+                if cfg.opt_field("Env")? is .Some(ec) {
+                    data.env = parse_env_array(ec)?
+                }
+                if cfg.opt_field("Labels")? is .Some(lc) {
+                    data.labels = parse_kv_object(lc)?
+                }
+            }
+        }
+        Option<ImageInspectData>.Some(move data)
+    } catch {
+        std.json.Bad { .. } => Option<ImageInspectData>.None,
+    }
+}
+
+/// Extracts per-volume `UsageData.Size` and `UsageData.RefCount` from Docker `GET /system/df`.
+pub fn parse_volume_df_usage(body: [u8], volume_name: str) -> (Option<u64>, Option<i64>) {
+    if volume_name.is_empty() {
+        return (Option<u64>.None, Option<i64>.None)
+    }
+    let cur = std.json.Cursor.new(body)
+    try {
+        let .Some(arr) = cur.opt_field("Volumes")? else { return (Option<u64>.None, Option<i64>.None) }
+        if arr.kind()? != std.json.Kind.Array {
+            return (Option<u64>.None, Option<i64>.None)
+        }
+        let it = arr
+        while true {
+            let .Some(el) = it.next_elem()? else { break }
+            if el.kind()? != std.json.Kind.Object { continue }
+            if el.str_or("Name", "")? != volume_name { continue }
+            if el.opt_field("UsageData")? is .Some(ud) {
+                if ud.kind()? == std.json.Kind.Object {
+                    let sz_raw = ud.i64_or("Size", -1i64)?
+                    let rc_raw = ud.i64_or("RefCount", -1i64)?
+                    let sz = if sz_raw >= 0i64 { Option<u64>.Some(sz_raw.to_u64()) } else { Option<u64>.None }
+                    let rc = if rc_raw >= 0i64 { Option<i64>.Some(rc_raw) } else { Option<i64>.None }
+                    return (sz, rc)
+                }
+            }
+            return (Option<u64>.None, Option<i64>.None)
+        }
+        (Option<u64>.None, Option<i64>.None)
+    } catch {
+        std.json.Bad { .. } => (Option<u64>.None, Option<i64>.None),
+    }
+}
+
+/// Parses `GET /volumes/{name}` safely, incorporating optional `/system/df` size and ref count.
+pub fn parse_volume_inspect(
+    body: [u8],
+    df_size: Option<u64>,
+    df_ref_count: Option<i64>,
+) -> Option<VolumeInspectData> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object {
+            return Option<VolumeInspectData>.None
+        }
+        let name = cur.str_or("Name", "")?
+        if name.is_empty() {
+            return Option<VolumeInspectData>.None
+        }
+        let created_raw = cur.str_or("CreatedAt", "")?
+        let size_bytes = df_size
+        let ref_count = df_ref_count
+        if cur.opt_field("UsageData")? is .Some(ud) {
+            if ud.kind()? == std.json.Kind.Object {
+                let sz_raw = ud.i64_or("Size", -1i64)?
+                let rc_raw = ud.i64_or("RefCount", -1i64)?
+                if sz_raw >= 0i64 && size_bytes is .None {
+                    size_bytes = Option<u64>.Some(sz_raw.to_u64())
+                }
+                if rc_raw >= 0i64 && ref_count is .None {
+                    ref_count = Option<i64>.Some(rc_raw)
+                }
+            }
+        }
+        let data = VolumeInspectData {
+            name,
+            driver: cur.str_or("Driver", "local")?,
+            scope: cur.str_or("Scope", "")?,
+            created_raw: created_raw.clone(),
+            created_unix: parse_rfc3339_unix_s(created_raw),
+            mountpoint: cur.str_or("Mountpoint", "")?,
+            size_bytes,
+            ref_count,
+        }
+        if cur.opt_field("Options")? is .Some(oc) {
+            data.options = parse_kv_object(oc)?
+        }
+        if cur.opt_field("Labels")? is .Some(lc) {
+            data.labels = parse_kv_object(lc)?
+        }
+        Option<VolumeInspectData>.Some(move data)
+    } catch {
+        std.json.Bad { .. } => Option<VolumeInspectData>.None,
+    }
+}

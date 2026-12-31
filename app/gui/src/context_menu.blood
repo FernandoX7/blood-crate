@@ -54,6 +54,7 @@ pub fn build_context_menu_spec(
                 push_ctx_action(mut spec, "copy_dns", l10n.t(loc, "gui.ctx_copy_dns"), "network", false, false)
             }
             push_ctx_action(mut spec, "copy_id", l10n.t(loc, "gui.ctx_copy_container_id"), "number", false, false)
+            push_ctx_action(mut spec, "inspect", l10n.t(loc, "gui.ctx_inspect"), "info.circle", false, false)
             push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
@@ -78,10 +79,16 @@ pub fn build_context_menu_spec(
             push_ctx_action(mut spec, "copy_ref", l10n.t(loc, "gui.ctx_copy_image_ref"), "doc.on.doc", false, false)
             push_ctx_action(mut spec, "copy_id", l10n.t(loc, "gui.ctx_copy_image_id"), "number", false, false)
             push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "inspect", l10n.t(loc, "gui.ctx_inspect"), "info.circle", false, false)
+            push_ctx_action(mut spec, "export_tar", l10n.t(loc, "gui.ctx_export_image"), "square.and.arrow.up", false, false)
+            push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
         .Volume { .. } => {
             push_ctx_action(mut spec, "copy_name", l10n.t(loc, "gui.ctx_copy_volume_name"), "doc.on.doc", false, false)
+            push_ctx_sep(mut spec)
+            push_ctx_action(mut spec, "inspect", l10n.t(loc, "gui.ctx_inspect"), "info.circle", false, false)
+            push_ctx_action(mut spec, "export_vol", l10n.t(loc, "gui.ctx_export_volume"), "square.and.arrow.up", false, false)
             push_ctx_sep(mut spec)
             push_ctx_action(mut spec, "delete", l10n.t(loc, "gui.action_delete"), "trash", false, true)
         },
@@ -125,6 +132,8 @@ pub fn resolve_context_menu_action(
                 Option<GuiMsg>.Some(GuiMsg.CopyText(dns_host.clone()))
             } else if action_id == "copy_id" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
+            } else if action_id == "inspect" {
+                Option<GuiMsg>.Some(GuiMsg.OpenContainerInspector(id.clone()))
             } else if action_id == "delete" {
                 Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Container { id: id.clone(), name: name.clone() }))
             } else {
@@ -157,6 +166,10 @@ pub fn resolve_context_menu_action(
                 Option<GuiMsg>.Some(GuiMsg.CopyText(repo_tag.clone()))
             } else if action_id == "copy_id" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
+            } else if action_id == "inspect" {
+                Option<GuiMsg>.Some(GuiMsg.OpenImageInspector(id.clone()))
+            } else if action_id == "export_tar" {
+                Option<GuiMsg>.Some(GuiMsg.RequestExportImageTar { id: id.clone(), label: repo_tag.clone() })
             } else if action_id == "delete" {
                 Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Image { id: id.clone(), repo_tag: repo_tag.clone() }))
             } else {
@@ -166,6 +179,10 @@ pub fn resolve_context_menu_action(
         .Volume { name } => {
             if action_id == "copy_name" {
                 Option<GuiMsg>.Some(GuiMsg.CopyText(name.clone()))
+            } else if action_id == "inspect" {
+                Option<GuiMsg>.Some(GuiMsg.OpenVolumeInspector(name.clone()))
+            } else if action_id == "export_vol" {
+                Option<GuiMsg>.Some(GuiMsg.RequestExportVolumeTar { name: name.clone() })
             } else if action_id == "delete" {
                 Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Volume { name: name.clone() }))
             } else {

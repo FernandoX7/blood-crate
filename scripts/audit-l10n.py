@@ -13,8 +13,7 @@ import sys
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
-EN_CATALOG_FILE = ROOT / "pkg" / "l10n" / "src" / "catalog_en.blood"
-ES_CATALOG_FILE = ROOT / "pkg" / "l10n" / "src" / "catalog_es.blood"
+L10N_SRC_DIR = ROOT / "pkg" / "l10n" / "src"
 AUDIT_DIRS = (ROOT / "app" / "cli" / "src", ROOT / "app" / "daemon" / "src", ROOT / "app" / "gui" / "src")
 
 RAW_STR_RE = re.compile(r'r#"(.*?)"#', re.DOTALL)
@@ -83,9 +82,24 @@ def load_catalog(path: Path, errors: list[str]) -> dict[str, str]:
         return {}
 
 
+def load_locale_catalogs(lang: str, errors: list[str]) -> dict[str, str]:
+    files = sorted(L10N_SRC_DIR.glob(f"catalog_{lang}*.blood"))
+    if not files:
+        errors.append(f"pkg/l10n/src: missing catalog_{lang}*.blood source files")
+        return {}
+    merged: dict[str, str] = {}
+    for path in files:
+        part = load_catalog(path, errors)
+        for k, v in part.items():
+            if k in merged:
+                errors.append(f"{path.relative_to(ROOT)}: duplicate catalog key '{k}'")
+            merged[k] = v
+    return merged
+
+
 def audit_catalogs(errors: list[str]) -> set[str]:
-    en = load_catalog(EN_CATALOG_FILE, errors)
-    es = load_catalog(ES_CATALOG_FILE, errors)
+    en = load_locale_catalogs("en", errors)
+    es = load_locale_catalogs("es", errors)
     if not en or not es:
         return set()
 

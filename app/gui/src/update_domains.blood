@@ -119,6 +119,11 @@ pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmd
         if is_terminal_visible(s) {
             cmds.focus(term_screen_id())
         }
+    } else if s.commands_sheet_open {
+        s.commands_sheet_open = false
+        sync_terminal_focus(mut s)
+    } else if s.inspector.open {
+        close_inspector_state(mut s)
     } else if is_terminal_visible(s) && s.term_state.search_open {
         update_terminal_and_detail(mut s, GuiMsg.TermSearchClose, mut cmds, mut out_cmds)
     } else if s.ctx_menu.menu.open {
@@ -264,6 +269,8 @@ pub fn update_settings_and_overlays(
             let changed = t != s.tab
             s.tab = t
             s.lang_menu_open = false
+            s.commands_sheet_open = false
+            close_inspector_state(mut s)
             s.confirm_delete = Option<ConfirmDeleteTarget>.None
             s.pending_paste_guard = Option<PendingPasteGuard>.None
             close_context_menu(mut s.ctx_menu)

@@ -313,3 +313,34 @@ pub fn translate_host_path_to_guest(host_path: str, roots: HostMountRoots) -> st
     }
     clean_host
 }
+
+/// Translates a VirtioFS guest mountpoint (`/mnt/hosthome/...`, `/mnt/hosttmp/...`,
+/// `/mnt/hosttmpdir/...`) back to its macOS host path for Finder Reveal and inspection.
+/// Returns `None` for non-VirtioFS guest-native paths and named Docker volumes.
+pub fn translate_guest_path_to_host(guest_path: str, roots: HostMountRoots) -> Option<str> {
+    if guest_path.is_empty() || guest_path.byte(0u64) != 47u8 {
+        return Option<str>.None
+    }
+    let clean_guest = normalize_posix_path(guest_path)
+    if !roots.home_dir.is_empty() {
+        let host_base = normalize_posix_path(strip_trailing_slash(roots.home_dir))
+        if rewrite_prefix(clean_guest, "/mnt/hosthome", host_base) is .Some(mapped) {
+            return Option<str>.Some(mapped)
+        }
+    }
+    if !roots.tmpdir_dir.is_empty() {
+        let host_base = normalize_posix_path(strip_trailing_slash(roots.tmpdir_dir))
+        if rewrite_prefix(clean_guest, "/mnt/hosttmpdir", host_base) is .Some(mapped) {
+            return Option<str>.Some(mapped)
+        }
+    }
+    let tmp_base = if !roots.tmp_dir.is_empty() {
+        normalize_posix_path(strip_trailing_slash(roots.tmp_dir))
+    } else {
+        "/tmp"
+    }
+    if rewrite_prefix(clean_guest, "/mnt/hosttmp", tmp_base) is .Some(mapped) {
+        return Option<str>.Some(mapped)
+    }
+    Option<str>.None
+}

@@ -90,4 +90,13 @@ test "runtime_paths_and_virtiofs_translation" {
     assert translate_host_path_to_guest("my-named-vol", roots) == "my-named-vol"
     // Guest-only paths stay untouched.
     assert translate_host_path_to_guest("/var/run/docker.sock", roots) == "/var/run/docker.sock"
+
+    // Reverse guest -> host translation for Container Mounts Finder Reveal.
+    assert translate_guest_path_to_host("/mnt/hosthome/proj", roots) == Option<str>.Some("/var/fakehome/alice/proj")
+    assert translate_guest_path_to_host("/mnt/hosthome", roots) == Option<str>.Some("/var/fakehome/alice")
+    assert translate_guest_path_to_host("/mnt/hosthome2/proj", roots) is .None
+    assert translate_guest_path_to_host("/mnt/hosttmp/work", roots) == Option<str>.Some("/private/tmp/work")
+    assert translate_guest_path_to_host("/mnt/hosttmpdir/dir1", roots) == Option<str>.Some("/var/folders/aa/bb/T/dir1")
+    assert translate_guest_path_to_host("/var/lib/docker/volumes/pgdata/_data", roots) is .None
+    assert translate_guest_path_to_host("my-named-vol", roots) is .None
 }

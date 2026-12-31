@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_daemon
+
+pub const RT_BC_VOLUME_CLONE: u32 = 107u32
+pub const RT_BC_VOLUME_EXPORT: u32 = 108u32
+
+priv const DOCKER_VOLUMES_PREFIX: str = "/var/lib/docker/volumes/"
+priv const MAX_VOLUME_NAME_LEN: u64 = 128u64
+priv const MAX_EXPORT_PATH_LEN: u64 = 1024u64
+priv const MAX_BEX1_RX_BUF: u64 = 65536u64
+
+pub fn is_volume_control_route(route_id: u32) -> bool {
+    route_id == RT_BC_VOLUME_CLONE || route_id == RT_BC_VOLUME_EXPORT
+}
+
+/// Validates Docker volume naming rules (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`, 1..=128 bytes).
+pub fn is_valid_docker_volume_name(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_VOLUME_NAME_LEN {
+        return false
+    }
+    let b0 = raw.byte(0u64)
+    let ok0 = (b0 >= 48u8 && b0 <= 57u8)
+        || (b0 >= 65u8 && b0 <= 90u8)
+        || (b0 >= 97u8 && b0 <= 122u8)
+    if !ok0 {
+        return false
+    }
+    for i in 1u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+            || b == 46u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_ctrl_or_parent_seg(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..(n + 1u64) {
+        if i == n || s.byte(i) == 47u8 {
+            if i > seg_start && s[seg_start..i] == ".." { return true }
+            seg_start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Verifies a guest Docker volume mountpoint stays strictly inside `/var/lib/docker/volumes/`
+/// with no traversal (`..`) or control characters.
+pub fn is_safe_guest_volume_mountpoint(mp: str) -> bool {
+    let n = mp.len()
+    n > DOCKER_VOLUMES_PREFIX.len() && n <= 512u64 && mp.starts_with(DOCKER_VOLUMES_PREFIX) && !has_ctrl_or_parent_seg(mp)
+}
+
+/// Validates a host destination path for volume `.tar.gz` export (absolute, non-root, no traversal/controls).
+pub fn is_safe_host_export_path(path: str) -> bool {
+    let n = path.len()
+    n >= 2u64 && n <= MAX_EXPORT_PATH_LEN && path.byte(0u64) == 47u8 && path.byte(n - 1u64) != 47u8 && !has_ctrl_or_parent_seg(path)
+}
+
+pub fn extract_volume_name_from_path(path_bytes: [u8]) -> str {
+    let path = std.text.from_utf8_lossy(path_bytes)
+    let marker = "/_bloodcrate/volumes/"
+    let idx = try { path.find(marker)? } catch { std.NotFound => return "" }
+    let start = idx + marker.len()
+    if start >= path.len() {
+        return ""
+    }
+    let rest = path[start..path.len()]
+    let end = try { rest.find("/")? } catch { std.NotFound => rest.len() }
+    rest[0u64..end].clone()
+}
+
+priv fn volume_err_response(code: str, l10n: DaemonL10n) -> http.Outcome {
+    let (status, key): (u16, str) = if code == "volume_invalid" {
+        (400u16, "daemon.err_volume_invalid")
+    } else if code == "volume_not_found" {
+        (404u16, "daemon.err_volume_not_found")
+    } else if code == "volume_exists" {
+        (409u16, "daemon.err_volume_exists")
+    } else if code == "vmm_unavailable" {
+        (503u16, "daemon.err_docker_unreachable")
+    } else {
+        (500u16, "daemon.err_volume_io")
+    }
+    http.Outcome.Reply(docker_json_error(status, l10n, key))
+}
+
+priv fn docker_vsock_json_call(
+    sup: VmmClient,
+    method: str,
+    target: str,
+    body: [u8],
+    timeout_ms: u64,
+) -> Result<(u16, Vec<u8>), str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let req = std.bytes.Bytes.new()
+    req.push_str("$method $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if !body.is_empty() {
+        let blen = body.len()
+        req.push_str("Content-Type: application/json\r\nContent-Length: $blen\r\n\r\n")
+        req.push_bytes(body)
+    } else {
+        req.push_str("Content-Length: 0\r\n\r\n")
+    }
+    let allow_retry = method == "GET" && body.is_empty()
+    let open_res = upstream_open_and_read_head_retry(sup, req.view_of(), timeout_ms, allow_retry)
+    let .Ok((vsock_fd, head, trailing)) = move open_res else {
+        return Result<(u16, Vec<u8>), str>.Err("vmm_unavailable")
+    }
+    let body_res = upstream_read_full_body(vsock_fd, head.clone(), mut trailing, timeout_ms, false)
+    std.sys.Net.close_quiet(move vsock_fd)
+    match move body_res {
+        .Ok(resp_body) => Result<(u16, Vec<u8>), str>.Ok((head.status, move resp_body)),
+        .Err(_) => Result<(u16, Vec<u8>), str>.Err("volume_io"),
+    }
+}
+
+priv struct VolumeInspectMeta {
+    pub driver: str = "local",
+    pub mountpoint: str = "",
+    pub labels: Vec<(str, str)> = [],
+}
+
+priv fn parse_volume_meta(body: [u8]) -> Option<VolumeInspectMeta> {
+    let cur = std.json.Cursor.new(body)
+    try {
+        if cur.kind()? != std.json.Kind.Object {
+            return Option<VolumeInspectMeta>.None
+        }
+        let driver = cur.str_or("Driver", "local")?
+        let mountpoint = cur.str_or("Mountpoint", "")?
+        let labels: Vec<(str, str)> = []
+        if cur.opt_field("Labels")? is .Some(lc) {
+            if lc.kind()? == std.json.Kind.Object {
+                let it = lc
+                while labels.len() < 128u64 {
+                    let .Some(f) = it.next_field()? else { break }
+                    let k = f.key_str()?
+                    if f.value.kind()? == std.json.Kind.Str {
+                        labels.push((k, f.value.as_str()?))
+                    }
+                }
+            }
+        }
+        Option<VolumeInspectMeta>.Some(VolumeInspectMeta { driver, mountpoint, labels: move labels })
+    } catch {
+        std.json.Bad { .. } => Option<VolumeInspectMeta>.None,
+    }
+}
+
+priv fn open_guest_bex1_session(
+    sup: VmmClient,
+    move argv: Vec<str>,
+    timeout_ms: u64,
+) -> Result<std.os.Fd, str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let vsock_fd = match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT) {
+        .Ok(fd) => move fd,
+        .Err(_) => {
+            sleep_ms(20u64)
+            match sup.connect_vsock(bloodcrate_core.DEFAULT_VSOCK_EXEC_PORT) {
+                .Ok(fd2) => move fd2,
+                .Err(_) => return Result<std.os.Fd, str>.Err("vmm_unavailable"),
+            }
+        },
+    }
+    let _ = try { std.sys.Net.set_nonblocking(vsock_fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let req_bytes = try {
+        bloodcrate_wire.encode_exec_request(bloodcrate_wire.ExecRequest {
+            argv: move argv,
+            env: [],
+            cwd: "/",
+            tty: false,
+            rows: 0u16,
+            cols: 0u16,
+        })?
+    } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.Malformed => {
+            std.sys.Net.close_quiet(move vsock_fd)
+            return Result<std.os.Fd, str>.Err("volume_io")
+        },
+    }
+    let wire = std.bytes.Bytes.with_capacity(req_bytes.len() + 1u64)
+    wire.push_bytes(req_bytes.view_of())
+    bloodcrate_wire.encode_exec_client_eof(mut wire)
+    if !send_all_net_nonblock(vsock_fd, wire.view_of(), timeout_ms) {
+        std.sys.Net.close_quiet(move vsock_fd)
+        return Result<std.os.Fd, str>.Err("volume_io")
+    }
+    Result<std.os.Fd, str>.Ok(move vsock_fd)
+}
+
+priv fn recv_bex1_chunk(
+    vsock_fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    deadline: u64,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Poll } {
+    if rx.len() >= MAX_BEX1_RX_BUF {
+        return Result<bool, str>.Err("volume_io")
+    }
+    let room = MAX_BEX1_RX_BUF - rx.len()
+    let want = if room < 16384u64 { room } else { 16384u64 }
+    while true {
+        let step = try {
+            Result<u64, u8>.Ok(std.sys.Net.recv_upto(vsock_fd, mut rx, want)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, u8>.Err(1u8),
+            std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, u8>.Err(2u8) } else { Result<u64, u8>.Err(3u8) },
+            std.sys.IoError { .. } => Result<u64, u8>.Err(3u8),
+        }
+        match step {
+            .Ok(0u64) => return Result<bool, str>.Ok(false),
+            .Ok(_) => return Result<bool, str>.Ok(true),
+            .Err(2u8) => continue,
+            .Err(1u8) => {
+                let now = std.perf.now_ns()
+                if now >= deadline {
+                    return Result<bool, str>.Err("volume_io")
+                }
+                let rem = deadline - now
+                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+                let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
+                    std.sys.IoError { .. } => return Result<bool, str>.Err("volume_io")
+                }
+            },
+            .Err(_) => return Result<bool, str>.Err("volume_io"),
+        }
+    }
+    Result<bool, str>.Err("volume_io")
+}
+
+priv fn decode_bex1_frame(mut rx: std.bytes.Bytes) -> Result<Option<bloodcrate_wire.ExecServerFrame>, str> {
+    try {
+        Result<Option<bloodcrate_wire.ExecServerFrame>, str>.Ok(bloodcrate_wire.try_decode_exec_server_frame(mut rx)?)
+    } catch {
+        bloodcrate_wire.WireError.Truncated
+        | bloodcrate_wire.WireError.FrameTooLarge
+        | bloodcrate_wire.WireError.BadMagic
+        | bloodcrate_wire.WireError.Malformed => Result<Option<bloodcrate_wire.ExecServerFrame>, str>.Err("volume_io"),
+    }
+}
+
+priv fn run_guest_bex1_status(
+    sup: VmmClient,
+    move argv: Vec<str>,
+    timeout_ms: u64,
+) -> Result<i32, str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let vsock_fd = open_guest_bex1_session(sup, move argv, timeout_ms)?
+    defer std.sys.Net.close_quiet(move vsock_fd)
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return Result<i32, str>.Err("volume_io") }
+    defer { let _ = close_poller_quiet(mut poller) }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, vsock_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg { return Result<i32, str>.Err("volume_io") }
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    while true {
+        while true {
+            let .Ok(opt) = decode_bex1_frame(mut rx) else { return Result<i32, str>.Err("volume_io") }
+            let .Some(frame) = move opt else { break }
+            match move frame {
+                .Stdout { .. } | .Stderr { .. } => (),
+                .Exit { code } => return Result<i32, str>.Ok(code),
+                .Error { .. } => return Result<i32, str>.Err("volume_io"),
+            }
+        }
+        let more = recv_bex1_chunk(vsock_fd, mut poller, mut events, mut rx, deadline)?
+        if !more { return Result<i32, str>.Err("volume_io") }
+    }
+    Result<i32, str>.Err("volume_io")
+}
+
+priv fn run_guest_bex1_stream_to_file(
+    sup: VmmClient,
+    move argv: Vec<str>,
+    tmp_path: str,
+    timeout_ms: u64,
+) -> Result<(i32, u64), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let out_fd = try { std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { .. } => return Result<(i32, u64), str>.Err("volume_io"),
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let vsock_fd = open_guest_bex1_session(sup, move argv, timeout_ms)?
+    defer std.sys.Net.close_quiet(move vsock_fd)
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return Result<(i32, u64), str>.Err("volume_io") }
+    defer { let _ = close_poller_quiet(mut poller) }
+    let reg = try {
+        std.sys.Poll.register_fd(mut poller, vsock_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg { return Result<(i32, u64), str>.Err("volume_io") }
+
+    let rx = std.bytes.Bytes.with_capacity(32768u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let written: u64 = 0u64
+    while true {
+        while true {
+            let .Ok(opt) = decode_bex1_frame(mut rx) else { return Result<(i32, u64), str>.Err("volume_io") }
+            let .Some(frame) = move opt else { break }
+            match move frame {
+                .Stdout { payload } => {
+                    if !payload.is_empty() {
+                        let ok_w = try { std.sys.Fs.write_all(out_fd, payload.view_of())?; true } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !ok_w { return Result<(i32, u64), str>.Err("volume_io") }
+                        written = written + payload.len()
+                    }
+                },
+                .Stderr { .. } => (),
+                .Exit { code } => return Result<(i32, u64), str>.Ok((code, written)),
+                .Error { .. } => return Result<(i32, u64), str>.Err("volume_io"),
+            }
+        }
+        let more = recv_bex1_chunk(vsock_fd, mut poller, mut events, mut rx, deadline)?
+        if !more { return Result<(i32, u64), str>.Err("volume_io") }
+    }
+    Result<(i32, u64), str>.Err("volume_io")
+}
+
+priv fn exec_volume_clone_route(
+    source: str,
+    target: str,
+    sup: VmmClient,
+    l10n: DaemonL10n,
+) -> http.Outcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !is_valid_docker_volume_name(source) || !is_valid_docker_volume_name(target) || source == target {
+        return volume_err_response("volume_invalid", l10n)
+    }
+    let src_res = docker_vsock_json_call(sup, "GET", "/volumes/$source", b"", 10000u64)
+    let .Ok((src_st, src_body)) = move src_res else {
+        return volume_err_response("vmm_unavailable", l10n)
+    }
+    if src_st != 200u16 {
+        return volume_err_response("volume_not_found", l10n)
+    }
+    let .Some(src_meta) = parse_volume_meta(src_body.view_of()) else {
+        return volume_err_response("volume_io", l10n)
+    }
+    if !is_safe_guest_volume_mountpoint(src_meta.mountpoint) {
+        return volume_err_response("volume_invalid", l10n)
+    }
+    if docker_vsock_json_call(sup, "GET", "/volumes/$target", b"", 5000u64) is .Ok((exist_st, _)) {
+        if exist_st == 200u16 {
+            return volume_err_response("volume_exists", l10n)
+        }
+    }
+    let cw = std.json.Writer.new()
+    cw.begin_object()
+    cw.field_str("Name", target)
+    if !src_meta.driver.is_empty() {
+        cw.field_str("Driver", src_meta.driver)
+    }
+    if !src_meta.labels.is_empty() {
+        cw.key("Labels")
+        cw.begin_object()
+        for pair in src_meta.labels {
+            cw.field_str(pair.0, pair.1)
+        }
+        cw.end_object()
+    }
+    cw.end_object()
+    let create_body = cw.finish_bytes()
+    let cr_res = docker_vsock_json_call(sup, "POST", "/volumes/create", create_body.view_of(), 15000u64)
+    let .Ok((cr_st, cr_body)) = move cr_res else {
+        return volume_err_response("vmm_unavailable", l10n)
+    }
+    if cr_st != 200u16 && cr_st != 201u16 {
+        return volume_err_response("volume_io", l10n)
+    }
+    let .Some(dst_meta) = parse_volume_meta(cr_body.view_of()) else {
+        let _ = docker_vsock_json_call(sup, "DELETE", "/volumes/$target", b"", 5000u64)
+        return volume_err_response("volume_io", l10n)
+    }
+    if !is_safe_guest_volume_mountpoint(dst_meta.mountpoint) {
+        let _ = docker_vsock_json_call(sup, "DELETE", "/volumes/$target", b"", 5000u64)
+        return volume_err_response("volume_invalid", l10n)
+    }
+    let argv: Vec<str> = ["/bin/cp", "-a", "${src_meta.mountpoint}/.", "${dst_meta.mountpoint}/"]
+    match run_guest_bex1_status(sup, move argv, 120000u64) {
+        .Ok(0i32) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("source", source)
+            w.field_str("target", target)
+            w.end_object()
+            http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+        },
+        _ => {
+            let _ = docker_vsock_json_call(sup, "DELETE", "/volumes/$target", b"", 5000u64)
+            volume_err_response("volume_io", l10n)
+        },
+    }
+}
+
+priv fn exec_volume_export_route(
+    source: str,
+    output: str,
+    sup: VmmClient,
+    l10n: DaemonL10n,
+) -> http.Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !is_valid_docker_volume_name(source) || !is_safe_host_export_path(output) {
+        return volume_err_response("volume_invalid", l10n)
+    }
+    let src_res = docker_vsock_json_call(sup, "GET", "/volumes/$source", b"", 10000u64)
+    let .Ok((src_st, src_body)) = move src_res else {
+        return volume_err_response("vmm_unavailable", l10n)
+    }
+    if src_st != 200u16 {
+        return volume_err_response("volume_not_found", l10n)
+    }
+    let .Some(src_meta) = parse_volume_meta(src_body.view_of()) else {
+        return volume_err_response("volume_io", l10n)
+    }
+    if !is_safe_guest_volume_mountpoint(src_meta.mountpoint) {
+        return volume_err_response("volume_invalid", l10n)
+    }
+    let tmp_path = "$output.bcpart.${std.perf.now_ns()}"
+    let argv: Vec<str> = ["/bin/tar", "-czf", "-", "-C", src_meta.mountpoint, "."]
+    match run_guest_bex1_stream_to_file(sup, move argv, tmp_path, 300000u64) {
+        .Ok((0i32, bytes)) => {
+            let moved = try { std.sys.Fs.rename(tmp_path, output)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !moved {
+                let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+                return volume_err_response("volume_io", l10n)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_u64("bytes", bytes)
+            w.field_str("output", output)
+            w.end_object()
+            http.Outcome.Reply(http.Response.bytes(200u16, std.bytes.Bytes.into_vec(w.finish_bytes())).with_content_type("application/json"))
+        },
+        _ => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            volume_err_response("volume_io", l10n)
+        },
+    }
+}
+
+pub fn handle_volume_control_route(
+    route_id: u32,
+    req: http.Request,
+    sup: VmmClient,
+    l10n: DaemonL10n,
+) -> http.Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let source = extract_volume_name_from_path(req.path())
+    let body = req.body_bytes()
+    if route_id == RT_BC_VOLUME_CLONE {
+        let target = extract_json_str(body, "target") ?? ""
+        return exec_volume_clone_route(source, target, sup, l10n)
+    }
+    if route_id == RT_BC_VOLUME_EXPORT {
+        let output = extract_json_str(body, "output") ?? ""
+        return exec_volume_export_route(source, output, sup, l10n)
+    }
+    http.Outcome.Reply(docker_json_error(404u16, l10n, "daemon.err_not_found"))
+}

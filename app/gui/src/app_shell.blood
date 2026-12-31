@@ -88,7 +88,11 @@ pub fn detect_system_gui_locale() -> bloodcrate_l10n.Locale needs {
 }
 
 pub fn desired_pointer_cursor(state: AppState) -> ui.PointerCursor {
-    let overlay_open = state.ctx_menu.menu.open || state.confirm_delete is .Some(_) || state.pending_paste_guard is .Some(_)
+    let overlay_open = state.ctx_menu.menu.open
+        || state.confirm_delete is .Some(_)
+        || state.pending_paste_guard is .Some(_)
+        || state.inspector.open
+        || state.commands_sheet_open
     if !overlay_open && state.sidebar_open && (state.sidebar_dragging || state.sidebar_splitter_hovered) {
         ui.PointerCursor.ResizeEW
     } else if !overlay_open && state.detail_mode != ContainerDetailMode.None && (state.detail_dragging || state.splitter_hovered) {

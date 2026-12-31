@@ -124,14 +124,17 @@ priv fn draw_storage_images_list(
         let i = filtered_ix[k]
         let img = state.snap.images[i]
         let repo_tag = "${img.repo}:${img.tag}"
+        let selected = img.id == state.selected_image_id
         let row_id = v.id_at("irow", k)
         let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
         if row_hot { cursor.pointer_hot = true }
-        let rst = list_row_style(mut v, pal, if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+        let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
         let img_age = format_created_age(state.snap.fetched_unix, img.created_unix, loc, state.l10n)
         let img_sub = if img_age.is_empty() { img.short_id.clone() } else { "${img.short_id} \u{00B7} $img_age" }
         v.row_at("irow", k, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                v.on_click(GuiMsg.SelectImage(img.id.clone()))
+                if selected { v.describe(ui.SELECTED, "") }
                 draw_leading_status_badge(mut v, "badge", "square.stack.3d.up", StatusTone.Neutral, pal)
                 v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
                     v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
@@ -144,8 +147,21 @@ priv fn draw_storage_images_list(
                     v.text("id", img_sub, mono_st)
                 }
             }
-            v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
+            v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                 v.text_box("sz", bloodcrate_l10n.format_bytes(loc, img.size), ui.Sizing.Fixed { pt: TOK_COL_W_SIZE }, ui.Sizing.Hug, mono_st)
+                draw_square_icon_btn(
+                    mut v,
+                    "insp",
+                    IconBtnSpec {
+                        symbol: "info.circle",
+                        a11y: state.l10n.t1(loc, "gui.a11y_inspect_image", "name", repo_tag),
+                        tooltip: state.l10n.t(loc, "gui.tip_inspect_image"),
+                        btn: BtnSpec { variant: ActionVariant.Ghost },
+                    },
+                    pal,
+                    GuiMsg.OpenImageInspector(img.id.clone()),
+                    mut cursor,
+                )
                 draw_square_icon_btn(
                     mut v,
                     "del",
@@ -190,33 +206,51 @@ priv fn draw_storage_volumes_list(
     for k in 0u64..filtered_ix.len() {
         let i = filtered_ix[k]
         let vol = state.snap.volumes[i]
+        let selected = vol.name == state.selected_volume_name
         let row_id = v.id_at("vrow", k)
         let row_hot = v.is_hovered(row_id) || v.hover_within(row_id)
         if row_hot { cursor.pointer_hot = true }
-        let rst = list_row_style(mut v, pal, if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
+        let rst = list_row_style(mut v, pal, if selected { RowVisualState.Selected } else if row_hot { RowVisualState.Hovered } else { RowVisualState.Normal })
         let vol_age = format_created_age(state.snap.fetched_unix, vol.created_unix, loc, state.l10n)
         let vol_sub = if vol_age.is_empty() { vol.driver.clone() } else { "${vol.driver} \u{00B7} $vol_age" }
         v.row_at("vrow", k, ui.Box { style: rst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, min_h: TOK_ROW_HEIGHT, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
             v.row("l", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
+                v.on_click(GuiMsg.SelectVolume(vol.name.clone()))
+                if selected { v.describe(ui.SELECTED, "") }
                 draw_leading_status_badge(mut v, "badge", "externaldrive", StatusTone.Neutral, pal)
                 v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
                     v.text("n", vol.name, name_st)
                     v.text("d", vol_sub, meta_st)
                 }
             }
-            draw_square_icon_btn(
-                mut v,
-                "del",
-                IconBtnSpec {
-                    symbol: "trash",
-                    a11y: state.l10n.t1(loc, "gui.a11y_volume_delete", "name", vol.name),
-                    tooltip: state.l10n.t(loc, "gui.tip_volume_delete"),
-                    btn: BtnSpec { variant: ActionVariant.Danger },
-                },
-                pal,
-                GuiMsg.RequestDelete(ConfirmDeleteTarget.Volume { name: vol.name.clone() }),
-                mut cursor,
-            )
+            v.row("r", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
+                draw_square_icon_btn(
+                    mut v,
+                    "insp",
+                    IconBtnSpec {
+                        symbol: "info.circle",
+                        a11y: state.l10n.t1(loc, "gui.a11y_inspect_volume", "name", vol.name),
+                        tooltip: state.l10n.t(loc, "gui.tip_inspect_volume"),
+                        btn: BtnSpec { variant: ActionVariant.Ghost },
+                    },
+                    pal,
+                    GuiMsg.OpenVolumeInspector(vol.name.clone()),
+                    mut cursor,
+                )
+                draw_square_icon_btn(
+                    mut v,
+                    "del",
+                    IconBtnSpec {
+                        symbol: "trash",
+                        a11y: state.l10n.t1(loc, "gui.a11y_volume_delete", "name", vol.name),
+                        tooltip: state.l10n.t(loc, "gui.tip_volume_delete"),
+                        btn: BtnSpec { variant: ActionVariant.Danger },
+                    },
+                    pal,
+                    GuiMsg.RequestDelete(ConfirmDeleteTarget.Volume { name: vol.name.clone() }),
+                    mut cursor,
+                )
+            }
         }
         attach_row_context_menu(mut v, ContextMenuTarget.Volume { name: vol.name.clone() })
     }

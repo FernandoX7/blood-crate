@@ -1,0 +1,492 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct InspSceneHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_insp(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: InspSceneHarness,
+    ev: ui.Input,
+) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn click_insp_id(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: InspSceneHarness,
+    id: ui.Id,
+) needs { std.test.Asserts } {
+    let .Some(r) = sc.rect_of(id) else {
+        std.test.fail_msg("missing rect for inspector scene node")
+        return
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    step_insp(mut sc, mut sh, mut h, ui.Input.Down { x: cx, y: cy })
+    step_insp(mut sc, mut sh, mut h, ui.Input.Up { x: cx, y: cy })
+}
+
+pub fn sample_container_inspect_data() -> ContainerInspectData {
+    ContainerInspectData {
+        id: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+        name: "web",
+        state_status: "running",
+        running: true,
+        exit_code: 0i64,
+        image: "nginx:alpine",
+        image_id: "sha256:1122334455667788",
+        platform: "linux/arm64",
+        created_raw: "2026-01-15T10:30:00Z",
+        created_unix: 1768473000u64,
+        restart_policy: "unless-stopped",
+        restart_max_retry: 0u64,
+        ip_address: "172.17.0.2",
+        dns_host: "web.bloodcrate.local",
+        ports: [
+            InspectorPortMapping { container_port: "80/tcp", host_binding: "127.0.0.1:8080" },
+            InspectorPortMapping { container_port: "443/tcp", host_binding: "" },
+        ],
+        mounts: [
+            InspectorMount {
+                kind: "bind",
+                source: "/var/fakehome/dev/site",
+                host_path: "/var/fakehome/dev/site",
+                destination: "/usr/share/nginx/html",
+                mode: "ro",
+                rw: false,
+            },
+            InspectorMount {
+                kind: "volume",
+                source: "pgdata",
+                host_path: "",
+                destination: "/var/lib/data",
+                mode: "rw",
+                rw: true,
+            },
+        ],
+        env: [
+            InspectorEnvVar { key: "APP_ENV", value: "production", sensitive: false, revealed: false },
+            InspectorEnvVar { key: "DB_PASSWORD", value: "s3cr3t!", sensitive: true, revealed: false },
+            InspectorEnvVar { key: "API_TOKEN", value: "tok-999", sensitive: true, revealed: true },
+        ],
+        labels: [
+            InspectorKv { key: "com.bloodcrate.role", value: "frontend" },
+            InspectorKv { key: "org.opencontainers.image.title", value: "nginx" },
+        ],
+    }
+}
+
+pub fn sample_image_inspect_data() -> ImageInspectData {
+    ImageInspectData {
+        id: "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+        repo_tags: ["alpine:latest", "alpine:3.22"],
+        repo_digests: ["alpine@sha256:abcdef0123456789"],
+        created_raw: "2026-01-10T08:00:00Z",
+        created_unix: 1768032000u64,
+        size_bytes: 8400000u64,
+        os: "linux",
+        arch: "amd64",
+        variant: "",
+        user: "root",
+        working_dir: "/app",
+        entrypoint: "/bin/sh -c",
+        cmd: "echo ready",
+        env: [
+            InspectorEnvVar { key: "PATH", value: "/usr/local/sbin:/usr/bin:/bin", sensitive: false, revealed: false },
+            InspectorEnvVar { key: "AWS_SECRET_ACCESS_KEY", value: "hidden-key", sensitive: true, revealed: false },
+        ],
+        labels: [
+            InspectorKv { key: "maintainer", value: "blood-crate" },
+        ],
+    }
+}
+
+pub fn sample_volume_inspect_data() -> VolumeInspectData {
+    VolumeInspectData {
+        name: "pgdata",
+        driver: "local",
+        scope: "local",
+        created_raw: "2026-01-12T12:00:00Z",
+        created_unix: 1768219200u64,
+        mountpoint: "/var/lib/docker/volumes/pgdata/_data",
+        size_bytes: Option<u64>.Some(52428800u64),
+        ref_count: Option<i64>.Some(1i64),
+        options: [InspectorKv { key: "o", value: "bind" }],
+        labels: [InspectorKv { key: "backup", value: "daily" }],
+    }
+}
+
+test "inspector_sensitive_env_masking_covers_all_keywords_and_escapes_hazards" {
+    let sensitive_keys: Vec<str> = [
+        "DB_PASSWORD", "app_password", "AWS_SECRET_KEY", "GITHUB_TOKEN",
+        "STRIPE_API_KEY", "BASIC_AUTH", "GCP_CREDENTIAL_JSON", "RSA_PRIVATE_PEM",
+        "SMTP_PASS", "SESSION_COOKIE", "OAUTH_BEARER", "MySecretValue",
+    ]
+    for k in sensitive_keys {
+        assert is_sensitive_env_key(k)
+        let ev = split_env_entry("$k=raw-val=123")
+        assert ev.key == k && ev.value == "raw-val=123" && ev.sensitive && !ev.revealed
+        assert display_env_value(ev) == ENV_MASK_BULLETS
+    }
+    let safe_keys: Vec<str> = ["PATH", "PORT", "LANG", "TZ", "NODE_ENV", "HOME", "HOSTNAME"]
+    for k in safe_keys {
+        assert !is_sensitive_env_key(k)
+        let ev = split_env_entry("$k=hello")
+        assert !ev.sensitive && display_env_value(ev) == "hello"
+    }
+    let no_eq = split_env_entry("JUST_A_FLAG")
+    assert no_eq.key == "JUST_A_FLAG" && no_eq.value.is_empty() && !no_eq.sensitive
+
+    let haz = InspectorEnvVar { key: "API_TOKEN", value: "\x1b[31mred\u{202E}bad", sensitive: true, revealed: false }
+    assert display_env_value(haz) == ENV_MASK_BULLETS
+    haz.revealed = true
+    let shown = display_env_value(haz)
+    assert !shown.contains("\x1b") && !shown.contains("\u{202E}") && shown.contains("red")
+}
+
+test "inspector_parsers_cover_container_image_and_volume_payloads_and_edge_cases" {
+    let roots = bloodcrate_core.HostMountRoots {
+        home_dir: "/var/fakehome/alice",
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: "/var/folders/aa/bb/T",
+    }
+    let c_json = r#"{
+        "Id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "Name":"/api-srv",
+        "Created":"2026-02-01T14:20:30.123Z",
+        "Image":"sha256:99887766",
+        "Platform":"linux",
+        "State":{"Status":"running","Running":true,"ExitCode":0},
+        "HostConfig":{"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":5}},
+        "NetworkSettings":{
+            "IPAddress":"",
+            "Networks":{"compose_default":{"IPAddress":"172.20.0.4"}},
+            "Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}],"9090/tcp":null}
+        },
+        "Mounts":[
+            {"Type":"bind","Source":"/mnt/hosthome/work/app","Destination":"/app","Mode":"ro","RW":false},
+            {"Type":"volume","Name":"pgdata","Source":"/var/lib/docker/volumes/pgdata/_data","Destination":"/data","RW":true}
+        ],
+        "Config":{
+            "Image":"ghcr.io/org/api:1.2",
+            "Env":["PORT=8080","JWT_SECRET=top=secret=="],
+            "Labels":{"z.key":"last","a.key":"first"}
+        }
+    }"#
+    let c_opt = parse_container_inspect(std.bytes.of_str(c_json).view_of(), "bloodcrate.local", roots, "arm64")
+    assert c_opt is .Some(_)
+    if c_opt is .Some(c) {
+        assert c.name == "api-srv" && c.dns_host == "api-srv.bloodcrate.local"
+        assert c.platform == "linux/arm64" && c.running && c.restart_policy == "on-failure" && c.restart_max_retry == 5u64
+        assert c.ip_address == "172.20.0.4" && c.ports.len() == 2u64
+        assert c.mounts.len() == 2u64
+        assert c.mounts[0u64].host_path == "/var/fakehome/alice/work/app" && !c.mounts[0u64].rw
+        assert c.mounts[1u64].source == "pgdata" && c.mounts[1u64].host_path.is_empty() && c.mounts[1u64].rw
+        assert c.env.len() == 2u64 && !c.env[0u64].sensitive && c.env[1u64].sensitive && !c.env[1u64].revealed
+        assert c.env[1u64].value == "top=secret=="
+        assert c.labels.len() == 2u64 && c.labels[0u64].key == "a.key" && c.labels[1u64].key == "z.key"
+        assert format_exact_timestamp_utc(c.created_unix, c.created_raw) == "2026-02-01 14:20:30 UTC"
+    }
+
+    let img_json = r#"{
+        "Id":"sha256:aabbccddeeff00112233",
+        "RepoTags":["postgres:16-alpine"],
+        "RepoDigests":["postgres@sha256:deadbeef"],
+        "Created":"2026-01-20T05:10:00Z",
+        "Size":245000000,
+        "Os":"linux","Architecture":"amd64","Variant":"",
+        "Config":{
+            "User":"postgres","WorkingDir":"/var/lib/postgresql",
+            "Entrypoint":["docker-entrypoint.sh"],"Cmd":["postgres"],
+            "Env":["POSTGRES_PASSWORD=pw123","PGDATA=/var/lib/postgresql/data"],
+            "Labels":{"b":"2","a":"1"}
+        }
+    }"#
+    let img_opt = parse_image_inspect(std.bytes.of_str(img_json).view_of())
+    assert img_opt is .Some(_)
+    if img_opt is .Some(img) {
+        assert img.size_bytes == 245000000u64 && format_image_platform(img.os, img.arch, img.variant) == "linux/amd64"
+        assert img.user == "postgres" && img.working_dir == "/var/lib/postgresql"
+        assert img.entrypoint == "docker-entrypoint.sh" && img.cmd == "postgres"
+        assert img.env.len() == 2u64 && img.env[0u64].sensitive && !img.env[1u64].sensitive
+        assert img.labels.len() == 2u64 && img.labels[0u64].key == "a"
+    }
+
+    let df_json = r#"{"Volumes":[{"Name":"pgdata","UsageData":{"Size":4096000,"RefCount":2}}]}"#
+    let (df_sz, df_rc) = parse_volume_df_usage(std.bytes.of_str(df_json).view_of(), "pgdata")
+    assert df_sz == Option<u64>.Some(4096000u64) && df_rc == Option<i64>.Some(2i64)
+    let vol_json = r#"{"Name":"pgdata","Driver":"local","Scope":"local","CreatedAt":"2026-01-12T12:00:00Z","Mountpoint":"/var/lib/docker/volumes/pgdata/_data","Labels":{"tier":"db"}}"#
+    let vol_opt = parse_volume_inspect(std.bytes.of_str(vol_json).view_of(), df_sz, df_rc)
+    assert vol_opt is .Some(_)
+    if vol_opt is .Some(v) {
+        assert v.name == "pgdata" && v.size_bytes == Option<u64>.Some(4096000u64) && v.ref_count == Option<i64>.Some(2i64)
+        assert v.labels.len() == 1u64 && v.labels[0u64].key == "tier"
+    }
+    assert parse_container_inspect(b"not-json", "", roots, "") is .None
+    assert parse_image_inspect(b"{}") is .None
+    assert parse_volume_inspect(b"[]", Option<u64>.None, Option<i64>.None) is .None
+}
+
+test "inspector_reducer_cmd_i_refresh_reveal_close_export_and_lazy_fetch_invariants" {
+    provide { ui.desktop.Host.Memory, std.sys.Fs.Empty } {
+        let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        s.snap = sample_snapshot()
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let out: Vec<BackendCmd> = []
+
+        // Strictly lazy fetch: selecting rows emits zero BackendCmds.
+        update_app(mut s, GuiMsg.SelectContainer("abcdef1234567890"), mut cmds, mut out)
+        assert out.is_empty() && !s.inspector.open
+
+        // Cmd+I opens Container Inspector and issues lazy BackendCmd.InspectContainer.
+        update_app(mut s, GuiMsg.InspectSelectedResource, mut cmds, mut out)
+        assert s.inspector.open && s.inspector.kind == InspectorKind.Container && out.len() == 1u64
+        let req1 = s.inspector.request_id
+        assert match out[0u64] { .InspectContainer { request_id, id, .. } => request_id == req1 && id == "abcdef1234567890", _ => false }
+        out.clear()
+
+        // Stale reply with mismatched request_id is ignored cleanly.
+        apply_backend_event(mut s, BackendEvent.InspectContainerReady {
+            request_id: req1 + 99u64,
+            result: Result<ContainerInspectData, str>.Ok(sample_container_inspect_data()),
+        })
+        assert s.inspector.payload is .Loading
+
+        // Matching reply populates payload; per-row sensitive reveal flips only sensitive row.
+        apply_backend_event(mut s, BackendEvent.InspectContainerReady {
+            request_id: req1,
+            result: Result<ContainerInspectData, str>.Ok(sample_container_inspect_data()),
+        })
+        update_app(mut s, GuiMsg.ToggleInspectorEnvReveal(0u64), mut cmds, mut out)
+        update_app(mut s, GuiMsg.ToggleInspectorEnvReveal(1u64), mut cmds, mut out)
+        update_app(mut s, GuiMsg.ToggleInspectorEnvReveal(99u64), mut cmds, mut out)
+        if s.inspector.payload is .Container(c) {
+            assert !c.env[0u64].revealed && c.env[1u64].revealed
+        } else {
+            assert false
+        }
+
+        // Refresh bumps request_id and resets payload to Loading (re-masking secrets).
+        update_app(mut s, GuiMsg.RefreshInspector, mut cmds, mut out)
+        assert s.inspector.request_id == req1 + 1u64 && s.inspector.payload is .Loading && out.len() == 1u64
+        out.clear()
+
+        // Close clears inspector state and drops secrets from memory.
+        update_app(mut s, GuiMsg.CloseInspector, mut cmds, mut out)
+        assert !s.inspector.open && s.inspector.kind == InspectorKind.None && s.inspector.payload is .Loading
+
+        // Storage -> Images Cmd+I + Export (.tar) via ui.desktop.Host.Memory -> BackendCmd.ExportImageTar.
+        update_app(mut s, GuiMsg.SelectTab(GuiTab.Storage), mut cmds, mut out)
+        out.clear()
+        update_app(mut s, GuiMsg.SelectStorageSub(1u64), mut cmds, mut out)
+        update_app(mut s, GuiMsg.SelectImage("sha256:1122334455667788"), mut cmds, mut out)
+        assert out.is_empty()
+        update_app(mut s, GuiMsg.InspectSelectedResource, mut cmds, mut out)
+        assert s.inspector.open && s.inspector.kind == InspectorKind.Image && out.len() == 1u64
+        out.clear()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some("/tmp/alpine.tar"))
+        update_app(mut s, GuiMsg.RequestExportImageTar { id: "sha256:1122334455667788", label: "alpine:latest" }, mut cmds, mut out)
+        flush_desktop_ops(mut s)
+        assert s.inspector.busy_action && s.pending_backend_cmds.len() == 1u64
+        assert match s.pending_backend_cmds[0u64] { .ExportImageTar { dest_path, .. } => dest_path == "/tmp/alpine.tar", _ => false }
+        s.pending_backend_cmds.clear()
+        let save_reqs = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert save_reqs.len() == 1u64 && save_reqs[0u64].default_name == Option<str>.Some("alpine-latest.tar")
+
+        // Hidden-window completion triggers localized toast + macOS background notification.
+        s.window_visible = false
+        apply_backend_event(mut s, BackendEvent.ImageExportDone {
+            ok: true, label: "alpine:latest", path: "/tmp/alpine.tar", bytes: 8400000u64, err_detail: "",
+        })
+        assert !s.inspector.busy_action && s.toast.visible && !s.toast.is_err
+        flush_desktop_ops(mut s)
+        assert ui.desktop.MemoryDesktopCtrl.notifications().len() == 1u64
+
+        // Storage -> Volumes Cmd+I + Clone validation & submit + Export (.tar.gz).
+        s.window_visible = true
+        out.clear()
+        update_app(mut s, GuiMsg.SelectStorageSub(2u64), mut cmds, mut out)
+        update_app(mut s, GuiMsg.SelectVolume("pgdata"), mut cmds, mut out)
+        update_app(mut s, GuiMsg.InspectSelectedResource, mut cmds, mut out)
+        assert s.inspector.open && s.inspector.kind == InspectorKind.Volume && out.len() == 1u64
+        out.clear()
+        update_app(mut s, GuiMsg.InspectorVolumeCloneSubmit, mut cmds, mut out)
+        assert out.is_empty() && s.toast.is_err
+        update_app(mut s, GuiMsg.InspectorVolumeCloneInput("pgdata-copy"), mut cmds, mut out)
+        update_app(mut s, GuiMsg.InspectorVolumeCloneSubmit, mut cmds, mut out)
+        assert s.inspector.busy_action && out.len() == 1u64
+        assert match out[0u64] { .VolumeClone { source, target } => source == "pgdata" && target == "pgdata-copy", _ => false }
+        apply_backend_event(mut s, BackendEvent.VolumeCloned { ok: true, source: "pgdata", target: "pgdata-copy", err_detail: "" })
+        assert !s.inspector.busy_action && !s.toast.is_err
+        out.clear()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some("/tmp/pgdata.tar.gz"))
+        update_app(mut s, GuiMsg.RequestExportVolumeTar { name: "pgdata" }, mut cmds, mut out)
+        flush_desktop_ops(mut s)
+        assert s.inspector.busy_action && s.pending_backend_cmds.len() == 1u64
+        assert match s.pending_backend_cmds[0u64] { .VolumeExportTarGz { name, dest_path } => name == "pgdata" && dest_path == "/tmp/pgdata.tar.gz", _ => false }
+        s.pending_backend_cmds.clear()
+    }
+}
+
+test "commands_sheet_and_inspector_scene_interactions_and_escape_priority" {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = InspSceneHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.selected_container_id = "abcdef1234567890"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 1. Topbar Commands icon button opens matte-frosted sheet; clicking first command pill copies it.
+    let cmds_btn = app_root_id().child("main").child("topbar").child("tb_acts").child("cmds_btn")
+    click_insp_id(mut sc, mut sh, mut h, cmds_btn)
+    assert h.state.commands_sheet_open
+    let pill0 = ui.Id.root().child("stage").child("hud_overlay").child("cmds_layer").child("cmds_center").child("mid").child("cmds_card").child("body").child("sec_qs").index(0u64).child("pill")
+    click_insp_id(mut sc, mut sh, mut h, pill0)
+    assert h.state.pending_clipboard_write == Option<str>.Some("bcrate start")
+    assert h.state.toast.visible
+
+    // 2. Escape dismisses Commands sheet cleanly; Cmd+Shift+/ reopens; Escape dismisses again.
+    step_insp(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.commands_sheet_open
+    step_insp(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 47u32 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert h.state.commands_sheet_open
+    step_insp(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.commands_sheet_open
+
+    // 3. Clicking Container row Info button opens Container Inspector and emits lazy InspectContainer.
+    h.out_cmds.clear()
+    let c0_insp = app_root_id().child("main").child("body").child("c_list").child("crow").index(0u64).child("acts").child("insp")
+    click_insp_id(mut sc, mut sh, mut h, c0_insp)
+    assert h.state.inspector.open && h.state.inspector.kind == InspectorKind.Container && h.out_cmds.len() == 1u64
+
+    // Escape closes Inspector drawer cleanly.
+    step_insp(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.inspector.open
+
+    // 4. Context menu Inspect action resolves cleanly across Container, Image, and Volume targets.
+    assert resolve_context_menu_action(ContextMenuTarget.Container { id: "c1", name: "web", dns_host: "", short_id: "c1", running: true }, "inspect")
+        == Option<GuiMsg>.Some(GuiMsg.OpenContainerInspector("c1"))
+    assert resolve_context_menu_action(ContextMenuTarget.Image { id: "sha256:11", repo_tag: "alpine:latest", short_id: "11" }, "inspect")
+        == Option<GuiMsg>.Some(GuiMsg.OpenImageInspector("sha256:11"))
+    assert resolve_context_menu_action(ContextMenuTarget.Volume { name: "pgdata" }, "inspect")
+        == Option<GuiMsg>.Some(GuiMsg.OpenVolumeInspector("pgdata"))
+}
+
+@tag("fuzz")
+test "fuzz_inspector_json_parsers_and_env_masking" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(256u64)
+    let v = raw.view_of()
+    let roots = bloodcrate_core.HostMountRoots {
+        home_dir: "/var/fakehome/fuzz",
+        tmp_dir: "/private/tmp",
+        tmpdir_dir: "/var/folders/aa/bb/T",
+    }
+    let _ = parse_container_inspect(v, "bloodcrate.local", roots, "arm64")
+    let _ = parse_image_inspect(v)
+    let _ = parse_volume_inspect(v, Option<u64>.None, Option<i64>.None)
+    let _ = parse_volume_df_usage(v, t.utf8(32u64))
+
+    let u1 = t.utf8(48u64)
+    let u2 = t.utf8(48u64)
+    let ev = split_env_entry("$u1=$u2")
+    if ev.sensitive {
+        assert !ev.revealed
+        assert display_env_value(ev) == ENV_MASK_BULLETS
+    } else {
+        assert !display_env_value(ev).contains("\x1b")
+    }
+    // Always verify sensitive keyword injection stays strictly masked until revealed.
+    let sec_ev = split_env_entry("APP_SECRET_TOKEN_$u1=$u2")
+    assert sec_ev.sensitive && !sec_ev.revealed && display_env_value(sec_ev) == ENV_MASK_BULLETS
+    sec_ev.revealed = true
+    let rev_disp = display_env_value(sec_ev)
+    assert !rev_disp.contains("\x1b") && !rev_disp.contains("\u{202E}")
+
+    let ts_unix = t.pick(5000000000u64)
+    let _ = format_exact_timestamp_utc(ts_unix, u1)
+    let _ = format_image_platform(u1, u2, "")
+    let _ = parent_dir_of_posix(u1)
+    let fname = sanitize_export_filename_with_ext(u1, "image", "tar")
+    assert fname.ends_with(".tar") && !fname.contains("/") && !fname.contains("\\")
+    let _ = bloodcrate_core.translate_guest_path_to_host(u1, roots)
+}
+
+test "gui_http_stream_to_file_handles_chunked_content_length_and_truncation_cleanup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let dir = std.r#test.TempDir.with_prefix("bc-stream-tar-")?
+        defer { let _ = try { std.r#test.TempDir.close(move dir)?; true } catch { std.sys.IoError { .. } => false } }
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = std.perf.now_ns() % 1000000u64
+        let sock = "/tmp/bc-st-$pid-$stamp.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let listener = std.sys.Unix.listen_with_mode(sock, 8i32, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<bool>(false)
+
+        scope {
+            let srv = fork {
+                // 1. Chunked tar stream
+                if (try std.sys.Unix.accept(listener)).ok() is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let sink = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv_upto(c1, mut sink, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    let r1 = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-tar\r\n\r\n5\r\nHELLO\r\n4\r\n-TAR\r\n0\r\n\r\n"))
+                    let _ = send_all_nb(c1, r1, 2000u64)
+                }
+                // 2. Content-Length stream
+                if (try std.sys.Unix.accept(listener)).ok() is .Some(c2) {
+                    defer std.sys.Net.close_quiet(move c2)
+                    let sink = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv_upto(c2, mut sink, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    let r2 = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nFIXED77"))
+                    let _ = send_all_nb(c2, r2, 2000u64)
+                }
+                // 3. Truncated Content-Length (must fail & remove temp file)
+                if (try std.sys.Unix.accept(listener)).ok() is .Some(c3) {
+                    defer std.sys.Net.close_quiet(move c3)
+                    let sink = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv_upto(c3, mut sink, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    let r3 = std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nSHORT"))
+                    let _ = send_all_nb(c3, r3, 2000u64)
+                }
+            }
+            defer std.tasks.Task.join_ok(move srv)
+
+            let out1 = std.path.join(dir.path(), "chunked.tar")
+            let res1 = gui_http_stream_to_file(sock, "/images/sha256:1/get", out1, 5000u64, stop)
+            assert res1 == Result<u64, str>.Ok(9u64)
+            assert std.sys.Fs.read_text(out1)? == "HELLO-TAR"
+
+            let out2 = std.path.join(dir.path(), "fixed.tar")
+            let res2 = gui_http_stream_to_file(sock, "/images/sha256:2/get", out2, 5000u64, stop)
+            assert res2 == Result<u64, str>.Ok(7u64)
+            assert std.sys.Fs.read_text(out2)? == "FIXED77"
+
+            let out3 = std.path.join(dir.path(), "trunc.tar")
+            let res3 = gui_http_stream_to_file(sock, "/images/sha256:3/get", out3, 5000u64, stop)
+            assert res3 is .Err(_)
+            assert !std.sys.Fs.exists(out3)?
+            // Verify zero leftover `.bcpart.*` temp files remain.
+            for ent in std.sys.Fs.list(dir.path())? {
+                assert !ent.name.contains(".bcpart.")
+            }
+        }
+    }
+}

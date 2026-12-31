@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv const INSPECT_REQ_TIMEOUT_MS: u64 = 10000u64
+priv const IMAGE_EXPORT_TIMEOUT_MS: u64 = 300000u64
+priv const VOLUME_OP_TIMEOUT_MS: u64 = 300000u64
+priv const STREAM_FILE_CHUNK_CAP: u64 = 32768u64
+
+priv fn write_chunk_to_fd(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if bytes.is_empty() {
+        return true
+    }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn recv_stream_step(
+    conn: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll } {
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let step = try {
+            Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut buf, max_bytes)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => Result<u64, i32>.Err(-1i32),
+            std.sys.IoError { kind: .Other { code }, .. } => if code == std.os.EINTR { Result<u64, i32>.Err(-3i32) } else { Result<u64, i32>.Err(-2i32) },
+            std.sys.IoError { .. } => Result<u64, i32>.Err(-2i32),
+        }
+        match step {
+            .Ok(n) => return Result<u64, str>.Ok(n),
+            .Err(-3i32) => continue,
+            .Err(-1i32) => {
+                let now = std.perf.now_ns()
+                if now >= deadline { return Result<u64, str>.Err("timeout") }
+                let rem = deadline - now
+                let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
+                let _ = poll_fd_wait_ns(conn, PollDir.Read, wait_ns)
+            },
+            .Err(_) => return Result<u64, str>.Err("recv"),
+        }
+    }
+    Result<u64, str>.Err("cancelled")
+}
+
+/// Streams a potentially large HTTP/1.1 GET body (such as `GET /images/{id}/get`) directly
+/// to a sibling temp file and atomically renames to `dest_path`, keeping constant memory usage.
+pub fn gui_http_stream_to_file(
+    sock_path: str,
+    target: str,
+    dest_path: str,
+    timeout_ms: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let conn = try { std.sys.Unix.connect(sock_path)? } catch {
+        std.sys.IoError { .. } => return Result<u64, str>.Err("connect"),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try { std.sys.Net.set_nonblocking(conn, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let req = std.bytes.Bytes.new()
+    req.push_str("GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    if !send_all_nb(conn, req, timeout_ms) {
+        return Result<u64, str>.Err("send")
+    }
+
+    let raw = std.bytes.Bytes.new()
+    let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
+    let hend_opt = Option<u64>.None
+    while raw.len() < 65536u64 {
+        if find_header_end(raw.view_of()) is .Some(pos) {
+            hend_opt = Option<u64>.Some(pos)
+            break
+        }
+        match recv_stream_step(conn, mut raw, 8192u64, deadline, stop_flag) {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                if find_header_end(raw.view_of()) is .Some(pos) {
+                    hend_opt = Option<u64>.Some(pos)
+                    break
+                }
+            },
+            .Err(e) => return Result<u64, str>.Err(e.clone()),
+        }
+    }
+    let .Some(hend) = hend_opt else {
+        return Result<u64, str>.Err("http_head")
+    }
+    let head = parse_http_head(raw.view_range(0u64, hend))
+    if head.status < 200u16 || head.status >= 300u16 {
+        return Result<u64, str>.Err("http_${head.status}")
+    }
+
+    let tmp_path = "$dest_path.bcpart.${std.perf.now_ns()}"
+    let out_fd = try { std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { .. } => return Result<u64, str>.Err("write"),
+    }
+    let body_start = hend + 4u64
+    let init_slice = if body_start < raw.len() { raw.view_range(body_start, raw.len()) } else { b"" }
+    let written: u64 = 0u64
+    let stream_err = ""
+
+    if head.is_chunked {
+        let cdec = GuiChunkDecoder.new()
+        let dec_buf = std.bytes.Bytes.with_capacity(STREAM_FILE_CHUNK_CAP)
+        if !init_slice.is_empty() {
+            cdec.feed(init_slice, mut dec_buf)
+            if !dec_buf.is_empty() {
+                if !write_chunk_to_fd(out_fd, dec_buf.view_of()) {
+                    stream_err = "write"
+                } else {
+                    written = written + dec_buf.len()
+                    dec_buf.clear()
+                }
+            }
+        }
+        let scratch = std.bytes.Bytes.with_capacity(STREAM_FILE_CHUNK_CAP)
+        while stream_err.is_empty() && !cdec.done && !cdec.failed {
+            scratch.clear()
+            match recv_stream_step(conn, mut scratch, STREAM_FILE_CHUNK_CAP, deadline, stop_flag) {
+                .Ok(0u64) => { stream_err = "eof"; break },
+                .Ok(_) => {
+                    cdec.feed(scratch.view_of(), mut dec_buf)
+                    if !dec_buf.is_empty() {
+                        if !write_chunk_to_fd(out_fd, dec_buf.view_of()) {
+                            stream_err = "write"
+                            break
+                        }
+                        written = written + dec_buf.len()
+                        dec_buf.clear()
+                    }
+                },
+                .Err(e) => { stream_err = e.clone(); break },
+            }
+        }
+        if stream_err.is_empty() && (cdec.failed || !cdec.done) {
+            stream_err = "http_head"
+        }
+    } else if head.content_length is .Some(cl) {
+        if !init_slice.is_empty() {
+            let take = if init_slice.len() < cl { init_slice.len() } else { cl }
+            if !write_chunk_to_fd(out_fd, init_slice[0u64..take]) {
+                stream_err = "write"
+            } else {
+                written = take
+            }
+        }
+        let scratch = std.bytes.Bytes.with_capacity(STREAM_FILE_CHUNK_CAP)
+        while stream_err.is_empty() && written < cl {
+            scratch.clear()
+            let rem = cl - written
+            let want = if rem < STREAM_FILE_CHUNK_CAP { rem } else { STREAM_FILE_CHUNK_CAP }
+            match recv_stream_step(conn, mut scratch, want, deadline, stop_flag) {
+                .Ok(0u64) => { stream_err = "eof"; break },
+                .Ok(_) => {
+                    if !write_chunk_to_fd(out_fd, scratch.view_of()) {
+                        stream_err = "write"
+                        break
+                    }
+                    written = written + scratch.len()
+                },
+                .Err(e) => { stream_err = e.clone(); break },
+            }
+        }
+    } else {
+        if !init_slice.is_empty() {
+            if !write_chunk_to_fd(out_fd, init_slice) {
+                stream_err = "write"
+            } else {
+                written = init_slice.len()
+            }
+        }
+        let scratch = std.bytes.Bytes.with_capacity(STREAM_FILE_CHUNK_CAP)
+        while stream_err.is_empty() {
+            scratch.clear()
+            match recv_stream_step(conn, mut scratch, STREAM_FILE_CHUNK_CAP, deadline, stop_flag) {
+                .Ok(0u64) => break,
+                .Ok(_) => {
+                    if !write_chunk_to_fd(out_fd, scratch.view_of()) {
+                        stream_err = "write"
+                        break
+                    }
+                    written = written + scratch.len()
+                },
+                .Err(e) => { stream_err = e.clone(); break },
+            }
+        }
+    }
+
+    std.sys.Fs.close_quiet(move out_fd)
+    if !stream_err.is_empty() {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        return Result<u64, str>.Err(stream_err)
+    }
+    let renamed = try { std.sys.Fs.rename(tmp_path, dest_path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        return Result<u64, str>.Err("write")
+    }
+    Result<u64, str>.Ok(written)
+}
+
+priv fn resolve_container_arch_hint(
+    docker_sock: str,
+    image_id: str,
+    mut arch_cache: ImageArchCache,
+) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if image_id.is_empty() {
+        return ""
+    }
+    if arch_cache.lookup(image_id) is .Some(cached) {
+        return cached
+    }
+    if gui_http_request(docker_sock, "GET", "/images/$image_id/json", b"", 2500u64) is .Ok(r) {
+        if r.status == 200u16 {
+            let cur = std.json.Cursor.new(r.body.view_of())
+            let norm = normalize_image_arch((try cur.str_or("Architecture", "")).ok() ?? "")
+            if !norm.is_empty() {
+                arch_cache.insert(image_id, norm)
+                return norm
+            }
+        }
+    }
+    ""
+}
+
+/// Strictly lazy container inspector fetch (`GET /containers/{id}/json`), invoked ONLY on user open/refresh.
+pub fn exec_inspect_container(
+    config: BackendConfig,
+    request_id: u64,
+    id: str,
+    domain: str,
+    mut arch_cache: ImageArchCache,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    let result = match gui_http_request(cfg.docker_sock, "GET", "/containers/$id/json", b"", INSPECT_REQ_TIMEOUT_MS) {
+        .Ok(r) => if r.status == 200u16 {
+            let img_id = (try std.json.Cursor.new(r.body.view_of()).str_or("Image", "")).ok() ?? ""
+            let arch_hint = resolve_container_arch_hint(cfg.docker_sock, img_id, mut arch_cache)
+            let roots = bloodcrate_core.HostMountRoots {
+                home_dir: cfg.home_dir.clone(),
+                tmp_dir: "/tmp",
+                tmpdir_dir: cfg.tmpdir_dir.clone(),
+                ssh_auth_sock: "",
+            }
+            match parse_container_inspect(r.body.view_of(), domain, roots, arch_hint) {
+                .Some(data) => Result<ContainerInspectData, str>.Ok(move data),
+                .None => Result<ContainerInspectData, str>.Err("http_head"),
+            }
+        } else {
+            Result<ContainerInspectData, str>.Err(extract_err_detail(r))
+        },
+        .Err(e) => Result<ContainerInspectData, str>.Err(e),
+    }
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.InspectContainerReady { request_id, result: move result })
+}
+
+/// Strictly lazy image inspector fetch (`GET /images/{id}/json`), invoked ONLY on user open/refresh.
+pub fn exec_inspect_image(
+    config: BackendConfig,
+    request_id: u64,
+    id: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    let result = match gui_http_request(cfg.docker_sock, "GET", "/images/$id/json", b"", INSPECT_REQ_TIMEOUT_MS) {
+        .Ok(r) => if r.status == 200u16 {
+            match parse_image_inspect(r.body.view_of()) {
+                .Some(data) => Result<ImageInspectData, str>.Ok(move data),
+                .None => Result<ImageInspectData, str>.Err("http_head"),
+            }
+        } else {
+            Result<ImageInspectData, str>.Err(extract_err_detail(r))
+        },
+        .Err(e) => Result<ImageInspectData, str>.Err(e),
+    }
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.InspectImageReady { request_id, result: move result })
+}
+
+/// Strictly lazy volume inspector fetch (`GET /volumes/{name}` + on-demand `/system/df` usage),
+/// invoked ONLY on user open/refresh.
+pub fn exec_inspect_volume(
+    config: BackendConfig,
+    request_id: u64,
+    name: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    let result = match gui_http_request(cfg.docker_sock, "GET", "/volumes/$name", b"", INSPECT_REQ_TIMEOUT_MS) {
+        .Ok(r) => if r.status == 200u16 {
+            let (df_sz, df_rc): (Option<u64>, Option<i64>) =
+                if gui_http_request(cfg.docker_sock, "GET", "/system/df?type=volume", b"", INSPECT_REQ_TIMEOUT_MS) is .Ok(df_r) {
+                    if df_r.status == 200u16 {
+                        parse_volume_df_usage(df_r.body.view_of(), name)
+                    } else {
+                        (Option<u64>.None, Option<i64>.None)
+                    }
+                } else {
+                    (Option<u64>.None, Option<i64>.None)
+                }
+            match parse_volume_inspect(r.body.view_of(), df_sz, df_rc) {
+                .Some(data) => Result<VolumeInspectData, str>.Ok(move data),
+                .None => Result<VolumeInspectData, str>.Err("http_head"),
+            }
+        } else {
+            Result<VolumeInspectData, str>.Err(extract_err_detail(r))
+        },
+        .Err(e) => Result<VolumeInspectData, str>.Err(e),
+    }
+    emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.InspectVolumeReady { request_id, result: move result })
+}
+
+/// Streams `GET /images/{id}/get` off the render thread into the user-selected `.tar` path.
+pub fn exec_export_image_tar(
+    config: BackendConfig,
+    image_id: str,
+    label: str,
+    dest_path: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    match gui_http_stream_to_file(cfg.docker_sock, "/images/$image_id/get", dest_path, IMAGE_EXPORT_TIMEOUT_MS, stop_flag) {
+        .Ok(bytes) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.ImageExportDone {
+            ok: true,
+            label: label.clone(),
+            path: dest_path.clone(),
+            bytes,
+            err_detail: "",
+        }),
+        .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.ImageExportDone {
+            ok: false,
+            label: label.clone(),
+            path: dest_path.clone(),
+            bytes: 0u64,
+            err_detail: e,
+        }),
+    }
+}
+
+/// Executes asynchronous Docker volume cloning via `POST /_bloodcrate/volumes/{name}/clone`.
+pub fn exec_volume_clone_cmd(
+    config: BackendConfig,
+    source: str,
+    target: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("target", target)
+    w.end_object()
+    let body = w.finish_bytes()
+    match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$source/clone", body.view_of(), VOLUME_OP_TIMEOUT_MS) {
+        .Ok(r) => if r.status == 200u16 {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeCloned {
+                ok: true,
+                source: source.clone(),
+                target: target.clone(),
+                err_detail: "",
+            })
+            true
+        } else {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeCloned {
+                ok: false,
+                source: source.clone(),
+                target: target.clone(),
+                err_detail: extract_err_detail(r),
+            })
+            false
+        },
+        .Err(e) => {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeCloned {
+                ok: false,
+                source: source.clone(),
+                target: target.clone(),
+                err_detail: e,
+            })
+            false
+        },
+    }
+}
+
+/// Executes asynchronous Docker volume `.tar.gz` export via `POST /_bloodcrate/volumes/{name}/export`.
+pub fn exec_volume_export_cmd(
+    config: BackendConfig,
+    name: str,
+    dest_path: str,
+    ev_sink: std.sync.Sink<BackendEvent>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    let cfg = config
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("output", dest_path)
+    w.end_object()
+    let body = w.finish_bytes()
+    match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$name/export", body.view_of(), VOLUME_OP_TIMEOUT_MS) {
+        .Ok(r) => if r.status == 200u16 {
+            let bytes = (try std.json.Cursor.new(r.body.view_of()).u64_or("bytes", 0u64)).ok() ?? 0u64
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeExportDone {
+                ok: true,
+                name: name.clone(),
+                path: dest_path.clone(),
+                bytes,
+                err_detail: "",
+            })
+        } else {
+            emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeExportDone {
+                ok: false,
+                name: name.clone(),
+                path: dest_path.clone(),
+                bytes: 0u64,
+                err_detail: extract_err_detail(r),
+            })
+        },
+        .Err(e) => emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeExportDone {
+            ok: false,
+            name: name.clone(),
+            path: dest_path.clone(),
+            bytes: 0u64,
+            err_detail: e,
+        }),
+    }
+}

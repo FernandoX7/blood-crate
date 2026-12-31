@@ -16,7 +16,10 @@ pub fn is_detail_visible(s: AppState) -> bool {
 }
 
 pub fn sync_terminal_focus(mut s: AppState) {
-    let blocked = (s.confirm_delete is .Some(_)) || (s.pending_paste_guard is .Some(_))
+    let blocked = (s.confirm_delete is .Some(_))
+        || (s.pending_paste_guard is .Some(_))
+        || s.inspector.open
+        || s.commands_sheet_open
     let eff = s.term_state.window_focused
         && s.term_state.widget_focused
         && is_terminal_visible(s)

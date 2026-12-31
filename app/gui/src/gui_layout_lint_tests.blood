@@ -210,3 +210,90 @@ test "log_viewer_sanitizes_terminal_hazards_and_bounds_deque_ring" {
         assert false
     }
 }
+
+test "headless_ui_layout_and_contrast_lint_sweep_inspector_and_commands_sheet" {
+    let themes: [ThemeMode; 2] = [ThemeMode.Dark, ThemeMode.Light]
+    let locales: [bloodcrate_l10n.Locale; 2] = [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es]
+
+    for th in themes {
+        for loc in locales {
+            // 1. Container Inspector (Loading, Error, and Populated with mounts/ports/masked+revealed env/labels).
+            let st_c_load = AppState.new(loc, th)
+            st_c_load.snap = sample_snapshot()
+            st_c_load.inspector = InspectorState {
+                open: true,
+                kind: InspectorKind.Container,
+                target_id: "abcdef1234567890",
+                target_title: "web",
+                payload: InspectorPayload.Loading,
+            }
+            audit_gui_scene_state(st_c_load, "insp_ctr_loading th=$th loc=$loc")
+
+            let st_c_err = AppState.new(loc, th)
+            st_c_err.snap = sample_snapshot()
+            st_c_err.inspector = InspectorState {
+                open: true,
+                kind: InspectorKind.Container,
+                target_id: "abcdef1234567890",
+                target_title: "web",
+                payload: InspectorPayload.Error { detail: "HTTP 404" },
+            }
+            audit_gui_scene_state(st_c_err, "insp_ctr_err th=$th loc=$loc")
+
+            let st_c = AppState.new(loc, th)
+            st_c.snap = sample_snapshot()
+            st_c.snap.fetched_unix = 1768500000u64
+            st_c.inspector = InspectorState {
+                open: true,
+                kind: InspectorKind.Container,
+                target_id: "abcdef1234567890",
+                target_title: "web",
+                payload: InspectorPayload.Container(sample_container_inspect_data()),
+            }
+            audit_gui_scene_state(st_c, "insp_ctr_full th=$th loc=$loc")
+
+            // 2. Image Inspector (populated with Export .tar, platform, config, masked env, labels).
+            let st_i = AppState.new(loc, th)
+            st_i.snap = sample_snapshot()
+            st_i.snap.fetched_unix = 1768500000u64
+            st_i.tab = GuiTab.Storage
+            st_i.storage_sub_tab = 1u64
+            st_i.inspector = InspectorState {
+                open: true,
+                kind: InspectorKind.Image,
+                target_id: "sha256:1122334455667788",
+                target_title: "alpine:latest",
+                payload: InspectorPayload.Image(sample_image_inspect_data()),
+            }
+            audit_gui_scene_state(st_i, "insp_img_full th=$th loc=$loc")
+
+            // 3. Volume Inspector (populated with size, mountpoint, clone bar, export .tar.gz, options, labels).
+            let st_v = AppState.new(loc, th)
+            st_v.snap = sample_snapshot()
+            st_v.snap.fetched_unix = 1768500000u64
+            st_v.tab = GuiTab.Storage
+            st_v.storage_sub_tab = 2u64
+            st_v.inspector = InspectorState {
+                open: true,
+                kind: InspectorKind.Volume,
+                target_id: "pgdata",
+                target_title: "pgdata",
+                payload: InspectorPayload.Volume(sample_volume_inspect_data()),
+            }
+            audit_gui_scene_state(st_v, "insp_vol_full th=$th loc=$loc")
+
+            // 4. Quick-Reference Commands matte-frosted sheet (default and minimum window dimensions).
+            let st_cmd = AppState.new(loc, th)
+            st_cmd.snap = sample_snapshot()
+            st_cmd.commands_sheet_open = true
+            audit_gui_scene_state(st_cmd, "cmds_sheet_default th=$th loc=$loc")
+
+            let st_cmd_min = AppState.new(loc, th)
+            st_cmd_min.snap = sample_snapshot()
+            st_cmd_min.window_w = TOK_WINDOW_MIN_W
+            st_cmd_min.window_h = TOK_WINDOW_MIN_H
+            st_cmd_min.commands_sheet_open = true
+            audit_gui_scene_state(st_cmd_min, "cmds_sheet_min th=$th loc=$loc")
+        }
+    }
+}

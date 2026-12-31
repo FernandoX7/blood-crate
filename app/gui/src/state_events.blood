@@ -37,6 +37,22 @@ priv fn reconcile_selections(mut s: AppState) {
             ""
         }
     }
+    if !s.selected_image_id.is_empty() {
+        let img_found = for i in 0u64..s.snap.images.len() {
+            if s.snap.images[i].id == s.selected_image_id { break true }
+        } else {
+            false
+        }
+        if !img_found { s.selected_image_id = "" }
+    }
+    if !s.selected_volume_name.is_empty() {
+        let vol_found = for i in 0u64..s.snap.volumes.len() {
+            if s.snap.volumes[i].name == s.selected_volume_name { break true }
+        } else {
+            false
+        }
+        if !vol_found { s.selected_volume_name = "" }
+    }
 }
 
 pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
@@ -82,6 +98,86 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
             ])
             set_toast(mut s, false, body)
             queue_background_notification(mut s, "gui.notif_machine_cloned_title", body, "bc.clone")
+        },
+        .InspectContainerReady { request_id, result } => {
+            if s.inspector.open && s.inspector.kind == InspectorKind.Container && request_id == s.inspector.request_id {
+                match move result {
+                    .Ok(data) => {
+                        if !data.name.is_empty() { s.inspector.target_title = data.name.clone() }
+                        s.inspector.payload = InspectorPayload.Container(move data)
+                    },
+                    .Err(d) => s.inspector.payload = InspectorPayload.Error { detail: localize_gui_err_detail(loc, s.l10n, d) },
+                }
+            }
+        },
+        .InspectImageReady { request_id, result } => {
+            if s.inspector.open && s.inspector.kind == InspectorKind.Image && request_id == s.inspector.request_id {
+                match move result {
+                    .Ok(data) => {
+                        if !data.repo_tags.is_empty() { s.inspector.target_title = data.repo_tags[0u64].clone() }
+                        s.inspector.payload = InspectorPayload.Image(move data)
+                    },
+                    .Err(d) => s.inspector.payload = InspectorPayload.Error { detail: localize_gui_err_detail(loc, s.l10n, d) },
+                }
+            }
+        },
+        .InspectVolumeReady { request_id, result } => {
+            if s.inspector.open && s.inspector.kind == InspectorKind.Volume && request_id == s.inspector.request_id {
+                match move result {
+                    .Ok(data) => {
+                        if !data.name.is_empty() { s.inspector.target_title = data.name.clone() }
+                        s.inspector.payload = InspectorPayload.Volume(move data)
+                    },
+                    .Err(d) => s.inspector.payload = InspectorPayload.Error { detail: localize_gui_err_detail(loc, s.l10n, d) },
+                }
+            }
+        },
+        .ImageExportDone { ok, label, path, bytes, err_detail } => {
+            s.inspector.busy_action = false
+            let txt = if ok {
+                s.l10n.t_args(loc, "gui.toast_image_exported", [
+                    bloodcrate_l10n.arg("name", label),
+                    bloodcrate_l10n.arg("size", bloodcrate_l10n.format_bytes(loc, bytes)),
+                    bloodcrate_l10n.arg("path", path),
+                ])
+            } else {
+                s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err_detail))
+            }
+            set_toast(mut s, !ok, txt)
+            if ok {
+                queue_background_notification(mut s, "gui.notif_image_exported_title", txt, "bc.img_export")
+            }
+        },
+        .VolumeCloned { ok, source, target, err_detail } => {
+            s.inspector.busy_action = false
+            let txt = if ok {
+                s.l10n.t_args(loc, "gui.toast_volume_cloned", [
+                    bloodcrate_l10n.arg("source", source),
+                    bloodcrate_l10n.arg("target", target),
+                ])
+            } else {
+                s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err_detail))
+            }
+            set_toast(mut s, !ok, txt)
+            if ok {
+                queue_background_notification(mut s, "gui.notif_volume_cloned_title", txt, "bc.vol_clone")
+            }
+        },
+        .VolumeExportDone { ok, name, path, bytes, err_detail } => {
+            s.inspector.busy_action = false
+            let txt = if ok {
+                s.l10n.t_args(loc, "gui.toast_volume_exported", [
+                    bloodcrate_l10n.arg("name", name),
+                    bloodcrate_l10n.arg("size", bloodcrate_l10n.format_bytes(loc, bytes)),
+                    bloodcrate_l10n.arg("path", path),
+                ])
+            } else {
+                s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err_detail))
+            }
+            set_toast(mut s, !ok, txt)
+            if ok {
+                queue_background_notification(mut s, "gui.notif_volume_exported_title", txt, "bc.vol_export")
+            }
         },
         .LogChunk { stream_id, container_id, reset, text } => {
             if stream_id == s.log_stream_id && container_id == s.logs.container_id {

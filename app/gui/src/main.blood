@@ -222,6 +222,7 @@ pub fn main() -> u8 {
             docker_sock: paths.docker_sock.clone(),
             daemon_log: paths.daemon_log.clone(),
             home_dir: home.clone(),
+            tmpdir_dir: std.sys.Env.var("TMPDIR") ?? "",
             ssh_auth_sock: std.sys.Env.var("SSH_AUTH_SOCK") ?? "",
             is_default_root,
             wake_write_fd: wp.write_fd,
@@ -366,6 +367,11 @@ pub fn main() -> u8 {
                 prev_visible = state.window_visible
                 if !state.pending_desktop_ops.is_empty() {
                     flush_desktop_ops(mut state)
+                    if !state.pending_backend_cmds.is_empty() {
+                        let desk_cmds = std.mem.replace<Vec<BackendCmd>>(mut state.pending_backend_cmds, [])
+                        flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move desk_cmds)
+                        ui_dirty = true
+                    }
                     if state.toast.visible && !state.toast.deadline_armed {
                         ui_dirty = true
                     }
