@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "==> [1/7] AI harness, toolchain parity, package isolation, CI quota, shell syntax & hygiene check"
+echo "==> [1/7] AI harness, toolchain parity, package isolation, CI trigger policy, shell syntax & hygiene check"
 python3 scripts/check-harness.py
 python3 scripts/check-toolchain.py --offline
 python3 -B -m unittest scripts/test_check_toolchain.py
@@ -77,4 +77,4 @@ LANG=es_MX.UTF-8 ./dist/bloodcrate-gui --help >/dev/null
 echo "==> [7/7] aarch64-unknown-linux-musl cross-build (app/guest_init + initramfs)"
 ./scripts/vm/build-guest-initramfs.sh
 
-echo "All BloodCrate gates passed."
+echo "All Blood Crate gates passed."

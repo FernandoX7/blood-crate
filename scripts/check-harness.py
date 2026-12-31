@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""BloodCrate AAIF harness, zero-overlap role ownership, package isolation, CI quota, and hygiene sensor."""
+"""Blood Crate AAIF harness, zero-overlap role ownership, package isolation, CI trigger policy, and hygiene sensor."""
 
 from __future__ import annotations
 
@@ -402,6 +402,10 @@ def check_ci_and_licenses(repo_files: list[str], errors: list[str], root: Path) 
             if rel == ".github/workflows/ci.yml":
                 if not (ok_dispatch or ("workflow_dispatch" in on_keys and on_keys.issubset({"push", "pull_request", "workflow_dispatch"}))):
                     errors.append(f"{rel}: `on:` must allow only push/pull_request/workflow_dispatch")
+                elif isinstance(on_val, dict):
+                    bad = [t for t in ("push", "pull_request") if t in on_keys and (not isinstance(on_val.get(t), dict) or on_val[t].get("branches") != ["main"])]
+                    if bad:
+                        errors.append(f"{rel}: `{', '.join(bad)}` must be scoped to `branches: [main]`")
             elif not ok_dispatch:
                 errors.append(f"{rel}: `on:` must remain strictly `workflow_dispatch` ONLY")
             ci_ver = (data.get("env") or {}).get("BLOOD_VERSION") if isinstance(data.get("env"), dict) else None

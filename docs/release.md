@@ -1,6 +1,6 @@
-# BloodCrate macOS Release, Signing & Notarization Runbook
+# Blood Crate macOS Release, Signing & Notarization Runbook
 
-This runbook documents reproducible Apple Silicon macOS packaging, zero-toolchain first-run onboarding, branded ULFO DMG assembly, fail-closed ephemeral-keychain Developer ID signing, dual Apple notarization, distribution verification, Homebrew Cask publishing, and public-repository CI activation.
+This runbook documents reproducible Apple Silicon macOS packaging, zero-toolchain first-run onboarding, branded ULFO DMG assembly, fail-closed ephemeral-keychain Developer ID signing, dual Apple notarization, distribution verification, Homebrew Cask publishing, and public-repository CI policy.
 
 ## 1. Prerequisites
 
@@ -60,7 +60,7 @@ Run [scripts/package-macos.sh](../scripts/package-macos.sh) for local ad-hoc ver
 
 ### License-Safe Bundle Layout & Least-Privilege Entitlements
 
-`BloodCrate.app` is 100% `MIT OR Apache-2.0`. GPL Linux kernel images and `.ko` modules are never bundled inside `.app`; on first run, `bcrate start` or BloodCrate Desktop fetches pinned-SHA-256 Alpine kernel artifacts into `~/.cache/bloodcrate/` and packs `initramfs.cpio.gz` locally in ~1s from our MIT/Apache-2.0 static `guest_init` binary.
+`BloodCrate.app` is 100% `MIT OR Apache-2.0`. GPL Linux kernel images and `.ko` modules are never bundled inside `.app`; on first run, `bcrate start` or Blood Crate Desktop fetches pinned-SHA-256 Alpine kernel artifacts into `~/.cache/bloodcrate/` and packs `initramfs.cpio.gz` locally in ~1s from our MIT/Apache-2.0 static `guest_init` binary.
 
 ```text
 BloodCrate.app/
@@ -116,7 +116,7 @@ Production releases MUST use [scripts/release/sign-macos.py](../scripts/release/
 `sign-macos.py` enforces the full production sequence:
 
 1. Runs under `umask 077` inside a `0700` temp workspace; decodes base64 `.p12`/`.p8` into `0600` files, verifies Apple's pinned `DeveloperIDG2CA.cer` SHA-256 (`f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a`), creates an ephemeral keychain with `set-key-partition-list -S apple-tool:,apple:,codesign:`, pins exact SHA-1 + Team ID, and restores user keychains + deletes the ephemeral keychain + shreds `.p12`/`.p8` in `finally` and `SIGINT`/`SIGTERM` handlers.
-2. Normalizes `0755`/`0644` permissions (and `0755` symlink inode modes without following targets), enforces the closed 7-binary `arm64` Mach-O inventory (4 BloodCrate + 3 Sparkle, excluding Linux ELF `guest_init`), closed 5-symlink Sparkle allowlist, and hardened `Info.plist` contract, signs strictly inside-out without `--deep` (`Autoupdate` with `--identifier org.sparkle-project.Sparkle.Autoupdate` -> `Updater` -> `Updater.app` -> `Sparkle.framework` -> `bloodcrate-vmm` -> `bloodcrate-daemon` -> `bcrate` -> `BloodCrate.app`), and verifies every Mach-O with `codesign --verify --strict` and XML entitlements parsing (`com.apple.security.virtualization` strictly on `bloodcrate-vmm`, empty `{}` on all 6 other Mach-Os).
+2. Normalizes `0755`/`0644` permissions (and `0755` symlink inode modes without following targets), enforces the closed 7-binary `arm64` Mach-O inventory (4 Blood Crate + 3 Sparkle, excluding Linux ELF `guest_init`), closed 5-symlink Sparkle allowlist, and hardened `Info.plist` contract, signs strictly inside-out without `--deep` (`Autoupdate` with `--identifier org.sparkle-project.Sparkle.Autoupdate` -> `Updater` -> `Updater.app` -> `Sparkle.framework` -> `bloodcrate-vmm` -> `bloodcrate-daemon` -> `bcrate` -> `BloodCrate.app`), and verifies every Mach-O with `codesign --verify --strict` and XML entitlements parsing (`com.apple.security.virtualization` strictly on `bloodcrate-vmm`, empty `{}` on all 6 other Mach-Os).
 3. **Notary Submission #1 (`.app`):** Zips `BloodCrate.app`, runs `xcrun notarytool submit --wait`, fetches and inspects `notarytool log` (`Accepted` + 0 error issues), runs `xcrun stapler staple` + `validate`, `spctl --assess --type execute`, and `syspolicy_check distribution`, then re-zips the stapled `.app` as `BloodCrate-<version>-arm64.zip`.
 4. **Headless Branded ULFO DMG & Notary Submission #2 (`.dmg`):** Calls [scripts/release/build-dmg.py](../scripts/release/build-dmg.py) (zero AppleScript, `ditto --norsrc --noextattr --noqtn --noacl`, `.VolumeIcon.icns`, Retina TIFF background, programmatic `.DS_Store`, ULFO compression) from the stapled `.app`, signs the `.dmg`, runs a second `notarytool submit` -> `log` -> `stapler staple` + `validate` -> `spctl --assess --type open`.
 5. Mounts the final `.dmg` read-only to verify strict signatures, offline staple, closed Sparkle layout, and byte-for-byte `.app` identity against `BloodCrate-<version>-arm64.zip`, optionally generates and Ed25519 self-verifies `appcast.xml` + CSP-locked release notes HTML via [scripts/release/generate-appcast.py](../scripts/release/generate-appcast.py), and transactionally publishes `BloodCrate-<version>-arm64.dmg`, `BloodCrate-<version>-arm64.zip`, `SHA256SUMS.txt`, and a secret-free allowlisted `signing-result.json`.
@@ -150,22 +150,19 @@ vmmap -summary "$VMM_PID" | grep DefaultMallocZone
 
 1. Verify `pkg/core/src/core.blood` `VERSION` matches the release tag (`vX.Y.Z`), and increment `build_number` monotonically in [scripts/release/updater-config.json](../scripts/release/updater-config.json) (strictly greater than the previous published build so Sparkle recognizes the update).
 2. Run the manual `workflow_dispatch` [.github/workflows/release.yml](../.github/workflows/release.yml) workflow (passing `existing_appcast` for `v0.1.1+` incremental feeds, or running `sign-macos.py` locally) and verify `signing-result.json` reports `"status": "ok"` and `"diagnostic_code": "OK"`.
-3. Tag the release commit (`git tag -s v0.1.0 -m "BloodCrate v0.1.0"`), push the tag, attach `BloodCrate-0.1.0-arm64.dmg`, `BloodCrate-0.1.0-arm64.zip`, and `SHA256SUMS.txt` to the GitHub Release, and publish the signed `appcast.xml` + `notes/0.1.0.html` at `https://bloodcrate.com/updates/macos/`.
+3. Tag the release commit (`git tag -s v0.1.0 -m "Blood Crate v0.1.0"`), push the tag, attach `BloodCrate-0.1.0-arm64.dmg`, `BloodCrate-0.1.0-arm64.zip`, and `SHA256SUMS.txt` to the GitHub Release, and publish the signed `appcast.xml` + `notes/0.1.0.html` at `https://bloodcrate.com/updates/macos/`.
 4. Update [packaging/homebrew/bloodcrate.rb](../packaging/homebrew/bloodcrate.rb) (`auto_updates true` + Sparkle `livecheck`) and your Homebrew tap `Casks/bloodcrate.rb` with `version` and exact DMG `sha256` from `SHA256SUMS.txt`, then validate:
 
 ```sh
 ruby -c packaging/homebrew/bloodcrate.rb
 brew style Casks/bloodcrate.rb
-brew audit --cask --strict bloodcrate/tap/bloodcrate
+brew audit --cask --strict fernandox7/tap/bloodcrate
 ```
 
-## 7. Public-Repository CI Flip Checklist
+## 7. Public-Repository CI Policy
 
-While this repository is **private**, ALL workflows under `.github/workflows/` (`ci.yml` and `release.yml`) MUST remain strictly on `workflow_dispatch` only (enforced by `scripts/check-harness.py` and `.github/AGENTS.md`).
+`FernandoX7/blood-crate` is public and runs automated `macos-15` CI with strict workflow separation (enforced by [scripts/check-harness.py](../scripts/check-harness.py) and [.github/AGENTS.md](../.github/AGENTS.md)):
 
-**Only after switching the GitHub repository visibility from Private to Public**:
-
-1. Update [.github/workflows/ci.yml](../.github/workflows/ci.yml) trigger block to add `push` (`main`) and `pull_request` (`main`) alongside `workflow_dispatch` (keep `release.yml` strictly on `workflow_dispatch`).
-2. Update [scripts/check-harness.py](../scripts/check-harness.py) `check_ci_and_licenses()` to permit `push`/`pull_request` on `ci.yml` while keeping `release.yml` manual-only.
-3. Remove the private-repo CI trigger lines from [docs/stale-claims.txt](stale-claims.txt) and update [.github/AGENTS.md](../.github/AGENTS.md) and root [AGENTS.md](../AGENTS.md).
-4. Run `./scripts/gate.sh` locally, push, and verify the first public `macos-15` GitHub Actions run passes.
+- [.github/workflows/ci.yml](../.github/workflows/ci.yml): triggers on `push` (`branches: [main]`), `pull_request` (`branches: [main]`), and manual `workflow_dispatch`.
+- [.github/workflows/release.yml](../.github/workflows/release.yml): remains strictly `workflow_dispatch`-only permanently (never automatic tag or push triggers for Developer ID signing, Apple notarization, or appcast generation).
+- `BLOOD_VERSION` in both workflows stays lockstep-verified against `workspace.blood` via [scripts/check-harness.py](../scripts/check-harness.py) and [scripts/check-toolchain.py](../scripts/check-toolchain.py).

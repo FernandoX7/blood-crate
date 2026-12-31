@@ -1,11 +1,11 @@
 # .agents: Agent-Agnostic Harness Index
 
-BloodCrate uses the open **AAIF `AGENTS.md` + `agentskills.io` (`SKILL.md`)** standard across all coding agents with zero vendor-specific files.
+Blood Crate uses the open **AAIF `AGENTS.md` + `agentskills.io` (`SKILL.md`)** standard across all coding agents with zero vendor-specific files.
 
 ## Progressive Disclosure & Maintenance
 - **Startup:** Root [AGENTS.md](../AGENTS.md) (`<= 100` lines / `<= 5,500` bytes) and this index (`<= 25` lines / `<= 2,500` bytes) stay ultra-lean.
 - **On-Demand:** Load subtree `AGENTS.md` files only inside their package/app, and load `SKILL.md` bodies only when triggers match.
-- **Sensors:** `scripts/check-harness.py`, `.githooks/pre-commit`, and `./scripts/gate.sh` enforce vendor bans, size budgets, package boundaries, 100% zero-overlap ownership, CI quota policy, and [docs/stale-claims.txt](../docs/stale-claims.txt).
+- **Sensors:** `scripts/check-harness.py`, `.githooks/pre-commit`, and `./scripts/gate.sh` enforce vendor bans, size budgets, package boundaries, 100% zero-overlap ownership, CI trigger policy, and [docs/stale-claims.txt](../docs/stale-claims.txt).
 
 ## Zero-Overlap Roles (`roles/`)
 - [vmm-hypervisor-engineer.md](roles/vmm-hypervisor-engineer.md): `pkg/vz_mac/`, `pkg/sys_darwin/`, `app/vmm/`, `entitlements/`, `scripts/codesign-vmm.sh`

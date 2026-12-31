@@ -1,6 +1,6 @@
 ---
 name: verify-fuzz-gates
-description: Authoritative local quality gates, harness and toolchain drift sensors, Git hooks, CI quota guard, Blood lint --dead, native guard/ASan/UBSan lanes including std.Tape fuzz targets, and live VM/E2E/perf/packaging verification.
+description: Authoritative local quality gates, harness and toolchain drift sensors, Git hooks, CI trigger guard, Blood lint --dead, native guard/ASan/UBSan lanes including std.Tape fuzz targets, and live VM/E2E/perf/packaging verification.
 ---
 
 # Verification, Fuzzing & Quality Gates
@@ -26,7 +26,7 @@ blood test --release --guard=underflow
 ## Mandatory Checks
 
 1. **Harness & Toolchain Sensors:**
-   - `scripts/check-harness.py`: zero vendor agent files, `AGENTS.md` budgets, valid AAIF skill specs, 5 zero-overlap roles with 100% file ownership, pure `caps: []` & leaf-FFI/VMM isolation, full unaudited crypto/TLS/BLAKE3 ban, public `ci.yml` (`push`/`pull_request`/`workflow_dispatch`) + strictly `workflow_dispatch`-only `release.yml` with `BLOOD_VERSION` on both, zero em dashes (`U+2014`), zero local home paths, zero private keys, `<= 650` hard line limit, valid YAML/links, zero stale claims, and `DESIGN.md` token sync.
+   - `scripts/check-harness.py`: zero vendor agent files, `AGENTS.md` budgets, valid AAIF skill specs, 5 zero-overlap roles with 100% file ownership, pure `caps: []` & leaf-FFI/VMM isolation, full unaudited crypto/TLS/BLAKE3 ban, public `ci.yml` (`push`/`pull_request` on `main` + `workflow_dispatch`) + strictly `workflow_dispatch`-only `release.yml` with `BLOOD_VERSION` on both, zero em dashes (`U+2014`), zero local home paths, zero private keys, `<= 650` hard line limit, valid YAML/links, zero stale claims, and `DESIGN.md` token sync.
    - `scripts/check-toolchain.py`: exact Blood pin parity (including transitive dependency commit parity and `blood-i18n` `package.blood` vs `package.lock` parity) across `workspace.blood`, `package.lock`, `ci.yml`, `release.yml`, `README.md`, and `docs/release.md`; zero hardcoded `0.0.XX` versions in AI prompts/skills; macOS deployment target (`LSMinimumSystemVersion` / `updater-config.json` / Homebrew Cask / docs) parity; host and optional `--check-upstream` drift reporting (skipped cleanly under `--offline` or `BLOOD_OFFLINE=1`).
    - `scripts/audit-l10n.py --check` and offline Python unit tests (`scripts/test_check_toolchain.py`, `scripts/release/test_*.py`).
 2. **Blood Verification (Zero Skipped Fuzz Tags):**

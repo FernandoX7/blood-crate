@@ -1,4 +1,4 @@
-# BloodCrate: Agent Guide (`AGENTS.md`)
+# Blood Crate: Agent Guide (`AGENTS.md`)
 
 Lightweight, ultra-fast Linux VM runtime and Docker-compatible container engine for Apple Silicon macOS (macOS 15+ Sequoia) built in **Blood** (pinned in `workspace.blood`), dual-licensed `MIT OR Apache-2.0`. Universal agent entry point.
 

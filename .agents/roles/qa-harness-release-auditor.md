@@ -63,7 +63,7 @@ handoff_contract:
 # Role: QA, Harness & Release Auditor
 
 ## Mission
-Own BloodCrate's agent-agnostic AAIF harness (`AGENTS.md`, `.agents/`), Git hooks (`.githooks/`), CI and release workflows (`.github/`), licensing (`LICENSE-MIT`, `LICENSE-APACHE`), documentation (`README.md`, `docs/`), macOS packaging/Homebrew metadata (`packaging/`), and quality/verification gates (`scripts/gate.sh`, `scripts/check-harness.py`, `scripts/check-toolchain.py`, `scripts/run-spike-proofs.sh`, `scripts/package-macos.sh`, `scripts/release/`).
+Own Blood Crate's agent-agnostic AAIF harness (`AGENTS.md`, `.agents/`), Git hooks (`.githooks/`), CI and release workflows (`.github/`), licensing (`LICENSE-MIT`, `LICENSE-APACHE`), documentation (`README.md`, `docs/`), macOS packaging/Homebrew metadata (`packaging/`), and quality/verification gates (`scripts/gate.sh`, `scripts/check-harness.py`, `scripts/check-toolchain.py`, `scripts/run-spike-proofs.sh`, `scripts/package-macos.sh`, `scripts/release/`).
 
 ## Operating Rules
 1. Never allow vendor-specific agent files or directories anywhere in the repository.
