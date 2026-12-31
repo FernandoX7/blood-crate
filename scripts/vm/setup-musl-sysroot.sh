@@ -9,8 +9,8 @@ SYSROOT="${BLOOD_MUSL_SYSROOT:-$CACHE_ROOT/sysroot/aarch64-linux-musl}"
 
 BASE_URL="https://dl-cdn.alpinelinux.org/alpine/v3.22/main/aarch64"
 
-MUSL_DEV_PKG="musl-dev-1.2.5-r13.apk"
-MUSL_DEV_SHA="9d100736f645f15c01da723c9bafd8a843ae847ef4334aa4c0f53405dcfa4dff"
+MUSL_DEV_PKG="musl-dev-1.2.5-r14.apk"
+MUSL_DEV_SHA="05893b5ee0b24b77997a8e57e653d3215b3c466d2fda77dc4f7240dd0b102015"
 
 LINUX_HDR_PKG="linux-headers-6.14.2-r0.apk"
 LINUX_HDR_SHA="08bc7264055d4ceca249e21f47875ccd7ae2dc7eaf49e235a83b1059e06d9089"
