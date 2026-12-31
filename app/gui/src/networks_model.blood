@@ -185,7 +185,7 @@ pub fn parse_networks_list(body: [u8], containers: [ContainerItem]) -> Vec<Netwo
             let direct_cnt = count_containers_on_network_obj(el)?
             let xref_cnt = count_attached_from_containers(id, name, containers)
             let attached_count = if direct_cnt > xref_cnt { direct_cnt } else { xref_cnt }
-            let builtin = is_builtin_docker_network(name)
+            let builtin = is_builtin_docker_network(name) || is_builtin_docker_network(id)
             items.push(NetworkItem {
                 id,
                 short_id: short,
@@ -255,7 +255,7 @@ pub fn parse_network_inspect(body: [u8]) -> Option<NetworkInspectData> {
             attachable: cur.bool_or("Attachable", false)?,
             enable_ipv4: cur.bool_or("EnableIPv4", true)?,
             enable_ipv6: cur.bool_or("EnableIPv6", false)?,
-            builtin: is_builtin_docker_network(name),
+            builtin: is_builtin_docker_network(name) || is_builtin_docker_network(id),
             ipam_driver,
             ipam_pools: move ipam_pools,
             containers: move containers,

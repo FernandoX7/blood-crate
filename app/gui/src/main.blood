@@ -208,8 +208,13 @@ priv fn sync_activity_worker_state(
         []
     }
     if want != last_active || (want && next_targets != last_targets) {
-        act_desired.set_active(want, next_targets.clone())
-        act_cancel.store(!want, std.sync.Ordering.Release)
+        if want {
+            act_cancel.store(false, std.sync.Ordering.Release)
+            act_desired.set_active(true, next_targets.clone())
+        } else {
+            act_desired.set_active(false, [])
+            act_cancel.store(true, std.sync.Ordering.Release)
+        }
         let _ = act_sink.try_send(1u8)
         act_wake.wake()
         last_active = want

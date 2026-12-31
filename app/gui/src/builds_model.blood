@@ -82,7 +82,7 @@ pub fn format_build_duration(
     if duration_ms < 100u64 {
         return l10n.t(loc, "gui.builds_duration_subsecond")
     }
-    if duration_ms < 60000u64 {
+    if duration_ms < 59950u64 {
         let tenths = (duration_ms + 50u64) / 100u64
         let sec = tenths / 10u64
         let dec = tenths % 10u64

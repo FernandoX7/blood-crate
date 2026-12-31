@@ -34,7 +34,10 @@ pub fn update_phase14(
                 s.builds.expanded_id = ""
             } else {
                 s.builds.expanded_id = id.clone()
-                if s.builds.detail.id != id || !s.builds.detail.loaded {
+                let is_running = for b in s.builds.items {
+                    if b.id == id { break b.status == BuildStatus.Running }
+                } else { false }
+                if s.builds.detail.id != id || !s.builds.detail.loaded || is_running {
                     s.builds.detail = BuildLogDetail { id: id.clone(), loading: true, loaded: false }
                     out_cmds.push(BackendCmd.FetchBuildLogs { id, builder })
                 }
@@ -139,11 +142,18 @@ pub fn exec_fetch_build_logs(
     }
     let detail = match gui_http_request(config.docker_sock, "GET", path, b"", 8000u64) {
         .Ok(r) => if r.status == 200u16 {
-            parse_build_logs_json(r.body.view_of()) ?? BuildLogDetail { id: id.clone(), loading: false, loaded: true }
+            match parse_build_logs_json(r.body.view_of()) {
+                .Some(d) => {
+                    let out = move d
+                    out.id = id.clone()
+                    move out
+                },
+                .None => BuildLogDetail { id: id.clone(), loading: false, loaded: false, error_message: "http_head" },
+            }
         } else {
-            BuildLogDetail { id: id.clone(), loading: false, loaded: true, error_message: extract_err_detail(r) }
+            BuildLogDetail { id: id.clone(), loading: false, loaded: false, error_message: extract_err_detail(r) }
         },
-        .Err(e) => BuildLogDetail { id: id.clone(), loading: false, loaded: true, error_message: e },
+        .Err(e) => BuildLogDetail { id: id.clone(), loading: false, loaded: false, error_message: e },
     }
     emit_backend_event(ev_sink, config.wake_write_fd, BackendEvent.BuildLogsReady { detail: move detail })
 }

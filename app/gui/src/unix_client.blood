@@ -386,5 +386,5 @@ pub fn gui_open_stream(
 pub fn extract_err_detail(resp: GuiHttpResp) -> str {
     let cur = std.json.Cursor.new(resp.body.view_of())
     let msg = (try cur.str_or("message", "")).ok() ?? ""
-    if !msg.is_empty() { msg } else { "HTTP ${resp.status}" }
+    if !msg.is_empty() { std.text.escape_term_hazards(msg) } else { "http_${resp.status}" }
 }

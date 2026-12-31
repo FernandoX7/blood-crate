@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
 pub fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, detail: str) -> str {
     if detail == "connect" { return l10n.t(loc, "cli.err_shell_connect") }
     if detail == "send" { return l10n.t(loc, "cli.err_shell_send") }
@@ -14,7 +23,10 @@ pub fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10
     if detail == "bootstrap_script_missing" { return l10n.t(loc, "cli.bootstrap_script_missing") }
     if detail == "bootstrap_failed" { return l10n.t(loc, "daemon.err_vmm_missing_paths") }
     if detail.starts_with("http_") && detail.len() > 5u64 {
-        return l10n.t1(loc, "cli.err_http_status", "code", detail[5u64..detail.len()].clone())
+        let code = detail[5u64..detail.len()]
+        if is_ascii_digits(code) {
+            return l10n.t1(loc, "cli.err_http_status", "code", code)
+        }
     }
     detail.clone()
 }
@@ -184,7 +196,7 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
             if s.builds.expanded_id == detail.id {
                 let localized = move detail
                 if !localized.error_message.is_empty() {
-                    localized.error_message = localize_gui_err_detail(loc, s.l10n, localized.error_message)
+                    localized.error_message = std.text.escape_term_hazards(localize_gui_err_detail(loc, s.l10n, localized.error_message))
                 }
                 s.builds.detail = move localized
             }
