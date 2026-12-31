@@ -66,6 +66,11 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
             reconcile_selections(mut s)
             if !s.snap.telemetry.connected {
                 s.activity.reset_on_disconnect()
+                s.networks.items.clear()
+                s.networks.selected_id = ""
+                s.builds.items.clear()
+                s.builds.expanded_id = ""
+                s.builds.detail = BuildLogDetail {}
             } else if !should_activity_streams_run(s) {
                 s.activity.mark_inactive()
             }

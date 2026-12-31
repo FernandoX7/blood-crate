@@ -194,7 +194,8 @@ priv fn flush_clipboard_io(
 
 priv fn sync_activity_worker_state(
     state: AppState,
-    act_sink: std.sync.Sink<ActivityWorkerCmd>,
+    act_desired: ActivityDesired,
+    act_sink: std.sync.Sink<u8>,
     act_wake: GuiWakeSlot,
     act_cancel: std.sync.Atomic<bool>,
     mut last_active: bool,
@@ -207,13 +208,9 @@ priv fn sync_activity_worker_state(
         []
     }
     if want != last_active || (want && next_targets != last_targets) {
-        if !want {
-            act_cancel.store(true, std.sync.Ordering.Release)
-            let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: false, containers: [] })
-        } else {
-            act_cancel.store(false, std.sync.Ordering.Release)
-            let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: true, containers: next_targets.clone() })
-        }
+        act_desired.set_active(want, next_targets.clone())
+        act_cancel.store(!want, std.sync.Ordering.Release)
+        let _ = act_sink.try_send(1u8)
         act_wake.wake()
         last_active = want
         last_targets = move next_targets
@@ -293,7 +290,9 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move log_ch)
         let term_ch = std.sync.Channel.new<TermWorkerCmd>(64u64)
         defer std.sync.Channel.release(move term_ch)
-        let act_ch = std.sync.Channel.new<ActivityWorkerCmd>(16u64)
+        let act_desired = ActivityDesired.new()
+        defer ActivityDesired.release(move act_desired)
+        let act_ch = std.sync.Channel.new<u8>(1u64)
         defer std.sync.Channel.release(move act_ch)
         let act_cancel = std.sync.Atomic.new<bool>(true)
         let stop_flag = std.sync.Atomic.new<bool>(false)
@@ -362,11 +361,13 @@ pub fn main() -> u8 {
                 run_term_streamer(cfg.clone(), term_ch, tw, cs, ss, stop_flag)
             }
             let act_task = fork {
+                let ad = act_desired.share()
+                defer ActivityDesired.release(move ad)
                 let aw = act_wake.share()
                 defer GuiWakeSlot.release(move aw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_activity_worker(cfg.clone(), act_ch, aw, es, act_cancel, stop_flag)
+                run_activity_worker(cfg.clone(), ad, act_ch, aw, es, act_cancel, stop_flag)
             }
 
             // Register menubar_shutdown & updater_shutdown BEFORE runner.close() so LIFO defer cancels GCD fd sources first.
@@ -429,7 +430,7 @@ pub fn main() -> u8 {
                     sync_term_bell_deadline(mut s)
                     win_visible.store(s.window_visible, std.sync.Ordering.Release)
                     active_tab.store(tab_index_of(s.tab), std.sync.Ordering.Release)
-                    sync_activity_worker_state(s, act_sink, act_wake, act_cancel, mut last_act_active, mut last_act_targets)
+                    sync_activity_worker_state(s, act_desired, act_sink, act_wake, act_cancel, mut last_act_active, mut last_act_targets)
                     flush_backend_cmds(cmd_sink, transfer_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
                     sync_menubar_if_needed(mut s)
                 },
@@ -439,7 +440,7 @@ pub fn main() -> u8 {
                 flush_term_replies(mut state, term_sink, term_wake)
                 if drain_updater_events(mut state) { ui_dirty = true }
                 if sync_updater_runtime(mut state, auto_schedule_updates) { ui_dirty = true }
-                sync_activity_worker_state(state, act_sink, act_wake, act_cancel, mut last_act_active, mut last_act_targets)
+                sync_activity_worker_state(state, act_desired, act_sink, act_wake, act_cancel, mut last_act_active, mut last_act_targets)
                 if prev_visible && !state.window_visible {
                     trim_scene_on_hide(mut runner)
                 }
@@ -470,7 +471,8 @@ pub fn main() -> u8 {
             act_cancel.store(true, std.sync.Ordering.Release)
             let _ = cmd_sink.try_send(BackendCmd.Shutdown)
             let _ = transfer_sink.try_send(TransferWorkerCmd.Shutdown)
-            let _ = act_sink.try_send(ActivityWorkerCmd.Shutdown)
+            act_desired.mark_shutdown()
+            let _ = act_sink.try_send(1u8)
             act_wake.wake()
             log_wake.wake()
             term_wake.wake()

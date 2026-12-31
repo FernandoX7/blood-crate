@@ -25,6 +25,10 @@ test "fuzz_phase14_stats_json_deltas_ring_and_sparkline_invariants" (_seed: u64,
     let rate = compute_rate_bps(c0, c1, s1)
     assert rate <= 1000000000000000u64
     let _ = format_cpu_pct_1dp(dpct)
+    let (vm_used, vm_bal, vm_lim) = compute_vm_memory_bytes(c0, c1, s0, s1)
+    assert vm_used <= vm_lim && vm_bal <= vm_lim
+    let (tcpu, tdr, tdw) = combine_activity_totals(dpct, ppct, dpct, c0, c1, s0, s1, c0, c1)
+    assert std.f32.is_finite(tcpu) && tcpu >= 0.0 && tdr >= s0 && tdw >= c1
 
     let ring = RingSeries60 {}
     let n = t.pick(80u64)
@@ -95,4 +99,109 @@ test "fuzz_phase14_buildkit_json_logs_and_cache_ratio" (_seed: u64, mut t: std.T
     let sample = sample_phase14_builds()
     assert rank_builds_fuzzy(sample.view_of(), q).len() <= sample.len()
     assert build_cache_hit_pct(t.pick_any(), t.pick_any()) <= 100u64
+}
+
+test "phase14_regression_balloon_memory_totals_timestamps_and_realistic_layout_stress" {
+    // 1. Linux 6.12 virtio-balloon math: inflated pages (2048 - 640 = 1408 MiB) stay in MemTotal (1973)
+    //    and are subtracted from MemAvailable (377) -> actual used is 188 MiB, NOT 1596 MiB!
+    let (used_b, bal_b, lim_b) = compute_vm_memory_bytes(2048u64, 640u64, 1973u64, 377u64)
+    assert used_b == 188u64 * 1048576u64
+    assert bal_b == 640u64 * 1048576u64
+    assert lim_b == 2048u64 * 1048576u64
+    let (m_used, m_bal, m_lim) = compute_vm_memory_bytes(512u64, 512u64, 467u64, 412u64)
+    assert m_used == 55u64 * 1048576u64 && m_bal == 512u64 * 1048576u64 && m_lim == 512u64 * 1048576u64
+    let (sat_u, sat_b, sat_l) = compute_vm_memory_bytes(std.u64.MAX, std.u64.MAX, std.u64.MAX, 0u64)
+    assert sat_u <= sat_l && sat_b <= sat_l
+
+    // 2. CPU & Disk totals preserve standalone Linux machine load even when containers exceed Docker VM load.
+    let (tcpu, tdr, tdw) = combine_activity_totals(2.0, 50.0, 40.0, 1000u64, 8000u64, 3000u64, 500u64, 4000u64, 2000u64)
+    assert (tcpu - 90.0).abs() < 0.01 && tdr == 11000u64 && tdw == 6000u64
+
+    // 3. Docker /stats RFC3339 read/preread timestamps (ignoring Go zero time 0001-01-01T00:00:00Z).
+    let raw_s1 = r#"{"read":"2026-12-31T16:05:07.192538812Z","preread":"0001-01-01T00:00:00Z","cpu_stats":{"cpu_usage":{"total_usage":100},"system_cpu_usage":1000,"online_cpus":2}}"#
+    let .Some(st1) = parse_docker_stats_json(raw_s1) else { assert false; return }
+    assert st1.read_ns > 0u64 && st1.preread_ns == 0u64
+    let raw_s2 = r#"{"read":"2026-12-31T16:05:08.192538812Z","preread":"2026-12-31T16:05:07.192538812Z","cpu_stats":{"cpu_usage":{"total_usage":200},"system_cpu_usage":2000,"online_cpus":2}}"#
+    let .Some(st2) = parse_docker_stats_json(raw_s2) else { assert false; return }
+    assert st2.read_ns > st2.preread_ns && (st2.read_ns - st2.preread_ns) == 1000000000u64
+
+    // 4. Realistic high-throughput Spanish rates, long macOS paths, long names, and max sidebar width (320 pt) at 880x580.
+    for loc in [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es] {
+        for th in [ThemeMode.Dark, ThemeMode.Light] {
+            let st_act = AppState.new(loc, th)
+            st_act.window_w = TOK_WINDOW_MIN_W
+            st_act.window_h = TOK_WINDOW_MIN_H
+            st_act.sidebar_w = TOK_SIDEBAR_MAX_W
+            st_act.snap = sample_snapshot()
+            st_act.snap.telemetry.vm_running = false
+            st_act.tab = GuiTab.Activity
+            assert should_activity_streams_run(st_act)
+            let heavy = ActivitySnapshot {
+                live: true, total_cpu_pct: 248.5, total_vcpus: 4u64,
+                total_mem_used_bytes: 512u64 * 1048576u64, total_mem_limit_bytes: 2048u64 * 1048576u64,
+                vm_balloon_bytes: 640u64 * 1048576u64,
+                total_net_rx_bps: 134637158u64, total_net_tx_bps: 67318579u64,
+                total_disk_read_bps: 268435456u64, total_disk_write_bps: 134217728u64,
+                container_rows: [ActivityRow {
+                    kind: ActivityRowKind.Container, id: "abcdef1234567890",
+                    name: "production-edge-gateway-worker-primary-01", subtitle: "ghcr.io/bloodcrate/edge-gateway:v2.4.1-arm64",
+                    cpu_pct: 184.5, mem_used_bytes: 384u64 * 1048576u64, mem_limit_bytes: 2048u64 * 1048576u64,
+                    net_rx_bps: 134637158u64, net_tx_bps: 67318579u64, disk_read_bps: 268435456u64, disk_write_bps: 134217728u64,
+                }],
+                machine_rows: [ActivityRow {
+                    kind: ActivityRowKind.Machine, id: "53898", name: "debian-bookworm-build-node",
+                    subtitle: "debian:512", cpu_pct: 64.0, mem_used_bytes: 128u64 * 1048576u64, mem_limit_bytes: 512u64 * 1048576u64,
+                    disk_read_bps: 33554432u64, disk_write_bps: 16777216u64,
+                }],
+            }
+            st_act.activity.record_snapshot(move heavy)
+            audit_phase14_scene_strict(st_act, "stress_activity_320sb th=$th loc=$loc")
+
+            let st_net = AppState.new(loc, th)
+            st_net.window_w = TOK_WINDOW_MIN_W
+            st_net.window_h = TOK_WINDOW_MIN_H
+            st_net.sidebar_w = TOK_SIDEBAR_MAX_W
+            st_net.snap = sample_snapshot()
+            st_net.tab = GuiTab.Networks
+            st_net.networks.items = [NetworkItem {
+                id: "aa1122334455", short_id: "aa1122334455",
+                name: "my-production-compose-backend-internal-network-v2",
+                driver: "bridge", scope: "local", subnet: "172.24.0.0/16", gateway: "172.24.0.1", attached_count: 3u64,
+            }]
+            audit_phase14_scene_strict(st_net, "stress_networks_long th=$th loc=$loc")
+            st_net.inspector = InspectorState {
+                open: true, kind: InspectorKind.Network, target_id: "aa1122334455",
+                target_title: "my-production-compose-backend-internal-network-v2",
+                payload: InspectorPayload.Network(NetworkInspectData {
+                    id: "aa1122334455", name: "my-production-compose-backend-internal-network-v2",
+                    driver: "bridge", scope: "local",
+                    containers: [NetworkConnectedContainer {
+                        id: "c1", short_id: "c1", name: "production-edge-gateway-worker-primary-01",
+                        ipv4: "172.24.0.100/16", ipv6: "fd00:1234:5678:9abc::100/64", mac: "6a:a1:83:e2:df:49",
+                    }],
+                }),
+            }
+            audit_phase14_scene_strict(st_net, "stress_network_inspector_long th=$th loc=$loc")
+
+            let st_bld = AppState.new(loc, th)
+            st_bld.window_w = TOK_WINDOW_MIN_W
+            st_bld.window_h = TOK_WINDOW_MIN_H
+            st_bld.sidebar_w = TOK_SIDEBAR_MAX_W
+            st_bld.snap = sample_snapshot()
+            st_bld.tab = GuiTab.Builds
+            st_bld.builds.items = [BuildRecordItem {
+                id: "ow02dmz8u4a2jpvijsfkcoi39", ref_full: "default/default/ow02dmz8u4a2jpvijsfkcoi39",
+                builder: "default", name: "ghcr.io/bloodcrate/edge-gateway-service (production-arm64)",
+                status: BuildStatus.Succeeded, duration_ms: 1119u64, total_steps: 6u64, completed_steps: 6u64, cached_steps: 1u64,
+            }]
+            st_bld.builds.expanded_id = "ow02dmz8u4a2jpvijsfkcoi39"
+            st_bld.builds.detail = BuildLogDetail {
+                id: "ow02dmz8u4a2jpvijsfkcoi39", loaded: true,
+                context: "/var/folders/2_/jwrhxrnn56d1n6ktrtdc32dh0000gn/T/bc-audit-bk-x80wim_a",
+                dockerfile: "deploy/docker/Dockerfile.production", target: "production-arm64",
+                lines: ["#1 [internal] load build definition from deploy/docker/Dockerfile.production", "#2 DONE 0.1s"],
+            }
+            audit_phase14_scene_strict(st_bld, "stress_builds_long_context th=$th loc=$loc")
+        }
+    }
 }

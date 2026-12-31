@@ -42,7 +42,7 @@ pub fn draw_networks_pane(
     let l10n = state.l10n
     let nets = state.networks
     let title_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_title(), text_trim: ui.TextTrim.Cap })
-    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
     let meta_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
     let scroll_st = scroll_list_style(mut v)
     let total = nets.items.len()
@@ -153,7 +153,7 @@ pub fn draw_networks_pane(
                         draw_leading_status_badge(mut v, "badge", "network", tone, pal)
                         v.col("txt", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS }) { mut v =>
                             v.row("top", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center }) { mut v =>
-                                v.text("n", net.name, name_st)
+                                v.text_box("n", net.name, ui.Sizing.Fill, ui.Sizing.Hug, name_st)
                                 if !net.driver.is_empty() {
                                     draw_chip(mut v, "drv", net.driver, pal)
                                 }
@@ -225,8 +225,8 @@ pub fn draw_network_inspector_body(
     let cst = card_style(mut v, pal, mode, false)
     let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
     let empty_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_caption() })
-    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout(), text_trim: ui.TextTrim.Cap })
-    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_mono() })
 
     v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
         v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
@@ -277,17 +277,17 @@ pub fn draw_network_inspector_body(
                 v.col_at("cc", i, ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
                     if i > 0u64 { draw_divider(mut v, "cdiv", pal) }
                     v.row("cr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
-                        v.text("n", cc.name, name_st)
+                        v.text_box("n", cc.name, ui.Sizing.Fill, ui.Sizing.Hug, name_st)
                         if !cc.ipv4.is_empty() {
                             draw_chip(mut v, "ip4", cc.ipv4, pal)
                         }
                     }
                     if !cc.ipv6.is_empty() {
-                        v.text("ip6", cc.ipv6, mono_st)
+                        v.text_box("ip6", cc.ipv6, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
                     }
                     if !cc.mac.is_empty() {
                         let mac_lbl = "${l10n.t(loc, "gui.inspector_field_mac")}: ${cc.mac}"
-                        v.text("mac", mac_lbl, mono_st)
+                        v.text_box("mac", mac_lbl, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
                     }
                 }
             }

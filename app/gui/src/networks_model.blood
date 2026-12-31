@@ -70,6 +70,17 @@ pub fn is_builtin_docker_network(name: str) -> bool {
     clean == "bridge" || clean == "host" || clean == "none"
 }
 
+/// Returns true when `id` corresponds to a built-in Docker network (`bridge`, `host`, `none`).
+pub fn is_builtin_network_id(items: [NetworkItem], id: str) -> bool {
+    if id.is_empty() { return false }
+    for net in items {
+        if net.id == id && (net.builtin || is_builtin_docker_network(net.name)) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn parse_ipam_pools(cur: std.json.Cursor) -> (str, Vec<NetworkIpamPool>) fails { std.json.Bad } {
     let driver = ""
     let pools: Vec<NetworkIpamPool> = []
@@ -113,6 +124,9 @@ priv fn count_containers_on_network_obj(el: std.json.Cursor) -> u64 fails { std.
 priv fn count_attached_from_containers(net_id: str, net_name: str, containers: [ContainerItem]) -> u64 {
     let cnt: u64 = 0u64
     for c in containers {
+        if c.state != "running" && c.state != "paused" {
+            continue
+        }
         let hit = for nid in c.network_ids {
             if (!net_id.is_empty() && nid == net_id) || (!net_name.is_empty() && nid == net_name) {
                 break true

@@ -175,7 +175,7 @@ pub fn parse_buildx_history_ndjson(raw: [u8]) -> Vec<DaemonBuildRecord> {
                         .None => 0u64,
                     }
                     let duration_ms: u64 = match (c_ns_opt, f_ns_opt) {
-                        (.Some(c0), .Some(c1)) => if c1 > c0 { ((c1 - c0) / 1000000i64).to_u64() } else { 0u64 },
+                        (.Some(c0), .Some(c1)) => if c0 >= 0i64 && c1 > c0 { ((c1 - c0) / 1000000i64).to_u64() } else { 0u64 },
                         _ => 0u64,
                     }
                     let total_steps = cur.u64_or("total_steps", 0u64)?
@@ -223,9 +223,15 @@ pub fn parse_buildx_inspect_json(raw: [u8]) -> DaemonBuildInspectMeta {
         if dur_ns > 0i64 {
             meta.duration_ms = (dur_ns / 1000000i64).to_u64()
         }
-        if cur.opt_field("Config")? is .Some(cfg_c) {
-            if cfg_c.kind()? == std.json.Kind.Object {
-                meta.target = std.text.escape_term_hazards(cfg_c.str_or("Target", "")?)
+        let top_target = cur.str_or("Target", "")?
+        if !top_target.is_empty() {
+            meta.target = std.text.escape_term_hazards(top_target)
+        }
+        if meta.target.is_empty() {
+            if cur.opt_field("Config")? is .Some(cfg_c) {
+                if cfg_c.kind()? == std.json.Kind.Object {
+                    meta.target = std.text.escape_term_hazards(cfg_c.str_or("Target", "")?)
+                }
             }
         }
         if cur.opt_field("Error")? is .Some(err_c) {
@@ -240,6 +246,15 @@ pub fn parse_buildx_inspect_json(raw: [u8]) -> DaemonBuildInspectMeta {
     meta
 }
 
+priv fn cap_utf8_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
 pub fn sanitize_build_log_lines(raw: str) -> Vec<str> {
     let lines: Vec<str> = []
     let bytes_used: u64 = 0u64
@@ -247,15 +262,18 @@ pub fn sanitize_build_log_lines(raw: str) -> Vec<str> {
         if lines.len() >= MAX_BUILD_LOG_LINES || bytes_used >= MAX_BUILD_LOG_BYTES {
             break
         }
-        let clean = std.text.escape_term_hazards(raw_line)
-        bytes_used = bytes_used + clean.len() + 1u64
+        let rem = MAX_BUILD_LOG_BYTES - bytes_used
+        let line_lim = if rem > 4096u64 { 4096u64 } else { rem }
+        let clean = cap_utf8_bytes(std.text.escape_term_hazards(cap_utf8_bytes(raw_line, line_lim)), rem)
+        let need = clean.len() + 1u64
+        bytes_used = if need >= rem { MAX_BUILD_LOG_BYTES } else { bytes_used + need }
         lines.push(move clean)
     }
     lines
 }
 
 priv fn resolve_docker_cli_path() -> str needs { std.sys.Fs } {
-    let candidates: [str; 3] = ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/usr/bin/docker"]
+    let candidates: [str; 3] = ["/opt/homebrew/bin/docker", "/usr/local/bin/docker", "/usr/bin/docker"]
     for p in candidates {
         let ok = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
         if ok { return p.clone() }
@@ -364,11 +382,19 @@ pub fn handle_builds_control_route(
     let cfg = sup.config()
     let st = sup.status()
     if route_id == RT_BC_BUILDS_LIST {
+        let builder = extract_query_param(req.query(), "builder")
+        if !builder.is_empty() && !is_valid_build_builder(builder) {
+            return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_build_invalid"))
+        }
         if !st.vm_running || !st.docker_ready {
             let empty_p = encode_builds_list_json(false, [])
             return http.Outcome.Reply(http.Response.bytes(200u16, move empty_p).with_content_type("application/json"))
         }
         let args: Vec<str> = ["buildx", "history", "ls", "--format", "json"]
+        if !builder.is_empty() {
+            args.push("--builder")
+            args.push(builder.clone())
+        }
         return match run_buildx_cmd(cfg, move args, false) {
             .Some(stdout) => {
                 let parsed = parse_buildx_history_ndjson(stdout)
@@ -387,7 +413,10 @@ pub fn handle_builds_control_route(
             return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_build_invalid"))
         }
         let builder = extract_query_param(req.query(), "builder")
-        let use_builder = !builder.is_empty() && is_valid_build_builder(builder)
+        if !builder.is_empty() && !is_valid_build_builder(builder) {
+            return http.Outcome.Reply(docker_json_error(400u16, l10n, "daemon.err_build_invalid"))
+        }
+        let use_builder = !builder.is_empty()
         if !st.vm_running || !st.docker_ready {
             return http.Outcome.Reply(docker_json_error(503u16, l10n, "daemon.err_builds_unavailable"))
         }
@@ -401,11 +430,16 @@ pub fn handle_builds_control_route(
         }
         insp_args.push(id.clone())
         log_args.push(id.clone())
-        let meta = match run_buildx_cmd(cfg, move insp_args, false) {
+        let insp_opt = run_buildx_cmd(cfg, move insp_args, false)
+        let logs_opt = run_buildx_cmd(cfg, move log_args, true)
+        if insp_opt is .None && logs_opt is .None {
+            return http.Outcome.Reply(docker_json_error(404u16, l10n, "daemon.err_not_found"))
+        }
+        let meta = match move insp_opt {
             .Some(out) => parse_buildx_inspect_json(out),
             .None => DaemonBuildInspectMeta {},
         }
-        let lines = match run_buildx_cmd(cfg, move log_args, true) {
+        let lines = match move logs_opt {
             .Some(out) => sanitize_build_log_lines(out),
             .None => [],
         }

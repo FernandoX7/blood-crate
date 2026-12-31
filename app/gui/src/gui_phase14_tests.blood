@@ -162,18 +162,22 @@ test "phase14_activity_ring_stats_deltas_sorting_sparklines_and_zero_idle_gating
 }
 
 test "phase14_networks_and_builds_models_builtin_guards_and_reducers" {
-    // 1. Networks parser cross-references ContainerItem.network_ids when Docker /networks omits Containers.
-    let ctrs: Vec<ContainerItem> = [ContainerItem { id: "c1", name: "web", network_ids: ["bridge", "c7bb"] }]
+    // 1. Networks parser cross-references ONLY running/paused ContainerItem.network_ids (ignoring exited).
+    let ctrs: Vec<ContainerItem> = [
+        ContainerItem { id: "c1", name: "web", state: "running", network_ids: ["bridge", "c7bb"] },
+        ContainerItem { id: "c2", name: "old", state: "exited", network_ids: ["bridge", "c7bb", "cust1", "app-net"] },
+    ]
     let raw_nets = r#"[{"Id":"c7bb","Name":"bridge","Driver":"bridge","Scope":"local","Created":"2026-12-30T00:00:00Z","IPAM":{"Driver":"default","Config":[{"Subnet":"172.17.0.0/16","Gateway":"172.17.0.1"}]},"Containers":{}},{"Id":"cust1","Name":"app-net","Driver":"bridge","Scope":"local","IPAM":{"Driver":"default","Config":[{"Subnet":"172.24.0.0/16","Gateway":"172.24.0.1"}]},"Containers":{}}]"#
     let nets = parse_networks_list(raw_nets, ctrs.view_of())
     assert nets.len() == 2u64
     assert nets[0u64].builtin && nets[0u64].attached_count == 1u64 && nets[0u64].subnet == "172.17.0.0/16"
     assert !nets[1u64].builtin && nets[1u64].attached_count == 0u64
 
-    // 2. Built-in networks (bridge, host, none) blocked across all deletion guards & context menu.
+    // 2. Built-in networks (bridge, host, none) blocked across all deletion guards (including empty-name ID lookup) & context menu.
     let s = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
     s.snap = sample_snapshot()
     s.networks.items = sample_phase14_networks()
+    assert !can_request_delete(s, ConfirmDeleteTarget.Network { id: "c7bbee4e85876ce85a8ec79eeac647e3", name: "" })
     for bname in ["bridge", "host", "none"] {
         assert is_builtin_docker_network(bname)
         assert !can_request_delete(s, ConfirmDeleteTarget.Network { id: "id1", name: bname.clone() })
@@ -219,22 +223,18 @@ priv fn rect_hits(r: ui.Rect, zone: ui.Rect) -> bool {
     r.x >= zone.x - 0.5 && r.x < zone.x + zone.w && r.y >= zone.y - 0.5 && r.y < zone.y + zone.h
 }
 
-priv fn audit_phase14_scene_strict(state: AppState, label: str) needs { std.test.Asserts } {
+pub fn audit_phase14_scene_strict(state: AppState, label: str) needs { std.test.Asserts } {
     let sc = ui.Scene.open<GuiMsg>(1024u64, state.window_w, state.window_h)
     let sh = ui.FakeShell {}
     let txt = ui.TestText.default_fractional()
     let _ = sc.step_with(state, mut sh, txt, |st, mut v| draw_app(st, mut v))
     let ui_theme = ui_theme_for(state.theme)
     let cfg = ui.LayoutLintConfig {
-        viewport: ui.Rect.new(0.0, 0.0, state.window_w, state.window_h),
-        theme: ui_theme,
-        check_viewport_read: false,
-        check_text_below_6pt: true,
-        min_hit_pt: 16.0,
+        viewport: ui.Rect.new(0.0, 0.0, state.window_w, state.window_h), theme: ui_theme,
+        check_viewport_read: false, check_text_below_6pt: true, min_hit_pt: 16.0,
     }
     let stage_id = ui.Id.root().child("stage")
-    let main_rect = sc.rect_of(stage_id.child("root").child("main"))
-        ?? ui.Rect.new(0.0, 0.0, state.window_w, state.window_h)
+    let main_rect = sc.rect_of(stage_id.child("root").child("main")) ?? ui.Rect.new(0.0, 0.0, state.window_w, state.window_h)
     let side_id = stage_id.child("root").child("sidebar")
     let nav_n = sc.rect_of(side_id.child("nav_n"))
     let nav_b = sc.rect_of(side_id.child("nav_b"))
@@ -243,8 +243,7 @@ priv fn audit_phase14_scene_strict(state: AppState, label: str) needs { std.test
     for f in ui.lint_layout(sc, cfg) {
         let global_blocking = match f.rule {
             .ZeroSizeInteractive | .TinyHitTarget | .DuplicateSiblingKey | .TextBelow6pt | .HoverLayoutShift
-            | .CanvasOverflow
-            | .AuditDefect { kind: .ZeroSizeDraw } | .AuditDefect { kind: .NonFiniteDraw }
+            | .CanvasOverflow | .AuditDefect { kind: .ZeroSizeDraw } | .AuditDefect { kind: .NonFiniteDraw }
             | .AuditDefect { kind: .DuplicateRef } => true,
             _ => false,
         }
@@ -252,8 +251,7 @@ priv fn audit_phase14_scene_strict(state: AppState, label: str) needs { std.test
             || (match nav_b { .Some(r) => rect_hits(f.rect, r), .None => false })
             || (match nav_a { .Some(r) => rect_hits(f.rect, r), .None => false })
         let in_insp = match insp_rect { .Some(r) => rect_hits(f.rect, r), .None => false }
-        let local_overflow = (f.rule is .ContentOverflow | .SiblingOverlap)
-            && (rect_hits(f.rect, main_rect) || in_new_nav || in_insp)
+        let local_overflow = (f.rule is .ContentOverflow | .SiblingOverlap) && (rect_hits(f.rect, main_rect) || in_new_nav || in_insp)
         if global_blocking || local_overflow {
             std.test.fail_msg("layout_lint[$label]: ${f.rule.slug()} (${f.detail}) rect=(${f.rect.x},${f.rect.y},${f.rect.w},${f.rect.h}) measured=${f.measured} limit=${f.limit}")
         }
@@ -359,7 +357,9 @@ test "phase14_activity_worker_zero_idle_cancel_and_zero_fd_leak_10_cycles" {
         defer bloodcrate_sys_darwin.close_wake_pipe(wp)
         let act_wake = GuiWakeSlot.new()
         defer GuiWakeSlot.release(move act_wake)
-        let act_ch = std.sync.Channel.new<ActivityWorkerCmd>(32u64)
+        let act_desired = ActivityDesired.new()
+        defer ActivityDesired.release(move act_desired)
+        let act_ch = std.sync.Channel.new<u8>(1u64)
         defer std.sync.Channel.release(move act_ch)
         let ev_ch = std.sync.Channel.new<BackendEvent>(64u64)
         defer std.sync.Channel.release(move ev_ch)
@@ -444,11 +444,13 @@ test "phase14_activity_worker_zero_idle_cancel_and_zero_fd_leak_10_cycles" {
                 }
             }
             let worker = fork {
+                let ad = act_desired.share()
+                defer ActivityDesired.release(move ad)
                 let aw = act_wake.share()
                 defer GuiWakeSlot.release(move aw)
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
-                run_activity_worker(cfg.clone(), act_ch, aw, es, act_cancel, stop_flag)
+                run_activity_worker(cfg.clone(), ad, act_ch, aw, es, act_cancel, stop_flag)
             }
 
             let targets: Vec<ActivityContainerTarget> = [
@@ -456,17 +458,24 @@ test "phase14_activity_worker_zero_idle_cancel_and_zero_fd_leak_10_cycles" {
                 ActivityContainerTarget { id: "c2", short_id: "c2", name: "api", image: "alpine" },
             ]
             for _cycle in 0u64..10u64 {
+                act_desired.set_active(true, targets.clone())
                 act_cancel.store(false, std.sync.Ordering.Release)
-                let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: true, containers: targets.clone() })
+                let _ = act_sink.try_send(1u8)
                 act_wake.wake()
                 let open_deadline = std.perf.now_ns() + 2000000000u64
                 while open_stats_streams.load(std.sync.Ordering.Acquire) < 2u64 && std.perf.now_ns() < open_deadline {
                     let _ = count_ch.recv_timeout(200000000u64)
                 }
                 assert open_stats_streams.load(std.sync.Ordering.Acquire) == 2u64
-                // Immediately leave Activity Monitor -> all stats sockets MUST close to 0.
-                act_cancel.store(true, std.sync.Ordering.Release)
-                let _ = act_sink.try_send(ActivityWorkerCmd.SetActive { active: false, containers: [] })
+                // Burst 24 rapid flips ending on inactive -> lossless control state MUST close to exact 0.
+                for _b in 0u64..12u64 {
+                    act_desired.set_active(true, targets.clone())
+                    act_cancel.store(false, std.sync.Ordering.Release)
+                    let _ = act_sink.try_send(1u8)
+                    act_desired.set_active(false, [])
+                    act_cancel.store(true, std.sync.Ordering.Release)
+                    let _ = act_sink.try_send(1u8)
+                }
                 act_wake.wake()
                 let close_deadline = std.perf.now_ns() + 2000000000u64
                 while open_stats_streams.load(std.sync.Ordering.Acquire) > 0u64 && std.perf.now_ns() < close_deadline {
@@ -477,8 +486,9 @@ test "phase14_activity_worker_zero_idle_cancel_and_zero_fd_leak_10_cycles" {
             assert total_stats_opened.load(std.sync.Ordering.Acquire) >= 20u64
 
             stop_flag.store(true, std.sync.Ordering.Release)
+            act_desired.mark_shutdown()
             act_cancel.store(true, std.sync.Ordering.Release)
-            let _ = act_sink.try_send(ActivityWorkerCmd.Shutdown)
+            let _ = act_sink.try_send(1u8)
             act_wake.wake()
             std.sync.Channel.close(act_ch)
             std.tasks.Task.join_ok(move worker)

@@ -257,9 +257,10 @@ pub fn gui_http_request_cancellable(
     })
 }
 
-/// Opens a streaming HTTP/1.1 GET (for container `logs?follow=1`) or `101 Switching Protocols` Upgrade
-/// (for VM/machine interactive shell or Docker container exec), returning the live non-blocking socket.
-pub fn gui_open_stream(
+/// Opens a streaming HTTP/1.1 GET (for container `logs?follow=1` or `/stats?stream=1`) or
+/// `101 Switching Protocols` Upgrade, returning the live non-blocking socket or `Err("cancelled")`
+/// immediately when `stop_flag` is raised.
+pub fn gui_open_stream_cancellable(
     sock_path: str,
     method: str,
     target: str,
@@ -267,7 +268,11 @@ pub fn gui_open_stream(
     is_upgrade: bool,
     ssh_auth_sock: str,
     timeout_ms: u64,
+    stop_flag: std.sync.Atomic<bool>,
 ) -> Result<GuiStreamConn, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if stop_flag.load(std.sync.Ordering.Acquire) {
+        return Result<GuiStreamConn, str>.Err("cancelled")
+    }
     let conn = try { std.sys.Unix.connect(sock_path)? } catch {
         std.sys.IoError { .. } => return Result<GuiStreamConn, str>.Err("connect"),
     }
@@ -299,6 +304,10 @@ pub fn gui_open_stream(
     let deadline = std.perf.now_ns() + timeout_ms * 1000000u64
     let hend_opt = Option<u64>.None
     while head.len() < 8192u64 {
+        if stop_flag.load(std.sync.Ordering.Acquire) {
+            std.sys.Net.close_quiet(move conn)
+            return Result<GuiStreamConn, str>.Err("cancelled")
+        }
         if find_header_end(head.view_of()) is .Some(pos) {
             hend_opt = Option<u64>.Some(pos)
             break
@@ -359,6 +368,19 @@ pub fn gui_open_stream(
         is_chunked,
         trailing: std.bytes.Bytes.into_vec(move trail),
     })
+}
+
+pub fn gui_open_stream(
+    sock_path: str,
+    method: str,
+    target: str,
+    body: [u8],
+    is_upgrade: bool,
+    ssh_auth_sock: str,
+    timeout_ms: u64,
+) -> Result<GuiStreamConn, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let never = std.sync.Atomic.new<bool>(false)
+    gui_open_stream_cancellable(sock_path, method, target, body, is_upgrade, ssh_auth_sock, timeout_ms, never)
 }
 
 pub fn extract_err_detail(resp: GuiHttpResp) -> str {

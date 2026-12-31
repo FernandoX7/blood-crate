@@ -91,7 +91,7 @@ pub fn can_request_delete(s: AppState, target: ConfirmDeleteTarget) -> bool {
         .Machine { name } => !name.is_empty() && !machine_is_running(s, name),
         .Image { id, .. } => !id.is_empty(),
         .Volume { name } => !name.is_empty(),
-        .Network { id, name } => !id.is_empty() && !is_builtin_docker_network(name),
+        .Network { id, name } => !id.is_empty() && !is_builtin_docker_network(name) && !is_builtin_network_id(s.networks.items.view_of(), id),
         .Snapshot { machine_name, snapshot_name } => {
             !machine_name.is_empty() && !snapshot_name.is_empty() && !machine_is_running(s, machine_name)
         },
@@ -170,7 +170,7 @@ pub fn exec_confirm_delete(mut s: AppState, mut out_cmds: Vec<BackendCmd>) {
             }
         },
         .Network { id, name } => {
-            if !id.is_empty() && !is_builtin_docker_network(name) {
+            if !id.is_empty() && !is_builtin_docker_network(name) && !is_builtin_network_id(s.networks.items.view_of(), id) {
                 out_cmds.push(BackendCmd.NetworkDelete { id, name })
             }
         },

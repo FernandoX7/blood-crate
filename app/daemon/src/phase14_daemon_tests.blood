@@ -18,10 +18,10 @@ test "phase14_daemon_buildkit_ndjson_inspect_validation_and_activity_json" {
     assert extract_build_id_from_path(b"/_bloodcrate/builds/xyz") == "xyz"
     assert extract_query_param(b"builder=default&x=1", "builder") == "default"
 
-    // 2. NDJSON history parser handles Completed, Error, Running, Canceled, inverted clocks, and hazards.
-    let ndjson = "{\"cached_steps\":1,\"completed_at\":\"2026-12-28T05:46:20.042921425Z\",\"completed_steps\":6,\"created_at\":\"2026-12-28T05:46:19.080617883Z\",\"name\":\"bc-bk-test\",\"ref\":\"default/default/omjyps1ofkpujw5lrb1tpqxph\",\"status\":\"Completed\",\"total_steps\":6}\n{\"cached_steps\":9,\"completed_at\":\"2026-12-31T15:06:03.964483665Z\",\"completed_steps\":5,\"created_at\":\"2026-12-31T15:06:03.233500915Z\",\"name\":\"bad\\u001b[31mred\",\"ref\":\"default/default/r951co2qoy0w0zr94codv9p6h\",\"status\":\"Error\",\"total_steps\":5}\n{\"cached_steps\":0,\"completed_at\":\"\",\"completed_steps\":2,\"created_at\":\"2026-12-31T15:06:03Z\",\"name\":\"live\",\"ref\":\"inprog123\",\"status\":\"Running\",\"total_steps\":5}\n{\"ref\":\"../bad\",\"status\":\"Completed\"}\n"
+    // 2. NDJSON history parser handles Completed, Error, Running, Canceled, inverted clocks, extreme RFC3339 spans (no i64 overflow), and hazards.
+    let ndjson = "{\"cached_steps\":1,\"completed_at\":\"2026-12-28T05:46:20.042921425Z\",\"completed_steps\":6,\"created_at\":\"2026-12-28T05:46:19.080617883Z\",\"name\":\"bc-bk-test\",\"ref\":\"default/default/omjyps1ofkpujw5lrb1tpqxph\",\"status\":\"Completed\",\"total_steps\":6}\n{\"cached_steps\":9,\"completed_at\":\"2026-12-31T15:06:03.964483665Z\",\"completed_steps\":5,\"created_at\":\"2026-12-31T15:06:03.233500915Z\",\"name\":\"bad\\u001b[31mred\",\"ref\":\"default/default/r951co2qoy0w0zr94codv9p6h\",\"status\":\"Error\",\"total_steps\":5}\n{\"cached_steps\":0,\"completed_at\":\"\",\"completed_steps\":2,\"created_at\":\"2026-12-31T15:06:03Z\",\"name\":\"live\",\"ref\":\"inprog123\",\"status\":\"Running\",\"total_steps\":5}\n{\"cached_steps\":0,\"completed_at\":\"2200-01-01T00:00:00Z\",\"completed_steps\":1,\"created_at\":\"1700-01-01T00:00:00Z\",\"name\":\"pre-epoch\",\"ref\":\"preepoch123\",\"status\":\"Completed\",\"total_steps\":1}\n{\"ref\":\"../bad\",\"status\":\"Completed\"}\n"
     let recs = parse_buildx_history_ndjson(ndjson)
-    assert recs.len() == 3u64
+    assert recs.len() == 4u64
     assert recs[0u64].id == "omjyps1ofkpujw5lrb1tpqxph"
     assert recs[0u64].builder == "default"
     assert recs[0u64].status == "succeeded"
@@ -31,8 +31,12 @@ test "phase14_daemon_buildkit_ndjson_inspect_validation_and_activity_json" {
     assert recs[1u64].cached_steps == 5u64
     assert !recs[1u64].name.contains("\x1b")
     assert recs[2u64].id == "inprog123" && recs[2u64].status == "running" && recs[2u64].duration_ms == 0u64
+    assert recs[3u64].id == "preepoch123" && recs[3u64].duration_ms == 0u64
 
-    // 3. BuildKit inspect parser strips Go stack traces and escapes terminal hazards.
+    // 3. BuildKit inspect parser extracts top-level Target (buildx v0.39+) & Config.Target fallback, strips Go stack traces, and escapes hazards.
+    let insp_top = "{\"Context\":\"/tmp/app\",\"Dockerfile\":\"Dockerfile.prod\",\"Target\":\"prod\",\"Duration\":1119660543,\"Config\":{}}"
+    let meta_top = parse_buildx_inspect_json(insp_top)
+    assert meta_top.target == "prod" && meta_top.duration_ms == 1119u64
     let insp = "{\"Context\":\"/tmp/app\",\"Dockerfile\":\"Dockerfile.prod\",\"Duration\":1604871876,\"Config\":{\"Target\":\"release\"},\"Error\":{\"Message\":\"exit code: 42\\u001b[31m\",\"Stack\":\"SECRET_STACK_TRACE\"}}"
     let meta = parse_buildx_inspect_json(insp)
     assert meta.context == "/tmp/app"
@@ -44,6 +48,11 @@ test "phase14_daemon_buildkit_ndjson_inspect_validation_and_activity_json" {
     let clean_logs = sanitize_build_log_lines("#1 ok\n#2 \x1b[31merr\x1b[0m\u{202E}spoof\n")
     assert clean_logs.len() == 2u64
     assert !clean_logs[1u64].contains("\x1b") && !clean_logs[1u64].contains("\u{202E}")
+    let huge_buf = std.bytes.Bytes.new()
+    for _k in 0u64..8000u64 { huge_buf.push_byte(65u8) }
+    let huge_s = (try std.bytes.Bytes.into_str(move huge_buf)).ok() ?? ""
+    let capped_logs = sanitize_build_log_lines(huge_s)
+    assert capped_logs.len() == 1u64 && capped_logs[0u64].len() <= 4096u64
     assert select_buildx_output("", "#1 DONE 0.1s", true) == "#1 DONE 0.1s"
     assert select_buildx_output("{\"ok\":true}", "warn", false) == "{\"ok\":true}"
     assert select_buildx_output("out", "err", true) == "out\nerr"

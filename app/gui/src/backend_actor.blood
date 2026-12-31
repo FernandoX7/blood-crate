@@ -146,6 +146,8 @@ pub fn run_daemon_worker(
     while !stop_flag.load(std.sync.Ordering.Acquire) {
         let pending_refresh = false
         let force_assets = false
+        let pending_fetch_networks = false
+        let pending_fetch_builds = false
         let shutdown_now = false
         let poll_ms = if win_visible.load(std.sync.Ordering.Acquire) { TOK_POLL_ACTIVE_MS } else { TOK_POLL_IDLE_MS }
         let poll_ns = poll_ms * 1000000u64
@@ -164,9 +166,9 @@ pub fn run_daemon_worker(
                 .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
                 .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
                 .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
-                .FetchNetworks => exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink),
+                .FetchNetworks => { pending_fetch_networks = true },
                 .InspectNetwork { request_id, id } => exec_inspect_network(cfg, request_id, id, ev_sink),
-                .FetchBuilds => exec_fetch_builds(cfg, ev_sink),
+                .FetchBuilds => { pending_fetch_builds = true },
                 .FetchBuildLogs { id, builder } => exec_fetch_build_logs(cfg, id, builder, ev_sink),
                 other => {
                     if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
@@ -203,9 +205,9 @@ pub fn run_daemon_worker(
                     .InspectContainer { request_id, id, domain } => exec_inspect_container(cfg, request_id, id, domain, mut arch_cache, ev_sink),
                     .InspectImage { request_id, id } => exec_inspect_image(cfg, request_id, id, ev_sink),
                     .InspectVolume { request_id, name } => exec_inspect_volume(cfg, request_id, name, ev_sink),
-                    .FetchNetworks => exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink),
+                    .FetchNetworks => { pending_fetch_networks = true },
                     .InspectNetwork { request_id, id } => exec_inspect_network(cfg, request_id, id, ev_sink),
-                    .FetchBuilds => exec_fetch_builds(cfg, ev_sink),
+                    .FetchBuilds => { pending_fetch_builds = true },
                     .FetchBuildLogs { id, builder } => exec_fetch_build_logs(cfg, id, builder, ev_sink),
                     other => {
                         if exec_backend_mutation(cfg, other, ev_sink, mut last_snap, stop_flag) {
@@ -236,6 +238,7 @@ pub fn run_daemon_worker(
             }
             let tab_id = active_tab.load(std.sync.Ordering.Acquire)
             let on_settings = tab_id == 3u64
+            let prev_docker_ready = last_snap.telemetry.docker_ready
             let need_assets = should_poll_storage_assets(force_assets, visible, tab_id, now, last_assets_ns)
             let allow_cosmetic = should_emit_cosmetic_status(visible, tab_id, now, last_status_emit_ns)
             let next_snap = fetch_dashboard_snapshot_tracked(cfg, need_assets, last_snap, mut poll_tracker, mut arch_cache)
@@ -243,6 +246,9 @@ pub fn run_daemon_worker(
             if need_assets {
                 last_assets_ns = last_poll_ns
             }
+            let docker_flipped = prev_docker_ready != next_snap.telemetry.docker_ready
+            if docker_flipped && tab_id == 4u64 { pending_fetch_networks = true }
+            if docker_flipped && tab_id == 5u64 { pending_fetch_builds = true }
             let diff_opts = SnapshotDiffOptions {
                 on_settings_tab: on_settings,
                 include_status_text: allow_cosmetic,
@@ -252,6 +258,12 @@ pub fn run_daemon_worker(
                 last_status_emit_ns = last_poll_ns
                 emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.Snapshot(move next_snap))
             }
+        }
+        if pending_fetch_networks {
+            exec_fetch_networks(cfg, last_snap.containers.view_of(), ev_sink)
+        }
+        if pending_fetch_builds {
+            exec_fetch_builds(cfg, ev_sink)
         }
     }
 }

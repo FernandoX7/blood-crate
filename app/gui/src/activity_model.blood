@@ -39,10 +39,7 @@ pub fn RingSeries60.push(mut r: RingSeries60, raw: f32) {
 }
 
 pub fn RingSeries60.at(r: RingSeries60, i: u64) -> f32 {
-    if i >= r.len {
-        return 0.0
-    }
-    r.data[(r.head + i) % ACTIVITY_RING_CAP]
+    if i >= r.len { 0.0 } else { r.data[(r.head + i) % ACTIVITY_RING_CAP] }
 }
 
 pub fn RingSeries60.peak(r: RingSeries60) -> f32 {
@@ -55,15 +52,15 @@ pub fn RingSeries60.peak(r: RingSeries60) -> f32 {
 }
 
 pub fn RingSeries60.clear(mut r: RingSeries60) {
-    for i in 0u64..ACTIVITY_RING_CAP {
-        r.data[i] = 0.0
-    }
+    for i in 0u64..ACTIVITY_RING_CAP { r.data[i] = 0.0 }
     r.head = 0u64
     r.len = 0u64
 }
 
 @derive(std.Eq, std.Show)
 pub struct DockerStatsRaw {
+    pub read_ns: u64 = 0u64,
+    pub preread_ns: u64 = 0u64,
     pub cpu_total: u64 = 0u64,
     pub system_cpu: u64 = 0u64,
     pub precpu_total: u64 = 0u64,
@@ -204,13 +201,23 @@ priv fn is_ascii_eq_ci(a: str, b: str) -> bool {
     true
 }
 
+priv fn parse_rfc3339_pos_ns(raw: str) -> u64 {
+    let clean = raw.trim()
+    if clean.is_empty() { return 0u64 }
+    let ns = try { std.time.parse_rfc3339(clean)?.ns } catch { std.Malformed { .. } => 0i64 }
+    if ns > 0i64 { ns.to_u64() } else { 0u64 }
+}
+
 /// Parses one Docker Engine `/containers/{id}/stats` JSON frame safely (cgroups v1 & v2).
 pub fn parse_docker_stats_json(body: [u8]) -> Option<DockerStatsRaw> {
     if body.is_empty() { return Option<DockerStatsRaw>.None }
     let cur = std.json.Cursor.new(body)
     try {
         if cur.kind()? != std.json.Kind.Object { return Option<DockerStatsRaw>.None }
-        let out = DockerStatsRaw {}
+        let out = DockerStatsRaw {
+            read_ns: parse_rfc3339_pos_ns(cur.str_or("read", "")?),
+            preread_ns: parse_rfc3339_pos_ns(cur.str_or("preread", "")?),
+        }
         if cur.opt_field("cpu_stats")? is .Some(cs) {
             let (ct, sc, oc) = parse_cpu_stats_obj(cs)?
             out.cpu_total = ct
@@ -325,62 +332,77 @@ pub fn parse_daemon_activity_json(body: [u8]) -> Option<DaemonActivityRaw> {
     }
 }
 
-pub fn compute_docker_cpu_pct(
-    prev_cpu: u64,
-    prev_sys: u64,
-    cur_cpu: u64,
-    cur_sys: u64,
-    online_cpus: u64,
-) -> f32 {
-    if cur_cpu <= prev_cpu || cur_sys <= prev_sys {
-        return 0.0
-    }
+pub fn compute_docker_cpu_pct(prev_cpu: u64, prev_sys: u64, cur_cpu: u64, cur_sys: u64, online_cpus: u64) -> f32 {
+    if cur_cpu <= prev_cpu || cur_sys <= prev_sys { return 0.0 }
     let d_cpu = (cur_cpu - prev_cpu).to_f64()
     let d_sys = (cur_sys - prev_sys).to_f64()
     let cores = if online_cpus > 0u64 { online_cpus.to_f64() } else { 1.0 }
     if d_sys <= 0.0 { return 0.0 }
     let pct = (d_cpu / d_sys) * cores * 100.0
     let max_pct = cores * 100.0
-    if !std.f64.is_finite(pct) || pct <= 0.0 {
-        0.0
-    } else if pct > max_pct {
-        max_pct.to_f32()
-    } else {
-        pct.to_f32()
-    }
+    if !std.f64.is_finite(pct) || pct <= 0.0 { 0.0 } else if pct > max_pct { max_pct.to_f32() } else { pct.to_f32() }
 }
 
 pub fn compute_pid_cpu_pct(prev_cpu_ns: u64, cur_cpu_ns: u64, dt_ns: u64, cpus: u64) -> f32 {
-    if cur_cpu_ns <= prev_cpu_ns || dt_ns < 50000000u64 {
-        return 0.0
-    }
+    if cur_cpu_ns <= prev_cpu_ns || dt_ns < 50000000u64 { return 0.0 }
     let d_cpu = (cur_cpu_ns - prev_cpu_ns).to_f64()
-    let dt = dt_ns.to_f64()
     let cores = if cpus > 0u64 { cpus.to_f64() } else { 1.0 }
-    let pct = (d_cpu / dt) * 100.0
+    let pct = (d_cpu / dt_ns.to_f64()) * 100.0
     let max_pct = cores * 100.0
-    if !std.f64.is_finite(pct) || pct <= 0.0 {
-        0.0
-    } else if pct > max_pct {
-        max_pct.to_f32()
-    } else {
-        pct.to_f32()
-    }
+    if !std.f64.is_finite(pct) || pct <= 0.0 { 0.0 } else if pct > max_pct { max_pct.to_f32() } else { pct.to_f32() }
 }
 
 pub fn compute_rate_bps(prev_val: u64, cur_val: u64, dt_ns: u64) -> u64 {
-    if cur_val <= prev_val || dt_ns < 50000000u64 {
-        return 0u64
-    }
-    let delta = (cur_val - prev_val).to_f64()
-    let rate = (delta * 1000000000.0) / dt_ns.to_f64()
-    if !std.f64.is_finite(rate) || rate <= 0.0 {
-        0u64
-    } else if rate >= 1000000000000000.0 {
-        1000000000000000u64
+    if cur_val <= prev_val || dt_ns < 50000000u64 { return 0u64 }
+    let rate = ((cur_val - prev_val).to_f64() * 1000000000.0) / dt_ns.to_f64()
+    if !std.f64.is_finite(rate) || rate <= 0.0 { 0u64 } else if rate >= 1000000000000000.0 { 1000000000000000u64 } else { rate.to_u64() }
+}
+
+pub fn mib_to_bytes_sat(mib: u64) -> u64 {
+    let capped = if mib > 1048576u64 { 1048576u64 } else { mib }
+    capped * 1048576u64
+}
+
+/// Computes `(used_bytes, balloon_bytes, config_limit_bytes)` for a Linux 6.12 virtio-balloon VM.
+/// Matches `bloodcrate_core.step_balloon_policy`: inflated balloon pages stay in `MemTotal` while
+/// being subtracted from `MemAvailable`, so `effective_total = guest_mem_total - (memory - balloon)`.
+pub fn compute_vm_memory_bytes(
+    memory_mib: u64,
+    balloon_target_mib: u64,
+    guest_mem_total_mib: u64,
+    guest_mem_available_mib: u64,
+) -> (u64, u64, u64) {
+    let eff_bal = if balloon_target_mib > 0u64 {
+        if memory_mib > 0u64 && balloon_target_mib > memory_mib { memory_mib } else { balloon_target_mib }
     } else {
-        rate.to_u64()
+        memory_mib
     }
+    let inflated = if memory_mib > eff_bal { memory_mib - eff_bal } else { 0u64 }
+    let eff_tot = if guest_mem_total_mib > inflated { guest_mem_total_mib - inflated } else { 0u64 }
+    let raw_used = if eff_tot > guest_mem_available_mib { eff_tot - guest_mem_available_mib } else { 0u64 }
+    let used_mib = if eff_bal > 0u64 && raw_used > eff_bal { eff_bal } else { raw_used }
+    let cfg_lim_base = if memory_mib > 0u64 { memory_mib } else if eff_bal > 0u64 { eff_bal } else { eff_tot }
+    let cfg_lim = if used_mib > cfg_lim_base { used_mib } else { cfg_lim_base }
+    (mib_to_bytes_sat(used_mib), mib_to_bytes_sat(eff_bal), mib_to_bytes_sat(cfg_lim))
+}
+
+/// Combines Docker VM, container, and standalone Linux machine CPU/disk totals without double-counting
+/// containers against the Docker VM or dropping standalone Linux machines.
+pub fn combine_activity_totals(
+    dvm_cpu: f32,
+    c_cpu: f32,
+    m_cpu: f32,
+    dvm_dr: u64,
+    c_dr: u64,
+    m_dr: u64,
+    dvm_dw: u64,
+    c_dw: u64,
+    m_dw: u64,
+) -> (f32, u64, u64) {
+    let d_cpu = if dvm_cpu > c_cpu { dvm_cpu } else { c_cpu }
+    let d_dr = if dvm_dr > c_dr { dvm_dr } else { c_dr }
+    let d_dw = if dvm_dw > c_dw { dvm_dw } else { c_dw }
+    (d_cpu + m_cpu, sat_add_u64(d_dr, m_dr), sat_add_u64(d_dw, m_dw))
 }
 
 pub fn format_cpu_pct_1dp(pct: f32) -> str {

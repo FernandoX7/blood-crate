@@ -248,6 +248,12 @@ try:
     assert st_bl == 200 and isinstance(d_bl.get("builds"), list), (st_bl, d_bl)
     st_bl400, _ = unix_req(sock, "GET", "/_bloodcrate/builds/..bad/logs")
     assert st_bl400 == 400, st_bl400
+    st_bl400b, _ = unix_req(sock, "GET", "/_bloodcrate/builds?builder=--evil")
+    assert st_bl400b == 400, st_bl400b
+    st_bl400c, _ = unix_req(sock, "GET", "/_bloodcrate/builds/validref123/logs?builder=--evil")
+    assert st_bl400c == 400, st_bl400c
+    st_bl404, _ = unix_req(sock, "GET", "/_bloodcrate/builds/nonexistentbuildid999/logs")
+    assert st_bl404 == 404, st_bl404
 
     vol_src, vol_dst = "bc-e2e-p13-src", "bc-e2e-p13-clone"
     unix_req(sock, "DELETE", f"/volumes/{vol_dst}?force=1")

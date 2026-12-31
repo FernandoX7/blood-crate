@@ -265,10 +265,10 @@ All spatial dimensions follow an airy 8 pt base grid with 4 pt micro-steps in lo
 | `sparkline_dot_r` | `2.5` | Endpoint marker radius for live Activity Monitor sparklines |
 | `sparkline_pad_y` | `4.0` | Top and bottom vertical padding inset inside sparkline canvas |
 | `activity_card_min_h` | `120.0` | Uniform minimum height of Activity Monitor summary sparkline cards |
-| `activity_col_cpu_w` | `64.0` | Sortable CPU percent column width in Activity Monitor table |
+| `activity_col_cpu_w` | `72.0` | Sortable CPU percent column width in Activity Monitor table |
 | `activity_col_mem_w` | `104.0` | Sortable Memory column width in Activity Monitor table |
-| `activity_col_net_w` | `84.0` | Sortable Network I/O column width in Activity Monitor table |
-| `activity_col_disk_w` | `84.0` | Sortable Disk I/O column width in Activity Monitor table |
+| `activity_col_net_w` | `106.0` | Sortable Network I/O column width in Activity Monitor table |
+| `activity_col_disk_w` | `106.0` | Sortable Disk I/O column width in Activity Monitor table |
 | `activity_row_h` | `44.0` | Compact tabular telemetry row height in Activity Monitor table |
 | `activity_hdr_h` | `32.0` | Sortable table header bar height in Activity Monitor |
 | `build_log_max_h` | `260.0` | Scrollable max height for expanded BuildKit step logs viewer |

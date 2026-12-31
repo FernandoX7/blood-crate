@@ -13,9 +13,50 @@ pub struct ActivityContainerTarget {
     pub image: str = "",
 }
 
-pub enum ActivityWorkerCmd {
-    SetActive { active: bool, containers: Vec<ActivityContainerTarget> },
-    Shutdown,
+priv struct ActivityDesiredInner {
+    active: bool = false,
+    shutdown: bool = false,
+    containers: Vec<ActivityContainerTarget> = [],
+}
+
+/// Lossless shared control state for `run_activity_worker` (eliminates channel-full drops
+/// across rapid tab/hide toggles while preserving zero-wakeup `wake_ch.recv()` when inactive).
+pub struct ActivityDesired {
+    priv inner: std.sync.Shared<std.sync.Mutex<ActivityDesiredInner>>,
+}
+
+pub fn ActivityDesired.new() -> ActivityDesired {
+    ActivityDesired {
+        inner: std.sync.Shared.new_mutex<ActivityDesiredInner>(ActivityDesiredInner {}),
+    }
+}
+
+pub fn ActivityDesired.share(d: ActivityDesired) -> ActivityDesired {
+    ActivityDesired { inner: d.inner.share() }
+}
+
+pub fn ActivityDesired.release(move d: ActivityDesired) {
+    let ActivityDesired { inner } = move d
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn ActivityDesired.set_active(d: ActivityDesired, active: bool, move containers: Vec<ActivityContainerTarget>) {
+    std.sync.Shared.with_mutex(d.inner, |mut st| {
+        st.active = active
+        st.containers = move containers
+    })
+}
+
+pub fn ActivityDesired.mark_shutdown(d: ActivityDesired) {
+    std.sync.Shared.with_mutex(d.inner, |mut st| {
+        st.active = false
+        st.shutdown = true
+        st.containers.clear()
+    })
+}
+
+pub fn ActivityDesired.snapshot(d: ActivityDesired) -> (bool, bool, Vec<ActivityContainerTarget>) {
+    std.sync.Shared.with_mutex(d.inner, |mut st| (st.active, st.shutdown, st.containers.clone()))
 }
 
 priv struct ContainerStatsSlot {
@@ -75,13 +116,17 @@ priv fn apply_stats_line(mut slot: ContainerStatsSlot, line: [u8], now_ns: u64) 
     slot.mem_used = cur.mem_used
     slot.mem_limit = cur.mem_limit
     if slot.has_prev {
-        let dt_ns = if now_ns > slot.prev_ns { now_ns - slot.prev_ns } else { 0u64 }
+        let dt_ns = if cur.read_ns > cur.preread_ns && cur.preread_ns > 0u64 {
+            cur.read_ns - cur.preread_ns
+        } else if cur.read_ns > slot.prev_raw.read_ns && slot.prev_raw.read_ns > 0u64 {
+            cur.read_ns - slot.prev_raw.read_ns
+        } else if now_ns > slot.prev_ns {
+            now_ns - slot.prev_ns
+        } else {
+            0u64
+        }
         let cpu_from_prev = compute_docker_cpu_pct(
-            slot.prev_raw.cpu_total,
-            slot.prev_raw.system_cpu,
-            cur.cpu_total,
-            cur.system_cpu,
-            cur.online_cpus,
+            slot.prev_raw.cpu_total, slot.prev_raw.system_cpu, cur.cpu_total, cur.system_cpu, cur.online_cpus,
         )
         slot.cpu_pct = if cur.presystem_cpu > 0u64 && cur.system_cpu > cur.presystem_cpu {
             compute_docker_cpu_pct(cur.precpu_total, cur.presystem_cpu, cur.cpu_total, cur.system_cpu, cur.online_cpus)
@@ -152,20 +197,19 @@ priv fn reconcile_stats_slots(
     targets: [ActivityContainerTarget],
     mut decoded: std.bytes.Bytes,
     now_ns: u64,
+    cancel_flag: std.sync.Atomic<bool>,
+    stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
-    // 1. Close slots for containers no longer running.
     for i in 0u64..slots.len() {
         if !slots[i].active { continue }
         let still_present = for t in targets {
             if t.id == slots[i].target.id { break true }
         } else { false }
-        if !still_present {
-            reset_stats_slot(mut poller, i, mut slots[i])
-        }
+        if !still_present { reset_stats_slot(mut poller, i, mut slots[i]) }
     }
-    // 2. Register or reconnect running container stats streams (capped at MAX_ACTIVITY_STREAMS).
     let lim = if targets.len() > MAX_ACTIVITY_STREAMS { MAX_ACTIVITY_STREAMS } else { targets.len() }
     for ti in 0u64..lim {
+        if cancel_flag.load(std.sync.Ordering.Acquire) || stop_flag.load(std.sync.Ordering.Acquire) { break }
         let tgt = targets[ti]
         if tgt.id.is_empty() { continue }
         let existing = Option<u64>.None
@@ -191,7 +235,7 @@ priv fn reconcile_stats_slots(
         }
         if slots[slot_ix].fd < 0i32 && now_ns >= slots[slot_ix].retry_after_ns {
             let path = "/containers/${tgt.id}/stats?stream=1"
-            match gui_open_stream(cfg.docker_sock, "GET", path, b"", false, "", 1500u64) {
+            match gui_open_stream_cancellable(cfg.docker_sock, "GET", path, b"", false, "", 1500u64, cancel_flag) {
                 .Ok(sc) => {
                     let GuiStreamConn { fd, is_chunked, trailing } = move sc
                     slots[slot_ix].fd = std.os.into_raw(move fd)
@@ -205,7 +249,8 @@ priv fn reconcile_stats_slots(
                         }
                     }
                 },
-                .Err(_) => {
+                .Err(e) => {
+                    if e == "cancelled" { break }
                     slots[slot_ix].retry_after_ns = now_ns + 2000000000u64
                 },
             }
@@ -253,11 +298,9 @@ priv fn build_activity_snapshot(
     cancel_flag: std.sync.Atomic<bool>,
 ) -> ActivitySnapshot needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
     let snap = ActivitySnapshot { live: true }
-    let c_net_rx: u64 = 0u64
-    let c_net_tx: u64 = 0u64
-    let c_disk_r: u64 = 0u64
-    let c_disk_w: u64 = 0u64
-    let c_cpu_sum: f32 = 0.0
+    let c_net_rx: u64 = 0u64; let c_net_tx: u64 = 0u64
+    let c_disk_r: u64 = 0u64; let c_disk_w: u64 = 0u64
+    let c_mem_sum: u64 = 0u64; let c_cpu_sum: f32 = 0.0
 
     for i in 0u64..slots.len() {
         if !slots[i].active { continue }
@@ -266,28 +309,18 @@ priv fn build_activity_snapshot(
         c_net_tx = sat_add_u64(c_net_tx, s.net_tx_bps)
         c_disk_r = sat_add_u64(c_disk_r, s.disk_read_bps)
         c_disk_w = sat_add_u64(c_disk_w, s.disk_write_bps)
+        c_mem_sum = sat_add_u64(c_mem_sum, s.mem_used)
         c_cpu_sum = c_cpu_sum + s.cpu_pct
         snap.container_rows.push(ActivityRow {
-            kind: ActivityRowKind.Container,
-            id: s.target.id.clone(),
-            name: s.target.name.clone(),
-            subtitle: s.target.image.clone(),
-            cpu_pct: s.cpu_pct,
-            mem_used_bytes: s.mem_used,
-            mem_limit_bytes: s.mem_limit,
-            net_rx_bps: s.net_rx_bps,
-            net_tx_bps: s.net_tx_bps,
-            disk_read_bps: s.disk_read_bps,
-            disk_write_bps: s.disk_write_bps,
+            kind: ActivityRowKind.Container, id: s.target.id.clone(), name: s.target.name.clone(), subtitle: s.target.image.clone(),
+            cpu_pct: s.cpu_pct, mem_used_bytes: s.mem_used, mem_limit_bytes: s.mem_limit,
+            net_rx_bps: s.net_rx_bps, net_tx_bps: s.net_tx_bps, disk_read_bps: s.disk_read_bps, disk_write_bps: s.disk_write_bps,
         })
     }
 
-    let vm_cpu_sum: f32 = 0.0
-    let vm_mem_used: u64 = 0u64
-    let vm_mem_limit: u64 = 0u64
-    let vm_disk_r: u64 = 0u64
-    let vm_disk_w: u64 = 0u64
-    let vcpus: u64 = 0u64
+    let dvm_cpu: f32 = 0.0; let dvm_dr: u64 = 0u64; let dvm_dw: u64 = 0u64
+    let mach_cpu: f32 = 0.0; let mach_dr: u64 = 0u64; let mach_dw: u64 = 0u64
+    let vm_mem_used: u64 = 0u64; let vm_mem_limit: u64 = 0u64; let vm_bal_total: u64 = 0u64; let vcpus: u64 = 0u64
 
     if gui_http_request_cancellable(cfg.docker_sock, "GET", "/_bloodcrate/activity", b"", 1500u64, cancel_flag) is .Ok(resp) && resp.status == 200u16 {
         if parse_daemon_activity_json(resp.body.view_of()) is .Some(raw) {
@@ -296,19 +329,16 @@ priv fn build_activity_snapshot(
                 let (vcpu_pct, vdr, vdw) = find_or_update_vm_prev(
                     mut vm_prevs, "docker_vm", raw.sample_ns, dvm.cpu_time_ns, dvm.disk_read_bytes, dvm.disk_write_bytes, dvm.cpus,
                 )
-                let used_b = (if dvm.guest_mem_total_mib > dvm.guest_mem_available_mib { dvm.guest_mem_total_mib - dvm.guest_mem_available_mib } else { 0u64 }) * 1048576u64
-                let lim_b = (if dvm.balloon_target_mib > 0u64 { dvm.balloon_target_mib } else { dvm.memory_mib }) * 1048576u64
-                snap.vm_balloon_bytes = dvm.balloon_target_mib * 1048576u64
-                vm_cpu_sum = vm_cpu_sum + vcpu_pct
+                let (used_b, bal_b, cfg_lim_b) = compute_vm_memory_bytes(dvm.memory_mib, dvm.balloon_target_mib, dvm.guest_mem_total_mib, dvm.guest_mem_available_mib)
+                dvm_cpu = vcpu_pct; dvm_dr = vdr; dvm_dw = vdw
                 vm_mem_used = sat_add_u64(vm_mem_used, used_b)
-                vm_mem_limit = sat_add_u64(vm_mem_limit, lim_b)
-                vm_disk_r = sat_add_u64(vm_disk_r, vdr)
-                vm_disk_w = sat_add_u64(vm_disk_w, vdw)
+                vm_bal_total = sat_add_u64(vm_bal_total, bal_b)
+                vm_mem_limit = sat_add_u64(vm_mem_limit, cfg_lim_b)
                 vcpus = sat_add_u64(vcpus, dvm.cpus)
                 snap.vm_rows.push(ActivityRow {
                     kind: ActivityRowKind.EngineVm, id: "${dvm.pid}", name: "docker_vm",
                     subtitle: "${dvm.balloon_target_mib}:${dvm.guest_mem_available_mib}",
-                    cpu_pct: vcpu_pct, mem_used_bytes: used_b, mem_limit_bytes: lim_b,
+                    cpu_pct: vcpu_pct, mem_used_bytes: used_b, mem_limit_bytes: bal_b,
                     net_rx_bps: c_net_rx, net_tx_bps: c_net_tx, disk_read_bps: vdr, disk_write_bps: vdw,
                 })
             }
@@ -317,41 +347,44 @@ priv fn build_activity_snapshot(
                 let (mcpu, mdr, mdw) = find_or_update_vm_prev(
                     mut vm_prevs, "m:${m.name}", raw.sample_ns, m.cpu_time_ns, m.disk_read_bytes, m.disk_write_bytes, m.cpus,
                 )
-                let m_used_b = (if m.guest_mem_total_mib > m.guest_mem_available_mib { m.guest_mem_total_mib - m.guest_mem_available_mib } else { 0u64 }) * 1048576u64
-                let m_lim_b = (if m.balloon_target_mib > 0u64 { m.balloon_target_mib } else { m.memory_mib }) * 1048576u64
-                vm_cpu_sum = vm_cpu_sum + mcpu
+                let (m_used_b, m_bal_b, m_cfg_lim_b) = compute_vm_memory_bytes(m.memory_mib, m.balloon_target_mib, m.guest_mem_total_mib, m.guest_mem_available_mib)
+                mach_cpu = mach_cpu + mcpu
+                mach_dr = sat_add_u64(mach_dr, mdr)
+                mach_dw = sat_add_u64(mach_dw, mdw)
                 vm_mem_used = sat_add_u64(vm_mem_used, m_used_b)
-                vm_mem_limit = sat_add_u64(vm_mem_limit, m_lim_b)
-                vm_disk_r = sat_add_u64(vm_disk_r, mdr)
-                vm_disk_w = sat_add_u64(vm_disk_w, mdw)
+                vm_bal_total = sat_add_u64(vm_bal_total, m_bal_b)
+                vm_mem_limit = sat_add_u64(vm_mem_limit, m_cfg_lim_b)
                 vcpus = sat_add_u64(vcpus, m.cpus)
                 snap.machine_rows.push(ActivityRow {
                     kind: ActivityRowKind.Machine, id: "${m.pid}", name: m.name.clone(),
                     subtitle: "${m.distro}:${m.balloon_target_mib}",
-                    cpu_pct: mcpu, mem_used_bytes: m_used_b, mem_limit_bytes: m_lim_b,
+                    cpu_pct: mcpu, mem_used_bytes: m_used_b, mem_limit_bytes: m_bal_b,
                     net_rx_bps: 0u64, net_tx_bps: 0u64, disk_read_bps: mdr, disk_write_bps: mdw,
                 })
             }
         }
     }
 
-    snap.total_cpu_pct = if vm_cpu_sum > c_cpu_sum { vm_cpu_sum } else { c_cpu_sum }
+    let (tot_cpu, tot_dr, tot_dw) = combine_activity_totals(dvm_cpu, c_cpu_sum, mach_cpu, dvm_dr, c_disk_r, mach_dr, dvm_dw, c_disk_w, mach_dw)
+    snap.total_cpu_pct = tot_cpu
     snap.total_vcpus = if vcpus > 0u64 { vcpus } else { 1u64 }
-    snap.total_mem_used_bytes = vm_mem_used
+    snap.total_mem_used_bytes = if vm_mem_used > 0u64 { vm_mem_used } else { c_mem_sum }
     snap.total_mem_limit_bytes = vm_mem_limit
+    snap.vm_balloon_bytes = vm_bal_total
     snap.total_net_rx_bps = c_net_rx
     snap.total_net_tx_bps = c_net_tx
-    snap.total_disk_read_bps = if vm_disk_r > c_disk_r { vm_disk_r } else { c_disk_r }
-    snap.total_disk_write_bps = if vm_disk_w > c_disk_w { vm_disk_w } else { c_disk_w }
+    snap.total_disk_read_bps = tot_dr
+    snap.total_disk_write_bps = tot_dw
     snap
 }
 
 /// Strictly active-tab-gated telemetry actor for Activity Monitor.
 /// When inactive, immediately closes every `/containers/{id}/stats` Unix socket and blocks
-/// zero-wakeup on `cmd_ch.recv()` (0 open stats FDs, 0.000% idle CPU).
+/// zero-wakeup on `wake_ch.recv()` (0 open stats FDs, 0.000% idle CPU, zero dropped transitions).
 pub fn run_activity_worker(
     config: BackendConfig,
-    cmd_ch: std.sync.Channel<ActivityWorkerCmd>,
+    desired: ActivityDesired,
+    wake_ch: std.sync.Channel<u8>,
     cmd_wake: GuiWakeSlot,
     ev_sink: std.sync.Sink<BackendEvent>,
     cancel_flag: std.sync.Atomic<bool>,
@@ -362,7 +395,6 @@ pub fn run_activity_worker(
     let slots: Vec<ContainerStatsSlot> = Vec.with_capacity<ContainerStatsSlot>(MAX_ACTIVITY_STREAMS)
     for _i in 0u64..MAX_ACTIVITY_STREAMS { slots.push(ContainerStatsSlot {}) }
     let vm_prevs: Vec<PrevVmCounters> = []
-    let targets: Vec<ActivityContainerTarget> = []
     let active = false
     let next_tick_ns: u64 = 0u64
     let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
@@ -379,47 +411,29 @@ pub fn run_activity_worker(
     }
     if move w_opt is .Some(w) { cmd_wake.set(move w) }
 
-    let pending: Vec<ActivityWorkerCmd> = []
     let tick_interval_ns = TOK_ACTIVITY_TICK_MS * 1000000u64
     while !stop_flag.load(std.sync.Ordering.Acquire) {
-        let ch_closed = false
-        let _ = cmd_ch.drain(mut pending)
-        if cmd_ch.is_closed() { ch_closed = true }
-        let batch = std.mem.replace(mut pending, [])
-        let want_immediate_tick = false
-        for cmd in move batch {
-            match move cmd {
-                .Shutdown => { ch_closed = true },
-                .SetActive { active: next_act, containers } => {
-                    if !next_act {
-                        active = false
-                        targets.clear()
-                        vm_prevs.clear()
-                        close_all_stats_slots(mut poller, mut slots)
-                    } else {
-                        if !active { want_immediate_tick = true }
-                        active = true
-                        targets = move containers
-                    }
-                },
-            }
-        }
-        if ch_closed || stop_flag.load(std.sync.Ordering.Acquire) { break }
-
-        if !active {
+        while wake_ch.try_recv() is .Ok(_) {}
+        let (next_act, shut, targets) = desired.snapshot()
+        if shut || wake_ch.is_closed() || stop_flag.load(std.sync.Ordering.Acquire) { break }
+        if !next_act {
+            active = false
+            vm_prevs.clear()
             close_all_stats_slots(mut poller, mut slots)
-            let ok = try {
-                pending.push(cmd_ch.recv()?)
-                true
-            } catch {
-                std.sync.ChannelClosed => false,
+            let (re_act, re_shut, _) = desired.snapshot()
+            if re_shut || stop_flag.load(std.sync.Ordering.Acquire) { break }
+            if !re_act {
+                let ok = try { let _ = wake_ch.recv()?; true } catch { std.sync.ChannelClosed => false }
+                if !ok { break }
             }
-            if !ok { break }
             continue
         }
+        let want_immediate_tick = !active
+        active = true
 
         let now = std.perf.now_ns()
-        reconcile_stats_slots(cfg, mut poller, mut slots, targets.view_of(), mut decoded, now)
+        reconcile_stats_slots(cfg, mut poller, mut slots, targets.view_of(), mut decoded, now, cancel_flag, stop_flag)
+        if cancel_flag.load(std.sync.Ordering.Acquire) || stop_flag.load(std.sync.Ordering.Acquire) { continue }
         if want_immediate_tick || next_tick_ns == 0u64 || now >= next_tick_ns {
             let snap = build_activity_snapshot(cfg, slots.view_of(), mut vm_prevs, cancel_flag)
             if !cancel_flag.load(std.sync.Ordering.Acquire) && !stop_flag.load(std.sync.Ordering.Acquire) {
@@ -427,6 +441,7 @@ pub fn run_activity_worker(
             }
             next_tick_ns = std.perf.now_ns() + tick_interval_ns
         }
+        if cancel_flag.load(std.sync.Ordering.Acquire) || stop_flag.load(std.sync.Ordering.Acquire) { continue }
 
         for i in 0u64..slots.len() {
             if slots[i].active && slots[i].fd >= 0i32 {
@@ -439,11 +454,7 @@ pub fn run_activity_worker(
 
         let now_w = std.perf.now_ns()
         let wait_ns = if now_w >= next_tick_ns { 10000000u64 } else { next_tick_ns - now_w }
-        let n_ev = try {
-            std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
-        } catch {
-            std.sys.IoError { .. } => break,
-        }
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch { std.sys.IoError { .. } => break }
         if n_ev == 0u64 { continue }
 
         let read_now = std.perf.now_ns()
@@ -465,12 +476,7 @@ pub fn run_activity_worker(
                 }
                 match r {
                     .Ok(0u64) => { closed = true; break },
-                    .Ok(_) => {
-                        if feed_stats_bytes(mut slots[ix], rx_buf.view_of(), mut decoded, read_now) {
-                            closed = true
-                            break
-                        }
-                    },
+                    .Ok(_) => if feed_stats_bytes(mut slots[ix], rx_buf.view_of(), mut decoded, read_now) { closed = true; break },
                     .Err(1u8) => break,
                     .Err(2u8) => continue,
                     .Err(_) => { closed = true; break },

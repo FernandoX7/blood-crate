@@ -105,8 +105,8 @@ priv fn format_activity_row_display(
     match row.kind {
         .EngineVm => {
             let (bal_s, avail_s) = split_colon_pair(row.subtitle)
-            let bal_b = ((try std.num.parse_u64(bal_s)).ok() ?? 0u64) * 1048576u64
-            let avail_b = ((try std.num.parse_u64(avail_s)).ok() ?? 0u64) * 1048576u64
+            let bal_b = mib_to_bytes_sat((try std.num.parse_u64(bal_s)).ok() ?? 0u64)
+            let avail_b = mib_to_bytes_sat((try std.num.parse_u64(avail_s)).ok() ?? 0u64)
             let sub = l10n.t_args(loc, "gui.activity_vm_meta", [
                 bloodcrate_l10n.arg("pid", row.id),
                 bloodcrate_l10n.arg("balloon", bloodcrate_l10n.format_bytes(loc, bal_b)),
@@ -116,7 +116,7 @@ priv fn format_activity_row_display(
         },
         .Machine => {
             let (distro, bal_s) = split_colon_pair(row.subtitle)
-            let bal_b = ((try std.num.parse_u64(bal_s)).ok() ?? 0u64) * 1048576u64
+            let bal_b = mib_to_bytes_sat((try std.num.parse_u64(bal_s)).ok() ?? 0u64)
             let sub = l10n.t_args(loc, "gui.activity_machine_meta", [
                 bloodcrate_l10n.arg("distro", distro),
                 bloodcrate_l10n.arg("pid", row.id),
@@ -149,8 +149,8 @@ priv fn draw_activity_table_row(
     let rst = list_row_style(mut v, pal, if hot { RowVisualState.Hovered } else { RowVisualState.Normal })
     let name_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_callout() })
     let sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
-    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono(), text_trim: ui.TextTrim.Cap })
-    let mono_sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_mono(), text_trim: ui.TextTrim.Cap })
+    let mono_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_mono() })
+    let mono_sub_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_muted), font: font_mono() })
 
     let cpu_str = "${format_cpu_pct_1dp(row.cpu_pct)}%"
     let mem_used_str = bloodcrate_l10n.format_bytes(loc, row.mem_used_bytes)
@@ -189,21 +189,21 @@ priv fn draw_activity_table_row(
             }
         }
         v.col("cpu_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_CPU_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_NONE }) { mut v =>
-            v.text("v", cpu_str, mono_st)
+            v.text_box("v", cpu_str, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
         }
         v.col("mem_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_MEM_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-            v.text("u", mem_used_str, mono_st)
+            v.text_box("u", mem_used_str, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
             if !mem_lim_str.is_empty() {
-                v.text("l", mem_lim_str, mono_sub_st)
+                v.text_box("l", mem_lim_str, ui.Sizing.Fill, ui.Sizing.Hug, mono_sub_st)
             }
         }
         v.col("net_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_NET_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-            v.text("rx", rx_line, mono_st)
-            v.text("tx", tx_line, mono_sub_st)
+            v.text_box("rx", rx_line, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
+            v.text_box("tx", tx_line, ui.Sizing.Fill, ui.Sizing.Hug, mono_sub_st)
         }
         v.col("dsk_c", ui.Box { w: ui.Sizing.Fixed { pt: TOK_ACTIVITY_COL_DISK_W }, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
-            v.text("r", dr_line, mono_st)
-            v.text("w", dw_line, mono_sub_st)
+            v.text_box("r", dr_line, ui.Sizing.Fill, ui.Sizing.Hug, mono_st)
+            v.text_box("w", dw_line, ui.Sizing.Fill, ui.Sizing.Hug, mono_sub_st)
         }
     }
 }
@@ -233,7 +233,7 @@ pub fn draw_activity_pane(
     v.row("act_hdr", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
         v.row("act_l", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
             v.text("t", l10n.t(loc, "gui.activity_title"), title_st)
-            let is_live = snap.live && state.snap.telemetry.vm_running
+            let is_live = snap.live && should_activity_streams_run(state)
             let live_sym = if is_live { "waveform.path.ecg" } else { "pause.circle" }
             let live_lbl = if is_live { l10n.t(loc, "gui.activity_live_badge") } else { l10n.t(loc, "gui.activity_paused_badge") }
             let live_tone = if is_live { StatusTone.Running } else { StatusTone.Stopped }
@@ -261,8 +261,8 @@ pub fn draw_activity_pane(
         bloodcrate_l10n.arg("cores", "${if snap.total_vcpus > 0u64 { snap.total_vcpus } else { state.snap.telemetry.cpus }}"),
     ])
     let mem_val = bloodcrate_l10n.format_bytes(loc, snap.total_mem_used_bytes)
-    let mem_lim_eff = if snap.total_mem_limit_bytes > 0u64 { snap.total_mem_limit_bytes } else { state.snap.telemetry.memory_mib * 1048576u64 }
-    let bal_eff = if snap.vm_balloon_bytes > 0u64 { snap.vm_balloon_bytes } else { state.snap.telemetry.balloon_target_mib * 1048576u64 }
+    let mem_lim_eff = if snap.total_mem_limit_bytes > 0u64 { snap.total_mem_limit_bytes } else { mib_to_bytes_sat(state.snap.telemetry.memory_mib) }
+    let bal_eff = if snap.vm_balloon_bytes > 0u64 { snap.vm_balloon_bytes } else { mib_to_bytes_sat(state.snap.telemetry.balloon_target_mib) }
     let mem_sub = l10n.t_args(loc, "gui.activity_mem_sub", [
         bloodcrate_l10n.arg("balloon", bloodcrate_l10n.format_bytes(loc, bal_eff)),
         bloodcrate_l10n.arg("limit", bloodcrate_l10n.format_bytes(loc, mem_lim_eff)),

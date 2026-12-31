@@ -164,6 +164,11 @@ pub fn drain_menubar_actions(
                 state.window_visible = true
                 let _ = bloodcrate_sys_darwin.menubar_activate_app()
                 out_cmds.push(BackendCmd.RefreshAll)
+                if state.tab == GuiTab.Networks {
+                    out_cmds.push(BackendCmd.FetchNetworks)
+                } else if state.tab == GuiTab.Builds {
+                    out_cmds.push(BackendCmd.FetchBuilds)
+                }
             },
             .StartVm => {
                 if !state.bootstrapping {
