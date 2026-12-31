@@ -45,7 +45,7 @@ Load nested `AGENTS.md` only when working in that subtree:
 | Host Unix-socket daemon & HTTP 101 hijack | [app/daemon/AGENTS.md](app/daemon/AGENTS.md) | `BoundServer.bind_unix`, `Outcome.Upgrade`, `DetachedConn` + `Poll` |
 | Localized user CLI (`bcrate` / `bcr`) | [app/cli/AGENTS.md](app/cli/AGENTS.md) | `@derive(cli.Command)`, `blood-i18n` `en`/`es`, zero hardcoded strings |
 | Native Metal GUI & menu bar app | [app/gui/AGENTS.md](app/gui/AGENTS.md) | `DESIGN.md` tokens, `pkg/ui` + `pkg/vt`, async daemon client |
-| CI & manual release workflows | [.github/AGENTS.md](.github/AGENTS.md) | Public `ci.yml` (`push`/`PR` `main`), manual-only `release.yml`, SHA-256 Blood installer |
+| CI, issue/PR templates & release | [.github/AGENTS.md](.github/AGENTS.md) | Public `ci.yml` (`main`), manual-only `release.yml`, SPDX issue forms & PR template |
 | Swarm roles & progressive skills index | [.agents/AGENTS.md](.agents/AGENTS.md) | 5 zero-overlap roles and 7 on-demand AAIF skills |
 
 ## Progressive Skills (`.agents/skills/`)
@@ -53,4 +53,4 @@ Load nested `AGENTS.md` only when working in that subtree:
 Load `SKILL.md` bodies only when their trigger domain applies:
 [blood-ground-truth](.agents/skills/blood-ground-truth/SKILL.md) | [vz-macos-bridge](.agents/skills/vz-macos-bridge/SKILL.md) | [linux-musl-guest](.agents/skills/linux-musl-guest/SKILL.md) | [docker-vsock-net](.agents/skills/docker-vsock-net/SKILL.md) | [design-metal-ui](.agents/skills/design-metal-ui/SKILL.md) | [i18n-cldr-catalog](.agents/skills/i18n-cldr-catalog/SKILL.md) | [verify-fuzz-gates](.agents/skills/verify-fuzz-gates/SKILL.md).
 
-Architecture deep dive: [docs/architecture.md](docs/architecture.md).
+Guides: [docs/architecture.md](docs/architecture.md) | [CONTRIBUTING.md](CONTRIBUTING.md) | [SECURITY.md](SECURITY.md).

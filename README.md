@@ -30,6 +30,8 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#build-and-verify-from-source">Build &amp; QA</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -208,6 +210,15 @@ docker run --rm alpine echo hello
 ```
 
 See [docs/release.md](docs/release.md) for Developer ID signing, dual Apple notarization, Sparkle Ed25519 appcast publishing, and Homebrew Cask release steps.
+
+---
+
+<a id="contributing-and-security"></a>
+## Contributing &amp; Security
+
+- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for prerequisites (Apple Silicon macOS 15+, Blood `0.0.28`, `ld.lld`, `.githooks`), architectural isolation rules, and local `./scripts/gate.sh` verification.
+- **Bugs &amp; Feature Requests:** Open a structured [Bug Report](https://github.com/FernandoX7/blood-crate/issues/new?template=bug_report.yml) or [Feature Request](https://github.com/FernandoX7/blood-crate/issues/new?template=feature_request.yml).
+- **Security Vulnerabilities:** Do not open public issues for security bugs. Follow [SECURITY.md](SECURITY.md) and report privately via [GitHub Security Advisories](https://github.com/FernandoX7/blood-crate/security/advisories/new).
 
 ---
 

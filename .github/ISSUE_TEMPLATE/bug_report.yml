@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Bug Report
+description: Report a bug in Blood Crate (CLI, daemon, VM runtime, or native Metal desktop app)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue with **Blood Crate**.
+        If you are reporting a security vulnerability, please do not open a public issue. Submit it privately via [GitHub Security Advisories](https://github.com/FernandoX7/blood-crate/security/advisories/new).
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS version and Apple Silicon chip
+      description: Blood Crate requires an Apple Silicon Mac (arm64) running macOS 15 Sequoia or newer. Run `sw_vers && uname -m`.
+      placeholder: "macOS 15.4 / Apple M3 Max (arm64)"
+    validations:
+      required: true
+
+  - type: input
+    id: bloodcrate_version
+    attributes:
+      label: Blood Crate version
+      description: Output of `bcrate version` (or the version shown in Blood Crate Desktop).
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Install method
+      description: How was Blood Crate installed on this Mac?
+      options:
+        - "Homebrew Cask (brew install --cask fernandox7/tap/bloodcrate)"
+        - "Direct Apple Silicon .dmg (GitHub Releases)"
+        - "Built from source"
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`bcrate doctor` output"
+      description: Paste the output of `bcrate doctor`. Remove any private hostnames, container names, environment secrets, or tokens before submitting.
+      placeholder: "Paste sanitized output from `bcrate doctor` here..."
+      render: shell
+    validations:
+      required: false
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction steps
+      description: Exact commands or UI steps required to reproduce the bug.
+      placeholder: |
+        1. Run `bcrate start`
+        2. Run `...`
+        3. Observe `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs actual behavior
+      description: Describe what you expected to happen and what happened instead, including any relevant error messages or logs (with secrets redacted).
+    validations:
+      required: true

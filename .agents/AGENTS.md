@@ -12,7 +12,7 @@ Blood Crate uses the open **AAIF `AGENTS.md` + `agentskills.io` (`SKILL.md`)** s
 - [guest-kernel-engineer.md](roles/guest-kernel-engineer.md): `pkg/sys_linux/`, `app/guest_init/`, `scripts/vm/`
 - [daemon-net-docker-engineer.md](roles/daemon-net-docker-engineer.md): `pkg/wire/`, `pkg/core/`, `app/daemon/`, `workspace.blood`, `package.lock`
 - [design-gui-cli-engineer.md](roles/design-gui-cli-engineer.md): `DESIGN.md`, `pkg/l10n/`, `app/cli/`, `app/gui/`, `scripts/sync-design-tokens.py`
-- [qa-harness-release-auditor.md](roles/qa-harness-release-auditor.md): root/harness/CI/hooks/docs/QA scripts
+- [qa-harness-release-auditor.md](roles/qa-harness-release-auditor.md): root/community/harness/CI/hooks/docs/QA scripts
 
 ## On-Demand Skills (`skills/`)
 - [blood-ground-truth](skills/blood-ground-truth/SKILL.md) | [vz-macos-bridge](skills/vz-macos-bridge/SKILL.md) | [linux-musl-guest](skills/linux-musl-guest/SKILL.md)
