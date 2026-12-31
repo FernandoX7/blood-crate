@@ -21,7 +21,6 @@ pub fn draw_inspector_kv_row(
     let k_st = v.style(ui.Style {
         color: Option<ui.Color>.Some(pal.text_secondary),
         font: font_caption(),
-        text_trim: ui.TextTrim.Cap,
     })
     let val_st = v.style(ui.Style {
         color: Option<ui.Color>.Some(pal.text_primary),
@@ -241,7 +240,8 @@ pub fn draw_inspector_env_card(
             for i in 0u64..env.len() {
                 let ev = env[i]
                 let k_safe = std.text.escape_term_hazards(ev.key)
-                let v_disp = display_env_value(ev)
+                let v_raw = display_env_value(ev)
+                let v_disp = if v_raw.is_empty() { l10n.t(loc, "gui.inspector_value_none") } else { v_raw }
                 v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                     v.col("kv", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
                         v.row("kh", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
@@ -279,19 +279,21 @@ pub fn draw_inspector_env_card(
                                 mut cursor,
                             )
                         }
-                        draw_square_icon_btn(
-                            mut v,
-                            "cpy",
-                            IconBtnSpec {
-                                symbol: "doc.on.doc",
-                                a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", k_safe),
-                                tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
-                                btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
-                            },
-                            pal,
-                            GuiMsg.CopyText(ev.value.clone()),
-                            mut cursor,
-                        )
+                        if !ev.value.is_empty() {
+                            draw_square_icon_btn(
+                                mut v,
+                                "cpy",
+                                IconBtnSpec {
+                                    symbol: "doc.on.doc",
+                                    a11y: l10n.t1(loc, "gui.a11y_inspector_copy_value", "key", k_safe),
+                                    tooltip: l10n.t(loc, "gui.tip_inspector_copy"),
+                                    btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
+                                },
+                                pal,
+                                GuiMsg.CopyText(ev.value.clone()),
+                                mut cursor,
+                            )
+                        }
                     }
                 }
             }
@@ -334,7 +336,8 @@ pub fn draw_inspector_kv_table_card(
             for i in 0u64..items.len() {
                 let kv = items[i]
                 let k_safe = std.text.escape_term_hazards(kv.key)
-                let v_safe = std.text.escape_term_hazards(kv.value)
+                let v_raw = std.text.escape_term_hazards(kv.value)
+                let v_safe = if v_raw.is_empty() { l10n.t(loc, "gui.inspector_value_none") } else { v_raw }
                 v.row_ix(i, ui.Box { style: row_st, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM, align: ui.Align.Center, justify: ui.Justify.SpaceBetween }) { mut v =>
                     v.col("kv", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_XXS }) { mut v =>
                         v.text("k", k_safe.clone(), key_st)

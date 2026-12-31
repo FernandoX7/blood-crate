@@ -351,6 +351,7 @@ pub fn exec_volume_clone_cmd(
     source: str,
     target: str,
     ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
 ) -> bool needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = config
     let w = std.json.Writer.new()
@@ -358,7 +359,7 @@ pub fn exec_volume_clone_cmd(
     w.field_str("target", target)
     w.end_object()
     let body = w.finish_bytes()
-    match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$source/clone", body.view_of(), VOLUME_OP_TIMEOUT_MS) {
+    match gui_http_request_cancellable(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$source/clone", body.view_of(), VOLUME_OP_TIMEOUT_MS, stop_flag) {
         .Ok(r) => if r.status == 200u16 {
             emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeCloned {
                 ok: true,
@@ -394,6 +395,7 @@ pub fn exec_volume_export_cmd(
     name: str,
     dest_path: str,
     ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
     let cfg = config
     let w = std.json.Writer.new()
@@ -401,7 +403,7 @@ pub fn exec_volume_export_cmd(
     w.field_str("output", dest_path)
     w.end_object()
     let body = w.finish_bytes()
-    match gui_http_request(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$name/export", body.view_of(), VOLUME_OP_TIMEOUT_MS) {
+    match gui_http_request_cancellable(cfg.docker_sock, "POST", "/_bloodcrate/volumes/$name/export", body.view_of(), VOLUME_OP_TIMEOUT_MS, stop_flag) {
         .Ok(r) => if r.status == 200u16 {
             let bytes = (try std.json.Cursor.new(r.body.view_of()).u64_or("bytes", 0u64)).ok() ?? 0u64
             emit_backend_event(ev_sink, cfg.wake_write_fd, BackendEvent.VolumeExportDone {
@@ -427,5 +429,43 @@ pub fn exec_volume_export_cmd(
             bytes: 0u64,
             err_detail: e,
         }),
+    }
+}
+
+pub enum TransferWorkerCmd {
+    ExportImageTar { image_id: str, label: str, dest_path: str },
+    VolumeClone { source: str, target: str },
+    VolumeExportTarGz { name: str, dest_path: str },
+    Shutdown,
+}
+
+/// Dedicated zero-wakeup background worker for long-running image `.tar` exports and volume
+/// clone/export transfers so `run_daemon_worker` stays responsive and app quit aborts promptly.
+pub fn run_transfer_worker(
+    config: BackendConfig,
+    transfer_ch: std.sync.Channel<TransferWorkerCmd>,
+    cmd_sink: std.sync.Sink<BackendCmd>,
+    ev_sink: std.sync.Sink<BackendEvent>,
+    stop_flag: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, bloodcrate_sys_darwin.DarwinNative } {
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let cmd_opt = try { Option<TransferWorkerCmd>.Some(transfer_ch.recv()?) } catch {
+            std.sync.ChannelClosed => Option<TransferWorkerCmd>.None,
+        }
+        let .Some(cmd) = move cmd_opt else { break }
+        match move cmd {
+            .Shutdown => break,
+            .ExportImageTar { image_id, label, dest_path } => {
+                exec_export_image_tar(config, image_id, label, dest_path, ev_sink, stop_flag)
+            },
+            .VolumeClone { source, target } => {
+                if exec_volume_clone_cmd(config, source, target, ev_sink, stop_flag) {
+                    let _ = cmd_sink.try_send(BackendCmd.RefreshAll)
+                }
+            },
+            .VolumeExportTarGz { name, dest_path } => {
+                exec_volume_export_cmd(config, name, dest_path, ev_sink, stop_flag)
+            },
+        }
     }
 }

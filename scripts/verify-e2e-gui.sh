@@ -70,6 +70,20 @@ def unix_req(sock_path, method, target, body=b""):
     s.close()
     head, payload = bytes(raw).split(b"\r\n\r\n", 1)
     status = int(head.split(b" ", 2)[1])
+    if b"transfer-encoding: chunked" in head.lower():
+        dec = bytearray()
+        idx = 0
+        while idx < len(payload):
+            nl = payload.find(b"\r\n", idx)
+            if nl < 0:
+                break
+            sz = int(payload[idx:nl].split(b";", 1)[0].strip(), 16)
+            idx = nl + 2
+            if sz == 0:
+                break
+            dec.extend(payload[idx:idx + sz])
+            idx += sz + 2
+        payload = bytes(dec)
     return status, (json.loads(payload.decode()) if payload.strip() else {})
 
 sock = sys.argv[1]
@@ -181,6 +195,19 @@ try:
         tp = bytes(dec)
     with tarfile.open(fileobj=io.BytesIO(tp), mode="r:") as tf:
         assert "manifest.json" in tf.getnames(), tf.getnames()[:10]
+    s_tar2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s_tar2.settimeout(30.0)
+    s_tar2.connect(sock)
+    s_tar2.sendall(b"GET /images/get?names=alpine:latest HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    raw_tar2 = bytearray()
+    while True:
+        chunk = s_tar2.recv(65536)
+        if not chunk:
+            break
+        raw_tar2.extend(chunk)
+    s_tar2.close()
+    th2, tp2 = bytes(raw_tar2).split(b"\r\n\r\n", 1)
+    assert int(th2.split(b" ", 2)[1]) == 200 and len(tp2) > 10000, th2[:120]
 
     vol_src, vol_dst = "bc-e2e-p13-src", "bc-e2e-p13-clone"
     unix_req(sock, "DELETE", f"/volumes/{vol_dst}?force=1")
@@ -189,19 +216,36 @@ try:
     try:
         st_vc, _ = unix_req(sock, "POST", "/volumes/create", json.dumps({"Name": vol_src, "Labels": {"phase": "13"}}).encode())
         assert st_vc in (200, 201), st_vc
+        # Populate source volume with real data to verify clone preserves both labels and files.
+        st_pop, d_pop = unix_req(sock, "POST", "/containers/create", json.dumps({
+            "Image": "alpine:latest",
+            "Cmd": ["/bin/sh", "-c", "printf 'PHASE13_VOL_OK' > /v/hello.txt"],
+            "HostConfig": {"Binds": [f"{vol_src}:/v"]},
+        }).encode())
+        assert st_pop == 201 and d_pop.get("Id"), (st_pop, d_pop)
+        pop_cid = d_pop["Id"]
+        try:
+            assert unix_req(sock, "POST", f"/containers/{pop_cid}/start")[0] in (204, 304)
+            st_pw, d_pw = unix_req(sock, "POST", f"/containers/{pop_cid}/wait")
+            assert st_pw == 200 and d_pw.get("StatusCode") == 0, (st_pw, d_pw)
+        finally:
+            unix_req(sock, "DELETE", f"/containers/{pop_cid}?force=1")
         st_vi, d_vi = unix_req(sock, "GET", f"/volumes/{vol_src}")
         assert st_vi == 200 and d_vi.get("Name") == vol_src and d_vi.get("Labels", {}).get("phase") == "13", (st_vi, d_vi)
         st_cl, d_cl = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": vol_dst}).encode())
         assert st_cl == 200 and d_cl.get("ok") is True and d_cl.get("target") == vol_dst, (st_cl, d_cl)
+        st_cd, d_cd = unix_req(sock, "GET", f"/volumes/{vol_dst}")
+        assert st_cd == 200 and d_cd.get("Labels", {}).get("phase") == "13", (st_cd, d_cd)
         st_cl409, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": vol_dst}).encode())
         assert st_cl409 == 409, st_cl409
         st_cl400, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/clone", json.dumps({"target": "../bad"}).encode())
         assert st_cl400 == 400, st_cl400
         out_gz = os.path.join(tmp_exp, "vol.tar.gz")
-        st_ex, d_ex = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/export", json.dumps({"output": out_gz}).encode())
+        st_ex, d_ex = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_dst}/export", json.dumps({"output": out_gz}).encode())
         assert st_ex == 200 and d_ex.get("ok") is True and os.path.isfile(out_gz), (st_ex, d_ex)
         with tarfile.open(out_gz, "r:gz") as tf:
-            _ = tf.getnames()
+            assert tf.extractfile("./hello.txt").read() == b"PHASE13_VOL_OK"
+        assert not [f for f in os.listdir(tmp_exp) if ".bcpart." in f]
         st_ex400, _ = unix_req(sock, "POST", f"/_bloodcrate/volumes/{vol_src}/export", json.dumps({"output": "rel.tar.gz"}).encode())
         assert st_ex400 == 400, st_ex400
     finally:

@@ -235,9 +235,14 @@ priv fn recv_bex1_chunk(
                 }
                 let rem = deadline - now
                 let wait_ns = if rem > 50000000u64 { 50000000u64 } else { rem }
-                let _ = try { std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))? } catch {
-                    std.sys.IoError { .. } => return Result<bool, str>.Err("volume_io")
+                let poll_ok = try {
+                    let _ = std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(wait_ns))?
+                    true
+                } catch {
+                    std.sys.IoError { kind: .Other { code }, .. } => code == std.os.EINTR,
+                    std.sys.IoError { .. } => false,
                 }
+                if !poll_ok { return Result<bool, str>.Err("volume_io") }
             },
             .Err(_) => return Result<bool, str>.Err("volume_io"),
         }
@@ -361,10 +366,11 @@ priv fn exec_volume_clone_route(
     if !is_safe_guest_volume_mountpoint(src_meta.mountpoint) {
         return volume_err_response("volume_invalid", l10n)
     }
-    if docker_vsock_json_call(sup, "GET", "/volumes/$target", b"", 5000u64) is .Ok((exist_st, _)) {
-        if exist_st == 200u16 {
-            return volume_err_response("volume_exists", l10n)
-        }
+    match docker_vsock_json_call(sup, "GET", "/volumes/$target", b"", 5000u64) {
+        .Ok((200u16, _)) => return volume_err_response("volume_exists", l10n),
+        .Ok((404u16, _)) => (),
+        .Ok(_) => return volume_err_response("volume_io", l10n),
+        .Err(code) => return volume_err_response(code, l10n),
     }
     let cw = std.json.Writer.new()
     cw.begin_object()

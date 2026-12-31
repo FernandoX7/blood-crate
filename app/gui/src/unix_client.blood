@@ -84,8 +84,9 @@ priv fn recv_nb_step(
     mut buf: std.bytes.Bytes,
     max_bytes: u64,
     deadline: u64,
+    stop_flag: std.sync.Atomic<bool>,
 ) -> Result<u64, str> needs { std.sys.Net, std.sys.Poll } {
-    while true {
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
         let step = try {
             Result<u64, i32>.Ok(std.sys.Net.recv_upto(conn, mut buf, max_bytes)?)
         } catch {
@@ -106,7 +107,7 @@ priv fn recv_nb_step(
             .Err(_) => return Result<u64, str>.Err("recv"),
         }
     }
-    Result<u64, str>.Err("recv")
+    Result<u64, str>.Err("cancelled")
 }
 
 priv fn response_has_no_body(method: str, status: u16) -> bool {
@@ -120,6 +121,21 @@ pub fn gui_http_request(
     body: [u8],
     timeout_ms: u64,
 ) -> Result<GuiHttpResp, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let never = std.sync.Atomic.new<bool>(false)
+    gui_http_request_cancellable(sock_path, method, target, body, timeout_ms, never)
+}
+
+pub fn gui_http_request_cancellable(
+    sock_path: str,
+    method: str,
+    target: str,
+    body: [u8],
+    timeout_ms: u64,
+    stop_flag: std.sync.Atomic<bool>,
+) -> Result<GuiHttpResp, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if stop_flag.load(std.sync.Ordering.Acquire) {
+        return Result<GuiHttpResp, str>.Err("cancelled")
+    }
     let conn = try { std.sys.Unix.connect(sock_path)? } catch {
         std.sys.IoError { .. } => return Result<GuiHttpResp, str>.Err("connect"),
     }
@@ -147,7 +163,7 @@ pub fn gui_http_request(
             hend_opt = Option<u64>.Some(pos)
             break
         }
-        match recv_nb_step(conn, mut raw, 8192u64, deadline) {
+        match recv_nb_step(conn, mut raw, 8192u64, deadline, stop_flag) {
             .Ok(0u64) => break,
             .Ok(_) => {
                 if find_header_end(raw.view_of()) is .Some(pos) {
@@ -178,7 +194,7 @@ pub fn gui_http_request(
         let scratch = std.bytes.Bytes.new()
         while !cdec.done && !cdec.failed && out.len() <= MAX_GUI_HTTP_BODY {
             scratch.clear()
-            match recv_nb_step(conn, mut scratch, 8192u64, deadline) {
+            match recv_nb_step(conn, mut scratch, 8192u64, deadline, stop_flag) {
                 .Ok(0u64) => return Result<GuiHttpResp, str>.Err("eof"),
                 .Ok(_) => cdec.feed(scratch.view_of(), mut out),
                 .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
@@ -208,7 +224,7 @@ pub fn gui_http_request(
         while out.len() < cl {
             let rem = cl - out.len()
             let want = if rem < 8192u64 { rem } else { 8192u64 }
-            match recv_nb_step(conn, mut out, want, deadline) {
+            match recv_nb_step(conn, mut out, want, deadline, stop_flag) {
                 .Ok(0u64) => return Result<GuiHttpResp, str>.Err("eof"),
                 .Ok(_) => (),
                 .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),
@@ -229,7 +245,7 @@ pub fn gui_http_request(
     while out.len() < MAX_GUI_HTTP_BODY {
         let rem = MAX_GUI_HTTP_BODY - out.len()
         let want = if rem < 8192u64 { rem } else { 8192u64 }
-        match recv_nb_step(conn, mut out, want, deadline) {
+        match recv_nb_step(conn, mut out, want, deadline, stop_flag) {
             .Ok(0u64) => break,
             .Ok(_) => (),
             .Err(e) => return Result<GuiHttpResp, str>.Err(e.clone()),

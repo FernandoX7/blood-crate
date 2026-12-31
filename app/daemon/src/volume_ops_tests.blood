@@ -42,6 +42,8 @@ test "volume_routes_register_without_conflict_and_reject_invalid_payloads" {
     register_docker_routes(mut rb)?
     let router = rb.compile()?
     let hit = http.Hit { index: 0u64, params: [], query: "" }
+    assert router.resolve(http.Method.Get, "/images/get", "names=alpine:latest", mut hit) is .Some { .. }
+    assert router.resolve(http.Method.Get, "/v1.47/images/get", "names=alpine:latest", mut hit) is .Some { .. }
     assert router.resolve(http.Method.Get, "/images/sha256:abcd/get", "", mut hit) is .Some { .. }
     assert router.resolve(http.Method.Get, "/v1.47/images/sha256:abcd/get", "", mut hit) is .Some { .. }
     assert router.resolve(http.Method.Post, "/_bloodcrate/volumes/pgdata/clone", "", mut hit) is .Some { .. }

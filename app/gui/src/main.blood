@@ -106,6 +106,7 @@ priv fn drain_backend_events(
 
 priv fn flush_backend_cmds(
     cmd_sink: std.sync.Sink<BackendCmd>,
+    transfer_sink: std.sync.Sink<TransferWorkerCmd>,
     log_sink: std.sync.Sink<LogWorkerCmd>,
     log_wake: GuiWakeSlot,
     term_sink: std.sync.Sink<TermWorkerCmd>,
@@ -114,6 +115,15 @@ priv fn flush_backend_cmds(
 ) {
     for c in move out_cmds {
         match move c {
+            .ExportImageTar { image_id, label, dest_path } => {
+                let _ = transfer_sink.try_send(TransferWorkerCmd.ExportImageTar { image_id, label, dest_path })
+            },
+            .VolumeClone { source, target } => {
+                let _ = transfer_sink.try_send(TransferWorkerCmd.VolumeClone { source, target })
+            },
+            .VolumeExportTarGz { name, dest_path } => {
+                let _ = transfer_sink.try_send(TransferWorkerCmd.VolumeExportTarGz { name, dest_path })
+            },
             .LogsStart { stream_id, container_id } => {
                 let _ = log_sink.try_send(LogWorkerCmd.Start { stream_id, container_id })
                 log_wake.wake()
@@ -149,6 +159,7 @@ priv fn flush_clipboard_io(
     mut runner: ui.app.Runner<ui.app.Main, GuiMsg>,
     mut state: AppState,
     cmd_sink: std.sync.Sink<BackendCmd>,
+    transfer_sink: std.sync.Sink<TransferWorkerCmd>,
     log_sink: std.sync.Sink<LogWorkerCmd>,
     log_wake: GuiWakeSlot,
     term_sink: std.sync.Sink<TermWorkerCmd>,
@@ -173,7 +184,7 @@ priv fn flush_clipboard_io(
                     let _ = runner.send(mut state, ui.app.MAIN, GuiMsg.TermPasteText(move clip_txt), |mut s, move msg, mut cmds| {
                         let out_cmds: Vec<BackendCmd> = []
                         update_app(mut s, move msg, mut cmds, mut out_cmds)
-                        flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
+                        flush_backend_cmds(cmd_sink, transfer_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
                     })
                 }
             }
@@ -230,6 +241,8 @@ pub fn main() -> u8 {
 
         let cmd_ch = std.sync.Channel.new<BackendCmd>(64u64)
         defer std.sync.Channel.release(move cmd_ch)
+        let transfer_ch = std.sync.Channel.new<TransferWorkerCmd>(16u64)
+        defer std.sync.Channel.release(move transfer_ch)
         let ev_ch = std.sync.Channel.new<BackendEvent>(128u64)
         defer std.sync.Channel.release(move ev_ch)
         let stream_ch = std.sync.Channel.new<BackendEvent>(512u64)
@@ -244,6 +257,8 @@ pub fn main() -> u8 {
 
         let cmd_sink = cmd_ch.sink()
         defer std.sync.Sink.release(move cmd_sink)
+        let transfer_sink = transfer_ch.sink()
+        defer std.sync.Sink.release(move transfer_sink)
         let log_sink = log_ch.sink()
         defer std.sync.Sink.release(move log_sink)
         let term_sink = term_ch.sink()
@@ -273,6 +288,13 @@ pub fn main() -> u8 {
                 let es = ev_ch.sink()
                 defer std.sync.Sink.release(move es)
                 run_daemon_worker(cfg.clone(), cmd_ch, es, win_visible, active_tab, stop_flag)
+            }
+            let transfer_task = fork {
+                let cs = cmd_ch.sink()
+                defer std.sync.Sink.release(move cs)
+                let es = ev_ch.sink()
+                defer std.sync.Sink.release(move es)
+                run_transfer_worker(cfg.clone(), transfer_ch, cs, es, stop_flag)
             }
             let log_task = fork {
                 let lw = log_wake.share()
@@ -352,7 +374,7 @@ pub fn main() -> u8 {
                         .Settings => 3u64,
                     }
                     active_tab.store(tab_ix, std.sync.Ordering.Release)
-                    flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
+                    flush_backend_cmds(cmd_sink, transfer_sink, log_sink, log_wake, term_sink, term_wake, move out_cmds)
                     sync_menubar_if_needed(mut s)
                 },
             ) {
@@ -369,7 +391,7 @@ pub fn main() -> u8 {
                     flush_desktop_ops(mut state)
                     if !state.pending_backend_cmds.is_empty() {
                         let desk_cmds = std.mem.replace<Vec<BackendCmd>>(mut state.pending_backend_cmds, [])
-                        flush_backend_cmds(cmd_sink, log_sink, log_wake, term_sink, term_wake, move desk_cmds)
+                        flush_backend_cmds(cmd_sink, transfer_sink, log_sink, log_wake, term_sink, term_wake, move desk_cmds)
                         ui_dirty = true
                     }
                     if state.toast.visible && !state.toast.deadline_armed {
@@ -382,21 +404,24 @@ pub fn main() -> u8 {
                 }
                 sync_toast_deadline(mut state)
                 sync_term_bell_deadline(mut state)
-                flush_clipboard_io(mut runner, mut state, cmd_sink, log_sink, log_wake, term_sink, term_wake)
+                flush_clipboard_io(mut runner, mut state, cmd_sink, transfer_sink, log_sink, log_wake, term_sink, term_wake)
                 sync_pointer_cursor(mut runner, state, mut last_cursor)
                 sync_menubar_if_needed(mut state)
             }
 
             stop_flag.store(true, std.sync.Ordering.Release)
             let _ = cmd_sink.try_send(BackendCmd.Shutdown)
+            let _ = transfer_sink.try_send(TransferWorkerCmd.Shutdown)
             log_wake.wake()
             term_wake.wake()
             std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(transfer_ch)
             std.sync.Channel.close(log_ch)
             std.sync.Channel.close(term_ch)
             std.sync.Channel.close(ev_ch)
             std.sync.Channel.close(stream_ch)
             std.tasks.Task.join_ok(move daemon_task)
+            std.tasks.Task.join_ok(move transfer_task)
             std.tasks.Task.join_ok(move log_task)
             std.tasks.Task.join_ok(move term_task)
         }

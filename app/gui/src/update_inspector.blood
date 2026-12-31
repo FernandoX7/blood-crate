@@ -138,17 +138,17 @@ pub fn update_inspector_and_commands(
             }
         },
         .RequestExportImageTar { id, label } => {
-            if id.is_empty() || s.inspector.busy_action { return }
+            if id.is_empty() || s.inspector.busy_action || !s.snap.telemetry.docker_ready { return }
             let clean_lbl = if label.is_empty() { find_image_display_label(s, id) } else { label }
             s.pending_desktop_ops.push(DesktopOp.ChooseImageExportPath { image_id: id, label: clean_lbl })
         },
         .RequestExportVolumeTar { name } => {
-            if name.is_empty() || s.inspector.busy_action { return }
+            if name.is_empty() || s.inspector.busy_action || !s.snap.telemetry.docker_ready { return }
             s.pending_desktop_ops.push(DesktopOp.ChooseVolumeExportPath { volume_name: name })
         },
         .InspectorVolumeCloneInput(txt) => s.inspector.vol_clone_input = txt,
         .InspectorVolumeCloneSubmit => {
-            if !s.inspector.open || s.inspector.kind != InspectorKind.Volume || s.inspector.target_id.is_empty() || s.inspector.busy_action {
+            if !s.inspector.open || s.inspector.kind != InspectorKind.Volume || s.inspector.target_id.is_empty() || s.inspector.busy_action || !s.snap.telemetry.docker_ready {
                 return
             }
             let target = s.inspector.vol_clone_input.trim()

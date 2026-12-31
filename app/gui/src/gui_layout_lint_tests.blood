@@ -211,89 +211,223 @@ test "log_viewer_sanitizes_terminal_hazards_and_bounds_deque_ring" {
     }
 }
 
+priv fn finding_in_overlay(r: ui.Rect, ov: ui.Rect) -> bool {
+    r.x >= ov.x - 0.5 && r.x < ov.x + ov.w && r.y >= ov.y - 0.5 && r.y < ov.y + ov.h
+}
+
+priv fn audit_overlay_scene_strict(state: AppState, overlay_id: ui.Id, label: str) needs { std.test.Asserts } {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, state.window_w, state.window_h)
+    let sh = ui.FakeShell {}
+    let txt = ui.TestText.default_fractional()
+    let _ = sc.step_with(state, mut sh, txt, |st, mut v| draw_app(st, mut v))
+    let ui_theme = ui_theme_for(state.theme)
+    let cfg = ui.LayoutLintConfig {
+        viewport: ui.Rect.new(0.0, 0.0, state.window_w, state.window_h),
+        theme: ui_theme,
+        check_viewport_read: false,
+        check_text_below_6pt: true,
+        min_hit_pt: 16.0,
+    }
+    let ov_rect = sc.rect_of(overlay_id) ?? ui.Rect.new(0.0, 0.0, state.window_w, state.window_h)
+    for f in ui.lint_layout(sc, cfg) {
+        let ov_defect = (f.rule is .ContentOverflow | .ClipSlice | .SiblingOverlap) && finding_in_overlay(f.rect, ov_rect)
+        if is_blocking_layout_rule(f.rule) || ov_defect {
+            std.test.fail_msg("layout_lint[$label]: ${f.rule.slug()} (${f.detail}) measured=${f.measured} limit=${f.limit}")
+        }
+    }
+    let contrast_out: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(sc, ui.ContrastConfig { theme: ui_theme, min_text: 4.5, min_ui: 3.0 }, mut contrast_out)
+    for cf in contrast_out {
+        if cf.measured < 3.0 {
+            std.test.fail_msg("contrast_lint[$label]: ${cf.rule.slug()} (${cf.detail}) ratio=${cf.measured} limit=${cf.limit}")
+        }
+    }
+}
+
 test "headless_ui_layout_and_contrast_lint_sweep_inspector_and_commands_sheet" {
     let themes: [ThemeMode; 2] = [ThemeMode.Dark, ThemeMode.Light]
     let locales: [bloodcrate_l10n.Locale; 2] = [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es]
+    let insp_panel_id = ui.Id.root().child("stage").child("hud_overlay").child("inspector_layer").child("insp_align").child("insp_panel")
+    let cmds_card_id = ui.Id.root().child("stage").child("hud_overlay").child("cmds_layer").child("cmds_center").child("mid").child("cmds_card")
 
     for th in themes {
         for loc in locales {
-            // 1. Container Inspector (Loading, Error, and Populated with mounts/ports/masked+revealed env/labels).
             let st_c_load = AppState.new(loc, th)
             st_c_load.snap = sample_snapshot()
             st_c_load.inspector = InspectorState {
-                open: true,
-                kind: InspectorKind.Container,
-                target_id: "abcdef1234567890",
-                target_title: "web",
+                open: true, kind: InspectorKind.Container, target_id: "abcdef1234567890", target_title: "web",
                 payload: InspectorPayload.Loading,
             }
-            audit_gui_scene_state(st_c_load, "insp_ctr_loading th=$th loc=$loc")
+            audit_overlay_scene_strict(st_c_load, insp_panel_id, "insp_ctr_loading th=$th loc=$loc")
 
             let st_c_err = AppState.new(loc, th)
             st_c_err.snap = sample_snapshot()
             st_c_err.inspector = InspectorState {
-                open: true,
-                kind: InspectorKind.Container,
-                target_id: "abcdef1234567890",
-                target_title: "web",
+                open: true, kind: InspectorKind.Container, target_id: "abcdef1234567890", target_title: "web",
                 payload: InspectorPayload.Error { detail: "HTTP 404" },
             }
-            audit_gui_scene_state(st_c_err, "insp_ctr_err th=$th loc=$loc")
+            audit_overlay_scene_strict(st_c_err, insp_panel_id, "insp_ctr_err th=$th loc=$loc")
 
-            let st_c = AppState.new(loc, th)
-            st_c.snap = sample_snapshot()
-            st_c.snap.fetched_unix = 1768500000u64
-            st_c.inspector = InspectorState {
-                open: true,
-                kind: InspectorKind.Container,
-                target_id: "abcdef1234567890",
-                target_title: "web",
-                payload: InspectorPayload.Container(sample_container_inspect_data()),
+            // Exited container with exit_code=137, empty env value, and empty label value at min & default size.
+            let c_data = sample_container_inspect_data()
+            c_data.running = false
+            c_data.state_status = "exited"
+            c_data.exit_code = 137i64
+            c_data.env.push(InspectorEnvVar { key: "EMPTY_VAR", value: "", sensitive: false, revealed: false })
+            c_data.labels.push(InspectorKv { key: "empty.flag", value: "" })
+            for sz in [(TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H), (TOK_WINDOW_MIN_W, TOK_WINDOW_MIN_H)] {
+                let st_c = AppState.new(loc, th)
+                st_c.snap = sample_snapshot()
+                st_c.snap.fetched_unix = 1768500000u64
+                st_c.window_w = sz.0
+                st_c.window_h = sz.1
+                st_c.inspector = InspectorState {
+                    open: true, kind: InspectorKind.Container, target_id: "abcdef1234567890", target_title: "web",
+                    payload: InspectorPayload.Container(c_data.clone()),
+                }
+                audit_overlay_scene_strict(st_c, insp_panel_id, "insp_ctr w=${sz.0} th=$th loc=$loc")
+
+                let st_i = AppState.new(loc, th)
+                st_i.snap = sample_snapshot()
+                st_i.snap.fetched_unix = 1768500000u64
+                st_i.window_w = sz.0
+                st_i.window_h = sz.1
+                st_i.tab = GuiTab.Storage
+                st_i.storage_sub_tab = 1u64
+                st_i.inspector = InspectorState {
+                    open: true, kind: InspectorKind.Image, target_id: "sha256:1122334455667788", target_title: "alpine:latest",
+                    payload: InspectorPayload.Image(sample_image_inspect_data()),
+                }
+                audit_overlay_scene_strict(st_i, insp_panel_id, "insp_img w=${sz.0} th=$th loc=$loc")
+
+                let st_v = AppState.new(loc, th)
+                st_v.snap = sample_snapshot()
+                st_v.snap.fetched_unix = 1768500000u64
+                st_v.window_w = sz.0
+                st_v.window_h = sz.1
+                st_v.tab = GuiTab.Storage
+                st_v.storage_sub_tab = 2u64
+                st_v.inspector = InspectorState {
+                    open: true, kind: InspectorKind.Volume, target_id: "pgdata", target_title: "pgdata",
+                    payload: InspectorPayload.Volume(sample_volume_inspect_data()),
+                }
+                audit_overlay_scene_strict(st_v, insp_panel_id, "insp_vol w=${sz.0} th=$th loc=$loc")
+
+                let st_cmd = AppState.new(loc, th)
+                st_cmd.snap = sample_snapshot()
+                st_cmd.window_w = sz.0
+                st_cmd.window_h = sz.1
+                st_cmd.commands_sheet_open = true
+                audit_overlay_scene_strict(st_cmd, cmds_card_id, "cmds_sheet w=${sz.0} th=$th loc=$loc")
             }
-            audit_gui_scene_state(st_c, "insp_ctr_full th=$th loc=$loc")
+        }
+    }
+}
 
-            // 2. Image Inspector (populated with Export .tar, platform, config, masked env, labels).
-            let st_i = AppState.new(loc, th)
-            st_i.snap = sample_snapshot()
-            st_i.snap.fetched_unix = 1768500000u64
-            st_i.tab = GuiTab.Storage
-            st_i.storage_sub_tab = 1u64
-            st_i.inspector = InspectorState {
-                open: true,
-                kind: InspectorKind.Image,
-                target_id: "sha256:1122334455667788",
-                target_title: "alpine:latest",
-                payload: InspectorPayload.Image(sample_image_inspect_data()),
+priv struct ModalKeyHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+    pub quit_hits: u64 = 0u64,
+}
+
+priv fn step_modal_key(mut sc: ui.Scene<GuiMsg>, mut sh: ui.FakeShell, mut h: ModalKeyHarness, ev: ui.Input) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            if msg == GuiMsg.QuitApp { hh.quit_hits = hh.quit_hits + 1u64 }
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+test "inspector_and_commands_modal_shortcuts_clone_enter_cancellation_and_l10n_errors" {
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = ModalKeyHarness { state: AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.selected_container_id = "abcdef1234567890"
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // 1. Cmd+Shift+/ toggles Commands sheet open AND back closed; Cmd+Q works inside modal.
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 47u32 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert h.state.commands_sheet_open
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 113u32 }, mods: ui.Mods { cmd: true } })
+    assert h.quit_hits == 1u64
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 47u32 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert !h.state.commands_sheet_open
+
+    // 2. Cmd+I opens Inspector, Cmd+R refreshes inside Inspector, Cmd+I closes/toggles Inspector.
+    h.out_cmds.clear()
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 105u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.inspector.open && h.out_cmds.len() == 1u64
+    h.out_cmds.clear()
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 114u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.inspector.open && h.out_cmds.len() == 1u64
+    step_modal_key(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 105u32 }, mods: ui.Mods { cmd: true } })
+    assert !h.state.inspector.open
+
+    // 3. Volume Inspector clone field Enter key submits clone command cleanly.
+    let sc_v = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh_v = ui.FakeShell {}
+    let hv = ModalKeyHarness { state: AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark) }
+    hv.state.snap = sample_snapshot()
+    hv.state.inspector = InspectorState {
+        open: true, kind: InspectorKind.Volume, target_id: "pgdata", target_title: "pgdata",
+        vol_clone_input: "pgdata-enter", payload: InspectorPayload.Volume(sample_volume_inspect_data()),
+    }
+    let _ = sc_v.step_outline_with(hv, mut sh_v, txt, |hh, mut v| draw_app(hh.state, mut v))
+    let fld_id = ui.Id.root().child("stage").child("hud_overlay").child("inspector_layer").child("insp_align").child("insp_panel").child("body").child("sec_ops").child("clone_r").child("vol_clone_in")
+    let .Some(fr) = sc_v.rect_of(fld_id) else { assert false; return }
+    step_modal_key(mut sc_v, mut sh_v, mut hv, ui.Input.Down { x: fr.x + 8.0, y: fr.y + 8.0 })
+    step_modal_key(mut sc_v, mut sh_v, mut hv, ui.Input.Up { x: fr.x + 8.0, y: fr.y + 8.0 })
+    step_modal_key(mut sc_v, mut sh_v, mut hv, ui.Input.Key { key: ui.KeyIn.Enter })
+    assert hv.out_cmds.len() == 1u64
+    assert match hv.out_cmds[0u64] { .VolumeClone { source, target } => source == "pgdata" && target == "pgdata-enter", _ => false }
+
+    // 4. Localized Spanish error details + clean export filename sanitization.
+    apply_backend_event(mut hv.state, BackendEvent.ImageExportDone { ok: false, label: "a", path: "/tmp/a.tar", bytes: 0u64, err_detail: "write" })
+    assert !hv.state.toast.text.contains("write")
+    apply_backend_event(mut hv.state, BackendEvent.VolumeExportDone { ok: false, name: "v", path: "/tmp/v.tar.gz", bytes: 0u64, err_detail: "cancelled" })
+    assert !hv.state.toast.text.contains("cancelled")
+    assert sanitize_export_filename_with_ext("<none>:<none>", "image", "tar") == "image.tar"
+    assert sanitize_export_filename_with_ext(".hidden", "image", "tar") == "hidden.tar"
+    assert sanitize_export_filename_with_ext("ghcr.io/org/app:1.0", "image", "tar") == "ghcr.io-org-app-1.0.tar"
+
+    // 5. Cancellable HTTP client exits promptly when stop_flag flips while server stalls.
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodcrate_sys_darwin.DarwinNative } {
+        let pid = bloodcrate_sys_darwin.current_pid()
+        let stamp = std.perf.now_ns() % 1000000u64
+        let sock = "/tmp/bc-cancel-$pid-$stamp.sock"
+        let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false }
+        defer { let _ = try { std.sys.Fs.remove(sock)?; true } catch { std.sys.IoError { .. } => false } }
+        let listener = std.sys.Unix.listen_with_mode(sock, 4i32, 0o600u32)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new<bool>(false)
+        let done_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release(move done_ch)
+        let done_sink = done_ch.sink()
+        defer std.sync.Sink.release(move done_sink)
+        scope {
+            let srv = fork {
+                if (try std.sys.Unix.accept(listener)).ok() is .Some(c1) {
+                    defer std.sys.Net.close_quiet(move c1)
+                    let sink = std.bytes.Bytes.new()
+                    let _ = try { std.sys.Net.recv_upto(c1, mut sink, 1024u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                    stop.store(true, std.sync.Ordering.Release)
+                    let _ = try { done_ch.recv()? } catch { std.sync.ChannelClosed => 0u8 }
+                }
             }
-            audit_gui_scene_state(st_i, "insp_img_full th=$th loc=$loc")
-
-            // 3. Volume Inspector (populated with size, mountpoint, clone bar, export .tar.gz, options, labels).
-            let st_v = AppState.new(loc, th)
-            st_v.snap = sample_snapshot()
-            st_v.snap.fetched_unix = 1768500000u64
-            st_v.tab = GuiTab.Storage
-            st_v.storage_sub_tab = 2u64
-            st_v.inspector = InspectorState {
-                open: true,
-                kind: InspectorKind.Volume,
-                target_id: "pgdata",
-                target_title: "pgdata",
-                payload: InspectorPayload.Volume(sample_volume_inspect_data()),
-            }
-            audit_gui_scene_state(st_v, "insp_vol_full th=$th loc=$loc")
-
-            // 4. Quick-Reference Commands matte-frosted sheet (default and minimum window dimensions).
-            let st_cmd = AppState.new(loc, th)
-            st_cmd.snap = sample_snapshot()
-            st_cmd.commands_sheet_open = true
-            audit_gui_scene_state(st_cmd, "cmds_sheet_default th=$th loc=$loc")
-
-            let st_cmd_min = AppState.new(loc, th)
-            st_cmd_min.snap = sample_snapshot()
-            st_cmd_min.window_w = TOK_WINDOW_MIN_W
-            st_cmd_min.window_h = TOK_WINDOW_MIN_H
-            st_cmd_min.commands_sheet_open = true
-            audit_gui_scene_state(st_cmd_min, "cmds_sheet_min th=$th loc=$loc")
+            defer std.tasks.Task.join_ok(move srv)
+            let res = gui_http_request_cancellable(sock, "POST", "/_bloodcrate/volumes/v/export", b"{}", 30000u64, stop)
+            let _ = done_sink.try_send(1u8)
+            std.sync.Channel.close(done_ch)
+            assert res is .Err("cancelled")
         }
     }
 }

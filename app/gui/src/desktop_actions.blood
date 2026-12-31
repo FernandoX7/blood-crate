@@ -55,29 +55,45 @@ pub fn is_safe_terminal_url(url: str) -> bool {
 }
 
 pub fn sanitize_export_filename_with_ext(raw: str, fallback_stem: str, ext: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "<none>:<none>" {
+        return "$fallback_stem.$ext"
+    }
     let out = std.bytes.Bytes.new()
-    let bs: [u8] = raw
+    let bs: [u8] = trimmed
+    let last_dash = false
     for i in 0u64..bs.len() {
         if out.len() >= 64u64 { break }
         let b = bs[i]
-        let ok = (b >= 48u8 && b <= 57u8)
+        let is_alnum = (b >= 48u8 && b <= 57u8)
             || (b >= 65u8 && b <= 90u8)
             || (b >= 97u8 && b <= 122u8)
-            || b == 45u8
             || b == 95u8
-            || b == 46u8
-        if ok {
+        let is_sep = b == 45u8 || b == 46u8
+        if is_alnum {
             out.push_byte(b)
-        } else if !out.is_empty() {
+            last_dash = false
+        } else if is_sep && !out.is_empty() {
+            if b == 45u8 {
+                if !last_dash {
+                    out.push_byte(45u8)
+                    last_dash = true
+                }
+            } else {
+                out.push_byte(46u8)
+                last_dash = false
+            }
+        } else if !out.is_empty() && !last_dash {
             out.push_byte(45u8)
+            last_dash = true
         }
     }
-    let stem = ((try std.bytes.Bytes.into_str(move out)).ok() ?? "").trim()
-    let clean = if stem.is_empty() || stem == "." || stem == ".." {
-        fallback_stem
-    } else {
-        stem
+    let s = (try std.bytes.Bytes.into_str(move out)).ok() ?? ""
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 45u8 || s.byte(end - 1u64) == 46u8) {
+        end = end - 1u64
     }
+    let clean = if end == 0u64 { fallback_stem } else { s[0u64..end].clone() }
     "$clean.$ext"
 }
 

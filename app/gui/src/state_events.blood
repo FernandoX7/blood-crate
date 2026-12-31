@@ -8,6 +8,9 @@ priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l1
     if detail == "eof" { return l10n.t(loc, "cli.err_shell_eof") }
     if detail == "timeout" { return l10n.t(loc, "cli.err_shell_timeout") }
     if detail == "http_head" { return l10n.t(loc, "cli.err_shell_protocol") }
+    if detail == "write" { return l10n.t(loc, "gui.err_file_write") }
+    if detail == "cancelled" { return l10n.t(loc, "gui.err_cancelled") }
+    if detail == "unsupported" { return l10n.t(loc, "gui.err_unsupported") }
     if detail == "bootstrap_script_missing" { return l10n.t(loc, "cli.bootstrap_script_missing") }
     if detail == "bootstrap_failed" { return l10n.t(loc, "daemon.err_vmm_missing_paths") }
     if detail.starts_with("http_") && detail.len() > 5u64 {

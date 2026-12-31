@@ -54,6 +54,35 @@ priv fn format_restart_policy(
     }
 }
 
+priv fn format_container_inspector_state(
+    c: ContainerInspectData,
+    loc: bloodcrate_l10n.Locale,
+    l10n: bloodcrate_l10n.L10n,
+) -> str {
+    if c.running {
+        return l10n.t(loc, "gui.status_running")
+    }
+    if c.state_status.is_empty() {
+        return l10n.t(loc, "gui.status_stopped")
+    }
+    if c.state_status == "exited" {
+        return l10n.t1(loc, "gui.inspector_state_exited", "code", "${c.exit_code}")
+    }
+    if c.state_status == "created" {
+        return l10n.t(loc, "gui.inspector_state_created")
+    }
+    if c.state_status == "paused" {
+        return l10n.t(loc, "gui.inspector_state_paused")
+    }
+    if c.state_status == "restarting" {
+        return l10n.t(loc, "gui.inspector_state_restarting")
+    }
+    if c.state_status == "dead" {
+        return l10n.t(loc, "gui.inspector_state_dead")
+    }
+    std.text.escape_term_hazards(c.state_status)
+}
+
 priv fn draw_container_inspector_body(
     mut v: ui.View<GuiMsg>,
     c: ContainerInspectData,
@@ -66,7 +95,7 @@ priv fn draw_container_inspector_body(
 ) {
     let cst = card_style(mut v, pal, mode, false)
     let head_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_primary), font: font_heading(), text_trim: ui.TextTrim.Cap })
-    let k_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption(), text_trim: ui.TextTrim.Cap })
+    let k_st = v.style(ui.Style { color: Option<ui.Color>.Some(pal.text_secondary), font: font_caption() })
 
     v.col("sec_sum", ui.Box { style: cst, w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_SM }) { mut v =>
         v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
@@ -84,13 +113,7 @@ priv fn draw_container_inspector_body(
         } else {
             StatusTone.Stopped
         }
-        let st_lbl = if c.running {
-            l10n.t(loc, "gui.status_running")
-        } else if c.state_status.is_empty() {
-            l10n.t(loc, "gui.status_stopped")
-        } else {
-            std.text.escape_term_hazards(c.state_status)
-        }
+        let st_lbl = format_container_inspector_state(c, loc, l10n)
         let st_sym = if c.running { "checkmark.circle.fill" } else { "pause.circle" }
         v.row("r_st", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Hug, gap: TOK_SPACE_MD, align: ui.Align.Center }) { mut v =>
             v.text_box("k", l10n.t(loc, "gui.inspector_field_state"), ui.Sizing.Fixed { pt: TOK_INSPECTOR_KEY_COL_W }, ui.Sizing.Hug, k_st)
@@ -218,6 +241,13 @@ pub fn draw_inspector_drawer_overlay(
                 v.describe_dialog()
                 v.describe_label(hdr_title)
                 v.key(ui.KeyIn.Escape, ui.Mods {}, GuiMsg.CloseInspector)
+                v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { cmd: true }, GuiMsg.CloseInspector)
+                v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, GuiMsg.RefreshInspector)
+                v.key(ui.KeyIn.Char { ch: 63u32 }, ui.Mods { cmd: true, shift: true }, GuiMsg.ToggleCommandsSheet)
+                v.key(ui.KeyIn.Char { ch: 63u32 }, ui.Mods { cmd: true }, GuiMsg.ToggleCommandsSheet)
+                v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods { cmd: true, shift: true }, GuiMsg.ToggleCommandsSheet)
+                v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { cmd: true }, GuiMsg.WindowCloseReq)
+                v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, GuiMsg.QuitApp)
 
                 v.row("hdr", ui.Box {
                     w: ui.Sizing.Fill,

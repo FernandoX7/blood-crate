@@ -15,6 +15,8 @@ priv const RT_IMAGES_DELETE: u32 = 24u32
 priv const RT_V_IMAGES_DELETE: u32 = 25u32
 priv const RT_IMAGES_GET: u32 = 26u32
 priv const RT_V_IMAGES_GET: u32 = 27u32
+priv const RT_IMAGES_GET_ALL: u32 = 28u32
+priv const RT_V_IMAGES_GET_ALL: u32 = 29u32
 priv const RT_CONTAINERS_CREATE: u32 = 30u32
 priv const RT_V_CONTAINERS_CREATE: u32 = 31u32
 priv const RT_CONTAINERS_START: u32 = 32u32
@@ -61,7 +63,7 @@ priv const RT_CATCH_DELETE: u32 = 93u32
 priv const MAX_DOCKER_REQ_BODY: u64 = 67108864u64
 
 priv fn is_long_pipe_route(route_id: u32) -> bool {
-    route_id == RT_IMAGES_CREATE || route_id == RT_V_IMAGES_CREATE || route_id == RT_IMAGES_GET || route_id == RT_V_IMAGES_GET || route_id == RT_BUILD || route_id == RT_V_BUILD
+    route_id == RT_IMAGES_CREATE || route_id == RT_V_IMAGES_CREATE || route_id == RT_IMAGES_GET || route_id == RT_V_IMAGES_GET || route_id == RT_IMAGES_GET_ALL || route_id == RT_V_IMAGES_GET_ALL || route_id == RT_BUILD || route_id == RT_V_BUILD
 }
 
 priv fn is_streaming_catchall_chunked(route_id: u32, head: UpstreamHead, is_head: bool) -> bool {
@@ -322,6 +324,7 @@ pub fn register_docker_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     add_pair(mut b, http.Method.Get, "/info", RT_INFO, RT_V_INFO, wp)?
     add_pair(mut b, http.Method.Post, "/images/create", RT_IMAGES_CREATE, RT_V_IMAGES_CREATE, wp)?
     add_pair(mut b, http.Method.Get, "/images/json", RT_IMAGES_JSON, RT_V_IMAGES_JSON, wp)?
+    add_pair(mut b, http.Method.Get, "/images/get", RT_IMAGES_GET_ALL, RT_V_IMAGES_GET_ALL, sp)?
     add_pair(mut b, http.Method.Get, "/images/{name}/get", RT_IMAGES_GET, RT_V_IMAGES_GET, sp)?
     add_pair(mut b, http.Method.Delete, "/images/{name}", RT_IMAGES_DELETE, RT_V_IMAGES_DELETE, wp)?
     add_pair(mut b, http.Method.Post, "/containers/create", RT_CONTAINERS_CREATE, RT_V_CONTAINERS_CREATE, wp)?
