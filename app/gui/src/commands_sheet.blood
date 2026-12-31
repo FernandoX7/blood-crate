@@ -203,7 +203,7 @@ pub fn draw_commands_sheet_overlay(
                             IconBtnSpec {
                                 symbol: "xmark",
                                 a11y: state.l10n.t(loc, "gui.a11y_close_commands_ref"),
-                                tooltip: state.l10n.t(loc, "gui.tip_inspector_close"),
+                                tooltip: state.l10n.t(loc, "gui.tip_commands_close"),
                                 btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                             },
                             pal,

@@ -113,16 +113,16 @@ pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmd
     if s.confirm_delete is .Some(_) {
         s.confirm_delete = Option<ConfirmDeleteTarget>.None
         sync_terminal_focus(mut s)
+        restore_overlay_focus(s, mut cmds)
     } else if s.pending_paste_guard is .Some(_) {
         s.pending_paste_guard = Option<PendingPasteGuard>.None
         sync_terminal_focus(mut s)
-        if is_terminal_visible(s) {
-            cmds.focus(term_screen_id())
-        }
+        restore_overlay_focus(s, mut cmds)
     } else if s.commands_sheet_open {
         close_commands_sheet_state(mut s, mut cmds)
     } else if s.inspector.open {
         close_inspector_state(mut s)
+        restore_overlay_focus(s, mut cmds)
     } else if is_terminal_visible(s) && s.term_state.search_open {
         update_terminal_and_detail(mut s, GuiMsg.TermSearchClose, mut cmds, mut out_cmds)
     } else if s.ctx_menu.menu.open {
@@ -231,10 +231,12 @@ priv fn update_overlays_and_desktop(
         .CancelDelete => {
             s.confirm_delete = Option<ConfirmDeleteTarget>.None
             sync_terminal_focus(mut s)
+            restore_overlay_focus(s, mut cmds)
         },
         .ConfirmDelete => {
             exec_confirm_delete(mut s, mut out_cmds)
             sync_terminal_focus(mut s)
+            restore_overlay_focus(s, mut cmds)
         },
         .RevealPath { path, fallback_dir } => {
             s.pending_desktop_ops.push(DesktopOp.RevealFile { path, fallback_dir })

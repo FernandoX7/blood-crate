@@ -58,6 +58,9 @@ pub fn gui_http_stream_to_file(
     timeout_ms: u64,
     stop_flag: std.sync.Atomic<bool>,
 ) -> Result<u64, str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    if stop_flag.load(std.sync.Ordering.Acquire) {
+        return Result<u64, str>.Err("cancelled")
+    }
     let conn = try { std.sys.Unix.connect(sock_path)? } catch {
         std.sys.IoError { .. } => return Result<u64, str>.Err("connect"),
     }

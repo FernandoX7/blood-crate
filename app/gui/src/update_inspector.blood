@@ -24,15 +24,27 @@ pub fn close_inspector_state(mut s: AppState) {
     sync_terminal_focus(mut s)
 }
 
+pub fn restore_overlay_focus(s: AppState, mut cmds: ui.Cmds<GuiMsg>) {
+    if s.confirm_delete is .Some(_) {
+        cmds.focus(confirm_cancel_btn_id())
+    } else if s.pending_paste_guard is .Some(_) {
+        cmds.focus(paste_guard_cancel_btn_id())
+    } else if s.commands_sheet_open {
+        cmds.focus(commands_sheet_close_btn_id())
+    } else if s.inspector.open {
+        cmds.focus(inspector_close_btn_id())
+    } else if is_terminal_visible(s) {
+        cmds.focus(term_screen_id())
+    }
+}
+
 pub fn close_commands_sheet_state(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>) {
     if !s.commands_sheet_open {
         return
     }
     s.commands_sheet_open = false
     sync_terminal_focus(mut s)
-    if s.inspector.open {
-        cmds.focus(inspector_close_btn_id())
-    }
+    restore_overlay_focus(s, mut cmds)
 }
 
 priv fn prepare_inspector_open(
@@ -133,7 +145,12 @@ pub fn update_inspector_and_commands(
                 .None => (),
             }
         },
-        .CloseInspector => close_inspector_state(mut s),
+        .CloseInspector => {
+            if s.inspector.open {
+                close_inspector_state(mut s)
+                restore_overlay_focus(s, mut cmds)
+            }
+        },
         .ToggleInspectorEnvReveal(idx) => {
             let prev = std.mem.replace<InspectorPayload>(mut s.inspector.payload, InspectorPayload.Loading)
             s.inspector.payload = match move prev {

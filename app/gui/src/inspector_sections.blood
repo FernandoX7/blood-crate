@@ -174,12 +174,13 @@ pub fn draw_inspector_mounts_card(
                     }
                     v.row("acts", ui.Box { w: ui.Sizing.Hug, h: ui.Sizing.Hug, gap: TOK_SPACE_XS, align: ui.Align.Center }) { mut v =>
                         if !m.host_path.is_empty() {
+                            let host_safe = std.text.escape_term_hazards(m.host_path)
                             draw_square_icon_btn(
                                 mut v,
                                 "rev",
                                 IconBtnSpec {
                                     symbol: "folder",
-                                    a11y: l10n.t1(loc, "gui.a11y_inspector_reveal_mount", "path", m.host_path),
+                                    a11y: l10n.t1(loc, "gui.a11y_inspector_reveal_mount", "path", host_safe),
                                     tooltip: l10n.t(loc, "gui.tip_inspector_reveal_mount"),
                                     btn: BtnSpec { variant: ActionVariant.Ghost, compact: true },
                                 },

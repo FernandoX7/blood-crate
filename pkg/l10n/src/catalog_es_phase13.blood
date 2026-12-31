@@ -109,6 +109,7 @@ pub const CATALOG_ES_PHASE13_JSON: str = r#"{
     "notif_volume_cloned_title": "Volumen clonado",
     "action_commands_ref": "Comandos",
     "tip_commands_ref": "Comandos de referencia rapida (⌘?)",
+    "tip_commands_close": "Cerrar comandos (Esc)",
     "a11y_open_commands_ref": "Abrir hoja de comandos de referencia rapida",
     "a11y_close_commands_ref": "Cerrar hoja de comandos de referencia rapida",
     "a11y_copy_ref_command": "Copiar comando {$cmd} al portapapeles",

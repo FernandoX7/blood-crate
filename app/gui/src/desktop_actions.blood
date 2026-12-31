@@ -173,7 +173,7 @@ priv fn exec_save_logs_op(
                 let msg = s.l10n.t1(loc, "gui.toast_logs_exported", "path", dest)
                 set_toast(mut s, false, msg)
             } else {
-                let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", dest)
+                let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, "write"))
                 set_toast(mut s, true, msg)
             }
         },
@@ -242,19 +242,23 @@ pub fn flush_desktop_ops(mut s: AppState) needs { ui.desktop.Host, std.sys.Fs } 
                 exec_save_logs_op(mut s, default_name, content)
             },
             .ChooseImageExportPath { image_id, label } => {
-                let def_name = sanitize_export_filename_with_ext(label, "image", "tar")
-                if exec_choose_export_path(mut s, "gui.save_image_tar_title", "gui.save_image_tar_prompt", def_name, ["tar"]) is .Some(dest) {
-                    s.inspector.busy_action = true
-                    set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_image"))
-                    s.pending_backend_cmds.push(BackendCmd.ExportImageTar { image_id, label, dest_path: dest })
+                if !s.inspector.busy_action {
+                    let def_name = sanitize_export_filename_with_ext(label, "image", "tar")
+                    if exec_choose_export_path(mut s, "gui.save_image_tar_title", "gui.save_image_tar_prompt", def_name, ["tar"]) is .Some(dest) {
+                        s.inspector.busy_action = true
+                        set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_image"))
+                        s.pending_backend_cmds.push(BackendCmd.ExportImageTar { image_id, label, dest_path: dest })
+                    }
                 }
             },
             .ChooseVolumeExportPath { volume_name } => {
-                let def_name = sanitize_export_filename_with_ext(volume_name, "volume", "tar.gz")
-                if exec_choose_export_path(mut s, "gui.save_volume_targz_title", "gui.save_volume_targz_prompt", def_name, ["gz", "tgz"]) is .Some(dest) {
-                    s.inspector.busy_action = true
-                    set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_volume"))
-                    s.pending_backend_cmds.push(BackendCmd.VolumeExportTarGz { name: volume_name, dest_path: dest })
+                if !s.inspector.busy_action {
+                    let def_name = sanitize_export_filename_with_ext(volume_name, "volume", "tar.gz")
+                    if exec_choose_export_path(mut s, "gui.save_volume_targz_title", "gui.save_volume_targz_prompt", def_name, ["gz", "tgz"]) is .Some(dest) {
+                        s.inspector.busy_action = true
+                        set_toast(mut s, false, s.l10n.t(loc, "gui.toast_exporting_volume"))
+                        s.pending_backend_cmds.push(BackendCmd.VolumeExportTarGz { name: volume_name, dest_path: dest })
+                    }
                 }
             },
             .OpenUrl { url } => {

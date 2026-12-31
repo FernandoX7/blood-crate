@@ -376,13 +376,14 @@ priv fn update_terminal_session(
         .CancelPasteGuard => {
             s.pending_paste_guard = Option<PendingPasteGuard>.None
             sync_terminal_focus(mut s)
-            if is_terminal_visible(s) {
-                cmds.focus(term_screen_id())
-            }
+            restore_overlay_focus(s, mut cmds)
         },
         .ConfirmPasteGuard => {
             exec_confirm_paste_guard(mut s, mut cmds, mut out_cmds)
             sync_terminal_focus(mut s)
+            if s.confirm_delete is .Some(_) || s.commands_sheet_open || s.inspector.open {
+                restore_overlay_focus(s, mut cmds)
+            }
         },
         _ => (),
     }

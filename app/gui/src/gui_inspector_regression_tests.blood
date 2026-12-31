@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace bloodcrate_gui
+
+priv struct RegFocusHarness {
+    pub state: AppState,
+    pub out_cmds: Vec<BackendCmd> = [],
+}
+
+priv fn step_reg_scene(
+    mut sc: ui.Scene<GuiMsg>,
+    mut sh: ui.FakeShell,
+    mut h: RegFocusHarness,
+    ev: ui.Input,
+) {
+    sc.input_with(
+        mut h,
+        ev,
+        |hh, mut v| draw_app(hh.state, mut v),
+        |mut hh, move msg, move cmds| {
+            update_app(mut hh.state, move msg, mut cmds, mut hh.out_cmds)
+            move cmds
+        },
+    )
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+}
+
+priv fn last_focus_cmd(mut cmds: ui.Cmds<GuiMsg>) -> Option<ui.Id> {
+    let out = Option<ui.Id>.None
+    cmds.drain(|move eff| match move eff {
+        .Focus { key } => out = Option<ui.Id>.Some(key),
+        _ => (),
+    })
+    out
+}
+
+test "volume_inspector_rendered_scene_uses_localized_name_and_commands_close_tooltip_is_distinct" {
+    let txt = ui.OutlineText {}
+    let insp_body = ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("inspector_layer")
+        .child("insp_align")
+        .child("insp_panel")
+        .child("body")
+    let r_name_lbl_id = insp_body.child("sec_sum").child("r_name").child("lhs").child("k")
+    let r_name_cpy_id = insp_body.child("sec_sum").child("r_name").child("cpy")
+
+    for loc in [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es] {
+        let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+        let sh = ui.FakeShell {}
+        let st = AppState.new(loc, ThemeMode.Dark)
+        st.snap = sample_snapshot()
+        st.tab = GuiTab.Storage
+        st.storage_sub_tab = 2u64
+        st.inspector = InspectorState {
+            open: true,
+            kind: InspectorKind.Volume,
+            target_id: "pgdata",
+            target_title: "pgdata",
+            payload: InspectorPayload.Volume(sample_volume_inspect_data()),
+        }
+        let _ = sc.step_outline_with(st, mut sh, txt, |s, mut v| draw_app(s, mut v))
+        let lbl_spoken = sc.a11y.speak(r_name_lbl_id)
+        let cpy_spoken = sc.a11y.speak(r_name_cpy_id)
+        let want_lbl = st.l10n.t(loc, "gui.inspector_field_name")
+        let bad_id_lbl = st.l10n.t(loc, "gui.inspector_field_id")
+        assert lbl_spoken.contains(want_lbl) && !lbl_spoken.contains(bad_id_lbl)
+        assert cpy_spoken.contains(want_lbl) && !cpy_spoken.contains(bad_id_lbl)
+    }
+
+    // Hovering Commands sheet close button emits gui.tip_commands_close, never gui.tip_inspector_close.
+    for loc in [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es] {
+        let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+        let sh = ui.FakeShell {}
+        let h = RegFocusHarness { state: AppState.new(loc, ThemeMode.Light) }
+        h.state.snap = sample_snapshot()
+        h.state.commands_sheet_open = true
+        let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+        let close_id = commands_sheet_close_btn_id()
+        let .Some(r) = sc.rect_of(close_id) else {
+            assert false
+            return
+        }
+        step_reg_scene(mut sc, mut sh, mut h, ui.Input.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+        let want_tip = h.state.l10n.t(loc, "gui.tip_commands_close")
+        let insp_tip = h.state.l10n.t(loc, "gui.tip_inspector_close")
+        assert h.state.tooltip.text == want_tip && h.state.tooltip.text != insp_tip
+    }
+
+    // Verify DOCKER_HOST command pill uses single literal $HOME (not escaped $$HOME).
+    let secs = build_commands_reference()
+    assert secs.len() == 4u64
+    let docker_host_cmd = secs[1u64].entries[0u64].cmd
+    assert docker_host_cmd.contains(r#"unix://$HOME/.bloodcrate/run/docker.sock"#) && !docker_host_cmd.contains(r#"$$HOME"#)
+}
+
+test "overlay_dismissal_restores_focus_across_commands_inspector_terminal_and_confirm_modals" {
+    let txt = ui.OutlineText {}
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let h = RegFocusHarness { state: AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark) }
+    h.state.snap = sample_snapshot()
+    h.state.selected_container_id = "abcdef1234567890"
+    let _ = sc.step_outline_with(h, mut sh, txt, |hh, mut v| draw_app(hh.state, mut v))
+
+    // Open live terminal via the real VM Shell toolbar button and verify focus lands on term_screen_id().
+    let vm_sh_id = app_root_id().child("main").child("body").child("c_hdr").child("c_rhs").child("vm_sh")
+    let .Some(vr) = sc.rect_of(vm_sh_id) else { assert false; return }
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Down { x: vr.x + vr.w * 0.5, y: vr.y + vr.h * 0.5 })
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Up { x: vr.x + vr.w * 0.5, y: vr.y + vr.h * 0.5 })
+    h.state.term_state.connected = true
+    assert h.state.detail_mode == ContainerDetailMode.Terminal && sc.focused() == term_screen_id()
+
+    // Terminal -> Cmd+I (Inspector) -> Cmd+Shift+/ (Commands) -> Escape (Inspector) -> Escape (Terminal).
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 105u32 }, mods: ui.Mods { cmd: true } })
+    assert h.state.inspector.open && sc.focused() == inspector_close_btn_id()
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 47u32 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert h.state.commands_sheet_open && h.state.inspector.open && sc.focused() == commands_sheet_close_btn_id()
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.commands_sheet_open && h.state.inspector.open && sc.focused() == inspector_close_btn_id()
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.inspector.open && sc.focused() == term_screen_id()
+    h.out_cmds.clear()
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Commit { text: "ls", composed: false })
+    assert h.out_cmds.len() == 1u64
+    assert match h.out_cmds[0u64] { .TermInput { data } => std.text.from_utf8_lossy(data.view_of()) == "ls", _ => false }
+
+    // Terminal -> Cmd+Shift+/ (Commands directly) -> Escape restores Terminal focus.
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Char { ch: 47u32 }, mods: ui.Mods { cmd: true, shift: true } })
+    assert h.state.commands_sheet_open && sc.focused() == commands_sheet_close_btn_id()
+    step_reg_scene(mut sc, mut sh, mut h, ui.Input.Key { key: ui.KeyIn.Escape })
+    assert !h.state.commands_sheet_open && sc.focused() == term_screen_id()
+
+    // Reducer checks for nested delete/paste modals over Commands sheet, Inspector, and Terminal.
+    let s = AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    let cmds = ui.Cmds.new<GuiMsg>()
+    let out: Vec<BackendCmd> = []
+
+    update_app(mut s, GuiMsg.OpenVolumeInspector("pgdata"), mut cmds, mut out)
+    update_app(mut s, GuiMsg.OpenCommandsSheet, mut cmds, mut out)
+    s.confirm_delete = Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Volume { name: "pgdata" })
+    cmds.drain(|move _e| ())
+    update_app(mut s, GuiMsg.CancelDelete, mut cmds, mut out)
+    assert last_focus_cmd(mut cmds) == Option<ui.Id>.Some(commands_sheet_close_btn_id())
+
+    update_app(mut s, GuiMsg.CloseCommandsSheet, mut cmds, mut out)
+    assert last_focus_cmd(mut cmds) == Option<ui.Id>.Some(inspector_close_btn_id())
+
+    s.confirm_delete = Option<ConfirmDeleteTarget>.Some(ConfirmDeleteTarget.Volume { name: "pgdata" })
+    update_app(mut s, GuiMsg.EscapeKey, mut cmds, mut out)
+    assert last_focus_cmd(mut cmds) == Option<ui.Id>.Some(inspector_close_btn_id())
+
+    update_app(mut s, GuiMsg.CloseInspector, mut cmds, mut out)
+    assert last_focus_cmd(mut cmds) is .None
+}
+
+test "desktop_save_write_error_volume_unsupported_batch_guard_stream_cancel_and_mount_a11y_escape" {
+    let s = AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark)
+    s.snap = sample_snapshot()
+    let err_write_es = s.l10n.t(bloodcrate_l10n.Locale.Es, "gui.err_file_write")
+    let err_unsup_es = s.l10n.t(bloodcrate_l10n.Locale.Es, "gui.err_unsupported")
+
+    provide { ui.desktop.Host.Memory, std.sys.Fs.Empty } {
+        // 1. SaveLogs write failure uses localized gui.err_file_write instead of raw destination path.
+        ui.desktop.MemoryDesktopCtrl.reset()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some("/no/such/path/web.log"))
+        s.pending_desktop_ops.push(DesktopOp.SaveLogs { default_name: "web", content: "line1\n" })
+        flush_desktop_ops(mut s)
+        assert s.toast.visible && s.toast.is_err
+        assert s.toast.text.contains(err_write_es) && !s.toast.text.contains("/no/such/path/web.log")
+
+        // 2. ChooseVolumeExportPath hitting Error.Unsupported uses localized Spanish gui.err_unsupported.
+        clear_toast(mut s)
+        ui.desktop.MemoryDesktopCtrl.set_next_error(Option<ui.desktop.Error>.Some(ui.desktop.Error.Unsupported))
+        s.pending_desktop_ops.push(DesktopOp.ChooseVolumeExportPath { volume_name: "pgdata" })
+        flush_desktop_ops(mut s)
+        assert s.toast.visible && s.toast.is_err
+        assert s.toast.text.contains(err_unsup_es) && !s.toast.text.contains("unsupported")
+        assert !s.inspector.busy_action && s.pending_backend_cmds.is_empty()
+
+        // 3. Duplicate export ops in one batch only invoke save_file and queue one BackendCmd.
+        ui.desktop.MemoryDesktopCtrl.reset()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some("/tmp/first.tar"))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(Option<str>.Some("/tmp/second.tar"))
+        s.pending_desktop_ops.push(DesktopOp.ChooseImageExportPath { image_id: "sha256:11", label: "alpine:latest" })
+        s.pending_desktop_ops.push(DesktopOp.ChooseImageExportPath { image_id: "sha256:22", label: "nginx:alpine" })
+        flush_desktop_ops(mut s)
+        assert s.inspector.busy_action
+        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 1u64
+        assert s.pending_backend_cmds.len() == 1u64
+        s.pending_backend_cmds.clear()
+        s.inspector.busy_action = false
+    }
+
+    // 4. gui_http_stream_to_file returns Err("cancelled") immediately when stop_flag is already set.
+    provide { std.sys.Host } {
+        let stop = std.sync.Atomic.new<bool>(true)
+        let res = gui_http_stream_to_file("/nonexistent/docker.sock", "/images/sha256:1/get", "/tmp/unused.tar", 5000u64, stop)
+        assert res is .Err("cancelled")
+    }
+
+    // 5. Mount Finder Reveal accessibility label escapes ANSI and BiDi hazards in host_path.
+    let sc = ui.Scene.open<GuiMsg>(1024u64, TOK_WINDOW_DEFAULT_W, TOK_WINDOW_DEFAULT_H)
+    let sh = ui.FakeShell {}
+    let st = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    st.snap = sample_snapshot()
+    let cdata = sample_container_inspect_data()
+    cdata.mounts[0u64].host_path = "/var/fakehome/\x1b[31mevil\u{202E}dir"
+    st.inspector = InspectorState {
+        open: true,
+        kind: InspectorKind.Container,
+        target_id: cdata.id.clone(),
+        target_title: cdata.name.clone(),
+        payload: InspectorPayload.Container(move cdata),
+    }
+    let txt = ui.OutlineText {}
+    let _ = sc.step_outline_with(st, mut sh, txt, |app, mut v| draw_app(app, mut v))
+    let rev_id = ui.Id.root()
+        .child("stage")
+        .child("hud_overlay")
+        .child("inspector_layer")
+        .child("insp_align")
+        .child("insp_panel")
+        .child("body")
+        .child("sec_mounts")
+        .index(0u64)
+        .child("acts")
+        .child("rev")
+    let rev_spoken = sc.a11y.speak(rev_id)
+    assert !rev_spoken.is_empty() && !rev_spoken.contains("\x1b") && !rev_spoken.contains("\u{202E}")
+}

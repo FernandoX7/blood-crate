@@ -109,6 +109,7 @@ pub const CATALOG_EN_PHASE13_JSON: str = r#"{
     "notif_volume_cloned_title": "Volume Cloned",
     "action_commands_ref": "Commands",
     "tip_commands_ref": "Quick-Reference Commands (⌘?)",
+    "tip_commands_close": "Close commands (Esc)",
     "a11y_open_commands_ref": "Open Quick-Reference Commands sheet",
     "a11y_close_commands_ref": "Close Quick-Reference Commands sheet",
     "a11y_copy_ref_command": "Copy command {$cmd} to clipboard",
