@@ -3,12 +3,10 @@ cask "bloodcrate" do
   arch arm: "arm64"
 
   version "0.1.0"
-  # Replace with the exact SHA-256 printed in SHA256SUMS.txt for the signed release DMG.
-  sha256 "REPLACE_WITH_RELEASE_DMG_SHA256"
+  sha256 "7f5eb9f3793c4f5f209c5331955e9a57f5c3a5b0805871bd30fe4a55873288f5"
 
-  url "https://github.com/FernandoX7/blood-crate/releases/download/v#{version}/BloodCrate-#{version}-#{arch}.dmg",
-      verified: "github.com/FernandoX7/blood-crate/"
-  name "BloodCrate"
+  url "https://github.com/FernandoX7/blood-crate/releases/download/v#{version}/BloodCrate-#{version}-#{arch}.dmg"
+  name "Blood Crate"
   desc "Lightweight Linux VM runtime and Docker-compatible container engine"
   homepage "https://bloodcrate.com/"
 
