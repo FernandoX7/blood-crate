@@ -154,7 +154,7 @@ pub fn draw_volume_inspector_body(
         v.text("h", l10n.t(loc, "gui.inspector_sec_summary"), head_st)
         draw_inspector_kv_row(mut v, InspectorMetaRow {
             key: "r_name",
-            label: l10n.t(loc, "gui.inspector_field_id"),
+            label: l10n.t(loc, "gui.inspector_field_name"),
             value: vol.name.clone(),
             copy_value: vol.name.clone(),
             mono: true,

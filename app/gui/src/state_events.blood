@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 namespace bloodcrate_gui
 
-priv fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, detail: str) -> str {
+pub fn localize_gui_err_detail(loc: bloodcrate_l10n.Locale, l10n: bloodcrate_l10n.L10n, detail: str) -> str {
     if detail == "connect" { return l10n.t(loc, "cli.err_shell_connect") }
     if detail == "send" { return l10n.t(loc, "cli.err_shell_send") }
     if detail == "recv" { return l10n.t(loc, "cli.err_shell_recv") }

@@ -31,6 +31,7 @@ pub const CATALOG_ES_PHASE13_JSON: str = r#"{
     "inspector_sec_options": "Opciones del controlador",
     "inspector_sec_actions": "Operaciones de volumen",
     "inspector_field_id": "ID completo",
+    "inspector_field_name": "Nombre",
     "inspector_field_digest": "Huella digest",
     "inspector_field_state": "Estado",
     "inspector_field_image": "Imagen",

@@ -31,6 +31,7 @@ pub const CATALOG_EN_PHASE13_JSON: str = r#"{
     "inspector_sec_options": "Driver Options",
     "inspector_sec_actions": "Volume Operations",
     "inspector_field_id": "Full ID",
+    "inspector_field_name": "Name",
     "inspector_field_digest": "Digest",
     "inspector_field_state": "State",
     "inspector_field_image": "Image",

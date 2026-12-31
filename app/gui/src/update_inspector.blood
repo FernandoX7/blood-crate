@@ -24,6 +24,17 @@ pub fn close_inspector_state(mut s: AppState) {
     sync_terminal_focus(mut s)
 }
 
+pub fn close_commands_sheet_state(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>) {
+    if !s.commands_sheet_open {
+        return
+    }
+    s.commands_sheet_open = false
+    sync_terminal_focus(mut s)
+    if s.inspector.open {
+        cmds.focus(inspector_close_btn_id())
+    }
+}
+
 priv fn prepare_inspector_open(
     mut s: AppState,
     kind: InspectorKind,
@@ -176,12 +187,7 @@ pub fn update_inspector_and_commands(
             sync_terminal_focus(mut s)
             cmds.focus(commands_sheet_close_btn_id())
         },
-        .CloseCommandsSheet => {
-            if s.commands_sheet_open {
-                s.commands_sheet_open = false
-                sync_terminal_focus(mut s)
-            }
-        },
+        .CloseCommandsSheet => close_commands_sheet_state(mut s, mut cmds),
         .ToggleCommandsSheet => {
             if s.commands_sheet_open {
                 update_inspector_and_commands(mut s, GuiMsg.CloseCommandsSheet, mut cmds, mut out_cmds)

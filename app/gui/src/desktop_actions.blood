@@ -179,7 +179,7 @@ priv fn exec_save_logs_op(
         },
         .Ok(.None) => (),
         .Err(err) => {
-            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", err)
+            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err))
             set_toast(mut s, true, msg)
         },
     }
@@ -211,7 +211,7 @@ priv fn exec_choose_export_path(
     match move chosen {
         .Ok(opt) => move opt,
         .Err(err) => {
-            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", err)
+            let msg = s.l10n.t1(loc, "gui.toast_failed", "detail", localize_gui_err_detail(loc, s.l10n, err))
             set_toast(mut s, true, msg)
             Option<str>.None
         },

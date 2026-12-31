@@ -120,8 +120,7 @@ pub fn handle_escape_key(mut s: AppState, mut cmds: ui.Cmds<GuiMsg>, mut out_cmd
             cmds.focus(term_screen_id())
         }
     } else if s.commands_sheet_open {
-        s.commands_sheet_open = false
-        sync_terminal_focus(mut s)
+        close_commands_sheet_state(mut s, mut cmds)
     } else if s.inspector.open {
         close_inspector_state(mut s)
     } else if is_terminal_visible(s) && s.term_state.search_open {
