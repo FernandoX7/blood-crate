@@ -73,6 +73,7 @@ pub fn is_builtin_docker_network(name: str) -> bool {
 /// Returns true when `id` corresponds to a built-in Docker network (`bridge`, `host`, `none`).
 pub fn is_builtin_network_id(items: [NetworkItem], id: str) -> bool {
     if id.is_empty() { return false }
+    if is_builtin_docker_network(id) { return true }
     for net in items {
         if net.id == id && (net.builtin || is_builtin_docker_network(net.name)) {
             return true
@@ -315,7 +316,7 @@ pub fn resolve_network_ctx_action(
         Option<GuiMsg>.Some(GuiMsg.CopyText(subnet.clone()))
     } else if action_id == "copy_id" {
         Option<GuiMsg>.Some(GuiMsg.CopyText(if short_id.is_empty() { id.clone() } else { short_id.clone() }))
-    } else if action_id == "delete" && !builtin && !is_builtin_docker_network(name) {
+    } else if action_id == "delete" && !builtin && !is_builtin_docker_network(name) && !is_builtin_docker_network(id) {
         Option<GuiMsg>.Some(GuiMsg.RequestDelete(ConfirmDeleteTarget.Network { id: id.clone(), name: name.clone() }))
     } else {
         Option<GuiMsg>.None

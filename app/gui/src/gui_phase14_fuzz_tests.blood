@@ -24,6 +24,8 @@ test "fuzz_phase14_stats_json_deltas_ring_and_sparkline_invariants" (_seed: u64,
     assert std.f32.is_finite(ppct) && ppct >= 0.0
     let rate = compute_rate_bps(c0, c1, s1)
     assert rate <= 1000000000000000u64
+    let dt_ns = resolve_stats_dt_ns(c0, s0, c1, s1, t.pick_any())
+    assert compute_rate_bps(c0, c1, dt_ns) <= 1000000000000000u64
     let _ = format_cpu_pct_1dp(dpct)
     let (vm_used, vm_bal, vm_lim) = compute_vm_memory_bytes(c0, c1, s0, s1)
     assert vm_used <= vm_lim && vm_bal <= vm_lim
@@ -76,6 +78,8 @@ test "fuzz_phase14_networks_json_and_builtin_protection" (_seed: u64, mut t: std
 test "fuzz_phase14_buildkit_json_logs_and_cache_ratio" (_seed: u64, mut t: std.Tape) {
     let raw = t.bytes(256u64)
     let v = raw.view_of()
+    let l10n = bloodcrate_l10n.L10n.fallback()
+    let loc = if t.bool() { bloodcrate_l10n.Locale.En } else { bloodcrate_l10n.Locale.Es }
     let (_avail, items) = parse_builds_list_json(v)
     assert items.len() <= 100u64
     for b in items {
@@ -83,6 +87,8 @@ test "fuzz_phase14_buildkit_json_logs_and_cache_ratio" (_seed: u64, mut t: std.T
         assert !b.name.contains("\x1b")
         let pct = build_cache_hit_pct(b.cached_steps, b.total_steps)
         assert pct <= 100u64
+        let dur_txt = format_build_duration(b.duration_ms, b.status, loc, l10n)
+        assert !dur_txt.is_empty()
         if b.total_steps > 0u64 {
             assert b.cached_steps <= b.total_steps
             assert b.completed_steps <= b.total_steps
@@ -94,7 +100,17 @@ test "fuzz_phase14_buildkit_json_logs_and_cache_ratio" (_seed: u64, mut t: std.T
         for ln in det.lines {
             assert !ln.contains("\x1b")
         }
+        let d_txt = format_build_duration(det.duration_ms, BuildStatus.Failed, loc, l10n)
+        assert !d_txt.is_empty()
     }
+    let st = match t.pick(4u64) {
+        0u64 => BuildStatus.Succeeded,
+        1u64 => BuildStatus.Running,
+        2u64 => BuildStatus.Failed,
+        _ => BuildStatus.Canceled,
+    }
+    assert !format_build_duration(t.pick_any(), st, loc, l10n).is_empty()
+    assert !format_build_duration(std.u64.MAX - t.pick(1024u64), st, loc, l10n).is_empty()
     let q = t.utf8(48u64)
     let sample = sample_phase14_builds()
     assert rank_builds_fuzzy(sample.view_of(), q).len() <= sample.len()
@@ -202,6 +218,93 @@ test "phase14_regression_balloon_memory_totals_timestamps_and_realistic_layout_s
                 lines: ["#1 [internal] load build definition from deploy/docker/Dockerfile.production", "#2 DONE 0.1s"],
             }
             audit_phase14_scene_strict(st_bld, "stress_builds_long_context th=$th loc=$loc")
+        }
+    }
+}
+
+test "phase14_regression_duration_overflow_build_log_l10n_dt_and_builtin_net_id" {
+    // 1. Overflow-free `format_build_duration` up to `std.u64.MAX` across locales & rounding boundaries.
+    let l10n = bloodcrate_l10n.L10n.load()
+    assert format_build_duration(0u64, BuildStatus.Running, bloodcrate_l10n.Locale.En, l10n) == l10n.t(bloodcrate_l10n.Locale.En, "gui.builds_duration_in_progress")
+    assert format_build_duration(99u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.Es, l10n) == l10n.t(bloodcrate_l10n.Locale.Es, "gui.builds_duration_subsecond")
+    assert format_build_duration(125499u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, l10n) == "2m 5s"
+    assert format_build_duration(125500u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, l10n) == "2m 6s"
+    assert format_build_duration(std.u64.MAX - 500u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, l10n) == "307445734561825m 51s"
+    assert format_build_duration(std.u64.MAX - 115u64, BuildStatus.Succeeded, bloodcrate_l10n.Locale.En, l10n) == "307445734561825m 52s"
+    assert format_build_duration(std.u64.MAX, BuildStatus.Failed, bloodcrate_l10n.Locale.En, l10n) == "307445734561825m 52s"
+    assert format_build_duration(std.u64.MAX, BuildStatus.Canceled, bloodcrate_l10n.Locale.Es, l10n) == "307445734561825m 52s"
+
+    // 2. `BuildLogsReady` localizes transport/HTTP error codes (`en`/`es`) while preserving real BuildKit messages.
+    let codes: [str; 5] = ["timeout", "connect", "eof", "http_404", "http_503"]
+    for code in codes {
+        let s_en = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+        let s_es = AppState.new(bloodcrate_l10n.Locale.Es, ThemeMode.Dark)
+        s_en.builds.expanded_id = "bld1"
+        s_es.builds.expanded_id = "bld1"
+        apply_backend_event(mut s_en, BackendEvent.BuildLogsReady {
+            detail: BuildLogDetail { id: "bld1", loaded: true, error_message: code.clone() },
+        })
+        apply_backend_event(mut s_es, BackendEvent.BuildLogsReady {
+            detail: BuildLogDetail { id: "bld1", loaded: true, error_message: code.clone() },
+        })
+        assert s_en.builds.detail.error_message == localize_gui_err_detail(bloodcrate_l10n.Locale.En, s_en.l10n, code)
+        assert s_es.builds.detail.error_message == localize_gui_err_detail(bloodcrate_l10n.Locale.Es, s_es.l10n, code)
+        assert s_en.builds.detail.error_message != code && s_es.builds.detail.error_message != code
+        assert s_en.builds.detail.error_message != s_es.builds.detail.error_message
+    }
+    let raw_bk_err = "failed to solve: process \"/bin/sh -c exit 42\" did not complete successfully"
+    for loc in [bloodcrate_l10n.Locale.En, bloodcrate_l10n.Locale.Es] {
+        let st = AppState.new(loc, ThemeMode.Dark)
+        st.builds.expanded_id = "bld2"
+        apply_backend_event(mut st, BackendEvent.BuildLogsReady {
+            detail: BuildLogDetail { id: "bld2", loaded: true, error_message: raw_bk_err.clone() },
+        })
+        assert st.builds.detail.error_message == raw_bk_err
+        apply_backend_event(mut st, BackendEvent.BuildLogsReady {
+            detail: BuildLogDetail { id: "other", loaded: true, error_message: "timeout" },
+        })
+        assert st.builds.detail.error_message == raw_bk_err
+    }
+
+    // 3. `resolve_stats_dt_ns` prefers `cur.read_ns - prev_raw.read_ns` across skipped stats frames.
+    let sec: u64 = 1000000000u64
+    let dt_skipped = resolve_stats_dt_ns(10u64 * sec, 100u64 * sec, 12u64 * sec, 11u64 * sec, 102u64 * sec)
+    assert dt_skipped == 2u64 * sec
+    assert compute_rate_bps(1000u64, 3000u64, dt_skipped) == 1000u64
+    assert resolve_stats_dt_ns(11u64 * sec, 100u64 * sec, 12u64 * sec, 11u64 * sec, 101u64 * sec) == sec
+    assert resolve_stats_dt_ns(0u64, 100u64 * sec, 12u64 * sec, 11u64 * sec, 103u64 * sec) == sec
+    assert resolve_stats_dt_ns(0u64, 100u64 * sec, 0u64, 0u64, 103u64 * sec) == 3u64 * sec
+    assert resolve_stats_dt_ns(20u64 * sec, 105u64 * sec, 12u64 * sec, 0u64, 100u64 * sec) == 0u64
+
+    // 4. Built-in Docker network ID guard blocks deletion by ID even if `name` is custom or list is empty.
+    let s_net = AppState.new(bloodcrate_l10n.Locale.En, ThemeMode.Dark)
+    for bid in ["bridge", "host", "none", " bridge "] {
+        assert is_builtin_network_id([], bid)
+        assert !can_request_delete(s_net, ConfirmDeleteTarget.Network { id: bid.clone(), name: "custom-alias" })
+        let ctx = ContextMenuTarget.Network { id: bid.clone(), name: "custom-alias", subnet: "", short_id: bid.clone(), builtin: false }
+        assert resolve_network_ctx_action(ctx, "delete") is .None
+    }
+    provide { std.sys.Host, bloodcrate_sys_darwin.DarwinNative } {
+        let wp = bloodcrate_sys_darwin.open_wake_pipe() ?? bloodcrate_sys_darwin.WakePipe {}
+        defer bloodcrate_sys_darwin.close_wake_pipe(wp)
+        let ev_ch = std.sync.Channel.new<BackendEvent>(16u64)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let stop_flag = std.sync.Atomic.new<bool>(false)
+        let cfg = BackendConfig {
+            root_dir: "/tmp", docker_sock: "/nonexistent/bc-builtin-guard.sock", daemon_log: "",
+            home_dir: "/tmp", ssh_auth_sock: "", is_default_root: false, wake_write_fd: wp.write_fd,
+        }
+        let snap = DashboardSnapshot {}
+        for bid in ["bridge", "host", "none", " host "] {
+            let did = exec_backend_mutation(cfg, BackendCmd.NetworkDelete { id: bid.clone(), name: "custom-alias" }, ev_sink, mut snap, stop_flag)
+            assert !did
+            let ev_opt = match ev_ch.try_recv() { .Ok(ev) => Option<BackendEvent>.Some(move ev), _ => Option<BackendEvent>.None }
+            assert match move ev_opt {
+                .Some(.Toast { is_err: true, key, detail }) => key == "daemon.err_network_builtin" && detail.is_empty(),
+                _ => false,
+            }
         }
     }
 }

@@ -182,7 +182,11 @@ pub fn apply_backend_event(mut s: AppState, move ev: BackendEvent) {
         },
         .BuildLogsReady { detail } => {
             if s.builds.expanded_id == detail.id {
-                s.builds.detail = move detail
+                let localized = move detail
+                if !localized.error_message.is_empty() {
+                    localized.error_message = localize_gui_err_detail(loc, s.l10n, localized.error_message)
+                }
+                s.builds.detail = move localized
             }
         },
         .ActivityTick(asnap) => {

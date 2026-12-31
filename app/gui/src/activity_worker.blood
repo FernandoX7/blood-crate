@@ -116,15 +116,7 @@ priv fn apply_stats_line(mut slot: ContainerStatsSlot, line: [u8], now_ns: u64) 
     slot.mem_used = cur.mem_used
     slot.mem_limit = cur.mem_limit
     if slot.has_prev {
-        let dt_ns = if cur.read_ns > cur.preread_ns && cur.preread_ns > 0u64 {
-            cur.read_ns - cur.preread_ns
-        } else if cur.read_ns > slot.prev_raw.read_ns && slot.prev_raw.read_ns > 0u64 {
-            cur.read_ns - slot.prev_raw.read_ns
-        } else if now_ns > slot.prev_ns {
-            now_ns - slot.prev_ns
-        } else {
-            0u64
-        }
+        let dt_ns = resolve_stats_dt_ns(slot.prev_raw.read_ns, slot.prev_ns, cur.read_ns, cur.preread_ns, now_ns)
         let cpu_from_prev = compute_docker_cpu_pct(
             slot.prev_raw.cpu_total, slot.prev_raw.system_cpu, cur.cpu_total, cur.system_cpu, cur.online_cpus,
         )

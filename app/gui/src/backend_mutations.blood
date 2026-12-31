@@ -258,7 +258,7 @@ pub fn exec_backend_mutation(
         | .MachineSnapshotDelete { .. } => exec_machine_mutation(cfg, cmd, ev_sink),
         .ImageDelete { .. } | .VolumeDelete { .. } | .RunCompact { .. } => exec_storage_mutation(cfg, cmd, ev_sink),
         .NetworkDelete { id, name } => {
-            if is_builtin_docker_network(name) {
+            if is_builtin_docker_network(name) || is_builtin_docker_network(id) {
                 emit_toast_ev(ev_sink, cfg.wake_write_fd, true, "daemon.err_network_builtin", "")
                 return false
             }

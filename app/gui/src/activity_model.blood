@@ -358,6 +358,28 @@ pub fn compute_rate_bps(prev_val: u64, cur_val: u64, dt_ns: u64) -> u64 {
     if !std.f64.is_finite(rate) || rate <= 0.0 { 0u64 } else if rate >= 1000000000000000.0 { 1000000000000000u64 } else { rate.to_u64() }
 }
 
+/// Resolves elapsed nanoseconds between consecutive container stats samples.
+/// Prefers `cur_read_ns - prev_read_ns` because net/disk byte deltas are taken against `prev_raw`,
+/// preventing false rate spikes if a stats frame is skipped, then falls back to `cur_read_ns - cur_preread_ns`
+/// and finally monotonic wall-clock `now_ns - prev_ns`.
+pub fn resolve_stats_dt_ns(
+    prev_read_ns: u64,
+    prev_ns: u64,
+    cur_read_ns: u64,
+    cur_preread_ns: u64,
+    now_ns: u64,
+) -> u64 {
+    if prev_read_ns > 0u64 && cur_read_ns > prev_read_ns {
+        cur_read_ns - prev_read_ns
+    } else if cur_preread_ns > 0u64 && cur_read_ns > cur_preread_ns {
+        cur_read_ns - cur_preread_ns
+    } else if now_ns > prev_ns {
+        now_ns - prev_ns
+    } else {
+        0u64
+    }
+}
+
 pub fn mib_to_bytes_sat(mib: u64) -> u64 {
     let capped = if mib > 1048576u64 { 1048576u64 } else { mib }
     capped * 1048576u64
